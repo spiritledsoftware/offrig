@@ -1,0 +1,20 @@
+[package]
+name = "offrig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Provider-agnostic CLI for offloading commands onto snapshotted remote containers and VMs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+offrig-protocol.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }

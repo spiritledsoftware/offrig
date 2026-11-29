@@ -1,0 +1,8 @@
+/target/
+.worktrees/
+
+# Editors and OS files
+.DS_Store
+*.swp
+*.swo
+*~

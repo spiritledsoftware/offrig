@@ -1,0 +1,211 @@
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{ErrorFrame, ProtocolError, ProtocolLimits};
+
+/// Wire protocol version negotiated during `ServerHello` / `ClientHello`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// 8-byte sentinel emitted by `offrigd worker` before `ServerHello`.
+pub const MAGIC_BANNER: [u8; 8] = *b"OFFRIG\x00\x01";
+
+/// Maximum chunk size used when writing raw `0x03` stdio frames.
+pub const MAX_STDIO_CHUNK_BYTES: usize = 64 * 1024;
+
+/// 1-byte tag prefixing every `yamux` substream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum StreamTag {
+    Control = 0x01,
+    SyncBlob = 0x02,
+    RunStdio = 0x03,
+    GitCredential = 0x04,
+    TcpForward = 0x05,
+    TcpReverse = 0x06,
+}
+
+impl StreamTag {
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0x01 => Some(Self::Control),
+            0x02 => Some(Self::SyncBlob),
+            0x03 => Some(Self::RunStdio),
+            0x04 => Some(Self::GitCredential),
+            0x05 => Some(Self::TcpForward),
+            0x06 => Some(Self::TcpReverse),
+            _ => None,
+        }
+    }
+
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Worker metadata sent immediately after `MAGIC_BANNER`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHello {
+    pub protocol_version: u32,
+    pub worker_version: String,
+    pub arch: String,
+    pub pid: u32,
+    pub manifest_digest: Option<[u8; 32]>,
+    pub started_marker_ns: u64,
+}
+
+/// Client handshake reply sent after validating `ServerHello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub protocol_version: u32,
+    pub client_version: String,
+}
+
+/// Unary request sent on a `0x01` Control RPC substream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Ping,
+}
+
+/// Unary response returned on a `0x01` Control RPC substream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlResponse {
+    Pong,
+    Error(ErrorFrame),
+}
+
+/// Initial request frame on a `0x03` Run substream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStart {
+    pub run_id: u64,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub stdin_closed: bool,
+}
+
+/// Terminal completion frame sent by the Worker on a `0x03` Run substream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunComplete {
+    pub exit_code: i32,
+    pub signal: Option<i32>,
+}
+
+/// Client → Worker binary envelope kinds on a `0x03` Run substream after `RunStart`.
+pub(crate) const RUN_CLIENT_STDIN: u8 = 0x01;
+pub(crate) const RUN_CLIENT_STDIN_EOF: u8 = 0x02;
+
+/// Worker → Client binary envelope kinds on a `0x03` Run substream.
+pub(crate) const RUN_WORKER_STDOUT: u8 = 0x01;
+pub(crate) const RUN_WORKER_STDERR: u8 = 0x02;
+pub(crate) const RUN_WORKER_COMPLETE: u8 = 0x03;
+
+/// Universal structured error envelope kind for non-`0x01` substreams.
+pub(crate) const SUBSTREAM_ERROR_KIND: u8 = 0xFF;
+
+pub(crate) async fn write_msgpack_frame<W, T>(
+    writer: &mut W,
+    value: &T,
+    limits: &ProtocolLimits,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = rmp_serde::to_vec_named(value)?;
+    let len = limits.check_frame_len(payload.len())?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn read_msgpack_frame<R, T>(
+    reader: &mut R,
+    limits: &ProtocolLimits,
+) -> Result<T, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    limits.check_frame_len(len)?;
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(rmp_serde::from_slice(&payload)?)
+}
+
+pub(crate) async fn write_envelope<W>(
+    writer: &mut W,
+    kind: u8,
+    payload: &[u8],
+    limits: &ProtocolLimits,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let len = limits.check_frame_len(payload.len())?;
+    let mut header = [0u8; 5];
+    header[0] = kind;
+    header[1..5].copy_from_slice(&len.to_be_bytes());
+    writer.write_all(&header).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn read_envelope<R>(
+    reader: &mut R,
+    limits: &ProtocolLimits,
+) -> Result<Option<(u8, Vec<u8>)>, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 5];
+    match reader.read_exact(&mut header[..1]).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    reader.read_exact(&mut header[1..5]).await?;
+    let kind = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    limits.check_frame_len(len)?;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    Ok(Some((kind, payload)))
+}
+
+pub(crate) async fn write_chunked_envelope<W>(
+    writer: &mut W,
+    kind: u8,
+    data: &[u8],
+    limits: &ProtocolLimits,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    for chunk in data.chunks(MAX_STDIO_CHUNK_BYTES) {
+        write_envelope(writer, kind, chunk, limits).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_substream_error<W>(
+    writer: &mut W,
+    error: &ErrorFrame,
+    limits: &ProtocolLimits,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let payload = rmp_serde::to_vec_named(error)?;
+    write_envelope(writer, SUBSTREAM_ERROR_KIND, &payload, limits).await
+}
