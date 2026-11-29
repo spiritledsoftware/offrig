@@ -1,0 +1,15 @@
+[package]
+name = "offrigd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static Linux Worker binary running inside offrig Sandboxes"
+
+[lints]
+workspace = true
+
+[dependencies]
+offrig-protocol.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "process", "rt-multi-thread", "sync"] }

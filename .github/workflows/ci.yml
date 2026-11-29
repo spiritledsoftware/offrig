@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build Worker binary for integration tests
+        run: cargo build --locked -p offrigd
+      - name: Test
+        run: cargo test --locked --workspace --no-fail-fast
+
+  dependency-firewall:
+    name: offrigd & offrig-protocol dependency firewall
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assert forbidden crates are absent from offrigd and offrig-protocol
+        run: |
+          set -euo pipefail
+          for pkg in offrigd offrig-protocol; do
+            echo "Checking dependency tree for ${pkg}..."
+            if cargo tree --locked -p "${pkg}" -e normal --prefix none \
+              | grep -E '^(bollard|reqwest|notify|clap) '; then
+              echo "::error::Forbidden dependency found in ${pkg}"
+              exit 1
+            fi
+          done
+
+  worker-musl:
+    name: static offrigd (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-${{ matrix.target }}
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Build static offrigd
+        run: cargo build --locked --release -p offrigd --target ${{ matrix.target }}
+      - name: Verify static linkage, < 5 MiB size budget, and smoke test
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/offrigd"
+          file_desc="$(file "${bin}")"
+          echo "${file_desc}"
+          if ! echo "${file_desc}" | grep -Eq 'statically linked|static-pie linked'; then
+            echo "::error::${bin} is not statically linked"
+            exit 1
+          fi
+          if readelf -l "${bin}" | grep -q 'INTERP'; then
+            echo "::error::${bin} has a dynamic PT_INTERP header"
+            exit 1
+          fi
+          size_bytes="$(stat -c %s "${bin}")"
+          max_bytes=$((5 * 1024 * 1024))
+          echo "offrigd (${TARGET}) stripped size: ${size_bytes} bytes (limit: ${max_bytes} bytes)"
+          if [ "${size_bytes}" -ge "${max_bytes}" ]; then
+            echo "::error::${bin} exceeds 5 MiB stripped limit (${size_bytes} >= ${max_bytes})"
+            exit 1
+          fi
+          proto_ver="$("${bin}" --protocol-version)"
+          echo "offrigd --protocol-version => ${proto_ver}"
+          test "${proto_ver}" = "1"
+        env:
+          TARGET: ${{ matrix.target }}

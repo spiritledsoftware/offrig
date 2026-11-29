@@ -1,0 +1,4 @@
+[tools]
+rust = "stable"
+zig = "latest"
+"cargo:cargo-zigbuild" = "latest"
