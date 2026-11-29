@@ -1,0 +1,98 @@
+# Providers, Three-Layer Snapshots, and Sandbox Lifecycle
+
+This document defines the `Provider` seam, the three v1 **Providers** (`local`, `ssh`, `daytona`), the three-layer copy-on-write **Snapshot** stack, drift/rebuild rules, nested Docker, and idle shutdown. See [`ADR-0003`](../adr/0003-oci-image-commits-and-provider-native-snapshots-for-three-layer-cow.md) and [`ADR-0006`](../adr/0006-cgroup-aware-memory-guard-and-self-stopping-idle-lifecycle-in-worker.md).
+
+## The `Provider` Seam
+
+Every **Provider** adapter implements the same narrow trait at the **Sandbox** + **Snapshot** level, hiding host-pool vs. hosted-sandbox differences behind one interface:
+
+```rust
+#[async_trait]
+pub trait Provider: Send + Sync {
+    async fn probe(&self) -> Result<RigCapabilities>;
+
+    async fn ensure_base_snapshot(&self, spec: &BaseSnapshotSpec) -> Result<SnapshotRef>;
+    async fn capture_snapshot(&self, sandbox_id: &SandboxId, meta: &SnapshotMeta) -> Result<SnapshotRef>;
+    async fn list_snapshots(&self, filter: &SnapshotFilter) -> Result<Vec<SnapshotInfo>>;
+    async fn delete_snapshot(&self, id: &SnapshotId) -> Result<()>;
+
+    async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo>;
+    async fn start_sandbox(&self, id: &SandboxId) -> Result<()>;
+    async fn stop_sandbox(&self, id: &SandboxId) -> Result<()>;
+    async fn delete_sandbox(&self, id: &SandboxId) -> Result<()>;
+    async fn resize_sandbox(&self, id: &SandboxId, resources: &ResourceSpec) -> Result<SandboxInfo>;
+    async fn list_sandboxes(&self, filter: &SandboxFilter) -> Result<Vec<SandboxInfo>>;
+
+    async fn open_worker_stream(&self, id: &SandboxId) -> Result<Box<dyn AsyncStream>>;
+}
+```
+
+- `RigCapabilities` advertises `arch` (`x86_64` / `aarch64`), `supports_dind`, `supports_host_docker`, `supports_resize`, `supports_live_snapshot`, and resource bounds so `offrig` validates requests before mutating remote state.
+- Future **Providers** (Hetzner VM, Fly/Sprites, AWS Spot, Modal, Cloudflare Containers) implement this same trait; cloud VM provisioners such as Hetzner can compose VM lifecycle (ensure VM + re-attach persistent Volume) directly over `DockerProvider`'s SSH transport.
+
+## v1 Provider Adapters
+
+### `DockerProvider` (`local` and `ssh`)
+
+Both `local` and `ssh` **Rigs** share one `DockerProvider` built on `bollard`, differing only at the `DockerTransport` seam:
+- **`local`:** Connects to `DOCKER_HOST`, OrbStack (`~/.orbstack/run/docker.sock`), or `/var/run/docker.sock`.
+- **`ssh`:** Connects over an OpenSSH `ControlMaster` tunnel using `ssh -T -W <remote_docker_sock>` (default `/var/run/docker.sock`, configurable for rootless Docker or Podman `/run/user/$UID/podman/podman.sock`). Using `-W` avoids the `podman system dial-stdio` incompatibility while automatically inheriting `~/.ssh/config`, `ProxyJump`, `ProxyCommand`, Tailscale SSH, 1Password SSH agent, and FIDO2 keys—with **zero host daemon or root service** to install on the SSH machine.
+
+How `DockerProvider` maps the domain model:
+- **Base Snapshot (Layer 0):** Built once via Docker image build (`offrig/base:<arch>-<env_hash>`) from either `offrig`'s curated Ubuntu Dockerfile or the repo's custom `Dockerfile` / base image + packages + `mise` toolchains + env setup hook.
+- **Deps Snapshot (Layer 1):** Started in a temporary builder container from Layer 0, synced with lockfiles and repo metadata, runs the deps hook (populating **Remote-only paths** and `/var/cache/offrig/*` inside the container's own CoW rootfs), passes `offrigd`'s pre-snapshot secret scan, cleans temporary source files, and commits via `docker commit` to `offrig/deps:<repo>-<arch>-<lock_hash>`.
+- **Sandbox (Layer 2):** Long-lived container created from the **Deps Snapshot** (or **Base Snapshot**), inheriting Layer 0 and Layer 1 read-only through Docker's storage driver (`overlay2` or `btrfs` CoW) in milliseconds. Runs `offrigd supervisor` as PID 1 so idle stop and cgroup memory guarding operate autonomously inside the container.
+- **Saved Snapshot:** Runs `offrigd` pre-snapshot secret scan → `docker commit` → tagged `offrig/saved:<name>`.
+- **Self-describing remote inventory:** Every image and container carries standardized OCI labels (`dev.offrig.kind`, `dev.offrig.env_hash`, `dev.offrig.repo`, `dev.offrig.lock_hash`, `dev.offrig.worktree`, `dev.offrig.arch`, `dev.offrig.created_at`). Deleting local cache or switching laptops never orphans remote **Sandboxes** or **Snapshots**.
+
+### `DaytonaProvider` (`daytona`)
+
+Direct Rust HTTP client (`reqwest`) against the Daytona REST API (`DAYTONA_API_URL`, default `https://app.daytona.io/api`, `Authorization: Bearer <api_key>`). See [`../research/daytona.md`](../research/daytona.md) for verified API details.
+
+- **Base Snapshot (Layer 0):** Registered/built via `POST /api/snapshots` from the resolved Dockerfile/image spec and resource profile, named `offrig-base-<arch>-<short_hash>`, and polled until `ACTIVE`.
+- **Deps Snapshot (Layer 1) & Saved Snapshot:** Runs `offrigd`'s pre-snapshot secret scan inside the builder or target **Sandbox**, calls `POST /api/sandbox/{id}/snapshot`, and **polls async status until `ACTIVE` or `ERROR`** (explicitly catching Daytona's asynchronous `ENOSPC`/sync failure mode documented in `daytonaio/daytona#5156`).
+- **Sandbox (Layer 2):** Created from the matching **Deps Snapshot** (or **Base Snapshot**) with labels carrying `offrig.*` inventory metadata, configured CPU/memory/disk, and Daytona's native `autoStopInterval` and `autoArchiveInterval`.
+- **Worker stream (`open_worker_stream`):** Requests a short-lived SSH token via `POST /api/sandbox/{id}/ssh-access`, connects over `ssh -T -e none -o BatchMode=yes` to Daytona's SSH gateway, injects static `offrigd` if missing/mismatched, and runs `offrigd worker`.
+
+## Three-Layer CoW Model and Drift Rules
+
+```
+Layer 0: Base Snapshot   (key: arch + env_hash)
+   │     Shared across all repos with the same Environment
+   ▼
+Layer 1: Deps Snapshot   (key: arch + env_hash + repo + lock_hash)
+   │     Shared across all Worktrees of one repo (node_modules, /target, .venv, /var/cache/offrig)
+   ▼
+Layer 2: Worktree Sandbox (1 persistent CoW container/machine per local Worktree)
+         Holds synced dirty source + incremental build outputs across consecutive Runs
+         (--isolated forks a disposable Layer-2 Sandbox and deletes it after Write-back)
+```
+
+### Drift and Rebuild Semantics
+
+Active **Worktree** **Sandboxes** are never silently wiped beneath an agent or developer:
+1. **New Worktree fork:** Forks from the exact matching **Deps Snapshot** `(arch, env_hash, repo, lock_hash)` if present. If missing (for example a feature branch tweaked one dependency), it forks from the repository's **most recent `Deps Snapshot`** for the same `(arch, env_hash)` (inheriting warm `/var/cache/offrig/*` stores!) and runs the deps hook incrementally—typically a few seconds instead of a cold install.
+2. **Lockfile drift in an existing Sandbox:** Keeps the active Layer-2 **Sandbox** and its incremental artifacts intact. `offrig` detects the lockfile change, prints a concise notice (or auto-runs incremental deps update if `deps.auto_update = true`), and refreshes the shared Layer-1 **Deps Snapshot** on explicit `offrig snap build deps` (or configurable default-branch refresh).
+3. **Environment (`offrig.toml`) drift:** Rebuilds the content-addressed **Base Snapshot** cleanly without destroying existing **Sandboxes**. Running in an older **Sandbox** prints a drift notice pointing to `offrig sandbox reset` (or `--recreate` to re-fork immediately).
+4. **Imperative snapshots & rollback:**
+   - `offrig shell` → install or debug interactively → `offrig snap save <name>` captures a **Saved Snapshot** (after passing the secret scan).
+   - `offrig snap rollback <name>` re-forks the current **Worktree**'s **Sandbox** cleanly from `<name>`.
+   - `offrig snap prune` removes unused **Snapshots** older than retention limits while protecting any **Snapshot** referenced by an active **Sandbox** or tagged **Saved Snapshot**.
+
+## Nested Docker (`docker = "off" | "dind" | "host"`)
+
+- **`"off"` (default):** No Docker daemon or socket inside the **Sandbox**.
+- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (Daytona DinD snapshot profile on `daytona`; privileged/rootless DinD container setup on `local`/`ssh`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
+- **`"host"`:** Opt-in on `local` and `ssh` **Rigs** only, and only when the user's `~/.config/offrig/config.toml` explicitly sets `allow_host_docker = true` on that **Rig** ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)). Bind-mounts the host Docker socket and injects a unique `COMPOSE_PROJECT_NAME=offrig-<worktree_hash>` to avoid compose collisions. Refused cleanly with an actionable error on `daytona` or unpermitted **Rigs**.
+
+## Idle Self-Stop and Hold Cap
+
+- **Holds that keep a Sandbox running:**
+  1. An active **Run** (command executing)
+  2. An open `offrig shell`
+  3. An active `-p` / `-R` port forward (bounded by **Hold cap**, default 60 min without a **Run** or shell)
+- **Non-holds:** Background file sync probes, daemon reconnect checks, or idle background processes left behind after a **Run** exits never keep a **Sandbox** alive indefinitely.
+- **Enforcement:**
+  - On `local` and `ssh`, `offrigd` itself tracks active holds and exits cleanly after `idle_timeout` (default 15 min on `ssh`, 30 min on `local`, `0` = never) or **Hold cap**, stopping the container while preserving its Layer-2 disk even if the laptop sleeps ([ADR-0006](../adr/0006-cgroup-aware-memory-guard-and-self-stopping-idle-lifecycle-in-worker.md)).
+  - On `daytona`, Daytona's native `autoStopInterval` stops compute to $0 while preserving disk and `autoArchiveInterval` moves long-idle **Sandboxes** to object storage; `offrigd`'s **Hold cap** ensures stale tunnels don't defeat auto-stop.
+  - `offrig sandbox stop` stops immediately on any **Rig**.
