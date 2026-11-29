@@ -6,9 +6,9 @@ use yamux::Mode;
 use crate::driver::{Substream, YamuxHandle, spawn_yamux_driver};
 use crate::handshake::client_handshake;
 use crate::wire::{
-    ControlRequest, ControlResponse, MAX_STDIO_CHUNK_BYTES, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF,
-    RUN_WORKER_COMPLETE, RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, read_envelope,
-    read_msgpack_frame, write_envelope, write_msgpack_frame,
+    ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
+    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, read_envelope, read_msgpack_frame,
+    write_chunked_envelope, write_envelope, write_msgpack_frame,
 };
 use crate::{
     ClientHello, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunStart, ServerHello,
@@ -182,10 +182,7 @@ impl RunStdin {
                 "cannot write to closed Run stdin".to_string(),
             ));
         }
-        for chunk in data.chunks(MAX_STDIO_CHUNK_BYTES) {
-            write_envelope(&mut self.writer, RUN_CLIENT_STDIN, chunk, &self.limits).await?;
-        }
-        Ok(())
+        write_chunked_envelope(&mut self.writer, RUN_CLIENT_STDIN, data, &self.limits).await
     }
 
     pub async fn close(&mut self) -> Result<(), ProtocolError> {

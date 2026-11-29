@@ -10,7 +10,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, ConnectionError, Mode};
 
-use crate::limits::ENV_MAX_STREAMS;
 use crate::wire::{SUBSTREAM_ERROR_KIND, read_envelope};
 use crate::{ErrorFrame, ProtocolError, ProtocolLimits};
 
@@ -29,17 +28,12 @@ pub(crate) struct StreamPermit {
 impl StreamPermit {
     pub(crate) fn try_acquire(
         counter: &Arc<AtomicUsize>,
-        max: usize,
+        limits: &ProtocolLimits,
     ) -> Result<Self, ProtocolError> {
         let mut current = counter.load(Ordering::Acquire);
         loop {
-            if current >= max {
-                return Err(ProtocolError::LimitExceeded {
-                    limit: "max_concurrent_streams",
-                    actual: current + 1,
-                    max,
-                    env_var: ENV_MAX_STREAMS,
-                });
+            if current >= limits.max_concurrent_streams {
+                return Err(limits.streams_limit_exceeded(current + 1));
             }
             match counter.compare_exchange_weak(
                 current,
@@ -135,8 +129,7 @@ pub(crate) struct YamuxHandle {
 
 impl YamuxHandle {
     pub(crate) async fn open_stream(&self) -> Result<Substream, ProtocolError> {
-        let permit =
-            StreamPermit::try_acquire(&self.active_outbound, self.limits.max_concurrent_streams)?;
+        let permit = StreamPermit::try_acquire(&self.active_outbound, &self.limits)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.open_tx
             .send(reply_tx)
@@ -270,6 +263,9 @@ where
                         if let Some(tx) = pending_open.take() {
                             let _ = tx.send(Err(ProtocolError::SessionClosed));
                         }
+                        if mode == Mode::Server && is_peer_disconnect(&err) {
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Ready(Err(map_yamux_error(err, &driver_limits)));
                     }
                     Poll::Ready(None) => {
@@ -300,15 +296,25 @@ where
     )
 }
 
+fn is_peer_disconnect(err: &ConnectionError) -> bool {
+    match err {
+        ConnectionError::Closed => true,
+        ConnectionError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+        ),
+        _ => false,
+    }
+}
+
 fn map_yamux_error(err: ConnectionError, limits: &ProtocolLimits) -> ProtocolError {
     match err {
-        ConnectionError::TooManyStreams => ProtocolError::LimitExceeded {
-            limit: "max_concurrent_streams",
-            actual: limits.max_concurrent_streams + 1,
-            max: limits.max_concurrent_streams,
-            env_var: ENV_MAX_STREAMS,
-        },
+        ConnectionError::TooManyStreams => {
+            limits.streams_limit_exceeded(limits.max_concurrent_streams + 1)
+        }
         ConnectionError::Closed => ProtocolError::SessionClosed,
-        other => ProtocolError::Yamux(other),
+        other => ProtocolError::Transport(other.to_string()),
     }
 }

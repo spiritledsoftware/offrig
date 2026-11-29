@@ -69,8 +69,8 @@ pub enum ProtocolError {
     #[error("deserialization error: {0}")]
     Decode(#[from] rmp_serde::decode::Error),
 
-    #[error("yamux transport error: {0}")]
-    Yamux(#[from] yamux::ConnectionError),
+    #[error("multiplexer transport error: {0}")]
+    Transport(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -98,7 +98,7 @@ impl ProtocolError {
             Self::UnexpectedHandshakeEof
             | Self::SessionClosed
             | Self::Encode(_)
-            | Self::Yamux(_)
+            | Self::Transport(_)
             | Self::Io(_) => ErrorCode::Internal,
         };
         ErrorFrame::new(code, self.to_string())

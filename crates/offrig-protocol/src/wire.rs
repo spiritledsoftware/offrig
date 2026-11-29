@@ -183,6 +183,21 @@ where
     Ok(Some((kind, payload)))
 }
 
+pub(crate) async fn write_chunked_envelope<W>(
+    writer: &mut W,
+    kind: u8,
+    data: &[u8],
+    limits: &ProtocolLimits,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    for chunk in data.chunks(MAX_STDIO_CHUNK_BYTES) {
+        write_envelope(writer, kind, chunk, limits).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn write_substream_error<W>(
     writer: &mut W,
     error: &ErrorFrame,

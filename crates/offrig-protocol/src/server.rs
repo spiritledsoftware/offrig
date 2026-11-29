@@ -10,9 +10,9 @@ use yamux::Mode;
 use crate::driver::{StreamPermit, YamuxStream, spawn_yamux_driver};
 use crate::handshake::server_handshake;
 use crate::wire::{
-    ControlRequest, ControlResponse, MAX_STDIO_CHUNK_BYTES, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF,
-    RUN_WORKER_COMPLETE, RUN_WORKER_STDERR, RUN_WORKER_STDOUT, read_envelope, read_msgpack_frame,
-    write_envelope, write_msgpack_frame, write_substream_error,
+    ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
+    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, read_envelope, read_msgpack_frame,
+    write_chunked_envelope, write_envelope, write_msgpack_frame, write_substream_error,
 };
 use crate::{
     ErrorCode, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunStart, ServerHello,
@@ -74,17 +74,11 @@ pub struct RunResponder {
 
 impl RunResponder {
     pub async fn send_stdout(&mut self, data: &[u8]) -> Result<(), ProtocolError> {
-        for chunk in data.chunks(MAX_STDIO_CHUNK_BYTES) {
-            write_envelope(&mut self.writer, RUN_WORKER_STDOUT, chunk, &self.limits).await?;
-        }
-        Ok(())
+        write_chunked_envelope(&mut self.writer, RUN_WORKER_STDOUT, data, &self.limits).await
     }
 
     pub async fn send_stderr(&mut self, data: &[u8]) -> Result<(), ProtocolError> {
-        for chunk in data.chunks(MAX_STDIO_CHUNK_BYTES) {
-            write_envelope(&mut self.writer, RUN_WORKER_STDERR, chunk, &self.limits).await?;
-        }
-        Ok(())
+        write_chunked_envelope(&mut self.writer, RUN_WORKER_STDERR, data, &self.limits).await
     }
 
     pub async fn finish(mut self, complete: RunComplete) -> Result<(), ProtocolError> {
@@ -131,7 +125,7 @@ impl WorkerServer {
         let mut tasks = tokio::task::JoinSet::new();
         while let Some(stream) = inbound_rx.recv().await {
             while tasks.try_join_next().is_some() {}
-            let permit = StreamPermit::try_acquire(&active_inbound, limits.max_concurrent_streams);
+            let permit = StreamPermit::try_acquire(&active_inbound, &limits);
             let handler = Arc::clone(&handler);
             let limits = limits.clone();
             tasks.spawn(async move {
