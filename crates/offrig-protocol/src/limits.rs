@@ -53,7 +53,7 @@ impl ProtocolLimits {
         Ok(limits)
     }
 
-    pub(crate) fn check_frame_len(&self, len: usize) -> Result<(), ProtocolError> {
+    pub(crate) fn check_frame_len(&self, len: usize) -> Result<u32, ProtocolError> {
         if len > self.max_frame_bytes {
             return Err(ProtocolError::LimitExceeded {
                 limit: "max_frame_bytes",
@@ -62,7 +62,12 @@ impl ProtocolLimits {
                 env_var: ENV_MAX_FRAME_BYTES,
             });
         }
-        Ok(())
+        u32::try_from(len).map_err(|_| ProtocolError::LimitExceeded {
+            limit: "max_frame_bytes",
+            actual: len,
+            max: self.max_frame_bytes,
+            env_var: ENV_MAX_FRAME_BYTES,
+        })
     }
 
     pub(crate) fn check_preamble_len(&self, scanned: usize) -> Result<(), ProtocolError> {

@@ -84,3 +84,23 @@ impl From<ErrorFrame> for ProtocolError {
         }
     }
 }
+
+impl ProtocolError {
+    /// Convert a local protocol error into a structured wire `ErrorFrame`.
+    pub fn to_error_frame(&self) -> ErrorFrame {
+        let code = match self {
+            Self::ProtocolMismatch { .. } => ErrorCode::ProtocolMismatch,
+            Self::LimitExceeded { .. } => ErrorCode::LimitExceeded,
+            Self::Remote { code, .. } => *code,
+            Self::InvalidFrame(_) | Self::Decode(_) | Self::InvalidLimitEnv { .. } => {
+                ErrorCode::InvalidRequest
+            }
+            Self::UnexpectedHandshakeEof
+            | Self::SessionClosed
+            | Self::Encode(_)
+            | Self::Yamux(_)
+            | Self::Io(_) => ErrorCode::Internal,
+        };
+        ErrorFrame::new(code, self.to_string())
+    }
+}

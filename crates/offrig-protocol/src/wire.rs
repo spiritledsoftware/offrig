@@ -114,13 +114,7 @@ where
     T: Serialize,
 {
     let payload = rmp_serde::to_vec_named(value)?;
-    limits.check_frame_len(payload.len())?;
-    let len = u32::try_from(payload.len()).map_err(|_| ProtocolError::LimitExceeded {
-        limit: "max_frame_bytes",
-        actual: payload.len(),
-        max: limits.max_frame_bytes,
-        env_var: crate::limits::ENV_MAX_FRAME_BYTES,
-    })?;
+    let len = limits.check_frame_len(payload.len())?;
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(&payload).await?;
     writer.flush().await?;
@@ -153,13 +147,7 @@ pub(crate) async fn write_envelope<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    limits.check_frame_len(payload.len())?;
-    let len = u32::try_from(payload.len()).map_err(|_| ProtocolError::LimitExceeded {
-        limit: "max_frame_bytes",
-        actual: payload.len(),
-        max: limits.max_frame_bytes,
-        env_var: crate::limits::ENV_MAX_FRAME_BYTES,
-    })?;
+    let len = limits.check_frame_len(payload.len())?;
     let mut header = [0u8; 5];
     header[0] = kind;
     header[1..5].copy_from_slice(&len.to_be_bytes());

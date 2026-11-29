@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use yamux::Mode;
 
-use crate::driver::{YamuxHandle, YamuxStream, spawn_yamux_driver};
+use crate::driver::{Substream, YamuxHandle, spawn_yamux_driver};
 use crate::handshake::client_handshake;
 use crate::wire::{
     ControlRequest, ControlResponse, MAX_STDIO_CHUNK_BYTES, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF,
@@ -54,18 +54,10 @@ impl WorkerSession {
         &self.limits
     }
 
-    /// Open a raw tagged `yamux` substream (used by higher-level operations and future milestones).
-    pub async fn open_substream(&self, tag: StreamTag) -> Result<YamuxStream, ProtocolError> {
+    /// Open a tagged substream (used by higher-level operations and future milestones).
+    pub async fn open_substream(&self, tag: StreamTag) -> Result<Substream, ProtocolError> {
         let mut stream = self.handle.open_stream().await?;
         stream.write_all(&[tag.as_byte()]).await?;
-        stream.flush().await?;
-        Ok(stream)
-    }
-
-    /// Open a raw substream with an arbitrary tag byte (for protocol testing).
-    pub async fn open_raw_substream(&self, tag: u8) -> Result<YamuxStream, ProtocolError> {
-        let mut stream = self.handle.open_stream().await?;
-        stream.write_all(&[tag]).await?;
         stream.flush().await?;
         Ok(stream)
     }
@@ -178,7 +170,7 @@ impl RunHandle {
 
 /// Write half of a `0x03` **Run** substream for streaming child `stdin`.
 pub struct RunStdin {
-    writer: tokio::io::WriteHalf<YamuxStream>,
+    writer: tokio::io::WriteHalf<Substream>,
     limits: ProtocolLimits,
     closed: bool,
 }
@@ -209,7 +201,7 @@ impl RunStdin {
 
 /// Read half of a `0x03` **Run** substream for draining `stdout`, `stderr`, and `RunComplete`.
 pub struct RunOutput {
-    reader: tokio::io::ReadHalf<YamuxStream>,
+    reader: tokio::io::ReadHalf<Substream>,
     limits: ProtocolLimits,
     finished: bool,
 }
@@ -240,25 +232,4 @@ impl RunOutput {
             ))),
         }
     }
-}
-
-/// Read a structured `ErrorFrame` from a non-`0x01` substream whose tag was rejected.
-pub async fn read_substream_error<R>(
-    reader: &mut R,
-    limits: &ProtocolLimits,
-) -> Result<ErrorFrame, ProtocolError>
-where
-    R: AsyncRead + Unpin,
-{
-    let Some((kind, payload)) = read_envelope(reader, limits).await? else {
-        return Err(ProtocolError::InvalidFrame(
-            "substream closed without error frame".to_string(),
-        ));
-    };
-    if kind != SUBSTREAM_ERROR_KIND {
-        return Err(ProtocolError::InvalidFrame(format!(
-            "expected substream error frame (0x{SUBSTREAM_ERROR_KIND:02x}), got 0x{kind:02x}"
-        )));
-    }
-    Ok(rmp_serde::from_slice(&payload)?)
 }

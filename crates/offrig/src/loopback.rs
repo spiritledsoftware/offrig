@@ -1,18 +1,18 @@
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::process::Stdio;
-use std::task::{Context, Poll};
 
 use offrig_protocol::{
     ClientHello, ErrorCode, PROTOCOL_VERSION, ProtocolError, ProtocolLimits, RunEvent, RunStart,
     WorkerSession,
 };
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::mpsc;
 
 const STDIN_BUF_BYTES: usize = 16 * 1024;
+const STDIN_CHANNEL_CAPACITY: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum LoopbackError {
@@ -43,39 +43,6 @@ impl LoopbackError {
     }
 }
 
-struct ChildStdio {
-    stdout: ChildStdout,
-    stdin: ChildStdin,
-}
-
-impl AsyncRead for ChildStdio {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdout).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ChildStdio {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stdin).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_shutdown(cx)
-    }
-}
-
 pub fn resolve_worker_path(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(path) = explicit {
         return path;
@@ -92,11 +59,7 @@ pub fn resolve_worker_path(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(exe_name)
 }
 
-pub async fn run_loopback(
-    worker: Option<PathBuf>,
-    cwd: Option<String>,
-    cmd: Vec<String>,
-) -> Result<u8, LoopbackError> {
+pub async fn run_loopback(worker: Option<PathBuf>, cmd: Vec<String>) -> Result<u8, LoopbackError> {
     let worker_path = resolve_worker_path(worker);
     let limits = ProtocolLimits::from_env()?;
 
@@ -112,10 +75,9 @@ pub async fn run_loopback(
             source,
         })?;
 
-    let io = ChildStdio {
-        stdout: child.stdout.take().expect("worker stdout was piped"),
-        stdin: child.stdin.take().expect("worker stdin was piped"),
-    };
+    let child_stdout = child.stdout.take().expect("worker stdout was piped");
+    let child_stdin = child.stdin.take().expect("worker stdin was piped");
+    let io = tokio::io::join(child_stdout, child_stdin);
 
     let session = WorkerSession::connect(
         io,
@@ -133,24 +95,36 @@ pub async fn run_loopback(
         .start_run(RunStart {
             run_id: 0,
             argv: cmd,
-            cwd,
+            cwd: None,
             env: Vec::new(),
             stdin_closed: false,
         })
         .await?;
 
     let (mut run_stdin, mut run_output) = run.split();
-    let stdin_task = tokio::spawn(async move {
-        let mut local_stdin = tokio::io::stdin();
+
+    // Read local stdin on a detached OS thread rather than Tokio's blocking pool
+    // so an open interactive/piped stdin never blocks Tokio runtime shutdown on exit.
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(STDIN_CHANNEL_CAPACITY);
+    std::thread::spawn(move || {
+        let mut local_stdin = io::stdin().lock();
         let mut buf = vec![0u8; STDIN_BUF_BYTES];
         loop {
-            match local_stdin.read(&mut buf).await {
+            match local_stdin.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if run_stdin.write(&buf[..n]).await.is_err() {
+                    if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }
+            }
+        }
+    });
+
+    let stdin_task = tokio::spawn(async move {
+        while let Some(chunk) = stdin_rx.recv().await {
+            if run_stdin.write(&chunk).await.is_err() {
+                break;
             }
         }
         let _ = run_stdin.close().await;

@@ -1,12 +1,13 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use yamux::Mode;
 
-use crate::driver::{YamuxStream, spawn_yamux_driver};
+use crate::driver::{StreamPermit, YamuxStream, spawn_yamux_driver};
 use crate::handshake::server_handshake;
 use crate::wire::{
     ControlRequest, ControlResponse, MAX_STDIO_CHUNK_BYTES, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF,
@@ -43,7 +44,7 @@ pub struct RunStdinReader {
 }
 
 impl RunStdinReader {
-    /// Returns the next `stdin` chunk, or `Ok(None)` on `StdinEof` / stream close.
+    /// Returns the next `stdin` chunk, or `Ok(None)` on `StdinEof` / clean close.
     pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ProtocolError> {
         if self.eof {
             return Ok(None);
@@ -126,22 +127,51 @@ impl WorkerServer {
         let (_handle, driver) =
             spawn_yamux_driver(prefixed, Mode::Server, limits.clone(), Some(inbound_tx));
 
+        let active_inbound = Arc::new(AtomicUsize::new(0));
         let mut tasks = tokio::task::JoinSet::new();
         while let Some(stream) = inbound_rx.recv().await {
             while tasks.try_join_next().is_some() {}
+            let permit = StreamPermit::try_acquire(&active_inbound, limits.max_concurrent_streams);
             let handler = Arc::clone(&handler);
             let limits = limits.clone();
             tasks.spawn(async move {
-                dispatch_substream(stream, handler, limits).await;
+                match permit {
+                    Ok(_permit) => dispatch_substream(stream, handler, limits).await,
+                    Err(limit_err) => reject_over_limit_substream(stream, limit_err, &limits).await,
+                }
             });
         }
 
+        // Session closed: abort in-flight substream tasks so any silent child
+        // process held by a Run task is dropped (and killed via kill_on_drop).
+        tasks.abort_all();
         while tasks.join_next().await.is_some() {}
 
         driver
             .await
             .map_err(|err| ProtocolError::InvalidFrame(format!("driver task failed: {err}")))?
     }
+}
+
+async fn reject_over_limit_substream(
+    mut stream: YamuxStream,
+    limit_err: ProtocolError,
+    limits: &ProtocolLimits,
+) {
+    let mut tag_buf = [0u8; 1];
+    if stream.read_exact(&mut tag_buf).await.is_err() {
+        return;
+    }
+    let frame = limit_err.to_error_frame();
+    match StreamTag::from_byte(tag_buf[0]) {
+        Some(StreamTag::Control) => {
+            let _ = write_msgpack_frame(&mut stream, &ControlResponse::Error(frame), limits).await;
+        }
+        _ => {
+            let _ = write_substream_error(&mut stream, &frame, limits).await;
+        }
+    }
+    let _ = stream.shutdown().await;
 }
 
 async fn dispatch_substream<H: WorkerHandler>(
@@ -193,18 +223,7 @@ async fn handle_control_substream<H: WorkerHandler>(
             Ok(()) => ControlResponse::Pong,
             Err(err) => ControlResponse::Error(err),
         },
-        Err(ProtocolError::LimitExceeded {
-            limit,
-            actual,
-            max,
-            env_var,
-        }) => ControlResponse::Error(ErrorFrame::new(
-            ErrorCode::LimitExceeded,
-            format!("{limit} limit exceeded ({actual} > {max}); raise it via {env_var}"),
-        )),
-        Err(err) => {
-            ControlResponse::Error(ErrorFrame::new(ErrorCode::InvalidRequest, err.to_string()))
-        }
+        Err(err) => ControlResponse::Error(err.to_error_frame()),
     };
     let _ = write_msgpack_frame(&mut stream, &response, limits).await;
     let _ = stream.shutdown().await;
@@ -218,13 +237,7 @@ async fn handle_run_substream<H: WorkerHandler>(
     let req: RunStart = match read_msgpack_frame(&mut stream, limits).await {
         Ok(req) => req,
         Err(err) => {
-            let code = match err {
-                ProtocolError::LimitExceeded { .. } => ErrorCode::LimitExceeded,
-                _ => ErrorCode::InvalidRequest,
-            };
-            let _ =
-                write_substream_error(&mut stream, &ErrorFrame::new(code, err.to_string()), limits)
-                    .await;
+            let _ = write_substream_error(&mut stream, &err.to_error_frame(), limits).await;
             let _ = stream.shutdown().await;
             return;
         }
@@ -241,4 +254,74 @@ async fn handle_run_substream<H: WorkerHandler>(
         limits: limits.clone(),
     };
     handler.handle_run(req, stdin, responder).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::spawn_yamux_driver;
+    use crate::handshake::client_handshake;
+    use crate::{ClientHello, PROTOCOL_VERSION};
+
+    struct MinimalHandler;
+
+    impl WorkerHandler for MinimalHandler {
+        fn server_hello(&self) -> ServerHello {
+            ServerHello {
+                protocol_version: PROTOCOL_VERSION,
+                worker_version: "0.1.0-test".to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                pid: 1,
+                manifest_digest: None,
+                started_marker_ns: 0,
+            }
+        }
+
+        fn handle_run(
+            &self,
+            _req: RunStart,
+            _stdin: RunStdinReader,
+            responder: RunResponder,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let _ = responder
+                    .finish(RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                    })
+                    .await;
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_raw_tag_byte_returns_unsupported_substream() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let limits = ProtocolLimits::default();
+        let handler = Arc::new(MinimalHandler);
+
+        let server_task = tokio::spawn({
+            let limits = limits.clone();
+            async move { WorkerServer::serve(server_io, handler, limits).await }
+        });
+
+        let client_hello = ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: "0.1.0-test".to_string(),
+        };
+        let (prefixed, _) = client_handshake(client_io, &client_hello, &limits)
+            .await
+            .unwrap();
+        let (handle, driver) = spawn_yamux_driver(prefixed, Mode::Client, limits, None);
+
+        let mut sub = handle.open_stream().await.unwrap();
+        sub.write_all(&[0x99]).await.unwrap();
+        sub.flush().await.unwrap();
+        let err = sub.read_error().await.unwrap();
+        assert_eq!(err.code, ErrorCode::UnsupportedSubstream);
+
+        handle.close().await.unwrap();
+        let _ = driver.await;
+        server_task.await.unwrap().unwrap();
+    }
 }

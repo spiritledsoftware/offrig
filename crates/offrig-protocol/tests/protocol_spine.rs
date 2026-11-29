@@ -8,7 +8,7 @@ use offrig_protocol::{
     ClientHello, ENV_MAX_FRAME_BYTES, ENV_MAX_PREAMBLE_BYTES, ENV_MAX_STREAMS, ErrorCode,
     ErrorFrame, MAGIC_BANNER, PROTOCOL_VERSION, ProtocolError, ProtocolLimits, RunComplete,
     RunEvent, RunResponder, RunStart, RunStdinReader, ServerHello, StreamTag, WorkerHandler,
-    WorkerServer, WorkerSession, read_substream_error,
+    WorkerServer, WorkerSession,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
@@ -346,17 +346,17 @@ async fn unsupported_substream_tags_return_structured_error_without_closing_sess
         .expect("handshake should succeed");
 
     for tag in [
-        StreamTag::SyncBlob.as_byte(),
-        StreamTag::GitCredential.as_byte(),
-        StreamTag::TcpForward.as_byte(),
-        StreamTag::TcpReverse.as_byte(),
-        0x99,
+        StreamTag::SyncBlob,
+        StreamTag::GitCredential,
+        StreamTag::TcpForward,
+        StreamTag::TcpReverse,
     ] {
         let mut sub = session
-            .open_raw_substream(tag)
+            .open_substream(tag)
             .await
             .expect("opening substream should succeed");
-        let err = read_substream_error(&mut sub, &limits)
+        let err = sub
+            .read_error()
             .await
             .expect("worker should send structured UnsupportedSubstream error");
         assert_eq!(err.code, ErrorCode::UnsupportedSubstream);
@@ -368,6 +368,123 @@ async fn unsupported_substream_tags_return_structured_error_without_closing_sess
         .await
         .expect("ping should still succeed after unsupported substreams");
 
+    session.close().await.unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn max_concurrent_streams_limit_returns_typed_error_without_killing_session() {
+    // Client-side limit enforcement (1 concurrent stream allowed).
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let handler = Arc::new(TestHandler::new(PROTOCOL_VERSION));
+    let slow_started = Arc::clone(&handler.slow_started);
+    let release_slow = Arc::clone(&handler.release_slow);
+
+    let server_task = tokio::spawn(async move {
+        WorkerServer::serve(server_io, handler, ProtocolLimits::default()).await
+    });
+
+    let client_limits = ProtocolLimits {
+        max_concurrent_streams: 1,
+        ..ProtocolLimits::default()
+    };
+    let session = WorkerSession::connect(client_io, default_client_hello(), client_limits)
+        .await
+        .unwrap();
+
+    let slow = session
+        .start_run(RunStart {
+            run_id: 0,
+            argv: vec!["slow".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            stdin_closed: true,
+        })
+        .await
+        .unwrap();
+    slow_started.notified().await;
+
+    let err = session
+        .ping()
+        .await
+        .expect_err("second concurrent stream must hit client max_concurrent_streams");
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            ProtocolError::LimitExceeded {
+                limit: "max_concurrent_streams",
+                max: 1,
+                env_var: ENV_MAX_STREAMS,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(msg.contains("max_concurrent_streams"), "msg={msg}");
+    assert!(msg.contains(ENV_MAX_STREAMS), "msg={msg}");
+
+    // Active Run and session stay healthy after the rejected stream!
+    release_slow.notify_one();
+    let summary = slow.wait_with_output().await.unwrap();
+    assert_eq!(summary.stdout, b"part-1\npart-2\n");
+    session
+        .ping()
+        .await
+        .expect("ping succeeds once stream closes");
+    session.close().await.unwrap();
+    server_task.await.unwrap().unwrap();
+
+    // Server-side limit enforcement (server allows 1 concurrent stream, client allows more).
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let handler = Arc::new(TestHandler::new(PROTOCOL_VERSION));
+    let slow_started = Arc::clone(&handler.slow_started);
+    let release_slow = Arc::clone(&handler.release_slow);
+    let server_limits = ProtocolLimits {
+        max_concurrent_streams: 1,
+        ..ProtocolLimits::default()
+    };
+    let server_task =
+        tokio::spawn(async move { WorkerServer::serve(server_io, handler, server_limits).await });
+
+    let session =
+        WorkerSession::connect(client_io, default_client_hello(), ProtocolLimits::default())
+            .await
+            .unwrap();
+
+    let slow = session
+        .start_run(RunStart {
+            run_id: 0,
+            argv: vec!["slow".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            stdin_closed: true,
+        })
+        .await
+        .unwrap();
+    slow_started.notified().await;
+
+    let err = session
+        .ping()
+        .await
+        .expect_err("second concurrent stream must hit server max_concurrent_streams");
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            ProtocolError::Remote {
+                code: ErrorCode::LimitExceeded,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(msg.contains("max_concurrent_streams"), "msg={msg}");
+    assert!(msg.contains(ENV_MAX_STREAMS), "msg={msg}");
+
+    release_slow.notify_one();
+    let summary = slow.wait_with_output().await.unwrap();
+    assert_eq!(summary.stdout, b"part-1\npart-2\n");
     session.close().await.unwrap();
     server_task.await.unwrap().unwrap();
 }

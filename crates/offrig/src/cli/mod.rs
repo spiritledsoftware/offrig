@@ -25,10 +25,6 @@ pub enum Command {
         #[arg(long)]
         worker: Option<PathBuf>,
 
-        /// Working directory for the remote Run.
-        #[arg(long)]
-        cwd: Option<String>,
-
         /// Command and arguments to execute.
         #[arg(required = true, last = true)]
         cmd: Vec<String>,

@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunStart, WorkerSession};
-use tokio::io::{AsyncRead, AsyncWrite};
 
 fn offrig_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
@@ -26,45 +26,6 @@ fn offrigd_bin() -> PathBuf {
             bin
         })
         .clone()
-}
-
-struct ChildStdio {
-    stdout: tokio::process::ChildStdout,
-    stdin: tokio::process::ChildStdin,
-}
-
-impl AsyncRead for ChildStdio {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdout).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ChildStdio {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stdin).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdin).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdin).poll_shutdown(cx)
-    }
 }
 
 #[test]
@@ -102,10 +63,7 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
         .spawn()
         .expect("spawn preamble-wrapped offrigd worker");
 
-    let io = ChildStdio {
-        stdout: child.stdout.take().unwrap(),
-        stdin: child.stdin.take().unwrap(),
-    };
+    let io = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
 
     let session = WorkerSession::connect(
         io,
@@ -184,6 +142,49 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
     );
 }
 
+#[tokio::test]
+async fn silent_child_is_killed_when_worker_session_closes() {
+    let worker = offrigd_bin();
+    let mut child = tokio::process::Command::new(&worker)
+        .arg("worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn offrigd worker");
+
+    let io = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let session = WorkerSession::connect(
+        io,
+        ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: "0.1.0-test".to_string(),
+        },
+        ProtocolLimits::default(),
+    )
+    .await
+    .unwrap();
+
+    let _silent_run = session
+        .start_run(RunStart {
+            run_id: 0,
+            argv: vec!["sleep".to_string(), "30".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            stdin_closed: true,
+        })
+        .await
+        .unwrap();
+
+    // Closing the session must abort the in-flight Run and let offrigd exit promptly.
+    session.close().await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("offrigd should not hang on silent child after session close")
+        .unwrap();
+    assert!(status.success(), "offrigd exit status: {status}");
+}
+
 #[test]
 fn offrig_loopback_cli_executes_roundtrip_and_preserves_exit_codes() {
     let worker = offrigd_bin();
@@ -226,4 +227,27 @@ fn offrig_loopback_cli_executes_roundtrip_and_preserves_exit_codes() {
         .output()
         .expect("run offrig _loopback with missing binary");
     assert_eq!(missing.status.code(), Some(127));
+}
+
+#[tokio::test]
+async fn offrig_loopback_exits_promptly_when_stdin_stays_open() {
+    let worker = offrigd_bin();
+
+    // Keep child's stdin pipe open throughout the entire command; CLI must not hang on exit.
+    let mut child = tokio::process::Command::new(offrig_bin())
+        .args(["_loopback", "--worker"])
+        .arg(&worker)
+        .args(["--", "echo", "done"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn offrig _loopback with open stdin");
+
+    let _keep_stdin_open = child.stdin.take().unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("offrig _loopback must not hang on exit when stdin remains open")
+        .unwrap();
+    assert!(status.success(), "unexpected exit status: {status}");
 }

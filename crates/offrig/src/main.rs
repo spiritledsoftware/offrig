@@ -19,14 +19,12 @@ async fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Command::Loopback { worker, cwd, cmd } => {
-            match loopback::run_loopback(worker, cwd, cmd).await {
-                Ok(code) => ExitCode::from(code),
-                Err(err) => {
-                    eprintln!("offrig: {err}");
-                    ExitCode::from(err.exit_code())
-                }
+        Command::Loopback { worker, cmd } => match loopback::run_loopback(worker, cmd).await {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => {
+                eprintln!("offrig: {err}");
+                ExitCode::from(err.exit_code())
             }
-        }
+        },
     }
 }

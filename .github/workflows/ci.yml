@@ -46,8 +46,8 @@ jobs:
           set -euo pipefail
           for pkg in offrigd offrig-protocol; do
             echo "Checking dependency tree for ${pkg}..."
-            if cargo tree --locked -p "${pkg}" -e normal --prefix none \
-              | grep -E '^(bollard|reqwest|notify|clap) '; then
+            tree_out="$(cargo tree --locked -p "${pkg}" -e normal --prefix none)"
+            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap) '; then
               echo "::error::Forbidden dependency found in ${pkg}"
               exit 1
             fi
