@@ -394,6 +394,18 @@ async fn run_rig_add(
 ) -> Result<RigCommandOutcome, OffrigError> {
     validate_rig_name(p.name).map_err(OffrigError::Config)?;
 
+    // Fail fast on duplicate Rig before running any network/SSH probe unless `--force` was passed.
+    if !p.force {
+        let existing_cfg = load_user_config_allowing_missing(config_path)?;
+        if existing_cfg.rigs.contains_key(p.name) {
+            return Err(OffrigError::Config(format!(
+                "Rig `{}` already exists in `{}` (pass `--force` to overwrite)",
+                p.name,
+                config_path.display()
+            )));
+        }
+    }
+
     let mut note: Option<String> = None;
     let rig = match p.provider {
         RigProviderArg::Local => {

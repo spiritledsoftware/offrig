@@ -20,7 +20,7 @@ pub(crate) const DEFAULT_DIND_FAILED: &str = "/run/offrig/dind.failed";
 pub(crate) const DEFAULT_HOST_DOCKER_READY: &str = "/run/offrig/host-docker.ready";
 pub(crate) const DEFAULT_HOST_DOCKER_FAILED: &str = "/run/offrig/host-docker.failed";
 
-const DIND_BOOT_TIMEOUT: Duration = Duration::from_secs(25);
+const DIND_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const DIND_RESTART_WINDOW: Duration = Duration::from_secs(60);
 const DIND_MAX_RESTARTS_IN_WINDOW: usize = 3;
 const DIND_SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
