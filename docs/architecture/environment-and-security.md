@@ -70,6 +70,7 @@ remote_only = ["**/.playwright-cache"]
 include = [".env.test"]
 git = "auto" # "auto" | "full" | "off"
 git_max_bytes = 104857600
+conflict = "fail" # "fail" | "overwrite" | "keep-local"
 
 [resources]
 cpu = 4
