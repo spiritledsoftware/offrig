@@ -1171,38 +1171,44 @@ for a in "$@"; do
 done
 if [ -n "$target_sock" ]; then
   exec python3 -c '
-import os, select, socket, sys
+import os, socket, sys, threading
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(sys.argv[1])
 stdin_fd = sys.stdin.fileno()
 stdout_fd = sys.stdout.fileno()
-s_fd = sock.fileno()
-os.set_blocking(stdin_fd, False)
-os.set_blocking(s_fd, False)
-in_open = True
-while True:
-    rlist = [s_fd] + ([stdin_fd] if in_open else [])
-    r, _, _ = select.select(rlist, [], [], 30.0)
-    if not r:
-        break
-    if stdin_fd in r:
-        try:
+def in_to_sock():
+    try:
+        while True:
             data = os.read(stdin_fd, 65536)
-        except BlockingIOError:
-            data = b""
-        if not data:
-            in_open = False
-            try:
-                sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-        else:
+            if not data:
+                break
             sock.sendall(data)
-    if s_fd in r:
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+threading.Thread(target=in_to_sock, daemon=True).start()
+try:
+    while True:
         data = sock.recv(65536)
         if not data:
             break
-        os.write(stdout_fd, data)
+        view = memoryview(data)
+        while view:
+            n = os.write(stdout_fd, view)
+            if n <= 0:
+                break
+            view = view[n:]
+except OSError:
+    pass
+finally:
+    try:
+        sock.close()
+    except OSError:
+        pass
 ' "$target_sock"
 fi
 last=""
