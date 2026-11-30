@@ -375,6 +375,24 @@ pub async fn run_status_with_config(
         "Worktree:    {} (repo: {})\n",
         envelope.worktree.root, envelope.worktree.repo_id
     ));
+    let mut layer_paths = Vec::new();
+    if let Some(ref p) = envelope.config_layers.user_global {
+        layer_paths.push(p.display().to_string());
+    }
+    if let Some(ref p) = envelope.config_layers.repo {
+        layer_paths.push(p.display().to_string());
+    }
+    if let Some(ref p) = envelope.config_layers.local_override {
+        layer_paths.push(p.display().to_string());
+    }
+    out.push_str(&format!(
+        "Config:      {}\n",
+        if layer_paths.is_empty() {
+            "(defaults only)".to_string()
+        } else {
+            layer_paths.join(", ")
+        }
+    ));
     out.push_str(&format!(
         "Environment: {} ({})\n",
         short_hash(&envelope.environment.env_hash),
@@ -691,9 +709,7 @@ pub async fn run_snap_with_config(
                 .into_iter()
                 .find(|s| s.name.as_deref() == Some(name.as_str()))
                 .ok_or_else(|| {
-                    OffrigError::Provider(ProviderError::SnapshotNotFound(format!(
-                        "offrig/saved:{name}"
-                    )))
+                    OffrigError::Provider(ProviderError::SnapshotNotFound(name.clone()))
                 })?;
 
             let caps = provider.probe().await?;

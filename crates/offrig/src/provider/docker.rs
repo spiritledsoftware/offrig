@@ -1052,6 +1052,16 @@ impl Provider for DockerProvider {
         labels.insert("dev.offrig.worktree".to_string(), String::new());
         labels.insert("dev.offrig.worktree_path".to_string(), String::new());
 
+        let previous_saved_id = if meta.kind == SnapshotKind::Saved {
+            control
+                .inspect_image(&full_tag)
+                .await
+                .ok()
+                .and_then(|img| img.id)
+        } else {
+            None
+        };
+
         let opts = CommitContainerOptionsBuilder::default()
             .container(&sandbox_id.0)
             .repo(repo_name)
@@ -1074,6 +1084,16 @@ impl Provider for DockerProvider {
             .commit_container(opts, commit_cfg)
             .await
             .map_err(|err| self.map_control_err("failed committing Snapshot", err))?;
+
+        // When `snap save --force` overwrites an existing Saved tag, clean up the superseded
+        // untagged image (best-effort: if an active Sandbox still references it, `force=false`
+        // leaves it in place until `snap prune`).
+        if let Some(old_id) = previous_saved_id
+            && old_id != resp.id
+        {
+            let rm_opts = RemoveImageOptionsBuilder::default().force(false).build();
+            let _ = control.remove_image(&old_id, Some(rm_opts), None).await;
+        }
 
         Ok(SnapshotRef {
             id: SnapshotId(resp.id),
@@ -1133,16 +1153,22 @@ impl Provider for DockerProvider {
             {
                 continue;
             }
-            let tag = img
-                .repo_tags
-                .into_iter()
-                .find(|t| t != "<none>:<none>")
-                .unwrap_or_else(|| img.id.clone());
+            let repo_tag = img.repo_tags.into_iter().find(|t| t != "<none>:<none>");
+            // A Saved image whose `offrig/saved:<name>` tag was moved by `--force` is
+            // untagged (`<none>:<none>`); clear `name` so it is never selected by `<name>`
+            // and can be reclaimed by `snap prune` once no Sandbox references it.
+            let is_untagged_saved = kind == SnapshotKind::Saved && repo_tag.is_none();
+            let tag = repo_tag.unwrap_or_else(|| img.id.clone());
+            let name = if is_untagged_saved {
+                None
+            } else {
+                non_empty_label(&labels, "dev.offrig.name")
+            };
             out.push(SnapshotInfo {
                 id: SnapshotId(img.id),
                 tag,
                 kind,
-                name: non_empty_label(&labels, "dev.offrig.name"),
+                name,
                 env_hash: non_empty_label(&labels, "dev.offrig.env_hash").unwrap_or_default(),
                 parent_env_hash: non_empty_label(&labels, "dev.offrig.parent_env_hash"),
                 repo: non_empty_label(&labels, "dev.offrig.repo"),
@@ -1240,8 +1266,13 @@ impl Provider for DockerProvider {
         };
 
         let create_opts = CreateContainerOptionsBuilder::default().name(&name).build();
+        // Passing `entrypoint: Some(vec![""])` mirrors `docker create --entrypoint=""`: Moby
+        // ignores any custom image `ENTRYPOINT`, normalizes the container's `Entrypoint` to
+        // `null`, and launches `offrigd supervisor` directly as PID 1 without leaking a
+        // supervisor `Entrypoint` onto future `docker commit` Snapshots.
         let body = ContainerCreateBody {
             image: Some(req.snapshot.tag.clone()),
+            entrypoint: Some(vec![String::new()]),
             cmd: Some(vec![
                 WORKER_REMOTE_PATH.to_string(),
                 "supervisor".to_string(),

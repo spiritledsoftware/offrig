@@ -786,7 +786,7 @@ pub fn validate_saved_snapshot_name(name: &str) -> Result<(), OffrigError> {
 }
 
 /// Resolve a Snapshot target argument in strict priority order:
-/// 1. Saved Snapshot name (`offrig/saved:<target>`)
+/// 1. Saved Snapshot name (`<target>`)
 /// 2. Exact tag
 /// 3. Exact ID (with or without `sha256:` prefix)
 /// 4. Unique ≥4-character ID prefix (with or without `sha256:`)
@@ -943,9 +943,9 @@ pub fn plan_prune(
         }
     }
 
-    // 1. Always protect Saved Snapshots and anything actively referenced by a Sandbox.
+    // 1. Always protect named Saved Snapshots and anything actively referenced by a Sandbox.
     for s in snapshots {
-        if s.kind == SnapshotKind::Saved || is_in_use(s) {
+        if (s.kind == SnapshotKind::Saved && s.name.is_some()) || is_in_use(s) {
             protected_ids.insert(s.id.0.clone());
             if !s.env_hash.is_empty() {
                 protected_env_hashes.insert(s.env_hash.clone());
@@ -1020,7 +1020,9 @@ pub fn plan_prune(
 
     for s in snapshots {
         let should_keep = match s.kind {
-            SnapshotKind::Saved => true,
+            SnapshotKind::Saved => {
+                s.name.is_some() || protected_ids.contains(&s.id.0) || !passes_age_filter(s)
+            }
             SnapshotKind::Deps => protected_ids.contains(&s.id.0) || !passes_age_filter(s),
             SnapshotKind::Base => {
                 protected_ids.contains(&s.id.0)
@@ -1041,12 +1043,13 @@ pub fn plan_prune(
         }
     }
 
-    // Delete leaf Snapshots before Base / BaseIntermediate to avoid parent-in-use conflicts.
+    // Delete leaf Snapshots before derived Base, root Base, and BaseIntermediate to avoid
+    // parent-in-use conflicts during sequential deletion.
     to_delete.sort_by_key(|s| match s.kind {
-        SnapshotKind::Deps => 0u8,
-        SnapshotKind::Base => 1u8,
-        SnapshotKind::BaseIntermediate => 2u8,
-        SnapshotKind::Saved => 3u8,
+        SnapshotKind::Saved | SnapshotKind::Deps => 0u8,
+        SnapshotKind::Base if s.parent_env_hash.is_some() => 1u8,
+        SnapshotKind::Base => 2u8,
+        SnapshotKind::BaseIntermediate => 3u8,
     });
 
     PrunePlan { to_delete, kept }
@@ -1364,7 +1367,7 @@ mod tests {
             "2026-11-29T12:00:00Z",
         );
         let plan3 = plan_prune(
-            &[child_base, raw_parent, raw_orphan, recent_deps],
+            &[child_base.clone(), raw_parent, raw_orphan, recent_deps],
             &[],
             0,
             Some(time::Duration::days(7)),
@@ -1373,6 +1376,37 @@ mod tests {
         );
         let del3: Vec<&str> = plan3.to_delete.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(del3, vec!["r-orphan"]);
+
+        // Verify CuratedDerived Base (parent_env_hash: Some) is deleted BEFORE its parent
+        // CuratedDefault Base (parent_env_hash: None), and untagged superseded Saved images
+        // are pruned first.
+        let parent_base = mk(
+            "b-root",
+            "offrig/base:x86_64-root",
+            SnapshotKind::Base,
+            "raw-parent",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        let mut untagged_saved = mk(
+            "s-dangling",
+            "sha256:dangling",
+            SnapshotKind::Saved,
+            "env-cur",
+            Some("repo"),
+            "2026-11-01T00:00:00Z",
+        );
+        untagged_saved.name = None;
+        let plan4 = plan_prune(
+            &[parent_base, child_base, untagged_saved],
+            &[],
+            0,
+            None,
+            None,
+            now,
+        );
+        let del4: Vec<&str> = plan4.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(del4, vec!["s-dangling", "b-child", "b-root"]);
     }
 
     #[test]

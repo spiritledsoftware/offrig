@@ -183,7 +183,9 @@ pub fn render_curated_derived_dockerfile(
     let mut out = format!("FROM {parent_tag}\n");
     if !packages.is_empty() {
         out.push_str("USER root\n");
-        out.push_str("RUN apt-get update && apt-get install -y --no-install-recommends \\\n");
+        out.push_str(
+            "RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\\n",
+        );
         for pkg in packages {
             out.push_str(&format!("    {pkg} \\\n"));
         }
@@ -735,7 +737,11 @@ pub fn compute_custom_dockerfile_hash(
                         .collect();
                     for rel in &all_context {
                         let path_segs: Vec<&str> = rel.split('/').collect();
-                        if pattern_matches_path_or_ancestor(&pat_segs, &path_segs) {
+                        if pattern_matches_path_or_ancestor(&pat_segs, &path_segs)
+                            || (pattern_can_match_descendant(&pat_segs, &path_segs)
+                                && fs::symlink_metadata(worktree_root.join(rel))
+                                    .is_ok_and(|m| m.file_type().is_symlink()))
+                        {
                             files_to_hash.insert(rel.clone());
                         }
                     }
@@ -1050,6 +1056,17 @@ COPY ["src", "/app/src"]
         let err = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64)
             .expect_err("referenced escaping symlink must be rejected");
         assert!(err.to_string().contains("escapes the Worktree root"));
+
+        // Sub-path traversal through a symlinked directory escaping the Worktree root must also be rejected.
+        std::os::unix::fs::symlink(&outer, wt.join("escaped-dir")).unwrap();
+        fs::write(
+            wt.join("Dockerfile"),
+            "FROM alpine:3.20\nCOPY escaped-dir/outside.txt /app/\n",
+        )
+        .unwrap();
+        let dir_err = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64)
+            .expect_err("COPY through an escaping directory symlink must be rejected");
+        assert!(dir_err.to_string().contains("escapes the Worktree root"));
         let _ = fs::remove_dir_all(&base);
     }
 }

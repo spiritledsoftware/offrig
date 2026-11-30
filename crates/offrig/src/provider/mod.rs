@@ -356,8 +356,8 @@ pub struct SandboxInfo {
 }
 
 impl SandboxInfo {
-    /// Returns the effective applied `lock_hash` (`applied-lock-hash` file if recorded,
-    /// otherwise the container's `dev.offrig.lock_hash` label if non-empty).
+    /// Returns the effective applied `lock_hash` (`applied_lock_hash` if recorded,
+    /// otherwise the Sandbox's `lock_hash` if non-empty).
     pub fn effective_lock_hash(&self) -> Option<&str> {
         if let Some(ref applied) = self.applied_lock_hash
             && !applied.is_empty()
