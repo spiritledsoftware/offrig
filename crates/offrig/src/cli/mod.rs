@@ -247,9 +247,9 @@ fn parse_tokens(
             }
             return Err(Box::new(CliParseError {
                 error: OffrigError::Cli(err.to_string().trim().to_string()),
-                json_mode: hint_ctx.0,
-                report_file: hint_ctx.1,
-                rig: hint_ctx.2,
+                json_mode: hint_ctx.json_mode,
+                report_file: hint_ctx.report_file,
+                rig: hint_ctx.rig,
             }));
         }
     };
@@ -315,9 +315,15 @@ fn parse_tokens(
     })
 }
 
+struct ErrorContextHint {
+    json_mode: Option<JsonMode>,
+    report_file: Option<PathBuf>,
+    rig: String,
+}
+
 /// Best-effort scan of pre-command flag tokens so even `clap` syntax errors still
 /// emit valid JSON when the caller passed `--json` or `--json=stream`.
-fn sniff_error_context(flags: &[String]) -> (Option<JsonMode>, Option<PathBuf>, String) {
+fn sniff_error_context(flags: &[String]) -> ErrorContextHint {
     let mut json_mode = None;
     let mut report_file = None;
     let mut rig = "local".to_string();
@@ -341,7 +347,11 @@ fn sniff_error_context(flags: &[String]) -> (Option<JsonMode>, Option<PathBuf>, 
         }
         i += 1;
     }
-    (json_mode, report_file, rig)
+    ErrorContextHint {
+        json_mode,
+        report_file,
+        rig,
+    }
 }
 
 fn render_top_level_help() -> String {
@@ -377,8 +387,14 @@ where
             None => (raw.as_str(), None),
         };
         if key.is_empty() || key.contains('\0') || key.contains('=') {
+            // Never echo the value portion after `=` in case it carries a secret.
+            let reason = if key.is_empty() {
+                "empty variable name".to_string()
+            } else {
+                format!("invalid variable name `{}`", key.replace('\0', "\\0"))
+            };
             return Err(OffrigError::Cli(format!(
-                "invalid `-e` environment variable name `{raw}`"
+                "invalid `-e` environment variable specification: {reason}"
             )));
         }
         if let Some(val) = val_opt.as_deref()
@@ -490,7 +506,11 @@ mod tests {
                 ("PRESENT".to_string(), "yes".to_string()),
             ]
         );
-        assert!(resolve_env_flags(&["=bad".to_string()], |_| None).is_err());
+        let bad_err = resolve_env_flags(&["=TOP_SECRET_VALUE".to_string()], |_| None).unwrap_err();
+        assert!(
+            !bad_err.to_string().contains("TOP_SECRET_VALUE"),
+            "error must never echo secret values: {bad_err}"
+        );
         assert!(resolve_env_flags(&["".to_string()], |_| None).is_err());
     }
 }

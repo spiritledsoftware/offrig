@@ -293,7 +293,7 @@ fn resolve_run_cwd(
                 ErrorFrame::new(
                     ErrorCode::InvalidPath,
                     format!(
-                        "workspace root `{}` is unavailable: {err}",
+                        "Worktree root `{}` is unavailable: {err}",
                         workspace_root.display()
                     ),
                 )
@@ -312,7 +312,7 @@ fn resolve_run_cwd(
             if !canonical_cwd.starts_with(&canonical_root) {
                 return Err(ErrorFrame::new(
                     ErrorCode::InvalidPath,
-                    format!("cwd `{raw}` escapes workspace root"),
+                    format!("cwd `{raw}` escapes Worktree root"),
                 ));
             }
             if !canonical_cwd.is_dir() {

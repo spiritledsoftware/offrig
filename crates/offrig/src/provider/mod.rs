@@ -272,6 +272,12 @@ pub trait Provider: Send + Sync {
     ) -> Result<Vec<SandboxInfo>, ProviderError>;
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError>;
+
+    /// Optional provider-specific command hint shown when a persistent **Sandbox**
+    /// drifted from the current **Base Snapshot** (replaced by `offrig sandbox reset` in M2).
+    fn recreate_hint(&self, _sandbox: &SandboxInfo) -> Option<String> {
+        None
+    }
 }
 
 /// Transport seam behind `DockerProvider` (`local` Unix/HTTP socket in M1;

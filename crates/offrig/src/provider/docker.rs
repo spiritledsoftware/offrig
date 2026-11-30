@@ -201,6 +201,7 @@ pub struct DockerProvider {
     transport: Arc<dyn DockerTransport>,
     sidecar_locator: WorkerSidecarLocator,
     control_timeout: Duration,
+    probe_timeout: Duration,
     build_timeout: Duration,
     control_client: OnceCell<Docker>,
     streaming_client: OnceCell<Docker>,
@@ -209,18 +210,35 @@ pub struct DockerProvider {
 
 impl DockerProvider {
     pub fn new(transport: Arc<dyn DockerTransport>) -> Result<Self, ProviderError> {
-        let control_secs =
-            parse_timeout_env(ENV_DOCKER_TIMEOUT_SECS, DEFAULT_CONTROL_TIMEOUT_SECS)?;
-        let build_secs = parse_timeout_env(ENV_BUILD_TIMEOUT_SECS, DEFAULT_BUILD_TIMEOUT_SECS)?;
+        let explicit_control = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?;
+        let control_timeout =
+            Duration::from_secs(explicit_control.unwrap_or(DEFAULT_CONTROL_TIMEOUT_SECS));
+        let probe_timeout = explicit_control
+            .map(Duration::from_secs)
+            .unwrap_or(PROBE_TIMEOUT);
+        let build_secs = parse_optional_timeout_env(ENV_BUILD_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_BUILD_TIMEOUT_SECS);
         Ok(Self {
             transport,
             sidecar_locator: WorkerSidecarLocator,
-            control_timeout: Duration::from_secs(control_secs),
+            control_timeout,
+            probe_timeout,
             build_timeout: Duration::from_secs(build_secs),
             control_client: OnceCell::new(),
             streaming_client: OnceCell::new(),
             cached_arch: OnceCell::new(),
         })
+    }
+
+    fn map_control_err(&self, context: &str, err: bollard::errors::Error) -> ProviderError {
+        if matches!(err, bollard::errors::Error::RequestTimeoutError) {
+            return ProviderError::Timeout {
+                limit: "docker_control_timeout",
+                timeout_secs: self.control_timeout.as_secs(),
+                env_var: ENV_DOCKER_TIMEOUT_SECS,
+            };
+        }
+        ProviderError::Transport(format!("{context}: {err}"))
     }
 
     async fn control(&self) -> Result<&Docker, ProviderError> {
@@ -259,9 +277,17 @@ impl DockerProvider {
             .upload_to_container(container_id, Some(opts), body_full(Bytes::from(tar_bytes)))
             .await
             .map_err(|err| {
-                ProviderError::WorkerSidecar(format!(
-                    "failed injecting offrigd into stopped Sandbox `{container_id}`: {err}"
-                ))
+                if matches!(err, bollard::errors::Error::RequestTimeoutError) {
+                    ProviderError::Timeout {
+                        limit: "docker_control_timeout",
+                        timeout_secs: self.control_timeout.as_secs(),
+                        env_var: ENV_DOCKER_TIMEOUT_SECS,
+                    }
+                } else {
+                    ProviderError::WorkerSidecar(format!(
+                        "failed injecting offrigd into stopped Sandbox `{container_id}`: {err}"
+                    ))
+                }
             })
     }
 
@@ -291,13 +317,21 @@ impl DockerProvider {
             .upload_to_container(container_id, Some(opts), body_full(Bytes::from(tar_bytes)))
             .await
             .map_err(|err| {
-                ProviderError::WorkerSidecar(format!(
-                    "failed uploading replacement offrigd to Sandbox `{container_id}`: {err}"
-                ))
+                if matches!(err, bollard::errors::Error::RequestTimeoutError) {
+                    ProviderError::Timeout {
+                        limit: "docker_control_timeout",
+                        timeout_secs: self.control_timeout.as_secs(),
+                        env_var: ENV_DOCKER_TIMEOUT_SECS,
+                    }
+                } else {
+                    ProviderError::WorkerSidecar(format!(
+                        "failed uploading replacement offrigd to Sandbox `{container_id}`: {err}"
+                    ))
+                }
             })?;
 
-        let (exit_code, stderr) = self
-            .run_simple_exec(
+        let (exit_code, _stdout, stderr) = self
+            .exec_collect_output(
                 container_id,
                 vec![
                     tmp_path.clone(),
@@ -320,51 +354,15 @@ impl DockerProvider {
         &self,
         container_id: &str,
     ) -> Result<Option<String>, ProviderError> {
-        let control = self.control().await?;
-        let exec = control
-            .create_exec(
+        let (exit_code, stdout, _stderr) = self
+            .exec_collect_output(
                 container_id,
-                CreateExecOptions {
-                    cmd: Some(vec![
-                        WORKER_REMOTE_PATH.to_string(),
-                        "--fingerprint".to_string(),
-                    ]),
-                    attach_stdout: Some(true),
-                    attach_stderr: Some(true),
-                    tty: Some(false),
-                    ..Default::default()
-                },
+                vec![WORKER_REMOTE_PATH.to_string(), "--fingerprint".to_string()],
+                None,
             )
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-
-        let started = control
-            .start_exec(
-                &exec.id,
-                Some(StartExecOptions {
-                    detach: false,
-                    tty: false,
-                    output_capacity: None,
-                }),
-            )
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-
-        let mut stdout = Vec::new();
-        if let StartExecResults::Attached { mut output, .. } = started {
-            while let Some(chunk) = output.next().await {
-                if let Ok(LogOutput::StdOut { message }) = chunk {
-                    stdout.extend_from_slice(&message);
-                }
-            }
-        }
-
-        let inspected = control
-            .inspect_exec(&exec.id)
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-        if inspected.exit_code == Some(0) {
-            let fp = String::from_utf8_lossy(&stdout).trim().to_string();
+            .await?;
+        if exit_code == 0 {
+            let fp = stdout.trim().to_string();
             if !fp.is_empty() {
                 return Ok(Some(fp));
             }
@@ -372,12 +370,12 @@ impl DockerProvider {
         Ok(None)
     }
 
-    async fn run_simple_exec(
+    async fn exec_collect_output(
         &self,
         container_id: &str,
         cmd: Vec<String>,
         user: Option<&str>,
-    ) -> Result<(i64, String), ProviderError> {
+    ) -> Result<(i64, String, String), ProviderError> {
         let control = self.control().await?;
         let exec = control
             .create_exec(
@@ -392,7 +390,7 @@ impl DockerProvider {
                 },
             )
             .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            .map_err(|err| self.map_control_err("failed creating helper exec", err))?;
 
         let started = control
             .start_exec(
@@ -404,13 +402,20 @@ impl DockerProvider {
                 }),
             )
             .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            .map_err(|err| self.map_control_err("failed starting helper exec", err))?;
 
+        let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         if let StartExecResults::Attached { mut output, .. } = started {
             while let Some(chunk) = output.next().await {
-                if let Ok(LogOutput::StdErr { message }) = chunk {
-                    stderr.extend_from_slice(&message);
+                match chunk {
+                    Ok(LogOutput::StdOut { message }) | Ok(LogOutput::Console { message }) => {
+                        stdout.extend_from_slice(&message);
+                    }
+                    Ok(LogOutput::StdErr { message }) => {
+                        stderr.extend_from_slice(&message);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -418,9 +423,10 @@ impl DockerProvider {
         let inspected = control
             .inspect_exec(&exec.id)
             .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            .map_err(|err| self.map_control_err("failed inspecting helper exec", err))?;
         Ok((
             inspected.exit_code.unwrap_or(1),
+            String::from_utf8_lossy(&stdout).into_owned(),
             String::from_utf8_lossy(&stderr).into_owned(),
         ))
     }
@@ -430,19 +436,26 @@ impl DockerProvider {
 impl Provider for DockerProvider {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
         let control = self.control().await?;
-        let probe_timeout = PROBE_TIMEOUT.min(self.control_timeout);
-        let info = tokio::time::timeout(probe_timeout, control.info())
+        let info = tokio::time::timeout(self.probe_timeout, control.info())
             .await
             .map_err(|_| ProviderError::Timeout {
                 limit: "docker_probe_timeout",
-                timeout_secs: probe_timeout.as_secs(),
+                timeout_secs: self.probe_timeout.as_secs(),
                 env_var: ENV_DOCKER_TIMEOUT_SECS,
             })?
             .map_err(|err| {
-                ProviderError::DaemonUnreachable(format!(
-                    "failed probing Docker at {}: {err}",
-                    self.transport.endpoint_description()
-                ))
+                if matches!(err, bollard::errors::Error::RequestTimeoutError) {
+                    ProviderError::Timeout {
+                        limit: "docker_probe_timeout",
+                        timeout_secs: self.probe_timeout.as_secs(),
+                        env_var: ENV_DOCKER_TIMEOUT_SECS,
+                    }
+                } else {
+                    ProviderError::DaemonUnreachable(format!(
+                        "failed probing Docker at {}: {err}",
+                        self.transport.endpoint_description()
+                    ))
+                }
             })?;
 
         let raw_arch = info.architecture.as_deref().unwrap_or("");
@@ -575,7 +588,7 @@ impl Provider for DockerProvider {
         let images = control
             .list_images(Some(opts))
             .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            .map_err(|err| self.map_control_err("failed listing images", err))?;
 
         let mut out = Vec::new();
         for img in images {
@@ -614,7 +627,7 @@ impl Provider for DockerProvider {
         control
             .remove_image(&id.0, Some(opts), None)
             .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            .map_err(|err| self.map_control_err("failed deleting image", err))?;
         Ok(())
     }
 
@@ -660,7 +673,7 @@ impl Provider for DockerProvider {
         let created = control
             .create_container(Some(create_opts), body)
             .await
-            .map_err(|err| ProviderError::Transport(format!("failed creating Sandbox: {err}")))?;
+            .map_err(|err| self.map_control_err("failed creating Sandbox", err))?;
 
         // Pre-start injection of static `offrigd` into `/usr/local/lib/offrig/offrigd` (ADR-0008).
         if let Err(err) = self.inject_worker_stopped(&created.id, &sidecar).await {
@@ -689,7 +702,7 @@ impl Provider for DockerProvider {
         control
             .start_container(&id.0, None)
             .await
-            .map_err(|err| ProviderError::Transport(format!("failed starting Sandbox: {err}")))
+            .map_err(|err| self.map_control_err("failed starting Sandbox", err))
     }
 
     async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
@@ -698,7 +711,7 @@ impl Provider for DockerProvider {
         control
             .stop_container(&id.0, Some(opts))
             .await
-            .map_err(|err| ProviderError::Transport(format!("failed stopping Sandbox: {err}")))
+            .map_err(|err| self.map_control_err("failed stopping Sandbox", err))
     }
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
@@ -707,7 +720,7 @@ impl Provider for DockerProvider {
         control
             .remove_container(&id.0, Some(opts))
             .await
-            .map_err(|err| ProviderError::Transport(format!("failed deleting Sandbox: {err}")))
+            .map_err(|err| self.map_control_err("failed deleting Sandbox", err))
     }
 
     async fn resize_sandbox(
@@ -745,7 +758,7 @@ impl Provider for DockerProvider {
         let containers = control
             .list_containers(Some(opts))
             .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            .map_err(|err| self.map_control_err("failed listing Sandboxes", err))?;
 
         let mut out = Vec::new();
         for c in containers {
@@ -811,9 +824,7 @@ impl Provider for DockerProvider {
                 },
             )
             .await
-            .map_err(|err| {
-                ProviderError::Transport(format!("failed creating Worker exec: {err}"))
-            })?;
+            .map_err(|err| self.map_control_err("failed creating Worker exec", err))?;
 
         let streaming = self.streaming().await?;
         let started = streaming
@@ -838,6 +849,10 @@ impl Provider for DockerProvider {
                 "Docker start_exec returned Detached for attached Worker stream".to_string(),
             )),
         }
+    }
+
+    fn recreate_hint(&self, sandbox: &SandboxInfo) -> Option<String> {
+        Some(format!("docker rm -f {}", sandbox.name))
     }
 }
 
@@ -952,7 +967,7 @@ impl AsyncWrite for DockerExecStream {
     }
 }
 
-fn parse_timeout_env(var: &'static str, default_secs: u64) -> Result<u64, ProviderError> {
+fn parse_optional_timeout_env(var: &'static str) -> Result<Option<u64>, ProviderError> {
     match std::env::var(var) {
         Ok(raw) => {
             let parsed = raw
@@ -969,9 +984,9 @@ fn parse_timeout_env(var: &'static str, default_secs: u64) -> Result<u64, Provid
                     reason: "timeout must be greater than zero".to_string(),
                 });
             }
-            Ok(parsed)
+            Ok(Some(parsed))
         }
-        Err(std::env::VarError::NotPresent) => Ok(default_secs),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(ProviderError::InvalidEnv {
             env_var: var,
             value: "<non-unicode>".to_string(),

@@ -219,12 +219,16 @@ impl SyncManager {
             match kind {
                 SyncEntryKind::File { mode, size, blake3 } => {
                     let norm_mode = normalize_file_mode(*mode);
-                    match self.check_disk_file(path, prev_entries.get(path), *size, blake3) {
+                    match self.check_disk_file(
+                        path,
+                        prev_entries.get(path),
+                        norm_mode,
+                        *size,
+                        blake3,
+                    ) {
                         DiskFileState::MatchesExact => {}
-                        DiskFileState::MatchesContentDifferentMode(actual_mode) => {
-                            if actual_mode != norm_mode {
-                                chmod_updates.push((path.clone(), norm_mode));
-                            }
+                        DiskFileState::MatchesContentDifferentMode => {
+                            chmod_updates.push((path.clone(), norm_mode));
                         }
                         DiskFileState::NeedsUpload => {
                             needed_blobs.push(path.clone());
@@ -620,49 +624,24 @@ impl SyncManager {
     }
 
     fn verify_no_symlink_ancestors(&self, rel_path: &str) -> Result<PathBuf, ErrorFrame> {
-        validate_relative_path(rel_path)
-            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
-        let mut cur = self.workspace_root.clone();
-        let parts: Vec<&str> = rel_path.split('/').collect();
-        for component in &parts[..parts.len().saturating_sub(1)] {
-            cur.push(component);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(ErrorFrame::new(
-                            ErrorCode::InvalidPath,
-                            format!("refusing to traverse symlink ancestor in `{rel_path}`"),
-                        ));
-                    }
-                    if !meta.file_type().is_dir() {
-                        return Err(ErrorFrame::new(
-                            ErrorCode::SyncFailed,
-                            format!("ancestor of `{rel_path}` is not a directory"),
-                        ));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(ErrorFrame::new(
-                        ErrorCode::SyncFailed,
-                        format!("failed checking ancestor of `{rel_path}`: {err}"),
-                    ));
-                }
-            }
-        }
-        cur.push(parts[parts.len() - 1]);
-        Ok(cur)
+        self.walk_ancestors(rel_path, false)
     }
 
     fn ensure_safe_parent_dirs(&self, rel_path: &str) -> Result<PathBuf, ErrorFrame> {
+        self.walk_ancestors(rel_path, true)
+    }
+
+    fn walk_ancestors(&self, rel_path: &str, create_missing: bool) -> Result<PathBuf, ErrorFrame> {
         validate_relative_path(rel_path)
             .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
-        fs::create_dir_all(&self.workspace_root).map_err(|err| {
-            ErrorFrame::new(
-                ErrorCode::SyncFailed,
-                format!("failed creating workspace root: {err}"),
-            )
-        })?;
+        if create_missing {
+            fs::create_dir_all(&self.workspace_root).map_err(|err| {
+                ErrorFrame::new(
+                    ErrorCode::SyncFailed,
+                    format!("failed creating Worktree root: {err}"),
+                )
+            })?;
+        }
         let mut cur = self.workspace_root.clone();
         let parts: Vec<&str> = rel_path.split('/').collect();
         for component in &parts[..parts.len().saturating_sub(1)] {
@@ -676,6 +655,12 @@ impl SyncManager {
                         ));
                     }
                     if !meta.file_type().is_dir() {
+                        if !create_missing {
+                            return Err(ErrorFrame::new(
+                                ErrorCode::SyncFailed,
+                                format!("ancestor of `{rel_path}` is not a directory"),
+                            ));
+                        }
                         fs::remove_file(&cur).map_err(|err| {
                             ErrorFrame::new(
                                 ErrorCode::SyncFailed,
@@ -691,17 +676,19 @@ impl SyncManager {
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&cur).map_err(|err| {
-                        ErrorFrame::new(
-                            ErrorCode::SyncFailed,
-                            format!("failed creating parent dir for `{rel_path}`: {err}"),
-                        )
-                    })?;
+                    if create_missing {
+                        fs::create_dir(&cur).map_err(|err| {
+                            ErrorFrame::new(
+                                ErrorCode::SyncFailed,
+                                format!("failed creating parent dir for `{rel_path}`: {err}"),
+                            )
+                        })?;
+                    }
                 }
                 Err(err) => {
                     return Err(ErrorFrame::new(
                         ErrorCode::SyncFailed,
-                        format!("failed checking parent dir for `{rel_path}`: {err}"),
+                        format!("failed checking ancestor of `{rel_path}`: {err}"),
                     ));
                 }
             }
@@ -774,6 +761,7 @@ impl SyncManager {
         &self,
         rel_path: &str,
         prev: Option<&RecordedEntry>,
+        expected_mode: u32,
         expected_size: u64,
         expected_hash: &[u8; 32],
     ) -> DiskFileState {
@@ -786,27 +774,31 @@ impl SyncManager {
         }
         let actual_mode = normalize_file_mode(meta.mode());
         if let Some(RecordedEntry::File {
-            mode,
             size,
             mtime_sec,
             mtime_nsec,
             blake3,
+            ..
         }) = prev
             && *size == expected_size
             && *mtime_sec == meta.mtime()
             && *mtime_nsec == meta.mtime_nsec()
             && blake3 == expected_hash
         {
-            if *mode == actual_mode {
+            if actual_mode == expected_mode {
                 return DiskFileState::MatchesExact;
             }
-            return DiskFileState::MatchesContentDifferentMode(actual_mode);
+            return DiskFileState::MatchesContentDifferentMode;
         }
 
         // Disk file exists with matching size but no fresh stat match: re-hash to avoid redundant upload.
         match hash_file_blake3(&full) {
             Ok(actual_hash) if &actual_hash == expected_hash => {
-                DiskFileState::MatchesContentDifferentMode(actual_mode)
+                if actual_mode == expected_mode {
+                    DiskFileState::MatchesExact
+                } else {
+                    DiskFileState::MatchesContentDifferentMode
+                }
             }
             _ => DiskFileState::NeedsUpload,
         }
@@ -950,7 +942,7 @@ impl SyncManager {
 
 enum DiskFileState {
     MatchesExact,
-    MatchesContentDifferentMode(u32),
+    MatchesContentDifferentMode,
     NeedsUpload,
 }
 

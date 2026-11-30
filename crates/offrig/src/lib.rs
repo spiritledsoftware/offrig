@@ -14,7 +14,7 @@ use offrig_protocol::PROTOCOL_VERSION;
 use crate::cli::{JsonMode, ParsedCommand, parse_argv};
 use crate::error::OffrigError;
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
-use crate::runner::{RunIoConfig, emit_error_report, run_with_provider};
+use crate::runner::{RunIoConfig, emit_error_report, run_with_provider, validate_rig_name};
 use crate::telemetry::ErrorEnvelopeContext;
 
 /// Top-level CLI entrypoint executed by `main`.
@@ -66,11 +66,7 @@ pub async fn run_cli() -> ExitCode {
                 }
             };
 
-            if args.rig != "local" {
-                let err = OffrigError::Config(format!(
-                    "unknown Rig `{}` (M1 supports `--rig local`; ssh and daytona Rigs land in M4)",
-                    args.rig
-                ));
+            if let Err(err) = validate_rig_name(&args.rig) {
                 emit_error_report(args.json, args.report_file.as_deref(), early_ctx(), &err);
                 return ExitCode::from(err.exit_code());
             }

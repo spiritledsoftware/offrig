@@ -77,6 +77,16 @@ pub struct RunExecutionResult {
     pub report: RunReport,
 }
 
+/// Validate the requested **Rig** name for M1 (single source of truth shared by `lib.rs` and `runner.rs`).
+pub fn validate_rig_name(rig: &str) -> Result<(), OffrigError> {
+    if rig != "local" {
+        return Err(OffrigError::Config(format!(
+            "unknown Rig `{rig}` (M1 supports `--rig local`; ssh and daytona Rigs land in M4)"
+        )));
+    }
+    Ok(())
+}
+
 /// Execute an M1 end-to-end **Run** against any `Provider` (`DockerProvider` or `FakeProvider`).
 pub async fn run_with_provider(
     provider: &dyn Provider,
@@ -87,12 +97,7 @@ pub async fn run_with_provider(
 ) -> Result<RunExecutionResult, OffrigError> {
     let started = Instant::now();
 
-    if args.rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "unknown Rig `{}` (M1 supports `--rig local`; ssh and daytona Rigs land in M4)",
-            args.rig
-        )));
-    }
+    validate_rig_name(&args.rig)?;
 
     if let Some(ref report_path) = args.report_file {
         validate_report_file_path(report_path)?;
@@ -280,33 +285,34 @@ pub async fn run_with_provider(
             }
             _ = sigint.recv() => {
                 int_count = int_count.saturating_add(1);
-                if use_pty || int_count == 1 {
-                    let _ = session.send_signal(run_id, RunSignalKind::Int).await;
-                } else {
-                    let _ = tokio::time::timeout(
-                        FORCE_KILL_TIMEOUT,
-                        session.send_signal(run_id, RunSignalKind::Kill),
-                    ).await;
-                    if args.json.is_none() {
-                        eprintln!("offrig: received second SIGINT; aborting Run");
-                    }
-                    forced_exit = Some((130, 2));
+                if let Some(forced) = handle_run_signal_escalation(
+                    &session,
+                    run_id,
+                    RunSignalKind::Int,
+                    int_count,
+                    use_pty,
+                    args.json.is_none(),
+                )
+                .await
+                {
+                    forced_exit = Some(forced);
                     break;
                 }
             }
             _ = sigterm.recv() => {
                 term_count = term_count.saturating_add(1);
-                if use_pty || term_count == 1 {
-                    let _ = session.send_signal(run_id, RunSignalKind::Term).await;
-                } else {
-                    let _ = tokio::time::timeout(
-                        FORCE_KILL_TIMEOUT,
-                        session.send_signal(run_id, RunSignalKind::Kill),
-                    ).await;
-                    if args.json.is_none() {
-                        eprintln!("offrig: received second SIGTERM; aborting Run");
-                    }
-                    forced_exit = Some((143, 15));
+                // Even in PTY mode, a second external SIGTERM escalates to SIGKILL.
+                if let Some(forced) = handle_run_signal_escalation(
+                    &session,
+                    run_id,
+                    RunSignalKind::Term,
+                    term_count,
+                    false,
+                    args.json.is_none(),
+                )
+                .await
+                {
+                    forced_exit = Some(forced);
                     break;
                 }
             }
@@ -504,11 +510,18 @@ async fn ensure_persistent_sandbox(
 
     if let Some(sb) = existing.into_iter().next() {
         if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash && allow_stderr_notice {
-            eprintln!(
-                "offrig: Sandbox `{}` was created from an older Base Snapshot; \
-                 reusing it intact (run `docker rm -f {}` to recreate).",
-                sb.name, sb.name
-            );
+            match provider.recreate_hint(&sb) {
+                Some(hint) => eprintln!(
+                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
+                     reusing it intact (run `{hint}` to recreate).",
+                    sb.name
+                ),
+                None => eprintln!(
+                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
+                     reusing it intact.",
+                    sb.name
+                ),
+            }
         }
         if sb.state != SandboxState::Running {
             provider.start_sandbox(&sb.id).await?;
@@ -577,4 +590,32 @@ fn emit_ndjson(event: &StreamEvent) -> Result<(), OffrigError> {
     writeln!(stdout, "{line}")?;
     stdout.flush()?;
     Ok(())
+}
+
+async fn handle_run_signal_escalation(
+    session: &WorkerSession,
+    run_id: u64,
+    kind: RunSignalKind,
+    count: u8,
+    forward_only: bool,
+    print_notice: bool,
+) -> Option<(i32, i32)> {
+    if forward_only || count == 1 {
+        let _ = session.send_signal(run_id, kind).await;
+        return None;
+    }
+    let _ = tokio::time::timeout(
+        FORCE_KILL_TIMEOUT,
+        session.send_signal(run_id, RunSignalKind::Kill),
+    )
+    .await;
+    let (label, exit_code, sig_num) = match kind {
+        RunSignalKind::Int => ("SIGINT", 130, 2),
+        RunSignalKind::Term => ("SIGTERM", 143, 15),
+        _ => ("signal", 137, 9),
+    };
+    if print_notice {
+        eprintln!("offrig: received second {label}; aborting Run");
+    }
+    Some((exit_code, sig_num))
 }

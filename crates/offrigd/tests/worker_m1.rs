@@ -516,4 +516,53 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
     );
     assert!(ws.join("node_modules/pkg/index.js").exists());
     assert!(ws.join("remote-artifact.txt").exists());
+
+    // Mode-only chmod change (0o644 -> 0o755 with unchanged content) applies inline
+    // without uploading blobs, updates disk permissions, and passes subsequent CheckDigest.
+    let entries_v3 = vec![SyncEntry {
+        path: "src/hello.txt".to_string(),
+        kind: SyncEntryKind::File {
+            mode: 0o755,
+            size: hello_data.len() as u64,
+            blake3: *blake3::hash(hello_data).as_bytes(),
+        },
+    }];
+    let digest_v3 = compute_manifest_digest(&entries_v3);
+    {
+        let (mut child, session) = spawn_worker(&ws, &st).await;
+        let resp = session
+            .sync_plan(SyncPlanRequest::FullManifest {
+                manifest_digest: digest_v3,
+                entries: entries_v3,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resp,
+            SyncPlanResponse::Applied {
+                deleted: 0,
+                chmodded: 1,
+                symlinks_updated: 0,
+            }
+        );
+        assert_eq!(
+            fs::metadata(ws.join("src/hello.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            session
+                .sync_plan(SyncPlanRequest::CheckDigest {
+                    manifest_digest: digest_v3
+                })
+                .await
+                .unwrap(),
+            SyncPlanResponse::UpToDate
+        );
+        session.close().await.unwrap();
+        let _ = child.wait().await;
+    }
 }
