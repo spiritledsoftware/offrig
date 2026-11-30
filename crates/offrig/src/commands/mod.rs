@@ -1,5 +1,7 @@
-//! Management subcommands (`snap`, `sandbox`, `init`, `status`) and their
+//! Management subcommands (`snap`, `sandbox`, `rig`, `init`, `status`) and their
 //! `schema_version: 1` JSON envelopes.
+
+pub mod rig;
 
 use std::fs;
 use std::path::Path;
@@ -8,7 +10,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::cli::{InitArgs, SandboxCommand, SnapBuildTarget, SnapCommand, SnapKindArg, StatusArgs};
-use crate::config::{BaseImageSource, LoadedConfigLayers, ResolvedConfig};
+use crate::config::{BaseImageSource, DockerMode, LoadedConfigLayers, ResolvedConfig};
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
 use crate::provider::{
@@ -95,6 +97,7 @@ pub struct SandboxStatusEnvelope {
     pub effective_lock_hash: Option<String>,
     pub env_drifted: Option<bool>,
     pub lock_drifted: Option<bool>,
+    pub docker_drifted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +113,7 @@ pub struct StatusWorktreeSummary {
 pub struct StatusEnvironmentSummary {
     pub env_hash: String,
     pub source: BaseImageSource,
+    pub docker: DockerMode,
     pub base_snapshot_cached: bool,
     pub base_snapshot_tag: Option<String>,
     pub packages: Vec<String>,
@@ -131,6 +135,7 @@ pub struct StatusDepsSummary {
 pub struct StatusDriftSummary {
     pub env_drifted: bool,
     pub lock_drifted: bool,
+    pub docker_drifted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,11 +255,7 @@ pub async fn run_status_with_config(
     args: &StatusArgs,
 ) -> Result<String, OffrigError> {
     let rig = cfg.effective_rig(args.rig.as_deref());
-    if rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "Rig `{rig}` is not supported in M2 (only `--rig local` is implemented; ssh and daytona Rigs land in M4)"
-        )));
-    }
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
 
     let caps = provider.probe().await?;
     let mise_files: Vec<String> = detect_mise_files(&layout.root)?
@@ -321,6 +322,9 @@ pub async fn run_status_with_config(
         (Some(sb), Some(target)) => sb.effective_lock_hash() != Some(target.as_str()),
         _ => false,
     };
+    let docker_drifted = sandbox
+        .as_ref()
+        .is_some_and(|sb| sb.docker_mode != cfg.run.docker);
 
     let envelope = StatusEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -337,6 +341,7 @@ pub async fn run_status_with_config(
         environment: StatusEnvironmentSummary {
             env_hash: base_spec.env_hash.clone(),
             source: cfg.env.source.clone(),
+            docker: cfg.run.docker,
             base_snapshot_cached: base_hit.is_some(),
             base_snapshot_tag: base_hit.map(|s| s.tag),
             packages: cfg.env.packages.clone(),
@@ -355,6 +360,7 @@ pub async fn run_status_with_config(
         drift: StatusDriftSummary {
             env_drifted,
             lock_drifted,
+            docker_drifted,
         },
     };
 
@@ -420,13 +426,19 @@ pub async fn run_status_with_config(
                 sb.name,
                 sb.state.as_str()
             ));
-            if envelope.drift.env_drifted || envelope.drift.lock_drifted {
+            if envelope.drift.env_drifted
+                || envelope.drift.lock_drifted
+                || envelope.drift.docker_drifted
+            {
                 let mut flags = Vec::new();
                 if envelope.drift.env_drifted {
                     flags.push("env");
                 }
                 if envelope.drift.lock_drifted {
                     flags.push("lockfile");
+                }
+                if envelope.drift.docker_drifted {
+                    flags.push("docker");
                 }
                 out.push_str(&format!("Drift:       {}\n", flags.join(", ")));
             }
@@ -457,11 +469,7 @@ pub async fn run_snap_with_config(
     cmd: &SnapCommand,
 ) -> Result<String, OffrigError> {
     let rig = cfg.effective_rig(cmd.rig());
-    if rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "Rig `{rig}` is not supported in M2 (only `--rig local` is implemented; ssh and daytona Rigs land in M4)"
-        )));
-    }
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
 
     match cmd {
         SnapCommand::Ls {
@@ -529,7 +537,7 @@ pub async fn run_snap_with_config(
             no_cache,
             ..
         } => {
-            cfg.validate_m2_activation(&rig)?;
+            let _rig_cfg = cfg.validate_run_activation(&rig)?;
             let caps = provider.probe().await?;
             let store = SnapshotStore::new(provider);
             let base_force =
@@ -699,6 +707,7 @@ pub async fn run_snap_with_config(
         }
 
         SnapCommand::Rollback { name, .. } => {
+            let rig_cfg = cfg.validate_run_activation(&rig)?;
             validate_saved_snapshot_name(name)?;
             let snaps = provider
                 .list_snapshots(&SnapshotFilter {
@@ -741,6 +750,8 @@ pub async fn run_snap_with_config(
                     repo_slug: layout.repo_slug.clone(),
                     lock_hash: saved.lock_hash.clone().unwrap_or_default(),
                     resources: cfg.resources.to_resource_spec(),
+                    docker_mode: cfg.run.docker,
+                    allow_host_docker: rig_cfg.allow_host_docker,
                     quiet_warnings: false,
                 })
                 .await?;
@@ -865,11 +876,7 @@ pub async fn run_sandbox_with_config(
     cmd: &SandboxCommand,
 ) -> Result<String, OffrigError> {
     let rig = cfg.effective_rig(cmd.rig());
-    if rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "Rig `{rig}` is not supported in M2 (only `--rig local` is implemented; ssh and daytona Rigs land in M4)"
-        )));
-    }
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
 
     match cmd {
         SandboxCommand::Ls { all, json, .. } => {
@@ -914,19 +921,21 @@ pub async fn run_sandbox_with_config(
 
         SandboxCommand::Status { target, json, .. } => {
             let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            let (env_drifted, lock_drifted) = if sb.worktree_hash == layout.worktree_hash {
-                let caps = provider.probe().await?;
-                let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
-                let deps_plan =
-                    resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
-                let ed = !sb.env_hash.is_empty() && sb.env_hash != base_spec.env_hash;
-                let ld = deps_plan
-                    .lock_hash()
-                    .is_some_and(|h| sb.effective_lock_hash() != Some(h));
-                (Some(ed), Some(ld))
-            } else {
-                (None, None)
-            };
+            let (env_drifted, lock_drifted, docker_drifted) =
+                if sb.worktree_hash == layout.worktree_hash {
+                    let caps = provider.probe().await?;
+                    let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
+                    let deps_plan =
+                        resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
+                    let ed = !sb.env_hash.is_empty() && sb.env_hash != base_spec.env_hash;
+                    let ld = deps_plan
+                        .lock_hash()
+                        .is_some_and(|h| sb.effective_lock_hash() != Some(h));
+                    let dd = sb.docker_mode != cfg.run.docker;
+                    (Some(ed), Some(ld), Some(dd))
+                } else {
+                    (None, None, None)
+                };
             let effective_lock_hash = sb.effective_lock_hash().map(str::to_owned);
 
             if *json {
@@ -937,6 +946,7 @@ pub async fn run_sandbox_with_config(
                     effective_lock_hash,
                     env_drifted,
                     lock_drifted,
+                    docker_drifted,
                 };
                 return Ok(format!(
                     "{}\n",
@@ -1022,7 +1032,7 @@ pub async fn run_sandbox_with_config(
         }
 
         SandboxCommand::Reset { .. } => {
-            cfg.validate_m2_activation(&rig)?;
+            let rig_cfg = cfg.validate_run_activation(&rig)?;
             let caps = provider.probe().await?;
             let store = SnapshotStore::new(provider);
             let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
@@ -1063,6 +1073,8 @@ pub async fn run_sandbox_with_config(
                     repo_slug: layout.repo_slug.clone(),
                     lock_hash: parent.initial_lock_hash,
                     resources: cfg.resources.to_resource_spec(),
+                    docker_mode: cfg.run.docker,
+                    allow_host_docker: rig_cfg.allow_host_docker,
                     quiet_warnings: false,
                 })
                 .await?;

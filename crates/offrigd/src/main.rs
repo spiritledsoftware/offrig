@@ -57,13 +57,22 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("supervisor") => {
-            if let Some(extra) = args.next() {
-                eprintln!("offrigd supervisor: unexpected argument `{extra}`");
-                return ExitCode::from(2);
+        Some("supervisor") => match parse_supervisor_args(&mut args) {
+            Ok(mode) => supervisor::run_supervisor(mode),
+            Err(msg) => {
+                eprintln!("offrigd supervisor: {msg}");
+                ExitCode::from(2)
             }
-            supervisor::run_supervisor()
-        }
+        },
+        Some("wait-ready") => match parse_wait_ready_args(&mut args) {
+            Ok((ready, failed, timeout_secs)) => {
+                supervisor::run_wait_ready(&ready, &failed, timeout_secs)
+            }
+            Err(msg) => {
+                eprintln!("offrigd wait-ready: {msg}");
+                ExitCode::from(2)
+            }
+        },
         Some("--protocol-version") => {
             println!("{PROTOCOL_VERSION}");
             ExitCode::SUCCESS
@@ -104,7 +113,10 @@ fn main() -> ExitCode {
             println!();
             println!("Usage:");
             println!("  offrigd worker [--workspace <dir>] [--state-dir <dir>]");
-            println!("  offrigd supervisor");
+            println!(
+                "  offrigd supervisor [--dind | --host-docker --upstream-socket <path>] [--socket-user <spec>]"
+            );
+            println!("  offrigd wait-ready --ready <path> --failed <path> [--timeout-secs <n>]");
             println!("  offrigd --protocol-version");
             println!("  offrigd --fingerprint");
             println!("  offrigd --replace <dest>");
@@ -120,6 +132,134 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn parse_supervisor_args(
+    args: &mut impl Iterator<Item = String>,
+) -> Result<supervisor::SupervisorMode, String> {
+    let mut dind = false;
+    let mut host_docker = false;
+    let mut upstream_socket: Option<PathBuf> = None;
+    let mut listen_socket: Option<PathBuf> = None;
+    let mut ready_file: Option<PathBuf> = None;
+    let mut failed_file: Option<PathBuf> = None;
+    let mut socket_user: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dind" => dind = true,
+            "--host-docker" => host_docker = true,
+            "--upstream-socket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--upstream-socket`".to_string())?;
+                upstream_socket = Some(PathBuf::from(val));
+            }
+            "--listen-socket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--listen-socket`".to_string())?;
+                listen_socket = Some(PathBuf::from(val));
+            }
+            "--ready-file" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--ready-file`".to_string())?;
+                ready_file = Some(PathBuf::from(val));
+            }
+            "--failed-file" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--failed-file`".to_string())?;
+                failed_file = Some(PathBuf::from(val));
+            }
+            "--socket-user" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--socket-user`".to_string())?;
+                socket_user = Some(val);
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    if dind && host_docker {
+        return Err("`--dind` and `--host-docker` are mutually exclusive".to_string());
+    }
+    if dind {
+        if upstream_socket.is_some() {
+            return Err("`--upstream-socket` is only valid with `--host-docker`".to_string());
+        }
+        Ok(supervisor::SupervisorMode::Dind {
+            listen_socket: listen_socket
+                .unwrap_or_else(|| PathBuf::from(supervisor::DEFAULT_DOCKER_SOCKET)),
+            ready_file: ready_file.unwrap_or_else(|| PathBuf::from(supervisor::DEFAULT_DIND_READY)),
+            failed_file: failed_file
+                .unwrap_or_else(|| PathBuf::from(supervisor::DEFAULT_DIND_FAILED)),
+            socket_user,
+        })
+    } else if host_docker {
+        let upstream = upstream_socket
+            .ok_or_else(|| "`--host-docker` requires `--upstream-socket <path>`".to_string())?;
+        Ok(supervisor::SupervisorMode::HostDocker {
+            upstream_socket: upstream,
+            listen_socket: listen_socket
+                .unwrap_or_else(|| PathBuf::from(supervisor::DEFAULT_DOCKER_SOCKET)),
+            ready_file: ready_file
+                .unwrap_or_else(|| PathBuf::from(supervisor::DEFAULT_HOST_DOCKER_READY)),
+            failed_file: failed_file
+                .unwrap_or_else(|| PathBuf::from(supervisor::DEFAULT_HOST_DOCKER_FAILED)),
+            socket_user,
+        })
+    } else {
+        if upstream_socket.is_some()
+            || listen_socket.is_some()
+            || ready_file.is_some()
+            || failed_file.is_some()
+            || socket_user.is_some()
+        {
+            return Err("socket flags require `--dind` or `--host-docker`".to_string());
+        }
+        Ok(supervisor::SupervisorMode::Basic)
+    }
+}
+
+fn parse_wait_ready_args(
+    args: &mut impl Iterator<Item = String>,
+) -> Result<(PathBuf, PathBuf, u64), String> {
+    let mut ready: Option<PathBuf> = None;
+    let mut failed: Option<PathBuf> = None;
+    let mut timeout_secs: u64 = 30;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--ready" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--ready`".to_string())?;
+                ready = Some(PathBuf::from(val));
+            }
+            "--failed" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--failed`".to_string())?;
+                failed = Some(PathBuf::from(val));
+            }
+            "--timeout-secs" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--timeout-secs` value `{val}`"))?;
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let ready = ready.ok_or_else(|| "missing required `--ready <path>`".to_string())?;
+    let failed = failed.ok_or_else(|| "missing required `--failed <path>`".to_string())?;
+    Ok((ready, failed, timeout_secs))
 }
 
 fn compute_self_fingerprint() -> Result<String, String> {

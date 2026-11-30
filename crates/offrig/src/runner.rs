@@ -18,7 +18,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::cli::{JsonMode, RunArgs, ShellArgs};
-use crate::config::{ResolvedConfig, SyncConflictPolicy};
+use crate::config::{ResolvedConfig, RigConfig, SyncConflictPolicy};
 use crate::daemon::ipc::{
     DaemonClientControl, DaemonErrorKind, DaemonEvent, DaemonRequest, DaemonRunRequest,
     DaemonSyncPullRequest, IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN, IPC_KIND_STDOUT,
@@ -44,7 +44,7 @@ use crate::telemetry::{
 const STDIN_BUF_BYTES: usize = 16 * 1024;
 const STDIN_CHANNEL_CAPACITY: usize = 8;
 const FORCE_KILL_TIMEOUT: Duration = Duration::from_millis(250);
-const ISOLATED_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const ISOLATED_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Non-login interactive shell trampoline preserving Sandbox `ENV PATH` / `mise` shims.
 pub fn shell_trampoline_argv() -> Vec<String> {
@@ -184,7 +184,7 @@ pub fn build_daemon_run_request(
     skip_sync: bool,
 ) -> Result<DaemonRunRequest, OffrigError> {
     let effective_rig = cfg.effective_rig(args.rig.as_deref());
-    cfg.validate_m2_activation(&effective_rig)?;
+    cfg.validate_run_activation(&effective_rig)?;
 
     if let Some(ref report_path) = args.report_file {
         validate_report_file_path(report_path)?;
@@ -208,6 +208,7 @@ pub fn build_daemon_run_request(
         layout: layout.clone(),
         config: cfg.clone(),
         rig: effective_rig,
+        docker_host_env: std::env::var("DOCKER_HOST").ok(),
         cmd: cmd.to_vec(),
         remote_env,
         deps_env,
@@ -299,6 +300,7 @@ pub async fn sync_pull_with_provider(
         layout: layout.clone(),
         config: cfg.clone(),
         rig: rig.to_string(),
+        docker_host_env: std::env::var("DOCKER_HOST").ok(),
         pull_globs,
         conflict_policy,
         quiet,
@@ -671,9 +673,11 @@ pub async fn execute_run_core(
         })
     };
 
-    req.config
-        .validate_m2_activation(&req.rig)
+    let rig_cfg = req
+        .config
+        .validate_run_activation(&req.rig)
         .map_err(early_err)?;
+    let endpoint_fp = rig_cfg.endpoint_fingerprint(req.docker_host_env.as_deref());
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
@@ -702,7 +706,8 @@ pub async fn execute_run_core(
         provider,
         pool.as_ref(),
         &store,
-        &req.rig,
+        &rig_cfg,
+        &endpoint_fp,
         &req.layout,
         &req.config,
         &req.deps_env,
@@ -721,6 +726,7 @@ pub async fn execute_run_core(
         provider,
         pool,
         &req,
+        &endpoint_fp,
         &deps_plan,
         acquired,
         started,
@@ -752,9 +758,8 @@ pub async fn execute_sync_pull_core(
         })
     };
 
-    req.config
-        .validate_m2_activation(&req.rig)
-        .map_err(early_err)?;
+    let rig_cfg = req.config.resolve_active_rig(&req.rig).map_err(early_err)?;
+    let endpoint_fp = rig_cfg.endpoint_fingerprint(req.docker_host_env.as_deref());
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
@@ -807,7 +812,12 @@ pub async fn execute_sync_pull_core(
 
     let outcome = if let Some(ref p) = pool {
         let slot = p
-            .get_or_create_slot(&req.rig, &sandbox.id.0, &req.layout.worktree_hash)
+            .get_or_create_slot(
+                &req.rig,
+                &endpoint_fp,
+                &sandbox.id.0,
+                &req.layout.worktree_hash,
+            )
             .await;
         let _run_guard = p.begin_run(Some(Arc::clone(&slot)));
         let _sync_gate = slot.lock_sync_gate().await;
@@ -909,7 +919,8 @@ async fn acquire_sandbox_for_run(
     provider: &dyn Provider,
     pool: Option<&Arc<DaemonPool>>,
     store: &SnapshotStore<'_>,
-    rig: &str,
+    rig_cfg: &RigConfig,
+    endpoint_fp: &str,
     layout: &WorktreeLayout,
     cfg: &ResolvedConfig,
     deps_env: &[(String, String)],
@@ -920,6 +931,7 @@ async fn acquire_sandbox_for_run(
     quiet: bool,
     sink: &mut dyn ExecutionSink,
 ) -> Result<AcquiredSandbox, OffrigError> {
+    let rig = rig_cfg.name.as_str();
     if isolated {
         let parent = store
             .resolve_parent_for_new_sandbox_with_env(
@@ -941,6 +953,8 @@ async fn acquire_sandbox_for_run(
                 repo_slug: layout.repo_slug.clone(),
                 lock_hash: parent.initial_lock_hash,
                 resources: cfg.resources.to_resource_spec(),
+                docker_mode: cfg.run.docker,
+                allow_host_docker: rig_cfg.allow_host_docker,
                 quiet_warnings: quiet,
             })
             .await?;
@@ -973,7 +987,7 @@ async fn acquire_sandbox_for_run(
         // being replaced (never blocking on concurrent `--isolated` Sandboxes).
         if let Some(p) = pool {
             for old in &existing {
-                let active = p.active_runs_for_sandbox(rig, &old.id.0).await;
+                let active = p.active_runs_for_sandbox(rig, endpoint_fp, &old.id.0).await;
                 if active > 0 {
                     return Err(OffrigError::Cli(format!(
                         "cannot `--recreate` Sandbox `{}` while {active} active Run(s) are in flight on it",
@@ -1008,6 +1022,8 @@ async fn acquire_sandbox_for_run(
                 repo_slug: layout.repo_slug.clone(),
                 lock_hash: parent.initial_lock_hash,
                 resources: cfg.resources.to_resource_spec(),
+                docker_mode: cfg.run.docker,
+                allow_host_docker: rig_cfg.allow_host_docker,
                 quiet_warnings: quiet,
             })
             .await?;
@@ -1021,6 +1037,17 @@ async fn acquire_sandbox_for_run(
     }
 
     if let Some(sb) = existing.into_iter().next() {
+        // Fail fast on persistent Sandbox `docker`-mode drift (ADR-0012).
+        if sb.docker_mode != cfg.run.docker {
+            return Err(OffrigError::Config(format!(
+                "Sandbox `{}` was created with `run.docker = \"{}\"` but configuration now \
+                 requests `run.docker = \"{}\"`; run `offrig sandbox reset` or pass `--recreate` \
+                 to rebuild it (run `offrig sync pull` first to recover any uncommitted remote edits)",
+                sb.name,
+                sb.docker_mode.as_str(),
+                cfg.run.docker.as_str()
+            )));
+        }
         if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash {
             let msg = match provider.recreate_hint(&sb) {
                 Some(hint) => format!(
@@ -1067,6 +1094,8 @@ async fn acquire_sandbox_for_run(
             repo_slug: layout.repo_slug.clone(),
             lock_hash: parent.initial_lock_hash,
             resources: cfg.resources.to_resource_spec(),
+            docker_mode: cfg.run.docker,
+            allow_host_docker: rig_cfg.allow_host_docker,
             quiet_warnings: quiet,
         })
         .await?;
@@ -1108,6 +1137,7 @@ async fn execute_on_acquired_sandbox_core(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: &DaemonRunRequest,
+    endpoint_fp: &str,
     deps_plan: &DepsPlan,
     acquired: AcquiredSandbox,
     started: Instant,
@@ -1139,8 +1169,13 @@ async fn execute_on_acquired_sandbox_core(
 
     let slot: Option<Arc<PooledSlot>> = match (&pool, req.isolated) {
         (Some(p), false) => Some(
-            p.get_or_create_slot(&req.rig, &sandbox.id.0, &req.layout.worktree_hash)
-                .await,
+            p.get_or_create_slot(
+                &req.rig,
+                endpoint_fp,
+                &sandbox.id.0,
+                &req.layout.worktree_hash,
+            )
+            .await,
         ),
         _ => None,
     };
@@ -1193,12 +1228,29 @@ async fn execute_on_acquired_sandbox_core(
         })
     };
 
+    let mut run_env = req.remote_env.clone();
+    // For `docker = "host"`, inject default `COMPOSE_PROJECT_NAME=offrig-<wt12>`
+    // (or `-<iso8>` for `--isolated`) below `[run.env]` and CLI `-e` overrides so
+    // it never gets baked into container config or leaked by `docker commit` (ADR-0012).
+    if req.config.run.docker == crate::config::DockerMode::Host
+        && !run_env.iter().any(|(k, _)| k == "COMPOSE_PROJECT_NAME")
+    {
+        let short_wt = &req.layout.worktree_hash[..req.layout.worktree_hash.len().min(12)];
+        let compose_project = if req.isolated {
+            let iso_hash = blake3::hash(sandbox.id.0.as_bytes()).to_hex();
+            format!("offrig-{short_wt}-{}", &iso_hash[..8])
+        } else {
+            format!("offrig-{short_wt}")
+        };
+        run_env.push(("COMPOSE_PROJECT_NAME".to_string(), compose_project));
+    }
+
     let run = match session
         .start_run(RunStart {
             run_id: 0,
             argv: req.cmd.clone(),
             cwd: req.layout.relative_cwd.clone(),
-            env: req.remote_env.clone(),
+            env: run_env,
             stdin_closed: req.stdin_closed,
             pty: req.pty,
         })

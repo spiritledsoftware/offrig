@@ -1,0 +1,590 @@
+//! Comment-preserving, atomic `toml_edit` persistence for user-global
+//! `~/.config/offrig/config.toml` (`offrig rig add|rm|default`).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value, value};
+
+use crate::config::{
+    RigConfig, RigProviderConfig, SecretSource, validate_rig_name, validate_user_config_text,
+};
+use crate::error::OffrigError;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Outcome returned by [`upsert_rig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertRigOutcome {
+    pub path: PathBuf,
+    pub replaced_existing: bool,
+    pub default_set: bool,
+}
+
+/// Outcome returned by [`remove_rig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveRigOutcome {
+    pub path: PathBuf,
+    pub reverted_local_to_implicit: bool,
+    pub cleared_default: bool,
+}
+
+/// Outcome returned by [`set_default_rig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetDefaultOutcome {
+    pub path: PathBuf,
+    pub previous_default: Option<String>,
+}
+
+/// Insert or replace `[rigs.<name>]` in `config_path`, preserving existing comments
+/// and formatting via `toml_edit`, validating the rendered document, and persisting atomically.
+pub fn upsert_rig(
+    config_path: &Path,
+    rig: &RigConfig,
+    set_default: bool,
+    force: bool,
+) -> Result<UpsertRigOutcome, OffrigError> {
+    validate_rig_name(&rig.name).map_err(OffrigError::Config)?;
+
+    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+
+    let already_exists = doc
+        .get("rigs")
+        .and_then(Item::as_table_like)
+        .is_some_and(|rigs| rigs.contains_key(&rig.name));
+
+    if already_exists && !force {
+        return Err(OffrigError::Config(format!(
+            "Rig `{}` already exists in `{}` (pass `--force` to overwrite)",
+            rig.name,
+            config_path.display()
+        )));
+    }
+
+    if !doc.contains_key("rigs") {
+        let mut rigs_table = Table::new();
+        rigs_table.set_implicit(true);
+        doc["rigs"] = Item::Table(rigs_table);
+    }
+    let rigs_table = doc["rigs"].as_table_mut().ok_or_else(|| {
+        OffrigError::Config(format!(
+            "`{}`: expected `[rigs]` to be a TOML table",
+            config_path.display()
+        ))
+    })?;
+    rigs_table.set_implicit(true);
+
+    let rig_table = build_rig_table(rig);
+    rigs_table.insert(&rig.name, Item::Table(rig_table));
+
+    if set_default {
+        doc["default_rig"] = value(rig.name.as_str());
+    }
+
+    let rendered = doc.to_string();
+    validate_user_config_text(config_path, &rendered)?;
+    write_config_atomically(config_path, rendered.as_bytes())?;
+
+    Ok(UpsertRigOutcome {
+        path: config_path.to_path_buf(),
+        replaced_existing: already_exists,
+        default_set: set_default,
+    })
+}
+
+/// Remove `[rigs.<name>]` from `config_path`.
+///
+/// - Refuses removing implicit `local` when `[rigs.local]` is not present.
+/// - For explicit `[rigs.local]`, removes the override (reverting `local` to implicit defaults).
+/// - Refuses removing the active `default_rig` unless `force` is `true` (in which case
+///   `default_rig` is cleared, reverting the default back to `local`).
+pub fn remove_rig(
+    config_path: &Path,
+    name: &str,
+    force: bool,
+) -> Result<RemoveRigOutcome, OffrigError> {
+    validate_rig_name(name).map_err(OffrigError::Config)?;
+
+    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+
+    let exists = doc
+        .get("rigs")
+        .and_then(Item::as_table_like)
+        .is_some_and(|rigs| rigs.contains_key(name));
+
+    if !exists {
+        if name == "local" {
+            return Err(OffrigError::Config(
+                "Rig `local` is built-in (implicit) and has no explicit `[rigs.local]` override to remove"
+                    .to_string(),
+            ));
+        }
+        return Err(OffrigError::Config(format!(
+            "Rig `{name}` is not configured in `{}`",
+            config_path.display()
+        )));
+    }
+
+    let current_default = doc
+        .get("default_rig")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+
+    let mut cleared_default = false;
+    if current_default.as_deref() == Some(name) {
+        if !force {
+            return Err(OffrigError::Config(format!(
+                "Rig `{name}` is currently the active `default_rig` (pass `--force` to remove it \
+                 and reset `default_rig` to `local`, or run `offrig rig default <other>` first)"
+            )));
+        }
+        doc.remove("default_rig");
+        cleared_default = true;
+    }
+
+    if let Some(rigs_table) = doc.get_mut("rigs").and_then(Item::as_table_mut) {
+        rigs_table.remove(name);
+    }
+
+    let rendered = doc.to_string();
+    validate_user_config_text(config_path, &rendered)?;
+    write_config_atomically(config_path, rendered.as_bytes())?;
+
+    Ok(RemoveRigOutcome {
+        path: config_path.to_path_buf(),
+        reverted_local_to_implicit: name == "local",
+        cleared_default,
+    })
+}
+
+/// Set `default_rig = "<name>"` in `config_path` after verifying `<name>` is configured or `"local"`.
+pub fn set_default_rig(config_path: &Path, name: &str) -> Result<SetDefaultOutcome, OffrigError> {
+    validate_rig_name(name).map_err(OffrigError::Config)?;
+
+    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+
+    let exists = doc
+        .get("rigs")
+        .and_then(Item::as_table_like)
+        .is_some_and(|rigs| rigs.contains_key(name));
+
+    if name != "local" && !exists {
+        return Err(OffrigError::Config(format!(
+            "cannot set default Rig to unknown Rig `{name}` (run `offrig rig ls` or `offrig rig add {name} ...` first)"
+        )));
+    }
+
+    let previous_default = doc
+        .get("default_rig")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+
+    doc["default_rig"] = value(name);
+
+    let rendered = doc.to_string();
+    validate_user_config_text(config_path, &rendered)?;
+    write_config_atomically(config_path, rendered.as_bytes())?;
+
+    Ok(SetDefaultOutcome {
+        path: config_path.to_path_buf(),
+        previous_default,
+    })
+}
+
+fn build_rig_table(rig: &RigConfig) -> Table {
+    let mut table = Table::new();
+    match &rig.provider {
+        RigProviderConfig::Local { socket } => {
+            table["provider"] = value("local");
+            if let Some(sock) = socket {
+                table["socket"] = value(sock.as_str());
+            }
+            if rig.allow_host_docker {
+                table["allow_host_docker"] = value(true);
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
+        RigProviderConfig::Ssh { host, socket } => {
+            table["provider"] = value("ssh");
+            table["host"] = value(host.as_str());
+            if let Some(sock) = socket {
+                table["socket"] = value(sock.as_str());
+            }
+            if rig.allow_host_docker {
+                table["allow_host_docker"] = value(true);
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
+        RigProviderConfig::Daytona {
+            api_key,
+            auto_stop_minutes,
+            auto_archive_days,
+        } => {
+            table["provider"] = value("daytona");
+            if let Some(key) = api_key {
+                table["api_key"] = Item::Value(Value::InlineTable(secret_source_inline_table(key)));
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+            if let Some(auto_stop) = auto_stop_minutes {
+                table["auto_stop_minutes"] = value(i64::try_from(*auto_stop).unwrap_or(i64::MAX));
+            }
+            if let Some(auto_archive) = auto_archive_days {
+                table["auto_archive_days"] =
+                    value(i64::try_from(*auto_archive).unwrap_or(i64::MAX));
+            }
+        }
+    }
+    table
+}
+
+fn secret_source_inline_table(src: &SecretSource) -> InlineTable {
+    let mut tbl = InlineTable::new();
+    match src {
+        SecretSource::Env { var } => {
+            tbl.insert("env", Value::from(var.as_str()));
+        }
+        SecretSource::File { path } => {
+            tbl.insert("file", Value::from(path.as_str()));
+        }
+        SecretSource::Cmd { argv } => {
+            let mut arr = Array::new();
+            for arg in argv {
+                arr.push(arg.as_str());
+            }
+            tbl.insert("cmd", Value::Array(arr));
+        }
+    }
+    tbl
+}
+
+fn load_document_for_edit(config_path: &Path) -> Result<(DocumentMut, bool), OffrigError> {
+    match fs::metadata(config_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(OffrigError::Config(format!(
+                    "{}:1:1: expected a configuration file, found a directory",
+                    config_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((DocumentMut::new(), false));
+        }
+        Err(err) => {
+            return Err(OffrigError::Config(format!(
+                "failed inspecting configuration file `{}`: {err}",
+                config_path.display()
+            )));
+        }
+    }
+
+    let content = fs::read_to_string(config_path).map_err(|err| {
+        OffrigError::Config(format!(
+            "failed reading configuration file `{}`: {err}",
+            config_path.display()
+        ))
+    })?;
+    let doc = content.parse::<DocumentMut>().map_err(|err| {
+        OffrigError::Config(format!(
+            "failed parsing configuration file `{}`: {err}",
+            config_path.display()
+        ))
+    })?;
+    Ok((doc, true))
+}
+
+/// Resolve the write destination, preserving symlinks by writing alongside the
+/// canonical target rather than replacing the symlink itself.
+fn resolve_write_target(path: &Path) -> Result<PathBuf, OffrigError> {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&current).map_err(|err| {
+                    OffrigError::Config(format!(
+                        "failed reading symlink `{}`: {err}",
+                        current.display()
+                    ))
+                })?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => {
+                return Err(OffrigError::Config(format!(
+                    "failed inspecting `{}`: {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    Err(OffrigError::Config(format!(
+        "symlink loop while resolving configuration path `{}`",
+        path.display()
+    )))
+}
+
+fn write_config_atomically(config_path: &Path, bytes: &[u8]) -> Result<(), OffrigError> {
+    let target = resolve_write_target(config_path)?;
+    let parent = target.parent().ok_or_else(|| {
+        OffrigError::Config(format!(
+            "configuration path `{}` has no parent directory",
+            target.display()
+        ))
+    })?;
+
+    ensure_private_dir(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        match open_private_new_file(&candidate) {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(OffrigError::Config(format!(
+                    "failed creating temporary config file `{}`: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    let tmp_path = tmp_path.ok_or_else(|| {
+        OffrigError::Config(format!(
+            "could not allocate unique temporary file in `{}`",
+            parent.display()
+        ))
+    })?;
+    let mut file = tmp_file.expect("file created alongside path");
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(OffrigError::Config(format!(
+            "failed writing temporary config file `{}`: {err}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(OffrigError::Config(format!(
+            "failed replacing configuration file `{}`: {err}",
+            target.display()
+        )));
+    }
+
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), OffrigError> {
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|err| {
+            OffrigError::Config(format!(
+                "failed creating configuration directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+fn open_private_new_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use crate::config::{ENV_OFFRIG_CONFIG, ResolvedConfig};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "offrig-rig-store-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn preserves_comments_formatting_and_writes_0600_atomically() {
+        let tmp = TempDir::new("comments");
+        let cfg_path = tmp.path.join("nested").join("config.toml");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let initial = "\
+# User global offrig config
+default_rig = \"local\"
+
+# Keep this comment intact
+[defaults.resources]
+cpu = 4 # inline comment
+";
+        fs::write(&cfg_path, initial).unwrap();
+
+        let ssh_rig = RigConfig {
+            name: "homelab".to_string(),
+            provider: RigProviderConfig::Ssh {
+                host: "dev@homelab.ts.net".to_string(),
+                socket: Some("/run/user/1000/podman/podman.sock".to_string()),
+            },
+            allow_host_docker: true,
+            idle_minutes: Some(30),
+        };
+
+        let out = upsert_rig(&cfg_path, &ssh_rig, true, false).unwrap();
+        assert!(!out.replaced_existing);
+        assert!(out.default_set);
+
+        let after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            after.contains("# User global offrig config"),
+            "after={after}"
+        );
+        assert!(
+            after.contains("# Keep this comment intact"),
+            "after={after}"
+        );
+        assert!(after.contains("cpu = 4 # inline comment"), "after={after}");
+        assert!(after.contains("default_rig = \"homelab\""), "after={after}");
+        assert!(after.contains("[rigs.homelab]"), "after={after}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Round-trip through strict ResolvedConfig loader.
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let loaded = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+        assert_eq!(loaded.default_rig.as_deref(), Some("homelab"));
+        assert_eq!(loaded.resolve_rig("homelab").unwrap(), ssh_rig);
+
+        // Duplicate add without --force fails; with --force succeeds.
+        assert!(upsert_rig(&cfg_path, &ssh_rig, false, false).is_err());
+        let out2 = upsert_rig(&cfg_path, &ssh_rig, false, true).unwrap();
+        assert!(out2.replaced_existing);
+
+        // Removing active default refuses without --force, clears with --force.
+        assert!(remove_rig(&cfg_path, "homelab", false).is_err());
+        let rm_out = remove_rig(&cfg_path, "homelab", true).unwrap();
+        assert!(rm_out.cleared_default);
+        assert!(!rm_out.reverted_local_to_implicit);
+        let after_rm = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_rm.contains("# Keep this comment intact"));
+        assert!(!after_rm.contains("[rigs.homelab]"));
+        assert!(!after_rm.contains("default_rig"));
+    }
+
+    #[test]
+    fn allows_initial_local_override_without_force_and_reverts_on_rm() {
+        let tmp = TempDir::new("local-override");
+        let cfg_path = tmp.path.join("config.toml");
+
+        // Implicit local cannot be removed.
+        assert!(remove_rig(&cfg_path, "local", false).is_err());
+
+        // Adding explicit [rigs.local] succeeds without --force.
+        let local_rig = RigConfig {
+            name: "local".to_string(),
+            provider: RigProviderConfig::Local {
+                socket: Some("/tmp/custom-docker.sock".to_string()),
+            },
+            allow_host_docker: true,
+            idle_minutes: None,
+        };
+        let out = upsert_rig(&cfg_path, &local_rig, false, false).unwrap();
+        assert!(!out.replaced_existing);
+
+        // Removing explicit [rigs.local] reverts to implicit defaults.
+        let rm = remove_rig(&cfg_path, "local", false).unwrap();
+        assert!(rm.reverted_local_to_implicit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_symlink_by_writing_canonical_target() {
+        let tmp = TempDir::new("symlink");
+        let real_path = tmp.path.join("real-config.toml");
+        let link_path = tmp.path.join("config.toml");
+        fs::write(&real_path, "# real file\n").unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+        set_default_rig(&link_path, "local").unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let real_contents = fs::read_to_string(&real_path).unwrap();
+        assert!(real_contents.contains("# real file"));
+        assert!(real_contents.contains("default_rig = \"local\""));
+    }
+}

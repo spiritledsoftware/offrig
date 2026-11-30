@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, WorkerSession};
 use tokio::sync::Mutex;
 
+use crate::config::RigConfig;
 use crate::daemon::ipc::PooledSessionStatus;
 use crate::error::OffrigError;
-use crate::provider::docker::{DockerProvider, LocalDockerTransport};
-use crate::provider::{Provider, SandboxId};
+use crate::provider::{Provider, SandboxId, build_provider_for_rig};
 use crate::sync::WorktreeLayout;
 use crate::sync::git_view::GitObjectHashCache;
 use crate::sync::index::{
@@ -21,50 +21,125 @@ use crate::sync::index::{
 };
 
 /// Injectable `Provider` factory seam allowing `DaemonServer` to serve either real
-/// `DockerProvider` instances or `FakeProvider` instances in Unix-socket E2E tests.
+/// `DockerProvider` instances (`local`/`ssh`) or `FakeProvider` instances in E2E tests.
 #[async_trait]
 pub trait ProviderFactory: Send + Sync + 'static {
-    async fn provider_for_rig(&self, rig: &str) -> Result<Arc<dyn Provider>, OffrigError>;
+    async fn provider_for_rig(
+        &self,
+        rig: &RigConfig,
+        docker_host_env: Option<&str>,
+    ) -> Result<Arc<dyn Provider>, OffrigError>;
+
+    async fn invalidate_rig(&self, _rig_name: &str) {}
+
+    async fn shutdown_all(&self) {}
 }
 
-/// Default production `ProviderFactory` serving the `local` Docker **Rig**.
-pub struct DefaultProviderFactory;
+struct CachedProvider {
+    endpoint_fingerprint: String,
+    provider: Arc<dyn Provider>,
+}
 
-#[async_trait]
-impl ProviderFactory for DefaultProviderFactory {
-    async fn provider_for_rig(&self, rig: &str) -> Result<Arc<dyn Provider>, OffrigError> {
-        if rig != "local" {
-            return Err(OffrigError::Config(format!(
-                "Rig `{rig}` is not supported yet (only `--rig local` is implemented; \
-                 ssh and daytona Rigs land in M4)"
-            )));
-        }
-        let transport = Arc::new(LocalDockerTransport::discover().await?);
-        let provider = DockerProvider::new(transport)?;
-        Ok(Arc::new(provider))
+/// Default production `ProviderFactory` caching one `Provider` per **Rig** name keyed
+/// by `endpoint_fingerprint`, keeping `SshDockerTransport` bridges warm across **Runs**
+/// and swapping/dropping stale bridges on endpoint change.
+#[derive(Default)]
+pub struct DefaultProviderFactory {
+    cache: Mutex<HashMap<String, CachedProvider>>,
+}
+
+impl DefaultProviderFactory {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
-/// Fixed-provider factory wrapping an existing `Arc<dyn Provider>` (used in tests).
+#[async_trait]
+impl ProviderFactory for DefaultProviderFactory {
+    async fn provider_for_rig(
+        &self,
+        rig: &RigConfig,
+        docker_host_env: Option<&str>,
+    ) -> Result<Arc<dyn Provider>, OffrigError> {
+        let fp = rig.endpoint_fingerprint(docker_host_env);
+        {
+            let guard = self.cache.lock().await;
+            if let Some(entry) = guard.get(&rig.name)
+                && entry.endpoint_fingerprint == fp
+            {
+                return Ok(Arc::clone(&entry.provider));
+            }
+        }
+
+        let built = build_provider_for_rig(rig, docker_host_env).await?;
+        let mut guard = self.cache.lock().await;
+        if let Some(entry) = guard.get(&rig.name)
+            && entry.endpoint_fingerprint == fp
+        {
+            return Ok(Arc::clone(&entry.provider));
+        }
+        guard.insert(
+            rig.name.clone(),
+            CachedProvider {
+                endpoint_fingerprint: fp,
+                provider: Arc::clone(&built),
+            },
+        );
+        Ok(built)
+    }
+
+    async fn invalidate_rig(&self, rig_name: &str) {
+        let mut guard = self.cache.lock().await;
+        guard.remove(rig_name);
+    }
+
+    async fn shutdown_all(&self) {
+        let mut guard = self.cache.lock().await;
+        guard.clear();
+    }
+}
+
+/// Fixed-provider factory wrapping one or more existing `Arc<dyn Provider>` instances (used in tests).
 pub struct StaticProviderFactory {
-    provider: Arc<dyn Provider>,
+    default_provider: Option<Arc<dyn Provider>>,
+    by_rig: HashMap<String, Arc<dyn Provider>>,
 }
 
 impl StaticProviderFactory {
     pub fn new(provider: Arc<dyn Provider>) -> Self {
-        Self { provider }
+        Self {
+            default_provider: Some(provider),
+            by_rig: HashMap::new(),
+        }
+    }
+
+    pub fn for_rigs(by_rig: HashMap<String, Arc<dyn Provider>>) -> Self {
+        Self {
+            default_provider: None,
+            by_rig,
+        }
     }
 }
 
 #[async_trait]
 impl ProviderFactory for StaticProviderFactory {
-    async fn provider_for_rig(&self, rig: &str) -> Result<Arc<dyn Provider>, OffrigError> {
-        if rig != "local" {
-            return Err(OffrigError::Config(format!(
-                "Rig `{rig}` is not supported yet (only `--rig local` is implemented)"
-            )));
+    async fn provider_for_rig(
+        &self,
+        rig: &RigConfig,
+        _docker_host_env: Option<&str>,
+    ) -> Result<Arc<dyn Provider>, OffrigError> {
+        if let Some(p) = self.by_rig.get(&rig.name) {
+            return Ok(Arc::clone(p));
         }
-        Ok(Arc::clone(&self.provider))
+        if let Some(ref p) = self.default_provider
+            && rig.name == "local"
+        {
+            return Ok(Arc::clone(p));
+        }
+        Err(OffrigError::Config(format!(
+            "Rig `{}` has no configured test Provider",
+            rig.name
+        )))
     }
 }
 
@@ -75,9 +150,10 @@ struct SlotInner {
     last_used_at: Instant,
 }
 
-/// One warm pooled `WorkerSession` slot keyed by `(rig, sandbox_id)`.
+/// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
 pub struct PooledSlot {
     pub rig: String,
+    pub endpoint_fingerprint: String,
     pub sandbox_id: String,
     pub worktree_hash: String,
     /// Serializes establishing/reconnecting the underlying `WorkerSession`.
@@ -89,9 +165,15 @@ pub struct PooledSlot {
 }
 
 impl PooledSlot {
-    fn new(rig: String, sandbox_id: String, worktree_hash: String) -> Self {
+    fn new(
+        rig: String,
+        endpoint_fingerprint: String,
+        sandbox_id: String,
+        worktree_hash: String,
+    ) -> Self {
         Self {
             rig,
+            endpoint_fingerprint,
             sandbox_id,
             worktree_hash,
             connect_lock: Mutex::new(()),
@@ -258,7 +340,7 @@ impl Drop for ActiveRunGuard {
 /// git object hash caches, and activity counters.
 pub struct DaemonPool {
     max_watches: usize,
-    slots: Mutex<HashMap<(String, String), Arc<PooledSlot>>>,
+    slots: Mutex<HashMap<(String, String, String), Arc<PooledSlot>>>,
     watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
     git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
     active_runs: Arc<AtomicUsize>,
@@ -319,11 +401,21 @@ impl DaemonPool {
         }
     }
 
-    /// Count active **Runs** currently in flight on a specific **Sandbox** (`rig`, `sandbox_id`).
-    pub async fn active_runs_for_sandbox(&self, rig: &str, sandbox_id: &str) -> usize {
+    /// Count active **Runs** currently in flight on a specific **Sandbox**
+    /// (`rig`, `endpoint_fingerprint`, `sandbox_id`).
+    pub async fn active_runs_for_sandbox(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        sandbox_id: &str,
+    ) -> usize {
         let guard = self.slots.lock().await;
         guard
-            .get(&(rig.to_string(), sandbox_id.to_string()))
+            .get(&(
+                rig.to_string(),
+                endpoint_fingerprint.to_string(),
+                sandbox_id.to_string(),
+            ))
             .map(|s| s.active_runs())
             .unwrap_or(0)
     }
@@ -331,21 +423,49 @@ impl DaemonPool {
     pub async fn get_or_create_slot(
         &self,
         rig: &str,
+        endpoint_fingerprint: &str,
         sandbox_id: &str,
         worktree_hash: &str,
     ) -> Arc<PooledSlot> {
-        let key = (rig.to_string(), sandbox_id.to_string());
+        let key = (
+            rig.to_string(),
+            endpoint_fingerprint.to_string(),
+            sandbox_id.to_string(),
+        );
         let mut guard = self.slots.lock().await;
         if let Some(existing) = guard.get(&key) {
             return Arc::clone(existing);
         }
         let slot = Arc::new(PooledSlot::new(
             rig.to_string(),
+            endpoint_fingerprint.to_string(),
             sandbox_id.to_string(),
             worktree_hash.to_string(),
         ));
         guard.insert(key, Arc::clone(&slot));
         slot
+    }
+
+    /// Evict idle pooled slots for `rig` whose `endpoint_fingerprint` no longer matches
+    /// the current caller's resolved endpoint (`config.toml` / `OFFRIG_CONFIG` / `DOCKER_HOST`).
+    pub async fn reconcile_rig_endpoint(&self, rig: &str, active_fingerprint: &str) {
+        let removed: Vec<Arc<PooledSlot>> = {
+            let mut guard = self.slots.lock().await;
+            let stale_keys: Vec<(String, String, String)> = guard
+                .iter()
+                .filter(|((slot_rig, slot_fp, _), slot)| {
+                    slot_rig == rig && slot_fp != active_fingerprint && slot.active_runs() == 0
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect()
+        };
+        for slot in removed {
+            slot.shutdown().await;
+        }
     }
 
     /// Return the live watched index for `layout`, LRU-evicting the oldest **idle**
@@ -416,9 +536,9 @@ impl DaemonPool {
     ) {
         let removed: Vec<Arc<PooledSlot>> = {
             let mut guard = self.slots.lock().await;
-            let keys: Vec<(String, String)> = guard
+            let keys: Vec<(String, String, String)> = guard
                 .iter()
-                .filter(|((slot_rig, slot_id), slot)| {
+                .filter(|((slot_rig, _slot_fp, slot_id), slot)| {
                     if slot_rig != rig {
                         return false;
                     }

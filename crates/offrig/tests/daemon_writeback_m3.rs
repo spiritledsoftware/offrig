@@ -747,6 +747,7 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
             layout: layout.clone(),
             config: rcfg.clone(),
             rig: "local".to_string(),
+            docker_host_env: None,
             pull_globs: Vec::new(),
             conflict_policy: SyncConflictPolicy::KeepLocal,
             quiet: true,
@@ -780,6 +781,7 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
             layout: layout.clone(),
             config: rcfg.clone(),
             rig: "local".to_string(),
+            docker_host_env: None,
             pull_globs: Vec::new(),
             conflict_policy: SyncConflictPolicy::Overwrite,
             quiet: true,
@@ -988,7 +990,7 @@ async fn daemon_pool_watch_lru_never_evicts_active_worktrees_and_digest_hook_wor
 
     // Mark `wt1` (the OLDEST watch) as actively running a command on a pooled slot.
     let slot1 = pool
-        .get_or_create_slot("local", "sb-wt1", &l1.worktree_hash)
+        .get_or_create_slot("local", "local:auto", "sb-wt1", &l1.worktree_hash)
         .await;
     let _active_guard = pool.begin_run(Some(slot1));
 
