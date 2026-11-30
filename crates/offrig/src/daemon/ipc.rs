@@ -59,6 +59,10 @@ pub struct DaemonRunRequest {
     pub layout: WorktreeLayout,
     pub config: ResolvedConfig,
     pub rig: String,
+    /// Caller's `DOCKER_HOST` environment variable snapshot so the **Local daemon**
+    /// resolves `local` **Rig** endpoints using the caller's environment (`ADR-0011`).
+    #[serde(default)]
+    pub docker_host_env: Option<String>,
     pub cmd: Vec<String>,
     pub remote_env: Vec<(String, String)>,
     /// Pre-resolved `[run.env]` (without per-invocation `-e` overrides) evaluated in the
@@ -85,6 +89,9 @@ pub struct DaemonSyncPullRequest {
     pub layout: WorktreeLayout,
     pub config: ResolvedConfig,
     pub rig: String,
+    /// Caller's `DOCKER_HOST` environment variable snapshot.
+    #[serde(default)]
+    pub docker_host_env: Option<String>,
     pub pull_globs: Vec<String>,
     pub conflict_policy: SyncConflictPolicy,
     pub quiet: bool,

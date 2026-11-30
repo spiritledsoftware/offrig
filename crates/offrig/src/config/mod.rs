@@ -1,6 +1,8 @@
 //! Strict 3-layer configuration loader (`~/.config/offrig/config.toml` ←
 //! `<worktree>/offrig.toml` ← `<worktree>/offrig.local.toml`), ADR-0005 trust
-//! boundary enforcement, and M3–M5 activation guards.
+//! boundary enforcement, and M4–M5 activation guards.
+
+pub mod rig_store;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +19,7 @@ use crate::provider::ResourceSpec;
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
 pub const DEFAULT_GIT_MAX_BYTES: u64 = 104_857_600;
 pub const MIN_MEMORY_MIB: u64 = 64;
+pub const DEFAULT_SSH_DOCKER_SOCKET: &str = "/var/run/docker.sock";
 
 /// Which of the 3 configuration layers were discovered on disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +153,132 @@ pub enum DockerMode {
     Host,
 }
 
+impl DockerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Dind => "dind",
+            Self::Host => "host",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "dind" => Some(Self::Dind),
+            "host" => Some(Self::Host),
+            _ => None,
+        }
+    }
+}
+
+/// Non-secret source descriptor for a configured credential (never holds resolved secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretSource {
+    Env { var: String },
+    File { path: String },
+    Cmd { argv: Vec<String> },
+}
+
+impl SecretSource {
+    /// Human- and JSON-safe descriptor naming only the source (never any secret value).
+    pub fn descriptor(&self) -> String {
+        match self {
+            Self::Env { var } => format!("env:{var}"),
+            Self::File { path } => format!("file:{path}"),
+            Self::Cmd { argv } => {
+                let prog = argv.first().map(String::as_str).unwrap_or("");
+                format!("cmd:{prog}")
+            }
+        }
+    }
+}
+
+/// Provider-specific **Rig** configuration (non-flattened for `rmp_serde` compatibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RigProviderConfig {
+    Local {
+        socket: Option<String>,
+    },
+    Ssh {
+        host: String,
+        socket: Option<String>,
+    },
+    Daytona {
+        api_key: Option<SecretSource>,
+        auto_stop_minutes: Option<u64>,
+        auto_archive_days: Option<u64>,
+    },
+}
+
+/// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigConfig {
+    pub name: String,
+    pub provider: RigProviderConfig,
+    pub allow_host_docker: bool,
+    pub idle_minutes: Option<u64>,
+}
+
+impl RigConfig {
+    /// Implicit built-in `local` **Rig** used when `[rigs.local]` is not explicitly declared.
+    pub fn implicit_local() -> Self {
+        Self {
+            name: "local".to_string(),
+            provider: RigProviderConfig::Local { socket: None },
+            allow_host_docker: false,
+            idle_minutes: None,
+        }
+    }
+
+    pub fn provider_kind(&self) -> &'static str {
+        match &self.provider {
+            RigProviderConfig::Local { .. } => "local",
+            RigProviderConfig::Ssh { .. } => "ssh",
+            RigProviderConfig::Daytona { .. } => "daytona",
+        }
+    }
+
+    /// Safe human/JSON summary of the Rig's endpoint (never leaks secret values).
+    pub fn endpoint_summary(&self) -> String {
+        match &self.provider {
+            RigProviderConfig::Local { socket: Some(s) } => format!("unix://{s}"),
+            RigProviderConfig::Local { socket: None } => "auto (local Docker/Podman)".to_string(),
+            RigProviderConfig::Ssh { host, socket } => {
+                let sock = socket.as_deref().unwrap_or(DEFAULT_SSH_DOCKER_SOCKET);
+                format!("ssh://{host}{sock}")
+            }
+            RigProviderConfig::Daytona { api_key, .. } => match api_key {
+                Some(src) => format!("daytona ({})", src.descriptor()),
+                None => "daytona".to_string(),
+            },
+        }
+    }
+
+    /// Stable endpoint fingerprint used to key **Local daemon** provider caches and
+    /// `DaemonPool` slots so config / `OFFRIG_CONFIG` / `DOCKER_HOST` edits take effect
+    /// immediately without restarting the daemon.
+    pub fn endpoint_fingerprint(&self, docker_host_env: Option<&str>) -> String {
+        match &self.provider {
+            RigProviderConfig::Local { socket: Some(s) } => format!("local:socket:{s}"),
+            RigProviderConfig::Local { socket: None } => {
+                if let Some(env_val) = docker_host_env.map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("local:env:{env_val}")
+                } else {
+                    "local:auto".to_string()
+                }
+            }
+            RigProviderConfig::Ssh { host, socket } => {
+                let sock = socket.as_deref().unwrap_or(DEFAULT_SSH_DOCKER_SOCKET);
+                format!("ssh:{host}:{sock}")
+            }
+            RigProviderConfig::Daytona { .. } => "daytona".to_string(),
+        }
+    }
+}
+
 /// One parsed `[run].ports` mapping (`local:remote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PortMapping {
@@ -181,6 +310,8 @@ pub struct ResolvedConfig {
     pub default_rig: Option<String>,
     pub repo_rig: Option<String>,
     pub local_rig: Option<String>,
+    #[serde(default)]
+    pub rigs: BTreeMap<String, RigConfig>,
     pub env: ResolvedEnvConfig,
     pub deps: ResolvedDepsConfig,
     pub sync: ResolvedSyncConfig,
@@ -192,6 +323,72 @@ impl ResolvedConfig {
     /// Load and merge the 3 configuration layers using process environment variables.
     pub fn load(worktree_root: &Path) -> Result<Self, OffrigError> {
         Self::load_with_env(worktree_root, |k| std::env::var(k).ok())
+    }
+
+    /// Load only the user-global layer (`~/.config/offrig/config.toml` or `OFFRIG_CONFIG`),
+    /// working with or without a **Worktree** (used by `offrig rig`).
+    pub fn load_user_only() -> Result<Self, OffrigError> {
+        Self::load_user_only_with_env(|k| std::env::var(k).ok())
+    }
+
+    /// Load only the user-global layer using a custom environment lookup.
+    pub fn load_user_only_with_env<F>(mut env_lookup: F) -> Result<Self, OffrigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let user_path = resolve_user_config_path(&mut env_lookup)?;
+        let mut merger = ConfigLayerMerger::default();
+        if let Some((path, required)) = user_path {
+            let content = read_config_file(&path, required)?;
+            if let Some(src) = content {
+                let parsed: UserConfigFile = parse_toml_spanned(&path, &src)?;
+                validate_user_config(&path, &src, &parsed)?;
+                merger.layers.user_global = Some(path.clone());
+                merger.apply_user(&path, &src, parsed)?;
+            }
+        }
+        merger.finish()
+    }
+
+    /// Resolve the user-global `config.toml` path to write to (allows a non-existent
+    /// target file even when `OFFRIG_CONFIG` is set).
+    pub fn user_config_write_path() -> Result<PathBuf, OffrigError> {
+        Self::user_config_write_path_with_env(|k| std::env::var(k).ok())
+    }
+
+    /// Resolve the user-global `config.toml` write path with a custom environment lookup.
+    pub fn user_config_write_path_with_env<F>(mut env_lookup: F) -> Result<PathBuf, OffrigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if let Some(explicit) = env_lookup(ENV_OFFRIG_CONFIG) {
+            let trimmed = explicit.trim();
+            if trimmed.is_empty() {
+                return Err(OffrigError::Config(format!(
+                    "{ENV_OFFRIG_CONFIG} is set but empty; unset it or point it to a config file"
+                )));
+            }
+            return Ok(PathBuf::from(trimmed));
+        }
+        if let Some(xdg) = env_lookup("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(&xdg);
+            if p.is_absolute() {
+                return Ok(p.join("offrig").join("config.toml"));
+            }
+        }
+        if let Some(home) = env_lookup("HOME")
+            && !home.is_empty()
+        {
+            return Ok(PathBuf::from(home)
+                .join(".config")
+                .join("offrig")
+                .join("config.toml"));
+        }
+        Err(OffrigError::Config(
+            "cannot determine user config path: neither `OFFRIG_CONFIG`, absolute \
+             `XDG_CONFIG_HOME`, nor `HOME` is set"
+                .to_string(),
+        ))
     }
 
     /// Load and merge the 3 configuration layers with a custom environment lookup
@@ -244,15 +441,40 @@ impl ResolvedConfig {
             .unwrap_or_else(|| "local".to_string())
     }
 
-    /// Enforce forward-compatible M4–M5 activation guards: fail fast (exit `125`)
-    /// naming the unimplemented milestone only when a Run / shell / build actively uses it.
-    pub fn validate_m2_activation(&self, effective_rig: &str) -> Result<(), OffrigError> {
-        if effective_rig != "local" {
+    /// Resolve a **Rig** by name, falling back to the implicit built-in `local` **Rig**
+    /// when `[rigs.local]` is absent.
+    pub fn resolve_rig(&self, name: &str) -> Result<RigConfig, OffrigError> {
+        if let Some(rig) = self.rigs.get(name) {
+            return Ok(rig.clone());
+        }
+        if name == "local" {
+            return Ok(RigConfig::implicit_local());
+        }
+        Err(OffrigError::Config(format!(
+            "unknown Rig `{name}` (run `offrig rig ls` to list configured Rigs or \
+             `offrig rig add {name} ...` to configure it)"
+        )))
+    }
+
+    /// Resolve a **Rig** for active operations (status, snap, sandbox, sync pull),
+    /// rejecting unimplemented providers (`daytona` until M4b) with a clear diagnostic.
+    pub fn resolve_active_rig(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
+        let rig = self.resolve_rig(effective_rig)?;
+        if matches!(rig.provider, RigProviderConfig::Daytona { .. }) {
             return Err(OffrigError::Config(format!(
-                "Rig `{effective_rig}` is not supported yet (only `--rig local` is implemented; \
-                 ssh and daytona Rigs land in M4)"
+                "Rig `{}` uses provider `daytona`, which is not implemented yet \
+                 (DaytonaProvider lands in M4b)",
+                rig.name
             )));
         }
+        Ok(rig)
+    }
+
+    /// Enforce M4a–M5 activation and ADR-0005 trust-boundary guards for every
+    /// build/create/run entrypoint (`run`, `shell`, `snap build`, `sandbox reset`,
+    /// `snap rollback`).
+    pub fn validate_run_activation(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
+        let rig = self.resolve_active_rig(effective_rig)?;
         if !self.run.secrets.is_empty() {
             return Err(OffrigError::Config(
                 "`run.secrets` is configured in this repository but secret injection is not \
@@ -267,17 +489,15 @@ impl ResolvedConfig {
                     .to_string(),
             ));
         }
-        if self.run.docker != DockerMode::Off {
-            let mode = match self.run.docker {
-                DockerMode::Off => "off",
-                DockerMode::Dind => "dind",
-                DockerMode::Host => "host",
-            };
+        if self.run.docker == DockerMode::Host && !rig.allow_host_docker {
             return Err(OffrigError::Config(format!(
-                "`run.docker = \"{mode}\"` is not implemented yet (nested Docker lands in M4)"
+                "`run.docker = \"host\"` is blocked on Rig `{}` because `allow_host_docker` is \
+                 not enabled (ADR-0005); opt in under `[rigs.{}]` with `allow_host_docker = true` \
+                 in `~/.config/offrig/config.toml`",
+                rig.name, rig.name
             )));
         }
-        Ok(())
+        Ok(rig)
     }
 
     /// Resolve the final remote environment variables from `[run.env]` overlaid by CLI `-e` flags.
@@ -332,19 +552,13 @@ struct UserConfigFile {
 #[serde(deny_unknown_fields)]
 struct RigConfigFile {
     provider: Spanned<String>,
-    #[allow(dead_code)]
-    allow_host_docker: Option<bool>,
-    #[allow(dead_code)]
-    host: Option<String>,
-    #[allow(dead_code)]
-    socket: Option<String>,
-    #[allow(dead_code)]
-    idle_minutes: Option<u64>,
+    allow_host_docker: Option<Spanned<bool>>,
+    host: Option<Spanned<String>>,
+    socket: Option<Spanned<String>>,
+    idle_minutes: Option<Spanned<u64>>,
     api_key: Option<Spanned<SecretDefFile>>,
-    #[allow(dead_code)]
-    auto_stop_minutes: Option<u64>,
-    #[allow(dead_code)]
-    auto_archive_days: Option<u64>,
+    auto_stop_minutes: Option<Spanned<u64>>,
+    auto_archive_days: Option<Spanned<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -624,6 +838,104 @@ pub fn byte_offset_to_line_col(src: &str, byte_idx: usize) -> (usize, usize) {
 // Per-layer security & semantic validation
 // ---------------------------------------------------------------------------
 
+/// Validate a **Rig** name (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).
+pub fn validate_rig_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(format!(
+            "invalid Rig name `{name}` (must be 1..=64 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9_-]*`)"
+        ));
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!(
+            "invalid Rig name `{name}` (must start with an ASCII letter or digit)"
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(format!(
+            "invalid Rig name `{name}` (only ASCII letters, digits, `_`, and `-` are allowed)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an SSH destination (`[user@]host` or `~/.ssh/config` alias), preventing
+/// OpenSSH option injection (`-`-prefix), whitespace/control chars, and `://` URIs.
+pub fn validate_ssh_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.trim().is_empty() {
+        return Err("`host` must not be empty".to_string());
+    }
+    if host.starts_with('-') {
+        return Err(format!(
+            "invalid SSH host `{host}`: must not start with `-` (prevents OpenSSH option injection)"
+        ));
+    }
+    if host.contains("://") {
+        return Err(format!(
+            "invalid SSH host `{host}`: pass an SSH destination (`[user@]host` or `~/.ssh/config` alias), not a URI"
+        ));
+    }
+    if host
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(format!(
+            "invalid SSH host `{host}`: must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a Unix domain socket path for `local` or `ssh` **Rigs**.
+pub fn validate_socket_path(socket: &str) -> Result<(), String> {
+    if socket.is_empty() || socket.trim().is_empty() {
+        return Err("`socket` must not be empty".to_string());
+    }
+    if !socket.starts_with('/') {
+        return Err(format!(
+            "invalid `socket` path `{socket}`: must be an absolute POSIX path starting with `/`"
+        ));
+    }
+    if socket == "/" || socket.ends_with('/') {
+        return Err(format!(
+            "invalid `socket` path `{socket}`: must not end with `/`"
+        ));
+    }
+    if socket.contains(':') {
+        return Err(format!(
+            "invalid `socket` path `{socket}`: must not contain `:` (use an absolute Unix socket path)"
+        ));
+    }
+    if socket
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(format!(
+            "invalid `socket` path `{socket}`: must not contain whitespace or control characters"
+        ));
+    }
+    for seg in socket.split('/') {
+        if seg == ".." {
+            return Err(format!(
+                "invalid `socket` path `{socket}`: must not contain `..` path traversal segments"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse and strictly validate a rendered user-global `config.toml` document before persisting.
+pub(crate) fn validate_user_config_text(path: &Path, src: &str) -> Result<(), OffrigError> {
+    let parsed: UserConfigFile = parse_toml_spanned(path, src)?;
+    validate_user_config(path, src, &parsed)?;
+    let mut merger = ConfigLayerMerger::default();
+    merger.apply_user(path, src, parsed)?;
+    merger.finish().map(|_| ())
+}
+
 fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<(), OffrigError> {
     if let Some(rig) = &cfg.default_rig
         && rig.get_ref().trim().is_empty()
@@ -636,27 +948,163 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
         ));
     }
     for (name, rig) in &cfg.rigs {
-        if name.trim().is_empty() {
-            return Err(spanned_error(
-                path,
-                src,
-                rig.span().start,
-                "Rig name must not be empty",
-            ));
+        if let Err(msg) = validate_rig_name(name) {
+            return Err(spanned_error(path, src, rig.span().start, msg));
         }
-        let provider = rig.get_ref().provider.get_ref().as_str();
-        if !matches!(provider, "local" | "ssh" | "daytona") {
-            return Err(spanned_error(
-                path,
-                src,
-                rig.get_ref().provider.span().start,
-                format!(
-                    "unknown provider `{provider}` for Rig `{name}` (expected \"local\", \"ssh\", or \"daytona\")"
-                ),
-            ));
-        }
-        if let Some(api_key) = &rig.get_ref().api_key {
-            validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
+        let inner = rig.get_ref();
+        let provider = inner.provider.get_ref().as_str();
+        match provider {
+            "local" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(api_key) = &inner.api_key {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_key.span().start,
+                        format!("`rigs.{name}.api_key` is only valid for provider `daytona`"),
+                    ));
+                }
+                if let Some(v) = &inner.auto_stop_minutes {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        v.span().start,
+                        format!(
+                            "`rigs.{name}.auto_stop_minutes` is only valid for provider `daytona`"
+                        ),
+                    ));
+                }
+                if let Some(v) = &inner.auto_archive_days {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        v.span().start,
+                        format!(
+                            "`rigs.{name}.auto_archive_days` is only valid for provider `daytona`"
+                        ),
+                    ));
+                }
+                if let Some(socket) = &inner.socket
+                    && let Err(msg) = validate_socket_path(socket.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+            }
+            "ssh" => {
+                match &inner.host {
+                    Some(host) => {
+                        if let Err(msg) = validate_ssh_host(host.get_ref()) {
+                            return Err(spanned_error(
+                                path,
+                                src,
+                                host.span().start,
+                                format!("`rigs.{name}`: {msg}"),
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(spanned_error(
+                            path,
+                            src,
+                            rig.span().start,
+                            format!("Rig `{name}` with provider `ssh` requires `host`"),
+                        ));
+                    }
+                }
+                if let Some(socket) = &inner.socket
+                    && let Err(msg) = validate_socket_path(socket.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(api_key) = &inner.api_key {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_key.span().start,
+                        format!("`rigs.{name}.api_key` is only valid for provider `daytona`"),
+                    ));
+                }
+                if let Some(v) = &inner.auto_stop_minutes {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        v.span().start,
+                        format!(
+                            "`rigs.{name}.auto_stop_minutes` is only valid for provider `daytona`"
+                        ),
+                    ));
+                }
+                if let Some(v) = &inner.auto_archive_days {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        v.span().start,
+                        format!(
+                            "`rigs.{name}.auto_archive_days` is only valid for provider `daytona`"
+                        ),
+                    ));
+                }
+            }
+            "daytona" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!(
+                            "`rigs.{name}.allow_host_docker` is not valid for provider `daytona`"
+                        ),
+                    ));
+                }
+                if let Some(api_key) = &inner.api_key {
+                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
+                }
+            }
+            other => {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    inner.provider.span().start,
+                    format!(
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", or \"daytona\")"
+                    ),
+                ));
+            }
         }
     }
     for (name, def) in &cfg.secrets {
@@ -928,6 +1376,7 @@ struct ConfigLayerMerger {
     default_rig: Option<String>,
     repo_rig: Option<String>,
     local_rig: Option<String>,
+    rigs: BTreeMap<String, RigConfig>,
     env_source: BaseImageSource,
     packages: Vec<String>,
     setup: Option<String>,
@@ -957,6 +1406,46 @@ impl ConfigLayerMerger {
     ) -> Result<(), OffrigError> {
         if let Some(rig) = cfg.default_rig {
             self.default_rig = Some(rig.into_inner());
+        }
+        for (name, spanned_rig) in cfg.rigs {
+            let rig = spanned_rig.into_inner();
+            let provider = match rig.provider.get_ref().as_str() {
+                "local" => RigProviderConfig::Local {
+                    socket: rig.socket.map(Spanned::into_inner),
+                },
+                "ssh" => RigProviderConfig::Ssh {
+                    host: rig
+                        .host
+                        .map(Spanned::into_inner)
+                        .expect("validated ssh rig has host"),
+                    socket: rig.socket.map(Spanned::into_inner),
+                },
+                "daytona" => RigProviderConfig::Daytona {
+                    api_key: rig.api_key.map(|s| secret_def_to_source(s.into_inner())),
+                    auto_stop_minutes: rig.auto_stop_minutes.map(Spanned::into_inner),
+                    auto_archive_days: rig.auto_archive_days.map(Spanned::into_inner),
+                },
+                other => {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        rig.provider.span().start,
+                        format!("unknown provider `{other}` for Rig `{name}`"),
+                    ));
+                }
+            };
+            self.rigs.insert(
+                name.clone(),
+                RigConfig {
+                    name,
+                    provider,
+                    allow_host_docker: rig
+                        .allow_host_docker
+                        .map(Spanned::into_inner)
+                        .unwrap_or(false),
+                    idle_minutes: rig.idle_minutes.map(Spanned::into_inner),
+                },
+            );
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
@@ -1405,6 +1894,7 @@ impl ConfigLayerMerger {
             default_rig: self.default_rig,
             repo_rig: self.repo_rig,
             local_rig: self.local_rig,
+            rigs: self.rigs,
             env: ResolvedEnvConfig {
                 source: self.env_source,
                 packages: self.packages,
@@ -1431,6 +1921,24 @@ impl ConfigLayerMerger {
                 env: self.run_env,
             },
         })
+    }
+}
+
+fn secret_def_to_source(def: SecretDefFile) -> SecretSource {
+    if let Some(var) = def.env {
+        SecretSource::Env {
+            var: var.into_inner(),
+        }
+    } else if let Some(path) = def.file {
+        SecretSource::File {
+            path: path.into_inner(),
+        }
+    } else if let Some(argv) = def.cmd {
+        SecretSource::Cmd {
+            argv: argv.into_inner(),
+        }
+    } else {
+        unreachable!("validate_secret_def ensures exactly one source is set")
     }
 }
 
@@ -1750,11 +2258,12 @@ LOCAL_ONLY = true
         assert_eq!(resolved.resources.memory_mib, Some(4096));
         assert!(resolved.run.ports.is_empty());
 
-        // Inactive M3-M5 definitions in user config pass activation for `local` Rig.
-        resolved.validate_m2_activation("local").unwrap();
+        // Inactive M5 definitions in user config pass activation for `local` Rig.
+        resolved.validate_run_activation("local").unwrap();
 
-        // Non-local Rig fails fast.
-        assert!(resolved.validate_m2_activation("daytona").is_err());
+        // Daytona Rig fails active execution with M4b-pending message.
+        let daytona_err = resolved.validate_run_activation("daytona").unwrap_err();
+        assert!(daytona_err.to_string().contains("M4b"), "err={daytona_err}");
 
         // Resolve [run.env] overlaid by CLI -e flags.
         let proc_env = HashMap::from([
@@ -1797,5 +2306,138 @@ LOCAL_ONLY = true
         .unwrap();
         let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
         assert!(!cfg.deps.enabled);
+    }
+
+    #[test]
+    fn validates_rig_fields_with_spans_and_enforces_host_docker_and_rmp_roundtrip() {
+        let tmp = TempDir::new("rig-validation");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let cfg_path = tmp.path.join("config.toml");
+
+        let check_err = |toml_body: &str, needle: &str| {
+            fs::write(&cfg_path, toml_body).unwrap();
+            let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+            let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
+            assert!(msg.contains("config.toml:"), "expected span in `{msg}`");
+        };
+
+        // Leading `-` host injection rejected.
+        check_err(
+            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"-oProxyCommand=id\"\n",
+            "must not start with `-`",
+        );
+        // URI scheme in ssh host rejected.
+        check_err(
+            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"ssh://dev@box\"\n",
+            "not a URI",
+        );
+        // Missing host on ssh rejected.
+        check_err("[rigs.bad]\nprovider = \"ssh\"\n", "requires `host`");
+        // Invalid socket paths rejected.
+        check_err(
+            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"box\"\nsocket = \"relative.sock\"\n",
+            "absolute POSIX",
+        );
+        check_err(
+            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"box\"\nsocket = \"/run/../docker.sock\"\n",
+            "`..`",
+        );
+        check_err(
+            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"box\"\nsocket = \"/var/run/docker.sock/\"\n",
+            "must not end with `/`",
+        );
+        check_err(
+            "[rigs.bad]\nprovider = \"local\"\nsocket = \"/var/run/docker:bad.sock\"\n",
+            "must not contain `:`",
+        );
+        // Cross-provider fields rejected.
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\nallow_host_docker = true\n",
+            "not valid for provider `daytona`",
+        );
+        check_err(
+            "[rigs.local]\nprovider = \"local\"\nhost = \"box\"\n",
+            "only valid for provider `ssh`",
+        );
+        check_err(
+            "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_key = { env = \"K\" }\n",
+            "only valid for provider `daytona`",
+        );
+
+        // Valid multi-rig config + dangling default_rig stays parseable so recovery works.
+        fs::write(
+            &cfg_path,
+            r#"
+default_rig = "dangling"
+
+[rigs.box]
+provider = "ssh"
+host = "dev@homelab.ts.net"
+allow_host_docker = true
+
+[rigs.pod]
+provider = "ssh"
+host = "podhost"
+socket = "/run/user/1000/podman/podman.sock"
+
+[rigs.cloud]
+provider = "daytona"
+api_key = { env = "DAYTONA_API_KEY" }
+auto_stop_minutes = 15
+"#,
+        )
+        .unwrap();
+        fs::write(repo.join("offrig.toml"), "[run]\ndocker = \"host\"\n").unwrap();
+
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+
+        // Implicit local has allow_host_docker = false, so host docker is blocked on run
+        // while resolve_active_rig still succeeds for recovery commands like `sync pull`.
+        let local_rig = cfg.resolve_active_rig("local").unwrap();
+        assert!(!local_rig.allow_host_docker);
+        assert_eq!(local_rig.endpoint_fingerprint(None), "local:auto");
+        assert_eq!(
+            local_rig.endpoint_fingerprint(Some("unix:///tmp/d.sock")),
+            "local:env:unix:///tmp/d.sock"
+        );
+        let hd_err = cfg.validate_run_activation("local").unwrap_err();
+        assert!(hd_err.to_string().contains("allow_host_docker = true"));
+
+        // `box` has allow_host_docker = true -> passes run activation.
+        let box_rig = cfg.validate_run_activation("box").unwrap();
+        assert_eq!(
+            box_rig.endpoint_fingerprint(None),
+            "ssh:dev@homelab.ts.net:/var/run/docker.sock"
+        );
+
+        // `pod` has custom socket and allow_host_docker = false -> blocked for host docker.
+        let pod_rig = cfg.resolve_active_rig("pod").unwrap();
+        assert_eq!(
+            pod_rig.endpoint_fingerprint(None),
+            "ssh:podhost:/run/user/1000/podman/podman.sock"
+        );
+        assert!(cfg.validate_run_activation("pod").is_err());
+
+        // `cloud` resolves in config but fails active execution with M4b-pending error.
+        let cloud = cfg.resolve_rig("cloud").unwrap();
+        assert_eq!(cloud.endpoint_summary(), "daytona (env:DAYTONA_API_KEY)");
+        assert!(
+            cfg.resolve_active_rig("cloud")
+                .unwrap_err()
+                .to_string()
+                .contains("M4b")
+        );
+
+        // Dangling default fails on resolve_rig.
+        assert!(cfg.resolve_rig("dangling").is_err());
+
+        // rmp_serde round-trip succeeds (non-flattened enums).
+        let encoded = rmp_serde::to_vec_named(&cfg).unwrap();
+        let decoded: ResolvedConfig = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, cfg);
     }
 }

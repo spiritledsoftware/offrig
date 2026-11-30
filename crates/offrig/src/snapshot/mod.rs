@@ -14,7 +14,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::config::{BaseImageSource, ResolvedConfig, ResolvedDepsConfig};
+use crate::config::{BaseImageSource, DockerMode, ResolvedConfig, ResolvedDepsConfig};
 use crate::error::OffrigError;
 use crate::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, compute_base_env_hash, compute_custom_dockerfile_hash,
@@ -328,7 +328,7 @@ pub fn compute_lock_hash(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Plan the Layer-0 **Base Snapshot** spec (`ADR-0010`) for a **Worktree**.
+/// Plan the Layer-0 **Base Snapshot** spec (`ADR-0010`, `ADR-0012`) for a **Worktree**.
 pub fn plan_base_snapshot(
     worktree_root: &Path,
     cfg: &ResolvedConfig,
@@ -339,11 +339,16 @@ pub fn plan_base_snapshot(
     let mise_files = detect_mise_files(worktree_root)?;
     let packages = cfg.env.packages.clone();
     let setup = cfg.env.setup.clone();
+    let docker_mode = cfg.run.docker;
 
     match &cfg.env.source {
         BaseImageSource::Curated => {
             let base_env_hash = compute_base_env_hash(arch, CURATED_UBUNTU_2404_DOCKERFILE);
-            if packages.is_empty() && mise_files.is_empty() && setup.is_none() {
+            if packages.is_empty()
+                && mise_files.is_empty()
+                && setup.is_none()
+                && docker_mode == DockerMode::Off
+            {
                 Ok(BaseSnapshotSpec {
                     arch,
                     env_hash: base_env_hash,
@@ -358,6 +363,7 @@ pub fn plan_base_snapshot(
                     arch,
                     "curated-derived",
                     &base_env_hash,
+                    docker_mode,
                     &packages,
                     &mise_files,
                     setup.as_deref(),
@@ -368,6 +374,7 @@ pub fn plan_base_snapshot(
                     build: BaseSnapshotBuild::CuratedDerived {
                         base_dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
                         base_env_hash,
+                        docker_mode,
                         packages,
                         mise_files,
                         setup,
@@ -382,6 +389,7 @@ pub fn plan_base_snapshot(
                 arch,
                 "custom-image",
                 image,
+                docker_mode,
                 &packages,
                 &mise_files,
                 setup.as_deref(),
@@ -391,6 +399,7 @@ pub fn plan_base_snapshot(
                 env_hash,
                 build: BaseSnapshotBuild::CustomImage {
                     image: image.clone(),
+                    docker_mode,
                     packages,
                     mise_files,
                     setup,
@@ -405,6 +414,7 @@ pub fn plan_base_snapshot(
                 arch,
                 "custom-dockerfile",
                 &raw_hash,
+                docker_mode,
                 &packages,
                 &mise_files,
                 setup.as_deref(),
@@ -416,6 +426,7 @@ pub fn plan_base_snapshot(
                     worktree_root: worktree_root.to_path_buf(),
                     dockerfile_rel_path: dockerfile.clone(),
                     raw_hash,
+                    docker_mode,
                     packages,
                     mise_files,
                     setup,
@@ -625,6 +636,8 @@ impl<'a> SnapshotStore<'a> {
                 repo_slug: layout.repo_slug.clone(),
                 lock_hash: lock_hash.clone(),
                 resources: cfg.resources.to_resource_spec(),
+                docker_mode: DockerMode::Off,
+                allow_host_docker: false,
                 quiet_warnings: quiet,
             })
             .await?;
@@ -1344,6 +1357,7 @@ mod tests {
             arch: Some(TargetArch::X86_64),
             created_at: None,
             resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
             labels: BTreeMap::new(),
         }];
 

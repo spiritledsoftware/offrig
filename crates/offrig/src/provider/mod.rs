@@ -2,16 +2,23 @@ pub mod base_image;
 pub mod docker;
 pub mod fake;
 pub mod sidecar;
+pub mod ssh;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::config::{DockerMode, RigConfig, RigProviderConfig};
+use crate::error::OffrigError;
+use crate::provider::docker::{DockerProvider, LocalDockerTransport};
+use crate::provider::ssh::SshDockerTransport;
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -120,9 +127,32 @@ impl TargetArch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Container daemon implementation reported by a Docker-compatible **Rig**.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerRuntimeKind {
+    Docker,
+    Podman,
+    #[default]
+    Unknown,
+}
+
+impl ContainerRuntimeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RigCapabilities {
     pub arch: TargetArch,
+    pub runtime_kind: ContainerRuntimeKind,
+    pub runtime_version: Option<String>,
+    pub rootless: Option<bool>,
     pub supports_dind: bool,
     pub supports_host_docker: bool,
     pub supports_resize: bool,
@@ -169,23 +199,25 @@ impl SnapshotKind {
     }
 }
 
-/// Strategy describing how a Layer-0 **Base Snapshot** should be built (`ADR-0010`).
+/// Strategy describing how a Layer-0 **Base Snapshot** should be built (`ADR-0010`, `ADR-0012`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaseSnapshotBuild {
-    /// Zero-customization curated Ubuntu 24.04 glibc base image.
+    /// Zero-customization curated Ubuntu 24.04 glibc base image (`docker = "off"` only).
     CuratedDefault { dockerfile: String },
-    /// Curated Ubuntu 24.04 base image + repo customizations layered `FROM` it.
+    /// Curated Ubuntu 24.04 base image + optional Docker layer + repo customizations layered `FROM` it.
     CuratedDerived {
         base_dockerfile: String,
         base_env_hash: String,
+        docker_mode: DockerMode,
         packages: Vec<String>,
         mise_files: Vec<(String, Vec<u8>)>,
         setup: Option<String>,
     },
-    /// Custom `env.image` wrapped with offrig paths, cache env, optional packages/mise/setup,
+    /// Custom `env.image` wrapped with offrig paths, cache env, optional Docker/packages/mise/setup,
     /// preserving the base image's declared `USER`.
     CustomImage {
         image: String,
+        docker_mode: DockerMode,
         packages: Vec<String>,
         mise_files: Vec<(String, Vec<u8>)>,
         setup: Option<String>,
@@ -197,6 +229,7 @@ pub enum BaseSnapshotBuild {
         worktree_root: PathBuf,
         dockerfile_rel_path: String,
         raw_hash: String,
+        docker_mode: DockerMode,
         packages: Vec<String>,
         mise_files: Vec<(String, Vec<u8>)>,
         setup: Option<String>,
@@ -304,6 +337,8 @@ pub struct CreateSandboxReq {
     pub repo_slug: String,
     pub lock_hash: String,
     pub resources: ResourceSpec,
+    pub docker_mode: DockerMode,
+    pub allow_host_docker: bool,
     pub quiet_warnings: bool,
 }
 
@@ -352,6 +387,7 @@ pub struct SandboxInfo {
     pub arch: Option<TargetArch>,
     pub created_at: Option<String>,
     pub resources: ResourceSpec,
+    pub docker_mode: DockerMode,
     pub labels: BTreeMap<String, String>,
 }
 
@@ -463,4 +499,44 @@ pub trait DockerTransport: Send + Sync {
     async fn connect(&self, timeout: Duration) -> Result<bollard::Docker, ProviderError>;
     fn endpoint_description(&self) -> String;
     fn is_local(&self) -> bool;
+
+    /// Path of the container-daemon Unix socket on the host (used when bind-mounting
+    /// `<host_sock>:/run/offrig/host-docker.sock` for `docker = "host"`). Returns `None`
+    /// for HTTP/TCP `DOCKER_HOST` transports.
+    fn host_docker_socket_path(&self) -> Option<String> {
+        None
+    }
+
+    /// Most recent transport-level diagnostic (such as captured SSH stderr + hint).
+    fn last_transport_diagnostic(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Shared factory helper constructing the appropriate `Provider` for a resolved **Rig**,
+/// used by CLI management commands, `--no-daemon`, `offrig rig status|doctor`, and the
+/// **Local daemon**'s `DefaultProviderFactory`.
+pub async fn build_provider_for_rig(
+    rig: &RigConfig,
+    docker_host_env: Option<&str>,
+) -> Result<Arc<dyn Provider>, OffrigError> {
+    match &rig.provider {
+        RigProviderConfig::Local { socket } => {
+            let transport = Arc::new(
+                LocalDockerTransport::discover_for_rig(socket.as_deref(), docker_host_env).await?,
+            );
+            let provider = DockerProvider::new(transport)?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::Ssh { host, socket } => {
+            let transport = Arc::new(SshDockerTransport::new(host.clone(), socket.clone()));
+            let provider = DockerProvider::new(transport)?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::Daytona { .. } => Err(OffrigError::Config(format!(
+            "Rig `{}` uses provider `daytona`, which is not implemented yet \
+             (DaytonaProvider lands in M4b)",
+            rig.name
+        ))),
+    }
 }

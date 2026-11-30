@@ -6,15 +6,19 @@
 //!  cargo test --locked -p offrig --test docker_e2e -- --ignored --test-threads=1`
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use offrig::cli::{JsonMode, RunArgs, SandboxCommand, SnapBuildTarget, SnapCommand};
+use offrig::cli::{
+    JsonMode, RigCommand, RigProviderArg, RunArgs, SandboxCommand, SnapBuildTarget, SnapCommand,
+};
+use offrig::commands::rig::run_rig_with_paths;
 use offrig::commands::{run_sandbox_with_config, run_snap_with_config};
 use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig};
 use offrig::provider::docker::{DockerProvider, LocalDockerTransport};
+use offrig::provider::ssh::SshDockerTransport;
 use offrig::provider::{
     DockerTransport, Provider, SandboxFilter, SandboxId, SnapshotFilter, SnapshotId, SnapshotKind,
 };
@@ -833,4 +837,502 @@ async fn docker_local_rig_end_to_end_m3() {
     {
         let _ = provider.delete_sandbox(&sb.id).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon and linux-musl offrigd"]
+async fn docker_host_mode_non_root_compose_env_and_snapshot_hygiene_m4a() {
+    let tmp = TempDir::new("m4a-host");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(
+        repo.join("offrig.toml"),
+        "[deps]\nenabled = false\n\n[run]\ndocker = \"host\"\n",
+    )
+    .unwrap();
+    let user_cfg = tmp.path().join("config.toml");
+    fs::write(
+        &user_cfg,
+        "[rigs.local]\nprovider = \"local\"\nallow_host_docker = true\n",
+    )
+    .unwrap();
+
+    let transport = Arc::new(
+        LocalDockerTransport::discover()
+            .await
+            .expect("local Docker required"),
+    );
+    let host_sock_before = transport.host_docker_socket_path().and_then(|p| {
+        fs::metadata(&p)
+            .ok()
+            .map(|m| (p, m.uid(), m.gid(), m.mode()))
+    });
+
+    let provider = DockerProvider::new(Arc::clone(&transport) as Arc<dyn DockerTransport>).unwrap();
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let cfg = ResolvedConfig::load_with_env(&repo, |k| {
+        (k == ENV_OFFRIG_CONFIG).then(|| user_cfg.to_string_lossy().into_owned())
+    })
+    .unwrap();
+
+    let mut args = json_run_args();
+    args.ro = true;
+    let r1 = run_with_provider_and_config(
+        &provider,
+        &cfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "id -u && printf '%s\n' \"$COMPOSE_PROJECT_NAME\" && docker version --format '{{.Server.Version}}' && docker compose version".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let saved_name = format!("m4a-host-{}", std::process::id());
+    let snap_res = run_snap_with_config(
+        &provider,
+        &cfg,
+        &layout,
+        &SnapCommand::Save {
+            name: saved_name.clone(),
+            force: true,
+            allow_secrets: false,
+            rig: Some("local".to_string()),
+        },
+    )
+    .await;
+
+    // Inspect committed image directly via bollard to verify User + env hygiene.
+    let docker = transport
+        .connect(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let img_inspect = docker
+        .inspect_image(&format!("offrig/saved:{saved_name}"))
+        .await;
+
+    // Cleanup Sandbox and Saved Snapshot before asserting.
+    for sb in provider
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+    {
+        let _ = provider.delete_sandbox(&sb.id).await;
+    }
+    if let Ok(snaps) = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await
+    {
+        for s in snaps
+            .into_iter()
+            .filter(|s| s.name.as_deref() == Some(saved_name.as_str()))
+        {
+            let _ = provider.delete_snapshot(&s.id).await;
+        }
+    }
+
+    assert_eq!(r1.exit_code, 0, "stderr={:?}", r1.report.stderr);
+    let stdout = r1.report.stdout.as_deref().unwrap_or("");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("1000"),
+        "expected non-root ubuntu UID: {stdout}"
+    );
+    let expected_project = format!("offrig-{}", &layout.worktree_hash[..12]);
+    assert_eq!(
+        lines.get(1).copied(),
+        Some(expected_project.as_str()),
+        "expected COMPOSE_PROJECT_NAME={expected_project}, got {stdout}"
+    );
+    assert!(
+        stdout.contains("Compose") || stdout.contains("compose"),
+        "stdout={stdout}"
+    );
+
+    // Verify host socket ownership/mode was never mutated on Linux hosts where path is local.
+    if let Some((path, uid0, gid0, mode0)) = host_sock_before
+        && let Ok(after) = fs::metadata(&path)
+    {
+        assert_eq!(
+            (after.uid(), after.gid(), after.mode()),
+            (uid0, gid0, mode0)
+        );
+    }
+
+    snap_res.expect("snap save must succeed on docker = host Sandbox");
+    let img = img_inspect.expect("saved image must exist");
+    let ic = img.config.unwrap_or_default();
+    assert_eq!(ic.user.as_deref(), Some("ubuntu"));
+    let env_list = ic.env.unwrap_or_default();
+    assert!(
+        !env_list
+            .iter()
+            .any(|e| e.starts_with("COMPOSE_PROJECT_NAME=offrig-")),
+        "auto-injected COMPOSE_PROJECT_NAME leaked into Saved Snapshot: {env_list:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon and linux-musl offrigd"]
+async fn docker_dind_nested_container_restart_and_volume_reclaim_m4a() {
+    let tmp = TempDir::new("m4a-dind");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(
+        repo.join("offrig.toml"),
+        "[deps]\nenabled = false\n\n[run]\ndocker = \"dind\"\n",
+    )
+    .unwrap();
+
+    let transport = Arc::new(
+        LocalDockerTransport::discover()
+            .await
+            .expect("local Docker required"),
+    );
+    let provider = DockerProvider::new(Arc::clone(&transport) as Arc<dyn DockerTransport>).unwrap();
+    let caps = provider.probe().await.unwrap();
+    if !caps.supports_dind {
+        eprintln!("skipping DinD test on rootless host");
+        return;
+    }
+
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let cfg = load_isolated_config(&repo);
+    let mut args = json_run_args();
+    args.ro = true;
+
+    let r1 = run_with_provider_and_config(
+        &provider,
+        &cfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "id -u && docker run --rm busybox:1.36 echo nested-dind-ok".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .await;
+
+    // Record anonymous `/var/lib/docker` volume name from container mounts before stopping/deleting.
+    let docker = transport
+        .connect(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let sbs = provider
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sb_id = sbs.first().map(|s| s.id.clone());
+    let mut anon_vol_names = Vec::new();
+    if let Some(ref id) = sb_id
+        && let Ok(insp) = docker.inspect_container(&id.0, None).await
+    {
+        for m in insp.mounts.unwrap_or_default() {
+            if m.destination.as_deref() == Some("/var/lib/docker")
+                && let Some(vname) = m.name
+            {
+                anon_vol_names.push(vname);
+            }
+        }
+    }
+
+    // Stop Sandbox and verify restart brings nested `dockerd` back cleanly.
+    if let Some(ref id) = sb_id {
+        provider.stop_sandbox(id).await.unwrap();
+    }
+    let r2 = run_with_provider_and_config(
+        &provider,
+        &cfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "docker version --format '{{.Server.Version}}' && docker images --format '{{.Repository}}'".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .await;
+
+    // Delete persistent Sandbox and verify anonymous `/var/lib/docker` volumes are reclaimed.
+    if let Some(ref id) = sb_id {
+        let _ = provider.delete_sandbox(id).await;
+    }
+    for vname in &anon_vol_names {
+        let still_exists = docker.inspect_volume(vname).await.is_ok();
+        assert!(
+            !still_exists,
+            "anonymous /var/lib/docker volume `{vname}` leaked after Sandbox deletion"
+        );
+    }
+
+    // Also verify `--isolated` DinD cleans up cleanly.
+    let mut iso_args = json_run_args();
+    iso_args.isolated = true;
+    iso_args.ro = true;
+    let r_iso = run_with_provider_and_config(
+        &provider,
+        &cfg,
+        &layout,
+        &iso_args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "docker info --format '{{.ServerVersion}}'".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .await;
+
+    let r1 = r1.expect("first DinD Run must succeed");
+    assert_eq!(r1.exit_code, 0, "stderr={:?}", r1.report.stderr);
+    let out1 = r1.report.stdout.as_deref().unwrap_or("");
+    assert!(out1.contains("1000"), "expected non-root UID 1000: {out1}");
+    assert!(out1.contains("nested-dind-ok"), "out1={out1}");
+    assert!(
+        !anon_vol_names.is_empty(),
+        "expected anonymous /var/lib/docker volume"
+    );
+
+    let r2 = r2.expect("post-stop DinD Run must succeed");
+    assert_eq!(r2.exit_code, 0, "stderr={:?}", r2.report.stderr);
+    assert!(
+        r2.report
+            .stdout
+            .as_deref()
+            .unwrap_or("")
+            .contains("busybox"),
+        "expected cached nested image to survive sandbox stop+start: {:?}",
+        r2.report.stdout
+    );
+
+    let r_iso = r_iso.expect("isolated DinD Run must succeed");
+    assert_eq!(r_iso.exit_code, 0, "stderr={:?}", r_iso.report.stderr);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon and linux-musl offrigd"]
+async fn docker_ssh_rig_end_to_end_via_stub_ssh_w_m4a() {
+    let tmp = TempDir::new("m4a-ssh");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n").unwrap();
+    fs::write(repo.join("hello.txt"), "before-ssh\n").unwrap();
+    fs::write(
+        repo.join("offrig.toml"),
+        "[deps]\nlockfiles = [\"Cargo.lock\"]\ncommand = \"mkdir -p .deps-marker && touch .deps-marker/ok\"\n",
+    )
+    .unwrap();
+
+    let local_transport = LocalDockerTransport::discover()
+        .await
+        .expect("local Docker required");
+    let local_sock = local_transport
+        .endpoint_description()
+        .strip_prefix("unix://")
+        .expect("expected local unix Docker socket")
+        .to_string();
+
+    let stub_ssh = tmp.path().join("stub-ssh.sh");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-V" ]; then
+  echo "OpenSSH_9.9p1" >&2
+  exit 0
+fi
+prev=""
+target_sock=""
+for a in "$@"; do
+  if [ "$prev" = "-W" ]; then
+    target_sock="$a"
+    break
+  fi
+  prev="$a"
+done
+if [ -n "$target_sock" ]; then
+  exec python3 -c '
+import os, select, socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+stdin_fd = sys.stdin.fileno()
+stdout_fd = sys.stdout.fileno()
+s_fd = sock.fileno()
+os.set_blocking(stdin_fd, False)
+os.set_blocking(s_fd, False)
+in_open = True
+while True:
+    rlist = [s_fd] + ([stdin_fd] if in_open else [])
+    r, _, _ = select.select(rlist, [], [], 30.0)
+    if not r:
+        break
+    if stdin_fd in r:
+        try:
+            data = os.read(stdin_fd, 65536)
+        except BlockingIOError:
+            data = b""
+        if not data:
+            in_open = False
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        else:
+            sock.sendall(data)
+    if s_fd in r:
+        data = sock.recv(65536)
+        if not data:
+            break
+        os.write(stdout_fd, data)
+' "$target_sock"
+fi
+last=""
+for a in "$@"; do last="$a"; done
+if [ "$last" = "true" ]; then
+  exit 0
+fi
+echo "OK:{local_sock}"
+"#
+    );
+    fs::write(&stub_ssh, script).unwrap();
+    fs::set_permissions(&stub_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    let add = run_rig_with_paths(
+        &RigCommand::Add {
+            name: "stubbox".to_string(),
+            provider: RigProviderArg::Ssh,
+            host: Some("dev@stubbox".to_string()),
+            socket: None,
+            allow_host_docker: false,
+            idle_minutes: None,
+            api_key_env: None,
+            api_key_file: None,
+            auto_stop_minutes: None,
+            auto_archive_days: None,
+            default: false,
+            no_probe: false,
+            force: false,
+        },
+        &cfg_path,
+        None,
+        stub_ssh.to_str().unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(add.exit_code, 0, "add output: {}", add.output);
+
+    let st = run_rig_with_paths(
+        &RigCommand::Status {
+            name: Some("stubbox".to_string()),
+            all: false,
+            json: true,
+        },
+        &cfg_path,
+        None,
+        stub_ssh.to_str().unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st.exit_code, 0, "status output: {}", st.output);
+    let st_v: serde_json::Value = serde_json::from_str(&st.output).unwrap();
+    assert_eq!(st_v["rigs"][0]["reachable"], true);
+
+    let doc = run_rig_with_paths(
+        &RigCommand::Doctor {
+            name: Some("stubbox".to_string()),
+            json: true,
+        },
+        &cfg_path,
+        None,
+        stub_ssh.to_str().unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(doc.exit_code, 0, "doctor output: {}", doc.output);
+
+    // Run full Layer-0/1/2 Snapshot + Run + Write-back over SshDockerTransport.
+    let ssh_transport = Arc::new(SshDockerTransport::with_ssh_bin(
+        "dev@stubbox",
+        Some(local_sock),
+        stub_ssh.to_string_lossy().into_owned(),
+        None,
+    ));
+    let provider = DockerProvider::new(ssh_transport).unwrap();
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let cfg = ResolvedConfig::load_with_env(&repo, |k| {
+        (k == ENV_OFFRIG_CONFIG).then(|| cfg_path.to_string_lossy().into_owned())
+    })
+    .unwrap();
+    let mut args = json_run_args();
+    args.rig = Some("stubbox".to_string());
+
+    let run_res = run_with_provider_and_config(
+        &provider,
+        &cfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "test -f .deps-marker/ok && printf 'after-ssh\n' > hello.txt && echo ssh-run-ok"
+                .to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .await;
+
+    // Clean up Sandbox & Deps Snapshot.
+    for sb in provider
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+    {
+        let _ = provider.delete_sandbox(&sb.id).await;
+    }
+    for snap in provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Deps),
+            repo: Some(layout.repo_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+    {
+        let _ = provider.delete_snapshot(&snap.id).await;
+    }
+
+    let res = run_res.expect("SSH Rig Run must succeed");
+    assert_eq!(res.exit_code, 0, "stderr={:?}", res.report.stderr);
+    assert_eq!(res.report.stdout.as_deref().unwrap().trim(), "ssh-run-ok");
+    assert_eq!(
+        fs::read_to_string(repo.join("hello.txt")).unwrap(),
+        "after-ssh\n"
+    );
 }

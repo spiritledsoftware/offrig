@@ -16,8 +16,10 @@ use std::sync::Arc;
 use offrig_protocol::PROTOCOL_VERSION;
 
 use crate::cli::{
-    DaemonCommand, JsonMode, ParsedCommand, SandboxCommand, SnapCommand, SyncCommand, parse_argv,
+    DaemonCommand, JsonMode, ParsedCommand, RigCommand, SandboxCommand, SnapCommand, SyncCommand,
+    parse_argv,
 };
+use crate::commands::rig::run_rig;
 use crate::commands::{emit_management_error, run_init, run_sandbox, run_snap, run_status};
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
 use crate::daemon::DaemonConfig;
@@ -29,7 +31,7 @@ use crate::daemon::ipc::DaemonSyncPullRequest;
 use crate::daemon::pool::DefaultProviderFactory;
 use crate::daemon::server::BoundDaemonServer;
 use crate::error::OffrigError;
-use crate::provider::docker::{DockerProvider, LocalDockerTransport};
+use crate::provider::{Provider, build_provider_for_rig};
 use crate::runner::{
     RunIoConfig, SyncPullEnvelope, build_daemon_run_request, emit_error_report,
     run_via_daemon_stream, run_with_provider_and_config, shell_args_to_run_args,
@@ -80,6 +82,24 @@ pub async fn run_cli() -> ExitCode {
         }
         ParsedCommand::Daemon(cmd) => handle_daemon_command(cmd).await,
         ParsedCommand::Sync(cmd) => handle_sync_command(cmd).await,
+        ParsedCommand::Rig(cmd) => {
+            let wants_json = matches!(
+                cmd,
+                RigCommand::Ls { json: true }
+                    | RigCommand::Status { json: true, .. }
+                    | RigCommand::Doctor { json: true, .. }
+            );
+            match run_rig(&cmd).await {
+                Ok(outcome) => {
+                    print!("{}", outcome.output);
+                    ExitCode::from(outcome.exit_code)
+                }
+                Err(err) => {
+                    emit_management_error(wants_json, &err);
+                    ExitCode::from(err.exit_code())
+                }
+            }
+        }
         ParsedCommand::Init(args) => {
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -109,19 +129,14 @@ pub async fn run_cli() -> ExitCode {
                     return ExitCode::from(err.exit_code());
                 }
             };
-            let provider = match build_local_docker_provider_after_rig_check(
-                &cwd,
-                args.rig.as_deref(),
-            )
-            .await
-            {
+            let provider = match build_provider_for_cwd_rig(&cwd, args.rig.as_deref()).await {
                 Ok(p) => p,
                 Err(err) => {
                     emit_management_error(args.json, &err);
                     return ExitCode::from(err.exit_code());
                 }
             };
-            match run_status(&provider, &args, &cwd).await {
+            match run_status(provider.as_ref(), &args, &cwd).await {
                 Ok(out) => {
                     print!("{out}");
                     ExitCode::SUCCESS
@@ -148,14 +163,14 @@ pub async fn run_cli() -> ExitCode {
                     return ExitCode::from(err.exit_code());
                 }
             };
-            let provider = match build_local_docker_provider_after_rig_check(&cwd, cli_rig).await {
+            let provider = match build_provider_for_cwd_rig(&cwd, cli_rig).await {
                 Ok(p) => p,
                 Err(err) => {
                     emit_management_error(wants_json, &err);
                     return ExitCode::from(err.exit_code());
                 }
             };
-            match run_snap(&provider, &cmd, &cwd).await {
+            match run_snap(provider.as_ref(), &cmd, &cwd).await {
                 Ok(out) => {
                     print!("{out}");
                     ExitCode::SUCCESS
@@ -180,14 +195,14 @@ pub async fn run_cli() -> ExitCode {
                     return ExitCode::from(err.exit_code());
                 }
             };
-            let provider = match build_local_docker_provider_after_rig_check(&cwd, cli_rig).await {
+            let provider = match build_provider_for_cwd_rig(&cwd, cli_rig).await {
                 Ok(p) => p,
                 Err(err) => {
                     emit_management_error(wants_json, &err);
                     return ExitCode::from(err.exit_code());
                 }
             };
-            match run_sandbox(&provider, &cmd, &cwd).await {
+            match run_sandbox(provider.as_ref(), &cmd, &cwd).await {
                 Ok(out) => {
                     print!("{out}");
                     ExitCode::SUCCESS
@@ -341,10 +356,9 @@ async fn execute_cli_run(
     }
 
     // Direct in-process fallback (`--no-daemon` or busy older daemon).
-    let transport = match LocalDockerTransport::discover().await {
-        Ok(t) => Arc::new(t),
-        Err(prov_err) => {
-            let err = OffrigError::Provider(prov_err);
+    let rig_cfg = match cfg.resolve_active_rig(&effective_rig) {
+        Ok(r) => r,
+        Err(err) => {
             emit_error_report(
                 args.json,
                 args.report_file.as_deref(),
@@ -354,10 +368,10 @@ async fn execute_cli_run(
             return ExitCode::from(err.exit_code());
         }
     };
-    let provider = match DockerProvider::new(transport) {
+    let docker_host_env = std::env::var("DOCKER_HOST").ok();
+    let provider = match build_provider_for_rig(&rig_cfg, docker_host_env.as_deref()).await {
         Ok(p) => p,
-        Err(prov_err) => {
-            let err = OffrigError::Provider(prov_err);
+        Err(err) => {
             emit_error_report(
                 args.json,
                 args.report_file.as_deref(),
@@ -368,7 +382,16 @@ async fn execute_cli_run(
         }
     };
 
-    match run_with_provider_and_config(&provider, &cfg, &layout, args, cmd, io_cfg, skip_sync).await
+    match run_with_provider_and_config(
+        provider.as_ref(),
+        &cfg,
+        &layout,
+        args,
+        cmd,
+        io_cfg,
+        skip_sync,
+    )
+    .await
     {
         Ok(res) => ExitCode::from(res.exit_code),
         Err(err) => {
@@ -443,7 +466,7 @@ async fn handle_daemon_command(cmd: DaemonCommand) -> ExitCode {
             }
         },
         DaemonCommand::Run => {
-            let factory = Arc::new(DefaultProviderFactory);
+            let factory = Arc::new(DefaultProviderFactory::new());
             match BoundDaemonServer::bind(cfg, factory) {
                 Ok(Some(server)) => match server.serve().await {
                     Ok(()) => ExitCode::SUCCESS,
@@ -495,10 +518,14 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                 }
             };
             let effective_rig = cfg.effective_rig(rig.as_deref());
-            if let Err(err) = cfg.validate_m2_activation(&effective_rig) {
-                emit_management_error(json, &err);
-                return ExitCode::from(err.exit_code());
-            }
+            let rig_cfg = match cfg.resolve_active_rig(&effective_rig) {
+                Ok(r) => r,
+                Err(err) => {
+                    emit_management_error(json, &err);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let docker_host_env = std::env::var("DOCKER_HOST").ok();
 
             let conflict_policy = if force {
                 SyncConflictPolicy::Overwrite
@@ -516,6 +543,7 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                                 layout: layout.clone(),
                                 config: cfg.clone(),
                                 rig: effective_rig.clone(),
+                                docker_host_env: docker_host_env.clone(),
                                 pull_globs: pull.clone(),
                                 conflict_policy,
                                 quiet: json,
@@ -541,23 +569,21 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
 
             let result = match pull_result {
                 Some(res) => res,
-                None => {
-                    match build_local_docker_provider_after_rig_check(&cwd, rig.as_deref()).await {
-                        Ok(provider) => {
-                            sync_pull_with_provider(
-                                &provider,
-                                &cfg,
-                                &layout,
-                                &effective_rig,
-                                pull,
-                                conflict_policy,
-                                json,
-                            )
-                            .await
-                        }
-                        Err(err) => Err(err),
+                None => match build_provider_for_rig(&rig_cfg, docker_host_env.as_deref()).await {
+                    Ok(provider) => {
+                        sync_pull_with_provider(
+                            provider.as_ref(),
+                            &cfg,
+                            &layout,
+                            &effective_rig,
+                            pull,
+                            conflict_policy,
+                            json,
+                        )
+                        .await
                     }
-                }
+                    Err(err) => Err(err),
+                },
             };
 
             match result {
@@ -589,19 +615,14 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
     }
 }
 
-async fn build_local_docker_provider_after_rig_check(
+async fn build_provider_for_cwd_rig(
     cwd: &std::path::Path,
     cli_rig: Option<&str>,
-) -> Result<DockerProvider, OffrigError> {
+) -> Result<Arc<dyn Provider>, OffrigError> {
     let layout = WorktreeLayout::discover(cwd)?;
     let cfg = ResolvedConfig::load(&layout.root)?;
     let effective_rig = cfg.effective_rig(cli_rig);
-    if effective_rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "Rig `{effective_rig}` is not supported yet (only `--rig local` is implemented; \
-             ssh and daytona Rigs land in M4)"
-        )));
-    }
-    let transport = Arc::new(LocalDockerTransport::discover().await?);
-    Ok(DockerProvider::new(transport)?)
+    let rig_cfg = cfg.resolve_active_rig(&effective_rig)?;
+    let docker_host = std::env::var("DOCKER_HOST").ok();
+    build_provider_for_rig(&rig_cfg, docker_host.as_deref()).await
 }

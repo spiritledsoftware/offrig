@@ -14,6 +14,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`../research/host-runtime-and-transport.md`](../research/host-runtime-and-transport.md) | Docker/Podman socket tunneling, `bollard`, `openssh` vs. `russh`, `yamux`, and `overlay2` vs. `btrfs` CoW trade-offs |
 | [`../research/m2-runtime-and-crates.md`](../research/m2-runtime-and-crates.md) | `toml` 1.x span diagnostics, `mise` trust/shims in `/workspace`, BuildKit `.dockerignore`, Docker `/commit` merge & `/update` swap invariants |
 | [`../research/m3-daemon-and-sync-crates.md`](../research/m3-daemon-and-sync-crates.md) | `rustix` `flock` portability, `notify` 8.2.x MSRV/APIs, `ignore::gitignore` top-down matching gotchas, Git `repositoryformatversion` / `[extensions]` rules |
+| [`../research/m4a-ssh-rig-and-nested-docker.md`](../research/m4a-ssh-rig-and-nested-docker.md) | `toml_edit` 0.25 MSRV, OpenSSH `-W` / `ControlPath` 104-byte cap, `bollard` 0.21.1 version negotiation & Podman compat, Docker APT packages, DinD/host-socket bridging |
 
 ## Scope
 

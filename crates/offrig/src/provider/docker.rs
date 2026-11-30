@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 
+use crate::config::DockerMode;
 use crate::provider::base_image::{
     base_intermediate_tag, base_snapshot_tag, build_dockerfile_tar_context,
     build_wrapper_tar_context, deps_snapshot_tag, render_curated_derived_dockerfile,
@@ -33,10 +34,10 @@ use crate::provider::base_image::{
 };
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator, pack_worker_archive};
 use crate::provider::{
-    BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, CreateSandboxReq, DockerTransport, Provider,
-    ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
-    SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind,
-    SnapshotMeta, SnapshotRef, TargetArch, validate_resource_spec,
+    BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
+    DockerTransport, Provider, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter,
+    SandboxId, SandboxInfo, SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo,
+    SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch, validate_resource_spec,
 };
 
 pub const ENV_DOCKER_TIMEOUT_SECS: &str = "OFFRIG_DOCKER_TIMEOUT_SECS";
@@ -44,11 +45,19 @@ pub const ENV_BUILD_TIMEOUT_SECS: &str = "OFFRIG_BUILD_TIMEOUT_SECS";
 
 pub const DEFAULT_CONTROL_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 900;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAMING_CLIENT_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
 const WORKER_REMOTE_DIR: &str = "/usr/local/lib/offrig";
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
 const APPLIED_LOCK_HASH_REMOTE_PATH: &str = "/var/lib/offrig/applied-lock-hash";
+const HOST_DOCKER_UPSTREAM_MOUNT: &str = "/run/offrig/host-docker.sock";
+const DIND_READY_PATH: &str = "/run/offrig/dind.ready";
+const DIND_FAILED_PATH: &str = "/run/offrig/dind.failed";
+const HOST_DOCKER_READY_PATH: &str = "/run/offrig/host-docker.ready";
+const HOST_DOCKER_FAILED_PATH: &str = "/run/offrig/host-docker.failed";
+const DIND_READY_TIMEOUT_SECS: u64 = 30;
+const HOST_DOCKER_READY_TIMEOUT_SECS: u64 = 15;
 const STDERR_RING_LIMIT: usize = 8 * 1024;
 const NANO_CPUS_PER_CORE: i64 = 1_000_000_000;
 const BYTES_PER_MIB: i64 = 1024 * 1024;
@@ -80,9 +89,29 @@ pub struct LocalDockerTransport {
 impl LocalDockerTransport {
     pub async fn discover() -> Result<Self, ProviderError> {
         let docker_host = std::env::var("DOCKER_HOST").ok();
+        Self::discover_for_rig(None, docker_host.as_deref()).await
+    }
+
+    /// Discover a local Docker/Podman transport honoring explicit `[rigs.local].socket`
+    /// ahead of `DOCKER_HOST` and default local socket discovery.
+    pub async fn discover_for_rig(
+        rig_socket: Option<&str>,
+        docker_host: Option<&str>,
+    ) -> Result<Self, ProviderError> {
+        if let Some(sock) = rig_socket.map(str::trim).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(sock);
+            UnixStream::connect(&path).await.map_err(|err| {
+                ProviderError::DaemonUnreachable(format!(
+                    "configured local Rig socket `{sock}` is unreachable ({err})"
+                ))
+            })?;
+            return Ok(Self {
+                endpoint: LocalDockerEndpoint::Unix(path),
+            });
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        Self::discover_with(docker_host.as_deref(), home.as_deref(), xdg.as_deref()).await
+        Self::discover_with(docker_host, home.as_deref(), xdg.as_deref()).await
     }
 
     pub async fn discover_with(
@@ -203,6 +232,21 @@ impl DockerTransport for LocalDockerTransport {
     fn is_local(&self) -> bool {
         true
     }
+
+    fn host_docker_socket_path(&self) -> Option<String> {
+        match &self.endpoint {
+            LocalDockerEndpoint::Unix(path) => {
+                // On macOS, Docker Desktop / OrbStack run containers inside a Linux VM whose
+                // in-VM daemon socket is `/var/run/docker.sock`, not the macOS host socket path.
+                if cfg!(target_os = "macos") {
+                    Some("/var/run/docker.sock".to_string())
+                } else {
+                    Some(path.to_string_lossy().into_owned())
+                }
+            }
+            LocalDockerEndpoint::Http(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -228,9 +272,14 @@ impl DockerProvider {
         let explicit_control = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?;
         let control_timeout =
             Duration::from_secs(explicit_control.unwrap_or(DEFAULT_CONTROL_TIMEOUT_SECS));
+        let default_probe = if transport.is_local() {
+            LOCAL_PROBE_TIMEOUT
+        } else {
+            REMOTE_PROBE_TIMEOUT
+        };
         let probe_timeout = explicit_control
             .map(Duration::from_secs)
-            .unwrap_or(PROBE_TIMEOUT);
+            .unwrap_or(default_probe);
         let build_secs = parse_optional_timeout_env(ENV_BUILD_TIMEOUT_SECS)?
             .unwrap_or(DEFAULT_BUILD_TIMEOUT_SECS);
         Ok(Self {
@@ -245,6 +294,13 @@ impl DockerProvider {
         })
     }
 
+    fn append_transport_diag(&self, msg: String) -> String {
+        match self.transport.last_transport_diagnostic() {
+            Some(diag) => format!("{msg} ({diag})"),
+            None => msg,
+        }
+    }
+
     fn map_control_err(&self, context: &str, err: bollard::errors::Error) -> ProviderError {
         if matches!(err, bollard::errors::Error::RequestTimeoutError) {
             return ProviderError::Timeout {
@@ -253,18 +309,34 @@ impl DockerProvider {
                 env_var: ENV_DOCKER_TIMEOUT_SECS,
             };
         }
-        ProviderError::Transport(format!("{context}: {err}"))
+        ProviderError::Transport(self.append_transport_diag(format!("{context}: {err}")))
+    }
+
+    async fn connect_and_negotiate(&self, timeout: Duration) -> Result<Docker, ProviderError> {
+        let raw = self.transport.connect(timeout).await?;
+        let fallback = raw.clone();
+        match tokio::time::timeout(self.probe_timeout, raw.negotiate_version()).await {
+            Ok(Ok(negotiated)) => Ok(negotiated),
+            _ => Ok(fallback),
+        }
     }
 
     async fn control(&self) -> Result<&Docker, ProviderError> {
         self.control_client
-            .get_or_try_init(|| self.transport.connect(self.control_timeout))
+            .get_or_try_init(|| self.connect_and_negotiate(self.control_timeout))
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn negotiated_client_version(
+        &self,
+    ) -> Result<bollard::ClientVersion, ProviderError> {
+        Ok(self.control().await?.client_version())
     }
 
     async fn streaming(&self) -> Result<&Docker, ProviderError> {
         self.streaming_client
-            .get_or_try_init(|| self.transport.connect(STREAMING_CLIENT_TIMEOUT))
+            .get_or_try_init(|| self.connect_and_negotiate(STREAMING_CLIENT_TIMEOUT))
             .await
     }
 
@@ -287,12 +359,17 @@ impl DockerProvider {
                                 env_var: ENV_DOCKER_TIMEOUT_SECS,
                             }
                         } else {
-                            ProviderError::DaemonUnreachable(format!(
+                            ProviderError::DaemonUnreachable(self.append_transport_diag(format!(
                                 "failed probing Docker at {}: {err}",
                                 self.transport.endpoint_description()
-                            ))
+                            )))
                         }
                     })?;
+
+                let version = tokio::time::timeout(self.probe_timeout, control.version())
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
 
                 let raw_arch = info.architecture.as_deref().unwrap_or("");
                 let arch = TargetArch::parse(raw_arch).ok_or_else(|| {
@@ -309,11 +386,26 @@ impl DockerProvider {
                     .map(|b| b / (1024 * 1024));
                 let swap_limit = info.swap_limit.unwrap_or(false);
 
+                let rootless = info.security_options.as_deref().map(|opts| {
+                    opts.iter().any(|o| {
+                        o.eq_ignore_ascii_case("name=rootless")
+                            || o.to_ascii_lowercase().contains("rootless")
+                    })
+                });
+                let runtime_kind = detect_runtime_kind(&info, version.as_ref());
+                let runtime_version = version
+                    .as_ref()
+                    .and_then(|v| v.version.clone())
+                    .or_else(|| info.server_version.clone());
+
                 Ok(ProbedDaemon {
                     caps: RigCapabilities {
                         arch,
-                        supports_dind: true,
-                        supports_host_docker: self.transport.is_local(),
+                        runtime_kind,
+                        runtime_version,
+                        rootless,
+                        supports_dind: !rootless.unwrap_or(false),
+                        supports_host_docker: self.transport.host_docker_socket_path().is_some(),
                         supports_resize: true,
                         supports_live_snapshot: false,
                         max_cpu,
@@ -354,9 +446,10 @@ impl DockerProvider {
                 streaming.build_image(options, None, Some(body_full(Bytes::from(tar_bytes))));
             while let Some(item) = stream.next().await {
                 let info = item.map_err(|err| ProviderError::ImageBuild(err.to_string()))?;
-                if let Some(detail) = info.error_detail
-                    && let Some(msg) = detail.message
-                {
+                if let Some(detail) = info.error_detail {
+                    let msg = detail
+                        .message
+                        .unwrap_or_else(|| format!("image build error (code {:?})", detail.code));
                     return Err(ProviderError::ImageBuild(msg));
                 }
             }
@@ -398,9 +491,10 @@ impl DockerProvider {
                 let info = item.map_err(|err| {
                     ProviderError::ImageBuild(format!("failed pulling image `{image}`: {err}"))
                 })?;
-                if let Some(detail) = info.error_detail
-                    && let Some(msg) = detail.message
-                {
+                if let Some(detail) = info.error_detail {
+                    let msg = detail
+                        .message
+                        .unwrap_or_else(|| format!("image pull error (code {:?})", detail.code));
                     return Err(ProviderError::ImageBuild(format!(
                         "failed pulling image `{image}`: {msg}"
                     )));
@@ -477,9 +571,10 @@ impl DockerProvider {
                 streaming.build_image(options, None, Some(body_try_stream(tar_stream)));
             while let Some(item) = stream.next().await {
                 let info = item.map_err(|err| ProviderError::ImageBuild(err.to_string()))?;
-                if let Some(detail) = info.error_detail
-                    && let Some(msg) = detail.message
-                {
+                if let Some(detail) = info.error_detail {
+                    let msg = detail
+                        .message
+                        .unwrap_or_else(|| format!("image build error (code {:?})", detail.code));
                     return Err(ProviderError::ImageBuild(msg));
                 }
             }
@@ -622,6 +717,9 @@ impl DockerProvider {
             .get("dev.offrig.kind")
             .and_then(|k| SandboxKind::from_label(k))
             .unwrap_or(SandboxKind::Sandbox);
+        let docker_mode = non_empty_label(&labels, "dev.offrig.docker_mode")
+            .and_then(|m| DockerMode::from_label(&m))
+            .unwrap_or(DockerMode::Off);
 
         Ok(SandboxInfo {
             id: SandboxId(id),
@@ -639,6 +737,7 @@ impl DockerProvider {
             arch: non_empty_label(&labels, "dev.offrig.arch").and_then(|a| TargetArch::parse(&a)),
             created_at: non_empty_label(&labels, "dev.offrig.created_at"),
             resources,
+            docker_mode,
             labels,
         })
     }
@@ -856,6 +955,7 @@ impl Provider for DockerProvider {
             BaseSnapshotBuild::CuratedDerived {
                 base_dockerfile,
                 base_env_hash,
+                docker_mode,
                 packages,
                 mise_files,
                 setup,
@@ -872,6 +972,7 @@ impl Provider for DockerProvider {
                 let parent_ref = self.ensure_base_snapshot(&parent_spec).await?;
                 let derived_df = render_curated_derived_dockerfile(
                     &parent_ref.tag,
+                    *docker_mode,
                     packages,
                     mise_files,
                     setup.as_deref(),
@@ -885,6 +986,7 @@ impl Provider for DockerProvider {
             }
             BaseSnapshotBuild::CustomImage {
                 image,
+                docker_mode,
                 packages,
                 mise_files,
                 setup,
@@ -893,6 +995,7 @@ impl Provider for DockerProvider {
                 let wrapper_df = render_custom_wrapper_dockerfile(
                     image,
                     declared_user.as_deref(),
+                    *docker_mode,
                     packages,
                     mise_files,
                     setup.as_deref(),
@@ -907,6 +1010,7 @@ impl Provider for DockerProvider {
                 worktree_root,
                 dockerfile_rel_path,
                 raw_hash,
+                docker_mode,
                 packages,
                 mise_files,
                 setup,
@@ -924,6 +1028,7 @@ impl Provider for DockerProvider {
                 let wrapper_df = render_custom_wrapper_dockerfile(
                     &raw_tag,
                     declared_user.as_deref(),
+                    *docker_mode,
                     packages,
                     mise_files,
                     setup.as_deref(),
@@ -966,18 +1071,19 @@ impl Provider for DockerProvider {
             })?;
 
         let c_cfg = container.config.unwrap_or_default();
+        let container_labels = c_cfg.labels.unwrap_or_default();
         let parent_image_ref = container.image.as_deref().or(c_cfg.image.as_deref());
 
-        let (parent_entrypoint, parent_cmd) = if let Some(img_ref) = parent_image_ref {
+        let (parent_entrypoint, parent_cmd, parent_user) = if let Some(img_ref) = parent_image_ref {
             match control.inspect_image(img_ref).await {
                 Ok(img) => {
                     let ic = img.config.unwrap_or_default();
-                    (ic.entrypoint, ic.cmd)
+                    (ic.entrypoint, ic.cmd, ic.user)
                 }
-                Err(_) => (None, None),
+                Err(_) => (None, None, None),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         // Per Moby `daemon/commit.go` (`docs/research/m2-runtime-and-crates.md`),
@@ -991,6 +1097,35 @@ impl Provider for DockerProvider {
         } else {
             Some(vec!["/bin/sh".to_string()])
         };
+
+        // Restore non-root `User` from `dev.offrig.runtime_user` or parent image when
+        // PID 1 ran as root for `docker = "dind" | "host"` (ADR-0012).
+        let container_docker_mode = container_labels
+            .get("dev.offrig.docker_mode")
+            .and_then(|s| DockerMode::from_label(s))
+            .unwrap_or(DockerMode::Off);
+        let commit_user = if container_docker_mode != DockerMode::Off {
+            container_labels
+                .get("dev.offrig.runtime_user")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    parent_user
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        } else {
+            c_cfg.user
+        };
+
+        // Strip auto-injected `COMPOSE_PROJECT_NAME=offrig-...` so Saved/Deps Snapshots
+        // never leak Worktree-specific environment variables.
+        let commit_env = c_cfg.env.map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| !e.starts_with("COMPOSE_PROJECT_NAME=offrig-"))
+                .collect()
+        });
 
         let full_tag = match meta.kind {
             SnapshotKind::Deps => {
@@ -1047,10 +1182,12 @@ impl Provider for DockerProvider {
             "dev.offrig.source_sandbox".to_string(),
             meta.source_sandbox.clone().unwrap_or_default(),
         );
-        // Explicitly overwrite container-only worktree labels to `""` so Moby's
+        // Explicitly overwrite container-only labels to `""` so Moby's
         // `merge(newConfig, container.Config)` never leaks them onto committed Snapshots.
         labels.insert("dev.offrig.worktree".to_string(), String::new());
         labels.insert("dev.offrig.worktree_path".to_string(), String::new());
+        labels.insert("dev.offrig.docker_mode".to_string(), String::new());
+        labels.insert("dev.offrig.runtime_user".to_string(), String::new());
 
         let previous_saved_id = if meta.kind == SnapshotKind::Saved {
             control
@@ -1062,16 +1199,21 @@ impl Provider for DockerProvider {
             None
         };
 
+        let is_podman = self
+            .probed_daemon()
+            .await
+            .ok()
+            .is_some_and(|p| p.caps.runtime_kind == ContainerRuntimeKind::Podman);
         let opts = CommitContainerOptionsBuilder::default()
             .container(&sandbox_id.0)
             .repo(repo_name)
             .tag(tag_name)
-            .pause(true)
+            .pause(!is_podman)
             .build();
 
         let commit_cfg = ContainerConfig {
-            user: c_cfg.user,
-            env: c_cfg.env,
+            user: commit_user,
+            env: commit_env,
             stop_signal: c_cfg.stop_signal,
             working_dir: Some("/workspace".to_string()),
             entrypoint: parent_entrypoint,
@@ -1153,7 +1295,16 @@ impl Provider for DockerProvider {
             {
                 continue;
             }
-            let repo_tag = img.repo_tags.into_iter().find(|t| t != "<none>:<none>");
+            let repo_tag = img
+                .repo_tags
+                .into_iter()
+                .find(|t| t != "<none>:<none>")
+                .map(|t| {
+                    t.strip_prefix("localhost/")
+                        .filter(|rest| rest.starts_with("offrig/"))
+                        .map(str::to_owned)
+                        .unwrap_or(t)
+                });
             // A Saved image whose `offrig/saved:<name>` tag was moved by `--force` is
             // untagged (`<none>:<none>`); clear `name` so it is never selected by `<name>`
             // and can be reclaimed by `snap prune` once no Sandbox references it.
@@ -1213,11 +1364,80 @@ impl Provider for DockerProvider {
 
         let control = self.control().await?;
         let sidecar = self.sidecar_locator.locate(req.snapshot.arch)?;
+        let effective_docker_mode = if req.kind == SandboxKind::Builder {
+            DockerMode::Off
+        } else {
+            req.docker_mode
+        };
+
+        // Validate nested Docker runtime capabilities & ADR-0005 defense-in-depth.
+        let host_docker_sock = match effective_docker_mode {
+            DockerMode::Off => None,
+            DockerMode::Dind => {
+                if !probed.caps.supports_dind {
+                    return Err(ProviderError::Other(format!(
+                        "`run.docker = \"dind\"` is not supported on {} (rootless container \
+                         runtime cannot run privileged nested `dockerd`; use `docker = \"host\"` \
+                         or a rootful Rig)",
+                        self.transport.endpoint_description()
+                    )));
+                }
+                None
+            }
+            DockerMode::Host => {
+                if !req.allow_host_docker {
+                    return Err(ProviderError::Other(
+                        "`run.docker = \"host\"` requires `allow_host_docker = true` under \
+                         `[rigs.<name>]` in `~/.config/offrig/config.toml` (ADR-0005)"
+                            .to_string(),
+                    ));
+                }
+                let sock = self.transport.host_docker_socket_path().ok_or_else(|| {
+                    ProviderError::Other(format!(
+                        "`run.docker = \"host\"` is not supported on {} (requires a Unix \
+                         Docker/Podman socket, not HTTP/TCP `DOCKER_HOST`)",
+                        self.transport.endpoint_description()
+                    ))
+                })?;
+                Some(sock)
+            }
+        };
+
+        // When PID 1 runs as root for `dind`/`host`, inspect the Snapshot image's declared
+        // `USER` so `offrigd supervisor` chowns `/var/run/docker.sock` to it and
+        // `open_worker_stream` execs `offrigd worker` as that non-root user (ADR-0012).
+        let runtime_user = if effective_docker_mode != DockerMode::Off {
+            let img_ref = if !req.snapshot.tag.is_empty() {
+                req.snapshot.tag.as_str()
+            } else {
+                req.snapshot.id.0.as_str()
+            };
+            control
+                .inspect_image(img_ref)
+                .await
+                .ok()
+                .and_then(|img| img.config)
+                .and_then(|c| c.user)
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+        } else {
+            None
+        };
+
         let short_wt = &req.worktree_hash[..req.worktree_hash.len().min(12)];
+        let iso_nonce = if req.kind == SandboxKind::Isolated {
+            Some(short_random_nonce8())
+        } else {
+            None
+        };
         let name = match req.kind {
             SandboxKind::Sandbox => format!("offrig-{}-{short_wt}", req.repo_slug),
             SandboxKind::Isolated => {
-                format!("offrig-iso-{}-{}", req.repo_slug, short_random_nonce8())
+                format!(
+                    "offrig-iso-{}-{}",
+                    req.repo_slug,
+                    iso_nonce.as_deref().unwrap_or("00000000")
+                )
             }
             SandboxKind::Builder => {
                 format!("offrig-builder-{}-{}", req.repo_slug, short_random_nonce8())
@@ -1251,19 +1471,65 @@ impl Provider for DockerProvider {
             req.snapshot.arch.as_str().to_string(),
         );
         labels.insert("dev.offrig.created_at".to_string(), created_at.clone());
+        labels.insert(
+            "dev.offrig.docker_mode".to_string(),
+            effective_docker_mode.as_str().to_string(),
+        );
+        if let Some(ref ru) = runtime_user {
+            labels.insert("dev.offrig.runtime_user".to_string(), ru.clone());
+        }
 
         let (nano_cpus, memory, memory_swap) =
             Self::compute_docker_limits(&req.resources, probed.swap_limit);
-        let host_config = if nano_cpus.is_some() || memory.is_some() {
-            Some(HostConfig {
-                nano_cpus,
-                memory,
-                memory_swap,
-                ..Default::default()
-            })
-        } else {
-            None
+        let mut hc = HostConfig {
+            nano_cpus,
+            memory,
+            memory_swap,
+            ..Default::default()
         };
+        let mut has_host_config = nano_cpus.is_some() || memory.is_some();
+
+        let mut supervisor_cmd = vec![WORKER_REMOTE_PATH.to_string(), "supervisor".to_string()];
+        let mut container_volumes: Option<Vec<String>> = None;
+        let mut container_env: Option<Vec<String>> = None;
+        let mut container_user: Option<String> = None;
+
+        match effective_docker_mode {
+            DockerMode::Off => {}
+            DockerMode::Dind => {
+                container_user = Some("0".to_string());
+                hc.privileged = Some(true);
+                has_host_config = true;
+                container_volumes = Some(vec!["/var/lib/docker".to_string()]);
+                supervisor_cmd.push("--dind".to_string());
+                if let Some(ref ru) = runtime_user {
+                    supervisor_cmd.push("--socket-user".to_string());
+                    supervisor_cmd.push(ru.clone());
+                }
+            }
+            DockerMode::Host => {
+                container_user = Some("0".to_string());
+                let host_sock = host_docker_sock.expect("validated above");
+                hc.binds = Some(vec![format!("{host_sock}:{HOST_DOCKER_UPSTREAM_MOUNT}")]);
+                if probed.caps.runtime_kind == ContainerRuntimeKind::Podman {
+                    hc.security_opt = Some(vec!["label=disable".to_string()]);
+                }
+                has_host_config = true;
+                supervisor_cmd.push("--host-docker".to_string());
+                supervisor_cmd.push("--upstream-socket".to_string());
+                supervisor_cmd.push(HOST_DOCKER_UPSTREAM_MOUNT.to_string());
+                if let Some(ref ru) = runtime_user {
+                    supervisor_cmd.push("--socket-user".to_string());
+                    supervisor_cmd.push(ru.clone());
+                }
+                let compose_project = match iso_nonce.as_deref() {
+                    Some(n) => format!("offrig-{short_wt}-{n}"),
+                    None => format!("offrig-{short_wt}"),
+                };
+                container_env = Some(vec![format!("COMPOSE_PROJECT_NAME={compose_project}")]);
+            }
+        }
+        let host_config = has_host_config.then_some(hc);
 
         let create_opts = CreateContainerOptionsBuilder::default().name(&name).build();
         // Passing `entrypoint: Some(vec![""])` mirrors `docker create --entrypoint=""`: Moby
@@ -1272,11 +1538,11 @@ impl Provider for DockerProvider {
         // supervisor `Entrypoint` onto future `docker commit` Snapshots.
         let body = ContainerCreateBody {
             image: Some(req.snapshot.tag.clone()),
+            user: container_user,
+            env: container_env,
+            volumes: container_volumes,
             entrypoint: Some(vec![String::new()]),
-            cmd: Some(vec![
-                WORKER_REMOTE_PATH.to_string(),
-                "supervisor".to_string(),
-            ]),
+            cmd: Some(supervisor_cmd),
             working_dir: Some("/workspace".to_string()),
             labels: Some(labels.clone()),
             host_config,
@@ -1290,7 +1556,10 @@ impl Provider for DockerProvider {
 
         // Pre-start injection of static `offrigd` into `/usr/local/lib/offrig/offrigd` (ADR-0008).
         if let Err(err) = self.inject_worker_stopped(&created.id, &sidecar).await {
-            let rm_opts = RemoveContainerOptionsBuilder::default().force(true).build();
+            let rm_opts = RemoveContainerOptionsBuilder::default()
+                .force(true)
+                .v(true)
+                .build();
             let _ = control.remove_container(&created.id, Some(rm_opts)).await;
             return Err(err);
         }
@@ -1320,6 +1589,7 @@ impl Provider for DockerProvider {
                 memory_mib: req.resources.memory_mib,
                 disk_mib: None,
             },
+            docker_mode: effective_docker_mode,
             labels: btree_labels,
         })
     }
@@ -1331,17 +1601,73 @@ impl Provider for DockerProvider {
         self.inject_worker_stopped(&id.0, &sidecar).await?;
         let control = self.control().await?;
         match control.start_container(&id.0, None).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {}
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 304, ..
-            }) => Ok(()),
-            Err(err) => Err(self.map_control_err("failed starting Sandbox", err)),
+            }) => {}
+            Err(err) => return Err(self.map_control_err("failed starting Sandbox", err)),
         }
+
+        // Wait 1 RTT for nested Docker readiness when `docker_mode != Off` (ADR-0012).
+        let docker_mode = control
+            .inspect_container(&id.0, None)
+            .await
+            .ok()
+            .and_then(|c| c.config)
+            .and_then(|cfg| cfg.labels)
+            .and_then(|l| l.get("dev.offrig.docker_mode").cloned())
+            .and_then(|m| DockerMode::from_label(&m))
+            .unwrap_or(DockerMode::Off);
+
+        if let Some((ready_path, failed_path, timeout_secs)) = match docker_mode {
+            DockerMode::Off => None,
+            DockerMode::Dind => Some((DIND_READY_PATH, DIND_FAILED_PATH, DIND_READY_TIMEOUT_SECS)),
+            DockerMode::Host => Some((
+                HOST_DOCKER_READY_PATH,
+                HOST_DOCKER_FAILED_PATH,
+                HOST_DOCKER_READY_TIMEOUT_SECS,
+            )),
+        } {
+            let (exit_code, _stdout, stderr) = self
+                .exec_collect_output(
+                    &id.0,
+                    vec![
+                        WORKER_REMOTE_PATH.to_string(),
+                        "wait-ready".to_string(),
+                        "--ready".to_string(),
+                        ready_path.to_string(),
+                        "--failed".to_string(),
+                        failed_path.to_string(),
+                        "--timeout-secs".to_string(),
+                        timeout_secs.to_string(),
+                    ],
+                    Some("0"),
+                )
+                .await?;
+            if exit_code != 0 {
+                return Err(ProviderError::Other(format!(
+                    "nested Docker (`docker = \"{}\"` ) failed to become ready in Sandbox `{}`: {}",
+                    docker_mode.as_str(),
+                    id.0,
+                    stderr.trim()
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
         let control = self.control().await?;
-        let opts = StopContainerOptionsBuilder::default().t(5).build();
+        let is_dind = control
+            .inspect_container(&id.0, None)
+            .await
+            .ok()
+            .and_then(|c| c.config)
+            .and_then(|cfg| cfg.labels)
+            .and_then(|l| l.get("dev.offrig.docker_mode").cloned())
+            .is_some_and(|m| m == "dind");
+        let grace = if is_dind { 10 } else { 5 };
+        let opts = StopContainerOptionsBuilder::default().t(grace).build();
         match control.stop_container(&id.0, Some(opts)).await {
             Ok(()) => Ok(()),
             // Docker returns 304 Not Modified when container is already stopped; keep idempotent.
@@ -1357,7 +1683,11 @@ impl Provider for DockerProvider {
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
         let control = self.control().await?;
-        let opts = RemoveContainerOptionsBuilder::default().force(true).build();
+        // Pass `.v(true)` so anonymous `/var/lib/docker` volumes for DinD Sandboxes never leak.
+        let opts = RemoveContainerOptionsBuilder::default()
+            .force(true)
+            .v(true)
+            .build();
         control
             .remove_container(&id.0, Some(opts))
             .await
@@ -1398,7 +1728,22 @@ impl Provider for DockerProvider {
                 bollard::errors::Error::DockerResponseServerError {
                     status_code: 404, ..
                 } => ProviderError::SandboxNotFound(id.0.clone()),
-                other => self.map_control_err("failed resizing Sandbox", other),
+                other => {
+                    let msg = other.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    if probed.caps.rootless == Some(true)
+                        || lower.contains("cgroup")
+                        || lower.contains("delegat")
+                    {
+                        ProviderError::Other(format!(
+                            "failed resizing Sandbox `{}`: {msg} (hint: rootless Docker/Podman \
+                             requires cgroup v2 CPU/memory delegation enabled via systemd user slice)",
+                            id.0
+                        ))
+                    } else {
+                        self.map_control_err("failed resizing Sandbox", other)
+                    }
+                }
             })?;
 
         self.inspect_sandbox_info(&id.0).await
@@ -1456,11 +1801,35 @@ impl Provider for DockerProvider {
         self.ensure_worker_running(&id.0, &sidecar).await?;
 
         let control = self.control().await?;
+        // When PID 1 ran as root for `dind`/`host`, exec `offrigd worker` as the image's
+        // declared non-root `runtime_user` so user Runs never execute as UID 0 (ADR-0012).
+        let worker_user = control
+            .inspect_container(&id.0, None)
+            .await
+            .ok()
+            .and_then(|c| c.config)
+            .and_then(|cfg| cfg.labels)
+            .and_then(|labels| {
+                let mode = labels
+                    .get("dev.offrig.docker_mode")
+                    .and_then(|m| DockerMode::from_label(m))
+                    .unwrap_or(DockerMode::Off);
+                if mode != DockerMode::Off {
+                    labels
+                        .get("dev.offrig.runtime_user")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+
         let exec = control
             .create_exec(
                 &id.0,
                 CreateExecOptions {
                     cmd: Some(vec![WORKER_REMOTE_PATH.to_string(), "worker".to_string()]),
+                    user: worker_user,
                     working_dir: Some("/workspace".to_string()),
                     attach_stdin: Some(true),
                     attach_stdout: Some(true),
@@ -1484,7 +1853,9 @@ impl Provider for DockerProvider {
             )
             .await
             .map_err(|err| {
-                ProviderError::Transport(format!("failed attaching Worker exec: {err}"))
+                ProviderError::Transport(
+                    self.append_transport_diag(format!("failed attaching Worker exec: {err}")),
+                )
             })?;
 
         match started {
@@ -1499,6 +1870,43 @@ impl Provider for DockerProvider {
 
     fn recreate_hint(&self, _sandbox: &SandboxInfo) -> Option<String> {
         Some("offrig sandbox reset".to_string())
+    }
+}
+
+fn detect_runtime_kind(
+    info: &bollard::models::SystemInfo,
+    version: Option<&bollard::models::SystemVersion>,
+) -> ContainerRuntimeKind {
+    let mut haystacks: Vec<&str> = Vec::new();
+    if let Some(v) = version {
+        if let Some(p) = v.platform.as_ref() {
+            haystacks.push(p.name.as_str());
+        }
+        if let Some(comps) = v.components.as_ref() {
+            for c in comps {
+                haystacks.push(c.name.as_str());
+            }
+        }
+    }
+    if let Some(s) = info.operating_system.as_deref() {
+        haystacks.push(s);
+    }
+    if let Some(s) = info.server_version.as_deref() {
+        haystacks.push(s);
+    }
+    if let Some(s) = info.init_binary.as_deref() {
+        haystacks.push(s);
+    }
+    if haystacks
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("podman"))
+    {
+        return ContainerRuntimeKind::Podman;
+    }
+    if version.is_some() || info.server_version.is_some() {
+        ContainerRuntimeKind::Docker
+    } else {
+        ContainerRuntimeKind::Unknown
     }
 }
 

@@ -191,6 +191,7 @@ impl BoundDaemonServer {
         }
 
         pool.shutdown_all().await;
+        factory.shutdown_all().await;
         // Dropping `_pid_lock` releases `daemon.pid` flock cleanly.
         drop(_pid_lock);
         Ok(())
@@ -322,12 +323,28 @@ async fn handle_connection(
         } => {
             pool.invalidate_sandbox(&rig, sandbox_id.as_deref(), worktree_hash.as_deref())
                 .await;
+            if sandbox_id.is_none() && worktree_hash.is_none() {
+                factory.invalidate_rig(&rig).await;
+            }
             let mut w = writer.lock().await;
             let _ = write_ipc_control(&mut *w, &DaemonEvent::Ack, &limits).await;
         }
         DaemonRequest::SyncPull(pull_req) => {
             pool.touch_activity();
-            let provider = match factory.provider_for_rig(&pull_req.rig).await {
+            let rig_cfg = match pull_req.config.resolve_active_rig(&pull_req.rig) {
+                Ok(r) => r,
+                Err(err) => {
+                    send_error_event(&writer, &limits, &err, None, None, None, None).await;
+                    return;
+                }
+            };
+            let endpoint_fp = rig_cfg.endpoint_fingerprint(pull_req.docker_host_env.as_deref());
+            pool.reconcile_rig_endpoint(&rig_cfg.name, &endpoint_fp)
+                .await;
+            let provider = match factory
+                .provider_for_rig(&rig_cfg, pull_req.docker_host_env.as_deref())
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     send_error_event(&writer, &limits, &err, None, None, None, None).await;
@@ -371,7 +388,20 @@ async fn handle_connection(
         }
         DaemonRequest::Run(run_req) => {
             pool.touch_activity();
-            let provider = match factory.provider_for_rig(&run_req.rig).await {
+            let rig_cfg = match run_req.config.validate_run_activation(&run_req.rig) {
+                Ok(r) => r,
+                Err(err) => {
+                    send_error_event(&writer, &limits, &err, None, None, None, None).await;
+                    return;
+                }
+            };
+            let endpoint_fp = rig_cfg.endpoint_fingerprint(run_req.docker_host_env.as_deref());
+            pool.reconcile_rig_endpoint(&rig_cfg.name, &endpoint_fp)
+                .await;
+            let provider = match factory
+                .provider_for_rig(&rig_cfg, run_req.docker_host_env.as_deref())
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     send_error_event(&writer, &limits, &err, None, None, None, None).await;

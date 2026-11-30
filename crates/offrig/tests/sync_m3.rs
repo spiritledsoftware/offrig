@@ -84,7 +84,7 @@ fn config_layers_sync_conflict_and_preserves_sync_include_negation_order() {
         vec!["dist/**", "!dist/*.map", "generated/schema.json"]
     );
     // M3 removes the M2 activation guard for `sync.include`.
-    cfg.validate_m2_activation("local").unwrap();
+    cfg.validate_run_activation("local").unwrap();
 
     // Nested `.git` in `sync.include` is rejected.
     fs::write(

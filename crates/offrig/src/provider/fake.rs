@@ -10,14 +10,15 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::process::Command;
 
+use crate::config::DockerMode;
 use crate::provider::base_image::{
     base_intermediate_tag, base_snapshot_tag, deps_snapshot_tag, saved_snapshot_tag,
 };
 use crate::provider::{
-    BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, CreateSandboxReq, Provider, ProviderError,
-    ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
-    SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind, SnapshotMeta,
-    SnapshotRef, TargetArch, validate_resource_spec,
+    BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
+    Provider, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
+    SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind,
+    SnapshotMeta, SnapshotRef, TargetArch, validate_resource_spec,
 };
 
 #[derive(Debug, Default)]
@@ -26,6 +27,7 @@ struct FakeState {
     sandboxes: BTreeMap<String, FakeSandbox>,
     next_id: u64,
     base_build_count: u64,
+    recorded_builder_docker_modes: Vec<DockerMode>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +41,7 @@ struct FakeSandbox {
     info: SandboxInfo,
     workspace_dir: PathBuf,
     state_dir: PathBuf,
+    container_env: Vec<(String, String)>,
 }
 
 /// In-memory + directory-backed `Provider` adapter backed by a local `offrigd`
@@ -76,6 +79,13 @@ impl FakeProvider {
         self.state.lock().map(|s| s.base_build_count).unwrap_or(0)
     }
 
+    pub fn recorded_builder_docker_modes(&self) -> Vec<DockerMode> {
+        self.state
+            .lock()
+            .map(|s| s.recorded_builder_docker_modes.clone())
+            .unwrap_or_default()
+    }
+
     /// Backdate a snapshot's `created_at` timestamp (for deterministic `--older-than` tests).
     pub fn set_snapshot_created_at(&self, id: &SnapshotId, rfc3339: &str) {
         if let Ok(mut guard) = self.state.lock()
@@ -91,8 +101,11 @@ impl FakeProvider {
     fn caps(&self) -> RigCapabilities {
         RigCapabilities {
             arch: self.arch,
-            supports_dind: false,
-            supports_host_docker: false,
+            runtime_kind: ContainerRuntimeKind::Docker,
+            runtime_version: Some("fake-28.0".to_string()),
+            rootless: Some(false),
+            supports_dind: true,
+            supports_host_docker: true,
             supports_resize: true,
             supports_live_snapshot: false,
             max_cpu: self.max_cpu,
@@ -414,16 +427,43 @@ impl Provider for FakeProvider {
             );
         }
 
+        let effective_docker_mode = if req.kind == SandboxKind::Builder {
+            DockerMode::Off
+        } else {
+            req.docker_mode
+        };
+        if effective_docker_mode == DockerMode::Host && !req.allow_host_docker {
+            return Err(ProviderError::Other(
+                "`run.docker = \"host\"` requires `allow_host_docker = true` (ADR-0005)"
+                    .to_string(),
+            ));
+        }
+
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+        if req.kind == SandboxKind::Builder {
+            guard
+                .recorded_builder_docker_modes
+                .push(effective_docker_mode);
+        }
         guard.next_id += 1;
         let seq = guard.next_id;
         let id_str = format!("fake-sb-{seq}");
         let short = &req.worktree_hash[..req.worktree_hash.len().min(12)];
+        let iso_nonce = format!("{seq:08x}");
         let name = match req.kind {
             SandboxKind::Sandbox => format!("offrig-{}-{short}", req.repo_slug),
-            SandboxKind::Isolated => format!("offrig-iso-{}-{seq:08x}", req.repo_slug),
-            SandboxKind::Builder => format!("offrig-builder-{}-{seq:08x}", req.repo_slug),
+            SandboxKind::Isolated => format!("offrig-iso-{}-{iso_nonce}", req.repo_slug),
+            SandboxKind::Builder => format!("offrig-builder-{}-{iso_nonce}", req.repo_slug),
         };
+        let mut container_env = Vec::new();
+        if effective_docker_mode == DockerMode::Host {
+            let project = if req.kind == SandboxKind::Isolated {
+                format!("offrig-{short}-{iso_nonce}")
+            } else {
+                format!("offrig-{short}")
+            };
+            container_env.push(("COMPOSE_PROJECT_NAME".to_string(), project));
+        }
         let base_dir = self.root_dir.join(&id_str);
         let workspace_dir = base_dir.join("workspace");
         let state_dir = base_dir.join("state");
@@ -475,6 +515,10 @@ impl Provider for FakeProvider {
             req.snapshot.arch.as_str().to_string(),
         );
         labels.insert("dev.offrig.created_at".to_string(), created_at.clone());
+        labels.insert(
+            "dev.offrig.docker_mode".to_string(),
+            effective_docker_mode.as_str().to_string(),
+        );
 
         let info = SandboxInfo {
             id: SandboxId(id_str.clone()),
@@ -500,6 +544,7 @@ impl Provider for FakeProvider {
                 memory_mib: req.resources.memory_mib,
                 disk_mib: None,
             },
+            docker_mode: effective_docker_mode,
             labels,
         };
 
@@ -509,6 +554,7 @@ impl Provider for FakeProvider {
                 info: info.clone(),
                 workspace_dir,
                 state_dir,
+                container_env,
             },
         );
         Ok(info)
@@ -608,34 +654,40 @@ impl Provider for FakeProvider {
     }
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
-        let (workspace_dir, state_dir) = {
+        let (workspace_dir, state_dir, container_env) = {
             let guard = self.state.lock().expect("fake provider mutex poisoned");
             let sb = guard
                 .sandboxes
                 .get(&id.0)
                 .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-            (sb.workspace_dir.clone(), sb.state_dir.clone())
+            (
+                sb.workspace_dir.clone(),
+                sb.state_dir.clone(),
+                sb.container_env.clone(),
+            )
         };
 
-        let mut child = Command::new(&self.worker_bin)
-            .args([
-                "worker",
-                "--workspace",
-                workspace_dir.to_str().unwrap_or("/workspace"),
-                "--state-dir",
-                state_dir.to_str().unwrap_or("/tmp/offrig-state"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| {
-                ProviderError::WorkerSidecar(format!(
-                    "failed spawning local Worker `{}`: {err}",
-                    self.worker_bin.display()
-                ))
-            })?;
+        let mut cmd = Command::new(&self.worker_bin);
+        cmd.args([
+            "worker",
+            "--workspace",
+            workspace_dir.to_str().unwrap_or("/workspace"),
+            "--state-dir",
+            state_dir.to_str().unwrap_or("/tmp/offrig-state"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+        for (k, v) in &container_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            ProviderError::WorkerSidecar(format!(
+                "failed spawning local Worker `{}`: {err}",
+                self.worker_bin.display()
+            ))
+        })?;
 
         let stdout = child.stdout.take().expect("worker stdout was piped");
         let stdin = child.stdin.take().expect("worker stdin was piped");

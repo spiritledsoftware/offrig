@@ -473,6 +473,109 @@ pub enum SyncCommand {
     },
 }
 
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RigProviderArg {
+    Local,
+    Ssh,
+    Daytona,
+}
+
+/// Arguments for `offrig rig`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig rig",
+    about = "Manage configured local, SSH, and Daytona Rigs in ~/.config/offrig/config.toml"
+)]
+pub struct RigCli {
+    #[command(subcommand)]
+    pub command: RigCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum RigCommand {
+    /// List configured Rigs (plus implicit `local`) without probing the network.
+    Ls {
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a Rig in user-global config.toml.
+    Add {
+        /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
+        name: String,
+        /// Provider backend (`local`, `ssh`, or `daytona`).
+        #[arg(long, value_enum)]
+        provider: RigProviderArg,
+        /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit Docker/Podman Unix socket path (for `local` or `ssh`).
+        #[arg(long)]
+        socket: Option<String>,
+        /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
+        #[arg(long = "allow-host-docker")]
+        allow_host_docker: bool,
+        /// Optional Rig-level idle timeout in minutes.
+        #[arg(long = "idle-minutes")]
+        idle_minutes: Option<u64>,
+        /// Environment variable holding Daytona API key (`--provider daytona`).
+        #[arg(long = "api-key-env", conflicts_with = "api_key_file")]
+        api_key_env: Option<String>,
+        /// File path holding Daytona API key (`--provider daytona`).
+        #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
+        api_key_file: Option<String>,
+        /// Daytona auto-stop interval in minutes (`--provider daytona`).
+        #[arg(long = "auto-stop-minutes")]
+        auto_stop_minutes: Option<u64>,
+        /// Daytona auto-archive interval in days (`--provider daytona`).
+        #[arg(long = "auto-archive-days")]
+        auto_archive_days: Option<u64>,
+        /// Also set `default_rig` to this Rig.
+        #[arg(long)]
+        default: bool,
+        /// Skip probing the Rig before persisting to config.toml.
+        #[arg(long = "no-probe")]
+        no_probe: bool,
+        /// Overwrite an existing `[rigs.<NAME>]` entry.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove `[rigs.<NAME>]` from user-global config.toml.
+    Rm {
+        /// Rig name to remove.
+        name: String,
+        /// Allow removing the active `default_rig` (clearing `default_rig`).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show or update the global `default_rig`.
+    Default {
+        /// New default Rig name (omit to print current effective default).
+        name: Option<String>,
+    },
+    /// Live operational status for one Rig (default) or `--all` Rigs.
+    Status {
+        /// Target Rig name (defaults to effective `default_rig` / `local`).
+        #[arg(conflicts_with = "all")]
+        name: Option<String>,
+        /// Probe all configured Rigs (plus implicit `local`).
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ordered pass/warn/fail diagnostic checklist for a Rig.
+    Doctor {
+        /// Target Rig name (defaults to effective `default_rig` / `local`).
+        name: Option<String>,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
@@ -486,6 +589,7 @@ pub enum ParsedCommand {
     Snap(SnapCommand),
     Sandbox(SandboxCommand),
     Sync(SyncCommand),
+    Rig(RigCommand),
     Daemon(DaemonCommand),
     Init(InitArgs),
     Status(StatusArgs),
@@ -613,6 +717,12 @@ fn parse_tokens(
             "sync" => {
                 return match parse_subcommand_clap::<SyncCli>("offrig sync", &tokens[1..])? {
                     Ok(cli) => Ok(ParsedCommand::Sync(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "rig" => {
+                return match parse_subcommand_clap::<RigCli>("offrig rig", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Rig(cli.command)),
                     Err(help) => Ok(ParsedCommand::Help(help)),
                 };
             }
@@ -845,6 +955,9 @@ fn render_top_level_help() -> String {
         "  sandbox   Manage persistent Worktree Sandboxes (ls/status/stop/reset/rm/resize)\n",
     );
     text.push_str("  sync      Pull remote changes back to the local Worktree (pull)\n");
+    text.push_str(
+        "  rig       Manage local, SSH, and Daytona Rigs (ls/add/rm/default/status/doctor)\n",
+    );
     text.push_str("  daemon    Manage the Local daemon (start/stop/status)\n");
     text.push_str(
         "  init      Generate a starter offrig.toml from detected lockfiles and mise config\n",
@@ -853,7 +966,7 @@ fn render_top_level_help() -> String {
         "  status    Show active Rig, Worktree, Environment, Deps Snapshot, and Sandbox status\n",
     );
     text.push_str("  version   Print CLI and wire protocol version information\n");
-    text.push_str("  rig, doctor, shim  (reserved, planned M4-M6)\n");
+    text.push_str("  doctor, shim  (reserved, planned M6)\n");
     text
 }
 

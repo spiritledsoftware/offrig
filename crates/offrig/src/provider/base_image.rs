@@ -7,7 +7,11 @@ use bytes::Bytes;
 use futures_util::Stream;
 use tokio::sync::mpsc;
 
+use crate::config::DockerMode;
 use crate::provider::{BaseSnapshotBuild, BaseSnapshotSpec, ProviderError, TargetArch};
+
+/// Official Docker APT repository signing key GPG fingerprint (`docs/research/m4a-ssh-rig-and-nested-docker.md`).
+pub const DOCKER_APT_GPG_FINGERPRINT: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
 
 /// Curated Ubuntu 24.04 glibc Dockerfile embedded directly into the `offrig` binary.
 pub const CURATED_UBUNTU_2404_DOCKERFILE: &str =
@@ -47,10 +51,13 @@ pub fn curated_base_snapshot_spec(arch: TargetArch) -> BaseSnapshotSpec {
 
 /// Compute the content-addressed Layer-0 `env_hash` (`BLAKE3("offrig-env-v2\0" || ...)`)
 /// for customized curated, custom `env.image`, or custom `env.dockerfile` environments.
+///
+/// Keeps `DockerMode::Off` hashes byte-for-byte identical to M1–M3 (`ADR-0012`).
 pub fn compute_env_v2_hash(
     arch: TargetArch,
     source_kind: &str,
     source_digest: &str,
+    docker_mode: DockerMode,
     packages: &[String],
     mise_files: &[(String, Vec<u8>)],
     setup: Option<&str>,
@@ -90,6 +97,15 @@ pub fn compute_env_v2_hash(
     hasher.update(b"setup\0");
     if let Some(s) = setup {
         hasher.update(s.as_bytes());
+    }
+    match docker_mode {
+        DockerMode::Off => {}
+        DockerMode::Host => {
+            hasher.update(b"\0docker\0host-v1");
+        }
+        DockerMode::Dind => {
+            hasher.update(b"\0docker\0dind-v1");
+        }
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -172,15 +188,22 @@ fn append_tar_bytes<W: Write>(
         .map_err(|err| ProviderError::ImageBuild(format!("failed packing `{path}`: {err}")))
 }
 
-/// Render a thin derived Layer-0 Dockerfile layering `packages`, `mise` toolchains,
-/// and `setup` `FROM` the cached curated Ubuntu 24.04 **Base Snapshot** (`ADR-0010`).
+/// Render a thin derived Layer-0 Dockerfile layering optional nested Docker (`ADR-0012`),
+/// `packages`, `mise` toolchains, and `setup` `FROM` the cached curated Ubuntu 24.04
+/// **Base Snapshot** (`ADR-0010`).
 pub fn render_curated_derived_dockerfile(
     parent_tag: &str,
+    docker_mode: DockerMode,
     packages: &[String],
     mise_files: &[(String, Vec<u8>)],
     setup: Option<&str>,
 ) -> String {
     let mut out = format!("FROM {parent_tag}\n");
+    if docker_mode != DockerMode::Off {
+        out.push_str("USER root\n");
+        append_docker_install_layer(&mut out, docker_mode, false);
+        out.push_str("USER ubuntu\n");
+    }
     if !packages.is_empty() {
         out.push_str("USER root\n");
         out.push_str(
@@ -201,16 +224,21 @@ pub fn render_curated_derived_dockerfile(
 }
 
 /// Render the thin Layer-0 wrapper Dockerfile for custom `env.image` or `env.dockerfile`
-/// preserving the image's declared `USER` (`ADR-0010`).
+/// preserving the image's declared `USER` (`ADR-0010`, `ADR-0012`).
 pub fn render_custom_wrapper_dockerfile(
     parent_tag: &str,
     declared_user: Option<&str>,
+    docker_mode: DockerMode,
     packages: &[String],
     mise_files: &[(String, Vec<u8>)],
     setup: Option<&str>,
 ) -> String {
     let mut out = format!("FROM {parent_tag}\n");
     out.push_str("USER root\n");
+
+    if docker_mode != DockerMode::Off {
+        append_docker_install_layer(&mut out, docker_mode, true);
+    }
 
     if !packages.is_empty() {
         let pkg_list = packages.join(" ");
@@ -289,6 +317,55 @@ pub fn render_custom_wrapper_dockerfile(
 
     out.push_str("WORKDIR /workspace\n");
     out
+}
+
+fn append_docker_install_layer(out: &mut String, docker_mode: DockerMode, custom_image: bool) {
+    let (pkgs, present_check, missing_msg) = match docker_mode {
+        DockerMode::Off => return,
+        DockerMode::Host => (
+            "docker-ce-cli docker-compose-plugin docker-buildx-plugin",
+            "command -v docker >/dev/null 2>&1",
+            "offrig: run.docker = \"host\" requires the Docker CLI (`docker`) in custom images; \
+             pre-install `docker` or use a Debian/Ubuntu base image",
+        ),
+        DockerMode::Dind => (
+            "docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin iptables fuse-overlayfs",
+            "command -v docker >/dev/null 2>&1 && command -v dockerd >/dev/null 2>&1",
+            "offrig: run.docker = \"dind\" requires `docker` and `dockerd` in custom images; \
+             pre-install Docker Engine or use a Debian/Ubuntu base image",
+        ),
+    };
+
+    let guard_prefix = if custom_image {
+        format!(
+            "if {present_check}; then exit 0; fi; \\\n\
+             if ! command -v apt-get >/dev/null 2>&1 || [ ! -r /etc/os-release ]; then \\\n\
+               echo '{missing_msg}' >&2; exit 1; \\\n\
+             fi; \\\n\
+             . /etc/os-release; \\\n\
+             if [ \"${{ID:-}}\" != \"ubuntu\" ] && [ \"${{ID:-}}\" != \"debian\" ]; then \\\n\
+               echo '{missing_msg}' >&2; exit 1; \\\n\
+             fi; \\\n"
+        )
+    } else {
+        ". /etc/os-release; \\\n".to_string()
+    };
+
+    out.push_str(&format!(
+        "RUN set -eu; \\\n\
+         {guard_prefix}\
+         install -m 0755 -d /etc/apt/keyrings; \\\n\
+         DEBIAN_FRONTEND=noninteractive apt-get update; \\\n\
+         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gnupg; \\\n\
+         curl -fsSL \"https://download.docker.com/linux/${{ID}}/gpg\" -o /etc/apt/keyrings/docker.asc; \\\n\
+         chmod a+r /etc/apt/keyrings/docker.asc; \\\n\
+         gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | grep -q '^fpr:.*:{DOCKER_APT_GPG_FINGERPRINT}:$'; \\\n\
+         arch=\"$(dpkg --print-architecture)\"; \\\n\
+         printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\\n' \"$arch\" \"$ID\" \"${{VERSION_CODENAME}}\" > /etc/apt/sources.list.d/docker.list; \\\n\
+         DEBIAN_FRONTEND=noninteractive apt-get update; \\\n\
+         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkgs}; \\\n\
+         rm -rf /var/lib/apt/lists/*\n"
+    ));
 }
 
 fn append_setup_layer(out: &mut String, setup: Option<&str>, chown_user: Option<&str>) {
@@ -996,6 +1073,7 @@ COPY ["src", "/app/src"]
         let df = render_custom_wrapper_dockerfile(
             "node:22-bookworm",
             Some("1000"),
+            DockerMode::Off,
             &["ripgrep".to_string()],
             &mise,
             Some("echo line1\necho line2"),
@@ -1068,5 +1146,72 @@ COPY ["src", "/app/src"]
             .expect_err("COPY through an escaping directory symlink must be rejected");
         assert!(dir_err.to_string().contains("escapes the Worktree root"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn docker_mode_hashes_preserve_off_invariance_and_render_pinned_apt_layers() {
+        let off = compute_env_v2_hash(
+            TargetArch::X86_64,
+            "curated",
+            "digest",
+            DockerMode::Off,
+            &[],
+            &[],
+            None,
+        );
+        let host = compute_env_v2_hash(
+            TargetArch::X86_64,
+            "curated",
+            "digest",
+            DockerMode::Host,
+            &[],
+            &[],
+            None,
+        );
+        let dind = compute_env_v2_hash(
+            TargetArch::X86_64,
+            "curated",
+            "digest",
+            DockerMode::Dind,
+            &[],
+            &[],
+            None,
+        );
+        assert_ne!(off, host);
+        assert_ne!(off, dind);
+        assert_ne!(host, dind);
+
+        let host_df = render_curated_derived_dockerfile(
+            "offrig/base:x86_64-abc",
+            DockerMode::Host,
+            &["ripgrep".to_string()],
+            &[],
+            None,
+        );
+        assert!(host_df.contains(DOCKER_APT_GPG_FINGERPRINT));
+        assert!(host_df.contains("docker-ce-cli docker-compose-plugin docker-buildx-plugin"));
+        assert!(!host_df.contains("containerd.io"));
+        // Docker layer comes before repo packages for cache reuse.
+        assert!(host_df.find("docker-ce-cli").unwrap() < host_df.find("ripgrep").unwrap());
+
+        let dind_df = render_curated_derived_dockerfile(
+            "offrig/base:x86_64-abc",
+            DockerMode::Dind,
+            &[],
+            &[],
+            None,
+        );
+        assert!(dind_df.contains("docker-ce docker-ce-cli containerd.io"));
+        assert!(dind_df.contains("fuse-overlayfs"));
+
+        let custom_dind = render_custom_wrapper_dockerfile(
+            "alpine:3.20",
+            Some("1000"),
+            DockerMode::Dind,
+            &[],
+            &[],
+            None,
+        );
+        assert!(custom_dind.contains("command -v dockerd"));
     }
 }
