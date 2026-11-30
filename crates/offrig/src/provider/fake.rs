@@ -41,7 +41,6 @@ struct FakeSandbox {
     info: SandboxInfo,
     workspace_dir: PathBuf,
     state_dir: PathBuf,
-    container_env: Vec<(String, String)>,
 }
 
 /// In-memory + directory-backed `Provider` adapter backed by a local `offrigd`
@@ -455,15 +454,6 @@ impl Provider for FakeProvider {
             SandboxKind::Isolated => format!("offrig-iso-{}-{iso_nonce}", req.repo_slug),
             SandboxKind::Builder => format!("offrig-builder-{}-{iso_nonce}", req.repo_slug),
         };
-        let mut container_env = Vec::new();
-        if effective_docker_mode == DockerMode::Host {
-            let project = if req.kind == SandboxKind::Isolated {
-                format!("offrig-{short}-{iso_nonce}")
-            } else {
-                format!("offrig-{short}")
-            };
-            container_env.push(("COMPOSE_PROJECT_NAME".to_string(), project));
-        }
         let base_dir = self.root_dir.join(&id_str);
         let workspace_dir = base_dir.join("workspace");
         let state_dir = base_dir.join("state");
@@ -554,7 +544,6 @@ impl Provider for FakeProvider {
                 info: info.clone(),
                 workspace_dir,
                 state_dir,
-                container_env,
             },
         );
         Ok(info)
@@ -654,40 +643,34 @@ impl Provider for FakeProvider {
     }
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
-        let (workspace_dir, state_dir, container_env) = {
+        let (workspace_dir, state_dir) = {
             let guard = self.state.lock().expect("fake provider mutex poisoned");
             let sb = guard
                 .sandboxes
                 .get(&id.0)
                 .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-            (
-                sb.workspace_dir.clone(),
-                sb.state_dir.clone(),
-                sb.container_env.clone(),
-            )
+            (sb.workspace_dir.clone(), sb.state_dir.clone())
         };
 
-        let mut cmd = Command::new(&self.worker_bin);
-        cmd.args([
-            "worker",
-            "--workspace",
-            workspace_dir.to_str().unwrap_or("/workspace"),
-            "--state-dir",
-            state_dir.to_str().unwrap_or("/tmp/offrig-state"),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-        for (k, v) in &container_env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().map_err(|err| {
-            ProviderError::WorkerSidecar(format!(
-                "failed spawning local Worker `{}`: {err}",
-                self.worker_bin.display()
-            ))
-        })?;
+        let mut child = Command::new(&self.worker_bin)
+            .args([
+                "worker",
+                "--workspace",
+                workspace_dir.to_str().unwrap_or("/workspace"),
+                "--state-dir",
+                state_dir.to_str().unwrap_or("/tmp/offrig-state"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| {
+                ProviderError::WorkerSidecar(format!(
+                    "failed spawning local Worker `{}`: {err}",
+                    self.worker_bin.display()
+                ))
+            })?;
 
         let stdout = child.stdout.take().expect("worker stdout was piped");
         let stdin = child.stdin.take().expect("worker stdin was piped");

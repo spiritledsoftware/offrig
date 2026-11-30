@@ -188,16 +188,11 @@ pub fn ssh_control_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("cm-%C")
 }
 
-/// Build the exact OpenSSH arguments for an `-W <remote_socket>` tunnel.
+/// Build the shared OpenSSH base flags used by both `-W` tunnels and one-shot commands.
 ///
 /// Intentionally does NOT pass `-o StrictHostKeyChecking=...` so user `~/.ssh/config`
 /// policy is respected safely under `BatchMode=yes`.
-pub fn build_ssh_tunnel_args(
-    host: &str,
-    remote_socket: &str,
-    control_path: &Path,
-    connect_timeout_secs: u64,
-) -> Vec<String> {
+fn build_ssh_base_args(control_path: &Path, connect_timeout_secs: u64) -> Vec<String> {
     vec![
         "-T".to_string(),
         "-e".to_string(),
@@ -220,11 +215,24 @@ pub fn build_ssh_tunnel_args(
         format!("ControlPersist={CONTROL_PERSIST_SECS}"),
         "-o".to_string(),
         format!("ControlPath={}", control_path.display()),
+    ]
+}
+
+/// Build the exact OpenSSH arguments for an `-W <remote_socket>` tunnel.
+pub fn build_ssh_tunnel_args(
+    host: &str,
+    remote_socket: &str,
+    control_path: &Path,
+    connect_timeout_secs: u64,
+) -> Vec<String> {
+    let mut args = build_ssh_base_args(control_path, connect_timeout_secs);
+    args.extend([
         "-W".to_string(),
         remote_socket.to_string(),
         "--".to_string(),
         host.to_string(),
-    ]
+    ]);
+    args
 }
 
 /// Build OpenSSH arguments for a one-shot remote command sharing the same `ControlMaster`.
@@ -234,32 +242,9 @@ pub fn build_ssh_exec_args(
     connect_timeout_secs: u64,
     remote_cmd: &str,
 ) -> Vec<String> {
-    vec![
-        "-T".to_string(),
-        "-e".to_string(),
-        "none".to_string(),
-        "-x".to_string(),
-        "-a".to_string(),
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        "ClearAllForwardings=yes".to_string(),
-        "-o".to_string(),
-        format!("ConnectTimeout={}", connect_timeout_secs.max(1)),
-        "-o".to_string(),
-        format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECS}"),
-        "-o".to_string(),
-        format!("ServerAliveCountMax={SERVER_ALIVE_COUNT_MAX}"),
-        "-o".to_string(),
-        "ControlMaster=auto".to_string(),
-        "-o".to_string(),
-        format!("ControlPersist={CONTROL_PERSIST_SECS}"),
-        "-o".to_string(),
-        format!("ControlPath={}", control_path.display()),
-        "--".to_string(),
-        host.to_string(),
-        remote_cmd.to_string(),
-    ]
+    let mut args = build_ssh_base_args(control_path, connect_timeout_secs);
+    args.extend(["--".to_string(), host.to_string(), remote_cmd.to_string()]);
+    args
 }
 
 struct BridgeState {
@@ -283,15 +268,7 @@ pub struct SshDockerTransport {
 
 impl SshDockerTransport {
     pub fn new(host: impl Into<String>, remote_socket: Option<String>) -> Self {
-        Self {
-            host: host.into(),
-            remote_socket: remote_socket.unwrap_or_else(|| DEFAULT_SSH_DOCKER_SOCKET.to_string()),
-            ssh_bin: resolve_ssh_bin(),
-            socket_dir_override: None,
-            connect_timeout_secs: 15,
-            stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
-            bridge: OnceCell::new(),
-        }
+        Self::with_ssh_bin(host, remote_socket, resolve_ssh_bin(), None)
     }
 
     /// Construct with an explicit `ssh` binary path and optional socket directory override
@@ -302,12 +279,15 @@ impl SshDockerTransport {
         ssh_bin: impl Into<String>,
         socket_dir_override: Option<PathBuf>,
     ) -> Self {
+        let connect_timeout_secs = crate::provider::docker::ssh_probe_timeout()
+            .map(|d| d.as_secs())
+            .unwrap_or(15);
         Self {
             host: host.into(),
             remote_socket: remote_socket.unwrap_or_else(|| DEFAULT_SSH_DOCKER_SOCKET.to_string()),
             ssh_bin: ssh_bin.into(),
             socket_dir_override,
-            connect_timeout_secs: 15,
+            connect_timeout_secs,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
             bridge: OnceCell::new(),
         }
@@ -730,8 +710,9 @@ pub async fn check_ssh_connectivity(
     .await
     .map_err(|_| {
         format!(
-            "timed out after {}s connecting to `{host}`",
-            timeout.as_secs()
+            "ssh_connectivity_timeout exceeded after {}s connecting to `{host}` (raise via {})",
+            timeout.as_secs(),
+            crate::provider::docker::ENV_DOCKER_TIMEOUT_SECS
         )
     })?
     .map_err(|err| format!("failed executing `{ssh_bin}`: {err}"))?;
@@ -744,6 +725,75 @@ pub async fn check_ssh_connectivity(
             .unwrap_or_else(|| format!("exit status {}", out.status));
         Err(diag)
     }
+}
+
+/// Actively test the OpenSSH `-W <remote_socket>` stream-local tunnel by opening a `-W`
+/// child and issuing a minimal `GET /_ping` HTTP/1.0 probe over stdio (`offrig rig doctor`).
+pub async fn probe_ssh_socket_tunnel(
+    ssh_bin: &str,
+    host: &str,
+    remote_socket: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let socket_dir = ensure_ssh_socket_dir().map_err(|e| e.to_string())?;
+    let control_path = ssh_control_path(&socket_dir);
+    let args = build_ssh_tunnel_args(host, remote_socket, &control_path, timeout.as_secs().max(1));
+
+    let probe_fut = async {
+        let mut child = Command::new(ssh_bin)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| format!("failed spawning `{ssh_bin}`: {err}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin
+                .write_all(b"GET /_ping HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                .await;
+            let _ = stdin.shutdown().await;
+        }
+
+        let mut stdout_buf = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut chunk = [0u8; 512];
+            if let Ok(n) = stdout.read(&mut chunk).await {
+                stdout_buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let mut stderr_buf = Vec::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                stderr.read_to_end(&mut stderr_buf),
+            )
+            .await;
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+
+        let stdout_text = String::from_utf8_lossy(&stdout_buf);
+        if stdout_text.starts_with("HTTP/") {
+            Ok(())
+        } else {
+            let stderr_text = String::from_utf8_lossy(&stderr_buf);
+            let diag = format_ssh_diagnostic(host, remote_socket, &stderr_text)
+                .unwrap_or_else(|| format!("no HTTP response received over `-W {remote_socket}`"));
+            Err(diag)
+        }
+    };
+
+    tokio::time::timeout(timeout, probe_fut)
+        .await
+        .map_err(|_| {
+            format!(
+                "ssh_socket_tunnel_timeout exceeded after {}s probing `{remote_socket}` on `{host}` (raise via {})",
+                timeout.as_secs(),
+                crate::provider::docker::ENV_DOCKER_TIMEOUT_SECS
+            )
+        })?
 }
 
 #[cfg(test)]

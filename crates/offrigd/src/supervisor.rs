@@ -258,7 +258,8 @@ async fn run_dind_supervisor(
                     write_marker_file(
                         failed_file,
                         &format!(
-                            "timed out after {}s waiting for dockerd at `{}`\n{tail}",
+                            "dind_boot_timeout exceeded after {}s waiting for dockerd at `{}` \
+                             (inspect `{DEFAULT_DIND_LOG}` inside the Sandbox)\n{tail}",
                             DIND_BOOT_TIMEOUT.as_secs(),
                             listen_socket.display()
                         ),
@@ -321,6 +322,18 @@ async fn run_dind_supervisor(
                             let backoff_secs = 1u64 << restart_times.len();
                             restart_times.push_back(now);
                             pending_restart = Some(now + Duration::from_secs(backoff_secs));
+                        } else if let Ok(mut log) = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(DEFAULT_DIND_LOG)
+                        {
+                            use std::io::Write;
+                            let _ = writeln!(
+                                log,
+                                "offrigd supervisor: dind_restart_budget exceeded ({} restarts in {}s); halting automatic dockerd restarts (run `offrig sandbox reset` to recover)",
+                                DIND_MAX_RESTARTS_IN_WINDOW,
+                                DIND_RESTART_WINDOW.as_secs()
+                            );
                         }
                     }
                 }
@@ -377,7 +390,7 @@ pub(crate) fn run_wait_ready(ready: &Path, failed: &Path, timeout_secs: u64) -> 
         }
         if Instant::now() >= deadline {
             eprintln!(
-                "timed out after {}s waiting for `{}`",
+                "docker_ready_timeout exceeded after {}s waiting for `{}` (configured via `--timeout-secs`)",
                 timeout_secs.max(1),
                 ready.display()
             );
@@ -603,40 +616,33 @@ pub(crate) fn resolve_socket_owner_from_tables(
     Ok((uid, gid))
 }
 
-fn find_passwd_uid_gid_by_name(passwd: &str, name: &str) -> Option<(u32, u32)> {
-    for line in passwd.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split(':');
-        let uname = fields.next()?;
-        let _pw = fields.next()?;
-        let uid = fields.next()?.parse::<u32>().ok()?;
-        let gid = fields.next()?.parse::<u32>().ok()?;
-        if uname == name {
-            return Some((uid, gid));
-        }
+fn parse_passwd_line(line: &str) -> Option<(&str, u32, u32)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
     }
-    None
+    let mut fields = line.split(':');
+    let uname = fields.next()?;
+    let _pw = fields.next()?;
+    let uid = fields.next()?.parse::<u32>().ok()?;
+    let gid = fields.next()?.parse::<u32>().ok()?;
+    Some((uname, uid, gid))
+}
+
+fn find_passwd_uid_gid_by_name(passwd: &str, name: &str) -> Option<(u32, u32)> {
+    passwd
+        .lines()
+        .filter_map(parse_passwd_line)
+        .find(|(uname, _, _)| *uname == name)
+        .map(|(_, uid, gid)| (uid, gid))
 }
 
 fn find_passwd_gid_by_uid(passwd: &str, target_uid: u32) -> Option<u32> {
-    for line in passwd.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split(':');
-        let _uname = fields.next()?;
-        let _pw = fields.next()?;
-        let uid = fields.next()?.parse::<u32>().ok()?;
-        let gid = fields.next()?.parse::<u32>().ok()?;
-        if uid == target_uid {
-            return Some(gid);
-        }
-    }
-    None
+    passwd
+        .lines()
+        .filter_map(parse_passwd_line)
+        .find(|(_, uid, _)| *uid == target_uid)
+        .map(|(_, _, gid)| gid)
 }
 
 fn find_group_gid_by_name(group: &str, name: &str) -> Option<u32> {
@@ -770,7 +776,7 @@ staff:x:50:
     }
 
     #[tokio::test]
-    async fn host_docker_proxy_forwards_bidirectionally_sets_0660_and_unlinks_on_sigterm() {
+    async fn host_docker_proxy_forwards_bidirectionally_and_sets_0660() {
         let tmp = ShortTempDir::new("proxy");
         let upstream_sock = tmp.path.join("upstream.sock");
         let listen_sock = tmp.path.join("docker.sock");
@@ -796,11 +802,6 @@ staff:x:50:
             }
         });
 
-        // Spawn real `offrigd supervisor --host-docker` child so we test SIGTERM cleanup cleanly.
-        let bin = std::env::current_exe().unwrap();
-        // Run proxy directly in a background thread? No: let's test the proxy via `tokio::spawn`
-        // with `apply_socket_ownership_and_mode` and also test `wait-ready` directly!
-        let _ = bin;
         let listener = UnixListener::bind(&listen_sock).unwrap();
         apply_socket_ownership_and_mode(&listen_sock, None).unwrap();
         let mode = fs::metadata(&listen_sock).unwrap().permissions().mode() & 0o777;

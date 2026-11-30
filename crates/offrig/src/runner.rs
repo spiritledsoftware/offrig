@@ -1228,12 +1228,29 @@ async fn execute_on_acquired_sandbox_core(
         })
     };
 
+    let mut run_env = req.remote_env.clone();
+    // For `docker = "host"`, inject default `COMPOSE_PROJECT_NAME=offrig-<wt12>`
+    // (or `-<iso8>` for `--isolated`) below `[run.env]` and CLI `-e` overrides so
+    // it never gets baked into container config or leaked by `docker commit` (ADR-0012).
+    if req.config.run.docker == crate::config::DockerMode::Host
+        && !run_env.iter().any(|(k, _)| k == "COMPOSE_PROJECT_NAME")
+    {
+        let short_wt = &req.layout.worktree_hash[..req.layout.worktree_hash.len().min(12)];
+        let compose_project = if req.isolated {
+            let suffix = sandbox_name.rsplit('-').next().unwrap_or("iso");
+            format!("offrig-{short_wt}-{suffix}")
+        } else {
+            format!("offrig-{short_wt}")
+        };
+        run_env.push(("COMPOSE_PROJECT_NAME".to_string(), compose_project));
+    }
+
     let run = match session
         .start_run(RunStart {
             run_id: 0,
             argv: req.cmd.clone(),
             cwd: req.layout.relative_cwd.clone(),
-            env: req.remote_env.clone(),
+            env: run_env,
             stdin_closed: req.stdin_closed,
             pty: req.pty,
         })

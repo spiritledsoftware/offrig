@@ -520,6 +520,17 @@ pub async fn build_provider_for_rig(
     rig: &RigConfig,
     docker_host_env: Option<&str>,
 ) -> Result<Arc<dyn Provider>, OffrigError> {
+    build_provider_for_rig_with_ssh_bin(rig, docker_host_env, None).await
+}
+
+/// Variant of [`build_provider_for_rig`] accepting an explicit `ssh` binary override
+/// (keeping `DockerProvider`/`LocalDockerTransport`/`SshDockerTransport` encapsulated
+/// behind the `provider` seam).
+pub async fn build_provider_for_rig_with_ssh_bin(
+    rig: &RigConfig,
+    docker_host_env: Option<&str>,
+    ssh_bin: Option<&str>,
+) -> Result<Arc<dyn Provider>, OffrigError> {
     match &rig.provider {
         RigProviderConfig::Local { socket } => {
             let transport = Arc::new(
@@ -529,7 +540,15 @@ pub async fn build_provider_for_rig(
             Ok(Arc::new(provider))
         }
         RigProviderConfig::Ssh { host, socket } => {
-            let transport = Arc::new(SshDockerTransport::new(host.clone(), socket.clone()));
+            let transport = match ssh_bin {
+                Some(bin) => Arc::new(SshDockerTransport::with_ssh_bin(
+                    host.clone(),
+                    socket.clone(),
+                    bin.to_string(),
+                    None,
+                )),
+                None => Arc::new(SshDockerTransport::new(host.clone(), socket.clone())),
+            };
             let provider = DockerProvider::new(transport)?;
             Ok(Arc::new(provider))
         }

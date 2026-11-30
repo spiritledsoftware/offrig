@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -15,19 +15,17 @@ use crate::config::{
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
-use crate::provider::docker::{DockerProvider, LocalDockerTransport};
+use crate::provider::docker::ssh_probe_timeout;
 use crate::provider::sidecar::WorkerSidecarLocator;
 use crate::provider::ssh::{
-    SshDockerTransport, check_ssh_binary, check_ssh_connectivity,
-    probe_remote_ssh_socket_candidates, resolve_ssh_bin,
+    check_ssh_binary, check_ssh_connectivity, probe_remote_ssh_socket_candidates,
+    probe_ssh_socket_tunnel, resolve_ssh_bin,
 };
 use crate::provider::{
-    ContainerRuntimeKind, DockerTransport, Provider, SandboxFilter, SnapshotFilter, TargetArch,
-    build_provider_for_rig,
+    ContainerRuntimeKind, Provider, SandboxFilter, SnapshotFilter, TargetArch,
+    build_provider_for_rig_with_ssh_bin,
 };
 use crate::telemetry::TELEMETRY_SCHEMA_VERSION;
-
-const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Result of executing an `offrig rig` command (carries non-zero exit code `125`
 /// while still emitting a valid `schema_version: 1` JSON envelope on `status`/`doctor`).
@@ -352,7 +350,11 @@ fn run_rig_ls(
         } else {
             format!("  {}", e.name)
         };
-        let hd = if e.provider == "daytona" {
+        let is_daytona = cfg
+            .rigs
+            .get(&e.name)
+            .is_some_and(|r| matches!(r.provider, RigProviderConfig::Daytona { .. }));
+        let hd = if is_daytona {
             "n/a"
         } else if e.allow_host_docker {
             "allowed"
@@ -416,10 +418,9 @@ async fn run_rig_add(
                 idle_minutes: p.idle_minutes,
             };
             if !p.no_probe {
-                let transport = Arc::new(
-                    LocalDockerTransport::discover_for_rig(p.socket, docker_host_env).await?,
-                );
-                let prov = DockerProvider::new(transport)?;
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, docker_host_env, Some(ssh_bin))
+                        .await?;
                 let caps = prov.probe().await?;
                 note = Some(format!(
                     "Probed {} {} ({})",
@@ -440,16 +441,25 @@ async fn run_rig_add(
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
 
+            let probe_timeout = ssh_probe_timeout()?;
             let mut final_socket = p.socket.map(str::to_owned);
             if !p.no_probe {
                 if let Some(ref explicit_sock) = final_socket {
-                    let transport = Arc::new(SshDockerTransport::with_ssh_bin(
-                        host,
-                        Some(explicit_sock.clone()),
-                        ssh_bin,
-                        None,
-                    ));
-                    let prov = DockerProvider::new(transport)?;
+                    let probe_rig = RigConfig {
+                        name: p.name.to_string(),
+                        provider: RigProviderConfig::Ssh {
+                            host: host.to_string(),
+                            socket: Some(explicit_sock.clone()),
+                        },
+                        allow_host_docker: p.allow_host_docker,
+                        idle_minutes: p.idle_minutes,
+                    };
+                    let prov = build_provider_for_rig_with_ssh_bin(
+                        &probe_rig,
+                        docker_host_env,
+                        Some(ssh_bin),
+                    )
+                    .await?;
                     let caps = prov.probe().await?;
                     note = Some(format!(
                         "Probed {} {} ({}) via {explicit_sock}",
@@ -459,18 +469,25 @@ async fn run_rig_add(
                     ));
                 } else {
                     let discovered =
-                        probe_remote_ssh_socket_candidates(ssh_bin, host, SSH_PROBE_TIMEOUT)
-                            .await?;
+                        probe_remote_ssh_socket_candidates(ssh_bin, host, probe_timeout).await?;
                     let mut chosen: Option<(String, crate::provider::RigCapabilities)> = None;
                     let mut last_err: Option<String> = None;
                     for cand in &discovered.accessible {
-                        let transport = Arc::new(SshDockerTransport::with_ssh_bin(
-                            host,
-                            Some(cand.clone()),
-                            ssh_bin,
-                            None,
-                        ));
-                        let prov = DockerProvider::new(transport)?;
+                        let probe_rig = RigConfig {
+                            name: p.name.to_string(),
+                            provider: RigProviderConfig::Ssh {
+                                host: host.to_string(),
+                                socket: Some(cand.clone()),
+                            },
+                            allow_host_docker: p.allow_host_docker,
+                            idle_minutes: p.idle_minutes,
+                        };
+                        let prov = build_provider_for_rig_with_ssh_bin(
+                            &probe_rig,
+                            docker_host_env,
+                            Some(ssh_bin),
+                        )
+                        .await?;
                         match prov.probe().await {
                             Ok(caps) => {
                                 chosen = Some((cand.clone(), caps));
@@ -760,7 +777,7 @@ async fn probe_single_rig_status(
 
     let started = Instant::now();
     let provider: Arc<dyn Provider> =
-        match build_provider_with_ssh_bin(rig, docker_host_env, ssh_bin).await {
+        match build_provider_for_rig_with_ssh_bin(rig, docker_host_env, Some(ssh_bin)).await {
             Ok(p) => p,
             Err(err) => return base_entry(Some(err.to_string())),
         };
@@ -811,25 +828,6 @@ async fn probe_single_rig_status(
     }
 }
 
-async fn build_provider_with_ssh_bin(
-    rig: &RigConfig,
-    docker_host_env: Option<&str>,
-    ssh_bin: &str,
-) -> Result<Arc<dyn Provider>, OffrigError> {
-    match &rig.provider {
-        RigProviderConfig::Ssh { host, socket } => {
-            let transport = Arc::new(SshDockerTransport::with_ssh_bin(
-                host.clone(),
-                socket.clone(),
-                ssh_bin.to_string(),
-                None,
-            ));
-            Ok(Arc::new(DockerProvider::new(transport)?))
-        }
-        _ => build_provider_for_rig(rig, docker_host_env).await,
-    }
-}
-
 async fn run_rig_doctor(
     cfg: &ResolvedConfig,
     name: Option<&str>,
@@ -842,8 +840,45 @@ async fn run_rig_doctor(
         .clone()
         .unwrap_or_else(|| "local".to_string());
     let target_name = name.unwrap_or(default_rig.as_str());
-    let rig = cfg.resolve_rig(target_name)?;
 
+    // Keep dangling `default_rig` diagnostic-friendly in `rig doctor` (flagging it in
+    // `config_valid` instead of aborting before emitting `RigDoctorEnvelope`).
+    let rig = match cfg.resolve_rig(target_name) {
+        Ok(r) => r,
+        Err(_) if name.is_none() => {
+            let mut checks = Vec::with_capacity(10);
+            checks.push(DoctorCheck {
+                id: "config_valid".to_string(),
+                status: DoctorCheckStatus::Fail,
+                detail: format!("`default_rig = \"{target_name}\"` points to an unconfigured Rig"),
+                hint: Some(format!(
+                    "Run `offrig rig default local` or `offrig rig add {target_name} ...`."
+                )),
+            });
+            for id in [
+                "provider_supported",
+                "ssh_binary",
+                "ssh_connectivity",
+                "ssh_socket_tunnel",
+                "daemon_reachable",
+                "arch_supported",
+                "worker_sidecar",
+                "docker_modes",
+                "runtime_compatibility",
+            ] {
+                checks.push(DoctorCheck {
+                    id: id.to_string(),
+                    status: DoctorCheckStatus::Warn,
+                    detail: "skipped (default Rig is not configured)".to_string(),
+                    hint: None,
+                });
+            }
+            return finish_doctor_raw(target_name, "unknown", "-", checks, json);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let probe_timeout = ssh_probe_timeout()?;
     let mut checks: Vec<DoctorCheck> = Vec::with_capacity(10);
 
     // 1. config_valid (flags dangling default_rig as a warning).
@@ -929,7 +964,7 @@ async fn run_rig_doctor(
             }
 
             if ssh_ready {
-                match check_ssh_connectivity(ssh_bin, host, SSH_PROBE_TIMEOUT).await {
+                match check_ssh_connectivity(ssh_bin, host, probe_timeout).await {
                     Ok(()) => checks.push(DoctorCheck {
                         id: "ssh_connectivity".to_string(),
                         status: DoctorCheckStatus::Pass,
@@ -957,17 +992,11 @@ async fn run_rig_doctor(
 
             let eff_sock = socket.as_deref().unwrap_or(DEFAULT_SSH_DOCKER_SOCKET);
             if ssh_ready {
-                let transport = Arc::new(SshDockerTransport::with_ssh_bin(
-                    host.clone(),
-                    Some(eff_sock.to_string()),
-                    ssh_bin.to_string(),
-                    None,
-                ));
-                match transport.connect(SSH_PROBE_TIMEOUT).await {
-                    Ok(_) => checks.push(DoctorCheck {
+                match probe_ssh_socket_tunnel(ssh_bin, host, eff_sock, probe_timeout).await {
+                    Ok(()) => checks.push(DoctorCheck {
                         id: "ssh_socket_tunnel".to_string(),
                         status: DoctorCheckStatus::Pass,
-                        detail: format!("OpenSSH -W tunnel ready for `{eff_sock}`"),
+                        detail: format!("OpenSSH `-W {eff_sock}` tunnel responded to /_ping"),
                         hint: None,
                     }),
                     Err(err) => {
@@ -975,7 +1004,7 @@ async fn run_rig_doctor(
                         checks.push(DoctorCheck {
                             id: "ssh_socket_tunnel".to_string(),
                             status: DoctorCheckStatus::Fail,
-                            detail: err.to_string(),
+                            detail: err,
                             hint: Some(format!(
                                 "Verify `AllowStreamLocalForwarding yes` and `{eff_sock}` permissions on `{host}`."
                             )),
@@ -1015,7 +1044,7 @@ async fn run_rig_doctor(
 
     // 6. daemon_reachable
     let caps_res = if ssh_ready {
-        match build_provider_with_ssh_bin(&rig, docker_host_env, ssh_bin).await {
+        match build_provider_for_rig_with_ssh_bin(&rig, docker_host_env, Some(ssh_bin)).await {
             Ok(p) => {
                 let t0 = Instant::now();
                 p.probe()
@@ -1186,6 +1215,22 @@ fn finish_doctor(
     checks: Vec<DoctorCheck>,
     json: bool,
 ) -> Result<RigCommandOutcome, OffrigError> {
+    finish_doctor_raw(
+        &rig.name,
+        rig.provider_kind(),
+        &rig.endpoint_summary(),
+        checks,
+        json,
+    )
+}
+
+fn finish_doctor_raw(
+    rig_name: &str,
+    provider_kind: &str,
+    endpoint: &str,
+    checks: Vec<DoctorCheck>,
+    json: bool,
+) -> Result<RigCommandOutcome, OffrigError> {
     let pass = checks
         .iter()
         .filter(|c| c.status == DoctorCheckStatus::Pass)
@@ -1204,9 +1249,9 @@ fn finish_doctor(
     if json {
         let env = RigDoctorEnvelope {
             schema_version: TELEMETRY_SCHEMA_VERSION,
-            rig: rig.name.clone(),
-            provider: rig.provider_kind().to_string(),
-            endpoint: rig.endpoint_summary(),
+            rig: rig_name.to_string(),
+            provider: provider_kind.to_string(),
+            endpoint: endpoint.to_string(),
             ok,
             pass,
             warn,
@@ -1221,12 +1266,7 @@ fn finish_doctor(
         });
     }
 
-    let mut out = format!(
-        "Rig doctor: {} ({}, {})\n",
-        rig.name,
-        rig.provider_kind(),
-        rig.endpoint_summary()
-    );
+    let mut out = format!("Rig doctor: {rig_name} ({provider_kind}, {endpoint})\n");
     for c in &checks {
         let badge = match c.status {
             DoctorCheckStatus::Pass => "PASS",
@@ -1616,6 +1656,27 @@ echo "OK:{mock_sock}"
         assert_eq!(doc_v["ok"], true);
         assert_eq!(doc_v["fail"], 0);
         assert_eq!(doc_v["checks"].as_array().unwrap().len(), 10);
+
+        // Dangling default_rig emits RigDoctorEnvelope with config_valid=fail instead of aborting.
+        let dangling_cfg = tmp.path.join("dangling.toml");
+        fs::write(&dangling_cfg, "default_rig = \"ghost\"\n").unwrap();
+        let dangling_doc = run_rig_with_paths(
+            &RigCommand::Doctor {
+                name: None,
+                json: true,
+            },
+            &dangling_cfg,
+            None,
+            stub_ssh.to_str().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dangling_doc.exit_code, 125);
+        let dv: serde_json::Value = serde_json::from_str(&dangling_doc.output).unwrap();
+        assert_eq!(dv["ok"], false);
+        assert_eq!(dv["checks"][0]["id"], "config_valid");
+        assert_eq!(dv["checks"][0]["status"], "fail");
 
         server_task.abort();
     }

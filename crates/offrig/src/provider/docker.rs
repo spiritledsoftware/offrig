@@ -47,6 +47,14 @@ pub const DEFAULT_CONTROL_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 900;
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Resolve the SSH probe / connect timeout, honoring `OFFRIG_DOCKER_TIMEOUT_SECS`
+/// (defaulting to `15s` for remote SSH Rigs).
+pub fn ssh_probe_timeout() -> Result<Duration, ProviderError> {
+    let secs = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?
+        .unwrap_or(REMOTE_PROBE_TIMEOUT.as_secs());
+    Ok(Duration::from_secs(secs))
+}
 const STREAMING_CLIENT_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
 const WORKER_REMOTE_DIR: &str = "/usr/local/lib/offrig";
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
@@ -850,6 +858,34 @@ impl DockerProvider {
         Ok(None)
     }
 
+    /// Read `(docker_mode, runtime_user)` labels from an existing container without
+    /// silently swallowing transport/daemon errors (prevents failing open to UID 0).
+    async fn inspect_container_docker_meta(
+        &self,
+        container_id: &str,
+    ) -> Result<(DockerMode, Option<String>), ProviderError> {
+        let control = self.control().await?;
+        let inspected = control
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|err| match err {
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                } => ProviderError::SandboxNotFound(container_id.to_string()),
+                other => self.map_control_err("failed inspecting Sandbox metadata", other),
+            })?;
+        let labels = inspected.config.and_then(|c| c.labels).unwrap_or_default();
+        let docker_mode = labels
+            .get("dev.offrig.docker_mode")
+            .and_then(|m| DockerMode::from_label(m))
+            .unwrap_or(DockerMode::Off);
+        let runtime_user = labels
+            .get("dev.offrig.runtime_user")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok((docker_mode, runtime_user))
+    }
+
     async fn exec_collect_output(
         &self,
         container_id: &str,
@@ -1491,7 +1527,6 @@ impl Provider for DockerProvider {
 
         let mut supervisor_cmd = vec![WORKER_REMOTE_PATH.to_string(), "supervisor".to_string()];
         let mut container_volumes: Option<Vec<String>> = None;
-        let mut container_env: Option<Vec<String>> = None;
         let mut container_user: Option<String> = None;
 
         match effective_docker_mode {
@@ -1522,11 +1557,6 @@ impl Provider for DockerProvider {
                     supervisor_cmd.push("--socket-user".to_string());
                     supervisor_cmd.push(ru.clone());
                 }
-                let compose_project = match iso_nonce.as_deref() {
-                    Some(n) => format!("offrig-{short_wt}-{n}"),
-                    None => format!("offrig-{short_wt}"),
-                };
-                container_env = Some(vec![format!("COMPOSE_PROJECT_NAME={compose_project}")]);
             }
         }
         let host_config = has_host_config.then_some(hc);
@@ -1536,10 +1566,12 @@ impl Provider for DockerProvider {
         // ignores any custom image `ENTRYPOINT`, normalizes the container's `Entrypoint` to
         // `null`, and launches `offrigd supervisor` directly as PID 1 without leaking a
         // supervisor `Entrypoint` onto future `docker commit` Snapshots.
+        // Note: `COMPOSE_PROJECT_NAME=offrig-<wt12>` is injected per-Run by `runner.rs`
+        // (below `[run.env]` and `-e`) rather than baked into `ContainerCreateBody.env`, so
+        // Moby's `commit` `merge()` can never leak it into Saved or Deps Snapshots (ADR-0012).
         let body = ContainerCreateBody {
             image: Some(req.snapshot.tag.clone()),
             user: container_user,
-            env: container_env,
             volumes: container_volumes,
             entrypoint: Some(vec![String::new()]),
             cmd: Some(supervisor_cmd),
@@ -1609,15 +1641,7 @@ impl Provider for DockerProvider {
         }
 
         // Wait 1 RTT for nested Docker readiness when `docker_mode != Off` (ADR-0012).
-        let docker_mode = control
-            .inspect_container(&id.0, None)
-            .await
-            .ok()
-            .and_then(|c| c.config)
-            .and_then(|cfg| cfg.labels)
-            .and_then(|l| l.get("dev.offrig.docker_mode").cloned())
-            .and_then(|m| DockerMode::from_label(&m))
-            .unwrap_or(DockerMode::Off);
+        let (docker_mode, _) = self.inspect_container_docker_meta(&id.0).await?;
 
         if let Some((ready_path, failed_path, timeout_secs)) = match docker_mode {
             DockerMode::Off => None,
@@ -1646,7 +1670,7 @@ impl Provider for DockerProvider {
                 .await?;
             if exit_code != 0 {
                 return Err(ProviderError::Other(format!(
-                    "nested Docker (`docker = \"{}\"` ) failed to become ready in Sandbox `{}`: {}",
+                    "nested Docker (`docker = \"{}\"`) failed to become ready in Sandbox `{}`: {}",
                     docker_mode.as_str(),
                     id.0,
                     stderr.trim()
@@ -1658,14 +1682,10 @@ impl Provider for DockerProvider {
 
     async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
         let control = self.control().await?;
-        let is_dind = control
-            .inspect_container(&id.0, None)
-            .await
-            .ok()
-            .and_then(|c| c.config)
-            .and_then(|cfg| cfg.labels)
-            .and_then(|l| l.get("dev.offrig.docker_mode").cloned())
-            .is_some_and(|m| m == "dind");
+        let is_dind = matches!(
+            self.inspect_container_docker_meta(&id.0).await,
+            Ok((DockerMode::Dind, _))
+        );
         let grace = if is_dind { 10 } else { 5 };
         let opts = StopContainerOptionsBuilder::default().t(grace).build();
         match control.stop_container(&id.0, Some(opts)).await {
@@ -1803,26 +1823,13 @@ impl Provider for DockerProvider {
         let control = self.control().await?;
         // When PID 1 ran as root for `dind`/`host`, exec `offrigd worker` as the image's
         // declared non-root `runtime_user` so user Runs never execute as UID 0 (ADR-0012).
-        let worker_user = control
-            .inspect_container(&id.0, None)
-            .await
-            .ok()
-            .and_then(|c| c.config)
-            .and_then(|cfg| cfg.labels)
-            .and_then(|labels| {
-                let mode = labels
-                    .get("dev.offrig.docker_mode")
-                    .and_then(|m| DockerMode::from_label(m))
-                    .unwrap_or(DockerMode::Off);
-                if mode != DockerMode::Off {
-                    labels
-                        .get("dev.offrig.runtime_user")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                } else {
-                    None
-                }
-            });
+        // Propagate inspect errors so transient failures never silently fail open to root.
+        let (docker_mode, runtime_user) = self.inspect_container_docker_meta(&id.0).await?;
+        let worker_user = if docker_mode != DockerMode::Off {
+            runtime_user
+        } else {
+            None
+        };
 
         let exec = control
             .create_exec(
