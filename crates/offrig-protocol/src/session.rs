@@ -7,12 +7,12 @@ use crate::driver::{Substream, YamuxHandle, spawn_yamux_driver};
 use crate::handshake::client_handshake;
 use crate::wire::{
     ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, read_envelope, read_msgpack_frame,
-    write_chunked_envelope, write_envelope, write_msgpack_frame,
+    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK, read_envelope,
+    read_msgpack_frame, write_chunked_envelope, write_envelope, write_msgpack_frame,
 };
 use crate::{
-    ClientHello, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunStart, ServerHello,
-    StreamTag,
+    ClientHello, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
+    ServerHello, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest, SyncPlanResponse,
 };
 
 /// Client-side multiplexed session to an `offrigd` **Worker** over any byte stream.
@@ -64,14 +64,79 @@ impl WorkerSession {
 
     /// Execute a unary `Ping` on a fresh `0x01` Control RPC substream.
     pub async fn ping(&self) -> Result<(), ProtocolError> {
-        let mut stream = self.open_substream(StreamTag::Control).await?;
-        write_msgpack_frame(&mut stream, &ControlRequest::Ping, &self.limits).await?;
-        let response: ControlResponse = read_msgpack_frame(&mut stream, &self.limits).await?;
-        let _ = stream.shutdown().await;
-        match response {
+        match self.control_rpc(&ControlRequest::Ping).await? {
             ControlResponse::Pong => Ok(()),
             ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for Ping: {other:?}"
+            ))),
         }
+    }
+
+    /// Execute a unary `SyncPlan` on a fresh `0x01` Control RPC substream.
+    pub async fn sync_plan(&self, req: SyncPlanRequest) -> Result<SyncPlanResponse, ProtocolError> {
+        match self.control_rpc(&ControlRequest::SyncPlan(req)).await? {
+            ControlResponse::SyncPlan(resp) => Ok(resp),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for SyncPlan: {other:?}"
+            ))),
+        }
+    }
+
+    /// Forward an out-of-band signal to an active **Run** on a fresh `0x01` Control RPC substream.
+    pub async fn send_signal(
+        &self,
+        run_id: u64,
+        signal: RunSignalKind,
+    ) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::RunSignal { run_id, signal })
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for RunSignal: {other:?}"
+            ))),
+        }
+    }
+
+    /// Forward an out-of-band PTY window resize to an active **Run** on a fresh `0x01` substream.
+    pub async fn resize_pty(&self, run_id: u64, cols: u16, rows: u16) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::RunResizePty { run_id, cols, rows })
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for RunResizePty: {other:?}"
+            ))),
+        }
+    }
+
+    /// Open a `0x02` `SyncBlob` substream and write its initial `SyncBlobStart` header.
+    pub async fn open_sync_blob(
+        &self,
+        start: SyncBlobStart,
+    ) -> Result<SyncBlobWriter, ProtocolError> {
+        let mut stream = self.open_substream(StreamTag::SyncBlob).await?;
+        write_msgpack_frame(&mut stream, &start, &self.limits).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(SyncBlobWriter {
+            reader,
+            writer,
+            limits: self.limits.clone(),
+        })
+    }
+
+    async fn control_rpc(&self, req: &ControlRequest) -> Result<ControlResponse, ProtocolError> {
+        let mut stream = self.open_substream(StreamTag::Control).await?;
+        write_msgpack_frame(&mut stream, req, &self.limits).await?;
+        let response: ControlResponse = read_msgpack_frame(&mut stream, &self.limits).await?;
+        let _ = stream.shutdown().await;
+        Ok(response)
     }
 
     /// Start a self-contained non-PTY **Run** on a fresh `0x03` substream.
@@ -226,6 +291,44 @@ impl RunOutput {
             }
             other => Err(ProtocolError::InvalidFrame(format!(
                 "unknown 0x03 Worker frame kind 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Client-side handle for streaming compressed `0x02` `SyncBlob` payload bytes
+/// and awaiting the Worker's `SyncBlobAck`.
+pub struct SyncBlobWriter {
+    reader: tokio::io::ReadHalf<Substream>,
+    writer: tokio::io::WriteHalf<Substream>,
+    limits: ProtocolLimits,
+}
+
+impl SyncBlobWriter {
+    /// Write compressed payload bytes onto the `0x02` substream.
+    pub async fn write_all(&mut self, data: &[u8]) -> Result<(), ProtocolError> {
+        self.writer.write_all(data).await?;
+        Ok(())
+    }
+
+    /// Flush and half-close the write side of the `0x02` substream, then read
+    /// the terminal `SyncBlobAck` (or structured `ErrorFrame`).
+    pub async fn finish(mut self) -> Result<SyncBlobAck, ProtocolError> {
+        self.writer.flush().await?;
+        self.writer.shutdown().await?;
+        let Some((kind, payload)) = read_envelope(&mut self.reader, &self.limits).await? else {
+            return Err(ProtocolError::InvalidFrame(
+                "SyncBlob substream closed before SyncBlobAck was received".to_string(),
+            ));
+        };
+        match kind {
+            SYNC_WORKER_ACK => Ok(rmp_serde::from_slice(&payload)?),
+            SUBSTREAM_ERROR_KIND => {
+                let err: ErrorFrame = rmp_serde::from_slice(&payload)?;
+                Err(err.into())
+            }
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unknown 0x02 Worker frame kind 0x{other:02x}"
             ))),
         }
     }

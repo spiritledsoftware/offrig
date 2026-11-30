@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::sync::{SyncPlanRequest, SyncPlanResponse};
 use crate::{ErrorFrame, ProtocolError, ProtocolLimits};
 
 /// Wire protocol version negotiated during `ServerHello` / `ClientHello`.
@@ -60,11 +61,32 @@ pub struct ClientHello {
     pub client_version: String,
 }
 
+/// PTY dimensions requested for an interactive **Run**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySpec {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// POSIX signals that can be forwarded out-of-band to an active **Run**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSignalKind {
+    Int,
+    Term,
+    Kill,
+    Hup,
+    Quit,
+}
+
 /// Unary request sent on a `0x01` Control RPC substream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlRequest {
     Ping,
+    SyncPlan(SyncPlanRequest),
+    RunSignal { run_id: u64, signal: RunSignalKind },
+    RunResizePty { run_id: u64, cols: u16, rows: u16 },
 }
 
 /// Unary response returned on a `0x01` Control RPC substream.
@@ -72,6 +94,8 @@ pub enum ControlRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlResponse {
     Pong,
+    Ok,
+    SyncPlan(SyncPlanResponse),
     Error(ErrorFrame),
 }
 
@@ -83,6 +107,8 @@ pub struct RunStart {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub stdin_closed: bool,
+    #[serde(default)]
+    pub pty: Option<PtySpec>,
 }
 
 /// Terminal completion frame sent by the Worker on a `0x03` Run substream.
@@ -90,7 +116,14 @@ pub struct RunStart {
 pub struct RunComplete {
     pub exit_code: i32,
     pub signal: Option<i32>,
+    #[serde(default)]
+    pub peak_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub cpu_ms: Option<u64>,
 }
+
+/// Worker → Client binary envelope kind for `0x02` `SyncBlob` completion ack.
+pub(crate) const SYNC_WORKER_ACK: u8 = 0x01;
 
 /// Client → Worker binary envelope kinds on a `0x03` Run substream after `RunStart`.
 pub(crate) const RUN_CLIENT_STDIN: u8 = 0x01;

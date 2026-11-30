@@ -93,6 +93,7 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: false,
+            pty: None,
         })
         .await
         .expect("start_run");
@@ -126,6 +127,7 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();
@@ -172,6 +174,7 @@ async fn silent_child_is_killed_when_worker_session_closes() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();

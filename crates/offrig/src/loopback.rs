@@ -98,6 +98,7 @@ pub async fn run_loopback(worker: Option<PathBuf>, cmd: Vec<String>) -> Result<u
             cwd: None,
             env: Vec::new(),
             stdin_closed: false,
+            pty: None,
         })
         .await?;
 
