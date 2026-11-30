@@ -163,9 +163,6 @@ pub struct ResolvedConfig {
     pub sync: ResolvedSyncConfig,
     pub resources: ResolvedResourcesConfig,
     pub run: ResolvedRunConfig,
-    pub configured_rigs: BTreeMap<String, String>,
-    pub configured_secrets: Vec<String>,
-    pub git_credential_hosts: Vec<String>,
 }
 
 impl ResolvedConfig {
@@ -931,9 +928,6 @@ struct ConfigLayerMerger {
     run_secrets: Vec<String>,
     run_ports: Vec<PortMapping>,
     run_env: BTreeMap<String, EnvDirective>,
-    configured_rigs: BTreeMap<String, String>,
-    configured_secrets: Vec<String>,
-    git_credential_hosts: Vec<String>,
 }
 
 impl ConfigLayerMerger {
@@ -945,23 +939,6 @@ impl ConfigLayerMerger {
     ) -> Result<(), OffrigError> {
         if let Some(rig) = cfg.default_rig {
             self.default_rig = Some(rig.into_inner());
-        }
-        for (name, rig) in cfg.rigs {
-            self.configured_rigs
-                .insert(name, rig.into_inner().provider.into_inner());
-        }
-        for name in cfg.secrets.keys() {
-            if !self.configured_secrets.contains(name) {
-                self.configured_secrets.push(name.clone());
-            }
-        }
-        if let Some(git) = cfg.git {
-            for host in git.credential_hosts {
-                let h = host.into_inner();
-                if !self.git_credential_hosts.contains(&h) {
-                    self.git_credential_hosts.push(h);
-                }
-            }
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
@@ -1023,19 +1000,6 @@ impl ConfigLayerMerger {
                 ));
             }
             self.local_rig = Some(val.to_string());
-        }
-        for name in cfg.secrets.keys() {
-            if !self.configured_secrets.contains(name) {
-                self.configured_secrets.push(name.clone());
-            }
-        }
-        if let Some(git) = cfg.git {
-            for host in git.credential_hosts {
-                let h = host.into_inner();
-                if !self.git_credential_hosts.contains(&h) {
-                    self.git_credential_hosts.push(h);
-                }
-            }
         }
         self.apply_sections(
             path,
@@ -1433,9 +1397,6 @@ impl ConfigLayerMerger {
                 ports: self.run_ports,
                 env: self.run_env,
             },
-            configured_rigs: self.configured_rigs,
-            configured_secrets: self.configured_secrets,
-            git_credential_hosts: self.git_credential_hosts,
         })
     }
 }

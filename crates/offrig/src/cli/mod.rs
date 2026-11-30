@@ -155,7 +155,7 @@ pub enum SnapCommand {
         /// Rebuild even when a cached Snapshot already exists.
         #[arg(long)]
         force: bool,
-        /// Disable Docker layer cache during Base Snapshot builds.
+        /// Disable image layer cache during Base Snapshot builds.
         #[arg(long = "no-cache")]
         no_cache: bool,
         /// Target Rig name.
@@ -218,6 +218,20 @@ pub enum SnapCommand {
         #[arg(long)]
         rig: Option<String>,
     },
+}
+
+impl SnapCommand {
+    pub fn rig(&self) -> Option<&str> {
+        match self {
+            Self::Ls { rig, .. }
+            | Self::Build { rig, .. }
+            | Self::Save { rig, .. }
+            | Self::Inspect { rig, .. }
+            | Self::Rollback { rig, .. }
+            | Self::Prune { rig, .. }
+            | Self::Rm { rig, .. } => rig.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -291,13 +305,26 @@ pub enum SandboxCommand {
         /// Target memory limit in MiB (>= 64).
         #[arg(long)]
         memory: Option<u64>,
-        /// Target disk limit in MiB (rejected on DockerProvider).
+        /// Target disk limit in MiB (rejected on Providers without live disk resize).
         #[arg(long)]
         disk: Option<u64>,
         /// Target Rig name.
         #[arg(long)]
         rig: Option<String>,
     },
+}
+
+impl SandboxCommand {
+    pub fn rig(&self) -> Option<&str> {
+        match self {
+            Self::Ls { rig, .. }
+            | Self::Status { rig, .. }
+            | Self::Stop { rig, .. }
+            | Self::Rm { rig, .. }
+            | Self::Reset { rig }
+            | Self::Resize { rig, .. } => rig.as_deref(),
+        }
+    }
 }
 
 /// Arguments for `offrig init`.

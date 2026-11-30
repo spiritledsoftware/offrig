@@ -978,6 +978,31 @@ pub fn plan_prune(
         }
     }
 
+    // 2b. Propagate protection from kept/protected Base Snapshots to their parent Base or
+    //     BaseIntermediate Snapshots (e.g. CuratedDerived -> CuratedDefault,
+    //     CustomDockerfile wrapper -> BaseIntermediate) so parent layers are never pruned
+    //     while a child Base Snapshot is kept.
+    loop {
+        let mut added = false;
+        for s in snapshots {
+            if s.kind == SnapshotKind::Base {
+                let base_kept = protected_ids.contains(&s.id.0)
+                    || protected_env_hashes.contains(&s.env_hash)
+                    || !passes_age_filter(s);
+                if base_kept
+                    && let Some(parent_hash) = s.labels.get("dev.offrig.parent_env_hash")
+                    && !parent_hash.is_empty()
+                    && protected_env_hashes.insert(parent_hash.clone())
+                {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
     // 3. Classify every Snapshot.
     let mut to_delete = Vec::new();
     let mut kept = Vec::new();
@@ -992,7 +1017,9 @@ pub fn plan_prune(
                     || !passes_age_filter(s)
             }
             SnapshotKind::BaseIntermediate => {
-                protected_ids.contains(&s.id.0) || !passes_age_filter(s)
+                protected_ids.contains(&s.id.0)
+                    || protected_env_hashes.contains(&s.env_hash)
+                    || !passes_age_filter(s)
             }
         };
 
@@ -1012,6 +1039,36 @@ pub fn plan_prune(
     });
 
     PrunePlan { to_delete, kept }
+}
+
+/// Open a `WorkerSession`, sync the Worktree, run `[deps].command`, and record `applied-lock-hash`
+/// on a newly forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+pub async fn apply_incremental_deps_on_sandbox(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+    layout: &WorktreeLayout,
+    cfg: &ResolvedConfig,
+    command: &str,
+    lock_hash: &str,
+    quiet: bool,
+) -> Result<(), OffrigError> {
+    let stream = provider.open_worker_stream(sandbox_id).await?;
+    let session = WorkerSession::connect(
+        stream,
+        ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        ProtocolLimits::from_env()?,
+    )
+    .await?;
+    let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+    let _ = sync_engine.push(&session, &layout.root).await?;
+    let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+    run_deps_command_on_session(&session, command, env, quiet).await?;
+    session.record_lock_hash(lock_hash.to_string()).await?;
+    let _ = session.close().await;
+    Ok(())
 }
 
 /// Ensure a snapshot is not referenced by any existing Sandbox (helper for `snap rm`).
@@ -1246,6 +1303,46 @@ mod tests {
         assert!(keep_ids.contains(&"s1"));
         assert!(keep_ids.contains(&"b1"));
         assert!(keep_ids.contains(&"d2"));
+
+        // Verify a kept child Base protects its parent BaseIntermediate (via `dev.offrig.parent_env_hash`).
+        let mut child_base = mk(
+            "b-child",
+            "offrig/base:x86_64-child",
+            SnapshotKind::Base,
+            "env-cur",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        child_base.labels.insert(
+            "dev.offrig.parent_env_hash".to_string(),
+            "raw-parent".to_string(),
+        );
+        let raw_parent = mk(
+            "r-parent",
+            "offrig/base-raw:x86_64-parent",
+            SnapshotKind::BaseIntermediate,
+            "raw-parent",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        let raw_orphan = mk(
+            "r-orphan",
+            "offrig/base-raw:x86_64-orphan",
+            SnapshotKind::BaseIntermediate,
+            "raw-orphan",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        let plan2 = plan_prune(
+            &[child_base, raw_parent, raw_orphan],
+            &[],
+            0,
+            None,
+            Some("env-cur"),
+            now,
+        );
+        let del2: Vec<&str> = plan2.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(del2, vec!["r-orphan"]);
     }
 
     #[test]

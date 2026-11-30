@@ -94,16 +94,6 @@ pub struct RunExecutionResult {
     pub report: RunReport,
 }
 
-/// Validate the requested **Rig** name for M2.
-pub fn validate_rig_name(rig: &str) -> Result<(), OffrigError> {
-    if rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "unknown Rig `{rig}` (M2 supports `--rig local`; ssh and daytona Rigs land in M4)"
-        )));
-    }
-    Ok(())
-}
-
 /// Execute an end-to-end **Run** against any `Provider` (`DockerProvider` or `FakeProvider`),
 /// loading layered config from the Worktree automatically.
 pub async fn run_with_provider(
@@ -195,6 +185,9 @@ pub async fn run_with_provider_and_config(
         }
     }
 
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+
     let acquired = acquire_sandbox_for_run(
         provider,
         &store,
@@ -205,6 +198,8 @@ pub async fn run_with_provider_and_config(
         args.isolated,
         args.recreate,
         quiet,
+        &mut sigint,
+        &mut sigterm,
     )
     .await?;
 
@@ -223,6 +218,8 @@ pub async fn run_with_provider_and_config(
         &deps_plan,
         acquired,
         started,
+        &mut sigint,
+        &mut sigterm,
     )
     .await;
 
@@ -252,6 +249,8 @@ async fn acquire_sandbox_for_run(
     isolated: bool,
     recreate: bool,
     quiet: bool,
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
 ) -> Result<AcquiredSandbox, OffrigError> {
     if isolated {
         let parent = store
@@ -271,11 +270,16 @@ async fn acquire_sandbox_for_run(
             })
             .await?;
         let iso_id = created.id.clone();
-        if let Err(err) = provider.start_sandbox(&iso_id).await {
+        let start_res: Result<(), OffrigError> = tokio::select! {
+            res = provider.start_sandbox(&iso_id) => res.map_err(OffrigError::from),
+            _ = sigint.recv() => Err(OffrigError::Cli("isolated Run interrupted by SIGINT during Sandbox start".to_string())),
+            _ = sigterm.recv() => Err(OffrigError::Cli("isolated Run interrupted by SIGTERM during Sandbox start".to_string())),
+        };
+        if let Err(err) = start_res {
             let _ =
                 tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
                     .await;
-            return Err(err.into());
+            return Err(err);
         }
         return Ok(AcquiredSandbox {
             sandbox: created,
@@ -287,6 +291,7 @@ async fn acquire_sandbox_for_run(
 
     let existing = provider
         .list_sandboxes(&SandboxFilter {
+            id: None,
             kind: Some(SandboxKind::Sandbox),
             worktree_hash: Some(layout.worktree_hash.clone()),
             repo_id: None,
@@ -390,87 +395,103 @@ async fn execute_on_acquired_sandbox(
     deps_plan: &DepsPlan,
     acquired: AcquiredSandbox,
     started: Instant,
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
 ) -> Result<RunExecutionResult, OffrigError> {
     let sandbox = acquired.sandbox;
     let sandbox_name = sandbox.name.clone();
     let quiet = args.json.is_some();
 
-    let stream = provider.open_worker_stream(&sandbox.id).await?;
-    let limits = ProtocolLimits::from_env()?;
-    let session = WorkerSession::connect(
-        stream,
-        ClientHello {
-            protocol_version: PROTOCOL_VERSION,
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
-        },
-        limits,
-    )
-    .await?;
+    let setup_work = async {
+        let stream = provider.open_worker_stream(&sandbox.id).await?;
+        let limits = ProtocolLimits::from_env()?;
+        let session = WorkerSession::connect(
+            stream,
+            ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            limits,
+        )
+        .await?;
 
-    let sync_stats = if skip_sync {
-        None
-    } else {
-        let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
-        let (stats, skipped_symlinks) = sync_engine.push(&session, &layout.root).await?;
-        if !skipped_symlinks.is_empty() && !quiet {
-            eprintln!(
-                "offrig: skipped {} escaping/absolute symlink(s): {}",
-                skipped_symlinks.len(),
-                skipped_symlinks.join(", ")
-            );
-        }
-        if args.json == Some(JsonMode::Stream) {
-            emit_ndjson(&StreamEvent::SyncComplete {
-                schema_version: TELEMETRY_SCHEMA_VERSION,
-                rig: effective_rig.to_string(),
-                sandbox: sandbox_name.clone(),
-                sync: stats.clone(),
-            })?;
-        }
-        Some(stats)
-    };
-
-    // Handle Layer-2 incremental dependency update (closest-snapshot fallback on a new
-    // Sandbox, or lockfile drift on an existing persistent Sandbox).
-    if let DepsPlan::Active {
-        command: deps_cmd,
-        lock_hash: target_lock_hash,
-        ..
-    } = deps_plan
-    {
-        if acquired.needs_incremental_deps {
-            if !quiet {
-                eprintln!("offrig: updating dependencies incrementally in `{sandbox_name}`...");
+        let sync_stats = if skip_sync {
+            None
+        } else {
+            let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+            let (stats, skipped_symlinks) = sync_engine.push(&session, &layout.root).await?;
+            if !skipped_symlinks.is_empty() && !quiet {
+                eprintln!(
+                    "offrig: skipped {} escaping/absolute symlink(s): {}",
+                    skipped_symlinks.len(),
+                    skipped_symlinks.join(", ")
+                );
             }
-            let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-            run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
-            session.record_lock_hash(target_lock_hash.clone()).await?;
-        } else if !acquired.is_newly_created {
-            let effective_applied = session
-                .server_hello()
-                .applied_lock_hash
-                .as_deref()
-                .or_else(|| sandbox.effective_lock_hash());
-            if effective_applied != Some(target_lock_hash.as_str()) {
-                if cfg.deps.auto_update {
-                    if !quiet {
+            if args.json == Some(JsonMode::Stream) {
+                emit_ndjson(&StreamEvent::SyncComplete {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    rig: effective_rig.to_string(),
+                    sandbox: sandbox_name.clone(),
+                    sync: stats.clone(),
+                })?;
+            }
+            Some(stats)
+        };
+
+        // Handle Layer-2 incremental dependency update (closest-snapshot fallback on a new
+        // Sandbox, or lockfile drift on an existing persistent Sandbox).
+        if let DepsPlan::Active {
+            command: deps_cmd,
+            lock_hash: target_lock_hash,
+            ..
+        } = deps_plan
+        {
+            if acquired.needs_incremental_deps {
+                if !quiet {
+                    eprintln!("offrig: updating dependencies incrementally in `{sandbox_name}`...");
+                }
+                let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+                run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
+                session.record_lock_hash(target_lock_hash.clone()).await?;
+            } else if !acquired.is_newly_created {
+                let effective_applied = session
+                    .server_hello()
+                    .applied_lock_hash
+                    .as_deref()
+                    .or_else(|| sandbox.effective_lock_hash());
+                if effective_applied != Some(target_lock_hash.as_str()) {
+                    if cfg.deps.auto_update {
+                        if !quiet {
+                            eprintln!(
+                                "offrig: lockfile changed; running `[deps].command` incrementally in `{sandbox_name}`..."
+                            );
+                        }
+                        let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+                        run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
+                        session.record_lock_hash(target_lock_hash.clone()).await?;
+                    } else if !quiet {
                         eprintln!(
-                            "offrig: lockfile changed; running `[deps].command` incrementally in `{sandbox_name}`..."
+                            "offrig: lockfile changed since Sandbox `{sandbox_name}` was prepared; \
+                             reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
+                             or run `offrig sandbox reset`)."
                         );
                     }
-                    let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-                    run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
-                    session.record_lock_hash(target_lock_hash.clone()).await?;
-                } else if !quiet {
-                    eprintln!(
-                        "offrig: lockfile changed since Sandbox `{sandbox_name}` was prepared; \
-                         reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
-                         or run `offrig sandbox reset`)."
-                    );
                 }
             }
         }
-    }
+
+        Ok::<(WorkerSession, Option<SyncStats>), OffrigError>((session, sync_stats))
+    };
+
+    let (session, sync_stats) = tokio::select! {
+        res = setup_work => res?,
+        _ = sigint.recv() => {
+            return Err(OffrigError::Cli("Run interrupted by SIGINT before command start".to_string()));
+        }
+        _ = sigterm.recv() => {
+            return Err(OffrigError::Cli("Run interrupted by SIGTERM before command start".to_string()));
+        }
+    };
 
     let pty_spec = use_pty.then(|| query_terminal_size(io_cfg.stdin_is_tty));
     let stdin_closed = !use_pty && !io_cfg.forward_local_stdin;
@@ -535,8 +556,6 @@ async fn execute_on_acquired_sandbox(
         None
     };
 
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigwinch = if use_pty {
         Some(signal(SignalKind::window_change())?)
     } else {

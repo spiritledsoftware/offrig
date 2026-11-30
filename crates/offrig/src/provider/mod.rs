@@ -307,6 +307,7 @@ pub struct CreateSandboxReq {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxFilter {
+    pub id: Option<SandboxId>,
     pub kind: Option<SandboxKind>,
     pub worktree_hash: Option<String>,
     pub repo_id: Option<String>,
@@ -408,6 +409,50 @@ pub trait Provider: Send + Sync {
     fn recreate_hint(&self, _sandbox: &SandboxInfo) -> Option<String> {
         Some("offrig sandbox reset".to_string())
     }
+}
+
+/// Shared resource bounds validator used by both `DockerProvider` and `FakeProvider`.
+pub fn validate_resource_spec(
+    provider_name: &str,
+    caps: &RigCapabilities,
+    resources: &ResourceSpec,
+    reject_disk: bool,
+) -> Result<(), ProviderError> {
+    if reject_disk && resources.disk_mib.is_some() {
+        return Err(ProviderError::InvalidResource(format!(
+            "{provider_name} does not support resizing `disk_mib` (no portable live rootfs quota resize)"
+        )));
+    }
+    if let Some(cpu) = resources.cpu {
+        if cpu < 1 {
+            return Err(ProviderError::InvalidResource(
+                "`cpu` must be at least 1".to_string(),
+            ));
+        }
+        if let Some(max_cpu) = caps.max_cpu
+            && cpu > max_cpu
+        {
+            return Err(ProviderError::InvalidResource(format!(
+                "requested `cpu = {cpu}` exceeds host capacity (`max_cpu = {max_cpu}`)"
+            )));
+        }
+    }
+    if let Some(mem) = resources.memory_mib {
+        if mem < crate::config::MIN_MEMORY_MIB {
+            return Err(ProviderError::InvalidResource(format!(
+                "`memory_mib` must be at least {} MiB",
+                crate::config::MIN_MEMORY_MIB
+            )));
+        }
+        if let Some(max_mem) = caps.max_memory_mib
+            && mem > max_mem
+        {
+            return Err(ProviderError::InvalidResource(format!(
+                "requested `memory_mib = {mem}` exceeds host capacity (`max_memory_mib = {max_mem}` MiB)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Transport seam behind `DockerProvider` (`local` Unix/HTTP socket in M1/M2;

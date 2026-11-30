@@ -10,7 +10,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::process::Command;
 
-use crate::config::MIN_MEMORY_MIB;
 use crate::provider::base_image::{
     base_intermediate_tag, base_snapshot_tag, deps_snapshot_tag, saved_snapshot_tag,
 };
@@ -18,7 +17,7 @@ use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, CreateSandboxReq, Provider, ProviderError,
     ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
     SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind, SnapshotMeta,
-    SnapshotRef, TargetArch,
+    SnapshotRef, TargetArch, validate_resource_spec,
 };
 
 #[derive(Debug, Default)]
@@ -89,52 +88,8 @@ impl FakeProvider {
         }
     }
 
-    fn validate_resources(
-        &self,
-        resources: &ResourceSpec,
-        reject_disk: bool,
-    ) -> Result<(), ProviderError> {
-        if reject_disk && resources.disk_mib.is_some() {
-            return Err(ProviderError::InvalidResource(
-                "FakeProvider does not support resizing `disk_mib`".to_string(),
-            ));
-        }
-        if let Some(cpu) = resources.cpu {
-            if cpu < 1 {
-                return Err(ProviderError::InvalidResource(
-                    "`cpu` must be at least 1".to_string(),
-                ));
-            }
-            if let Some(max) = self.max_cpu
-                && cpu > max
-            {
-                return Err(ProviderError::InvalidResource(format!(
-                    "requested `cpu = {cpu}` exceeds host capacity (`max_cpu = {max}`)"
-                )));
-            }
-        }
-        if let Some(mem) = resources.memory_mib {
-            if mem < MIN_MEMORY_MIB {
-                return Err(ProviderError::InvalidResource(format!(
-                    "`memory_mib` must be at least {MIN_MEMORY_MIB} MiB"
-                )));
-            }
-            if let Some(max) = self.max_memory_mib
-                && mem > max
-            {
-                return Err(ProviderError::InvalidResource(format!(
-                    "requested `memory_mib = {mem}` exceeds host capacity (`max_memory_mib = {max}` MiB)"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Provider for FakeProvider {
-    async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
-        Ok(RigCapabilities {
+    fn caps(&self) -> RigCapabilities {
+        RigCapabilities {
             arch: self.arch,
             supports_dind: false,
             supports_host_docker: false,
@@ -142,7 +97,14 @@ impl Provider for FakeProvider {
             supports_live_snapshot: false,
             max_cpu: self.max_cpu,
             max_memory_mib: self.max_memory_mib,
-        })
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for FakeProvider {
+    async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
+        Ok(self.caps())
     }
 
     async fn ensure_base_snapshot(
@@ -219,6 +181,18 @@ impl Provider for FakeProvider {
         labels.insert("dev.offrig.managed".to_string(), "true".to_string());
         labels.insert("dev.offrig.kind".to_string(), "base".to_string());
         labels.insert("dev.offrig.env_hash".to_string(), spec.env_hash.clone());
+        match &spec.build {
+            BaseSnapshotBuild::CuratedDerived { base_env_hash, .. } => {
+                labels.insert(
+                    "dev.offrig.parent_env_hash".to_string(),
+                    base_env_hash.clone(),
+                );
+            }
+            BaseSnapshotBuild::CustomDockerfile { raw_hash, .. } => {
+                labels.insert("dev.offrig.parent_env_hash".to_string(), raw_hash.clone());
+            }
+            BaseSnapshotBuild::CuratedDefault { .. } | BaseSnapshotBuild::CustomImage { .. } => {}
+        }
         labels.insert(
             "dev.offrig.arch".to_string(),
             spec.arch.as_str().to_string(),
@@ -426,7 +400,7 @@ impl Provider for FakeProvider {
     }
 
     async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
-        self.validate_resources(&req.resources, false)?;
+        validate_resource_spec("FakeProvider", &self.caps(), &req.resources, false)?;
         if req.resources.disk_mib.is_some() && !req.quiet_warnings {
             eprintln!(
                 "offrig: warning: `[resources].disk_mib` is not enforced by FakeProvider and will be ignored"
@@ -568,7 +542,7 @@ impl Provider for FakeProvider {
         id: &SandboxId,
         resources: &ResourceSpec,
     ) -> Result<SandboxInfo, ProviderError> {
-        self.validate_resources(resources, true)?;
+        validate_resource_spec("FakeProvider", &self.caps(), resources, true)?;
         if resources.cpu.is_none() && resources.memory_mib.is_none() {
             return Err(ProviderError::InvalidResource(
                 "specify at least one of `--cpu` or `--memory` to resize a Sandbox".to_string(),
@@ -597,6 +571,7 @@ impl Provider for FakeProvider {
         Ok(guard
             .sandboxes
             .values()
+            .filter(|sb| filter.id.as_ref().is_none_or(|id| sb.info.id == *id))
             .filter(|sb| {
                 if let Some(kind) = filter.kind {
                     sb.info.kind == kind

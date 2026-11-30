@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::Path;
 
-use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, WorkerSession};
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -16,12 +15,12 @@ use crate::provider::{
     SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta, TargetArch,
 };
 use crate::snapshot::{
-    DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore, detect_mise_files,
-    detect_root_lockfiles, ensure_snapshot_not_in_use, parse_older_than, plan_base_snapshot,
-    plan_prune, resolve_deps_plan, resolve_snapshot_target, run_deps_command_on_session,
+    DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore, apply_incremental_deps_on_sandbox,
+    detect_mise_files, detect_root_lockfiles, ensure_snapshot_not_in_use, parse_older_than,
+    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_snapshot_target,
     snapshot_info_to_ref, validate_saved_snapshot_name,
 };
-use crate::sync::{SyncEngine, WorktreeLayout};
+use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
 
 /// Generic `schema_version: 1` error envelope for management commands invoked with `--json`.
@@ -305,6 +304,7 @@ pub async fn run_status_with_config(
 
     let sandbox = provider
         .list_sandboxes(&SandboxFilter {
+            id: None,
             kind: Some(SandboxKind::Sandbox),
             worktree_hash: Some(layout.worktree_hash.clone()),
             repo_id: None,
@@ -438,16 +438,7 @@ pub async fn run_snap_with_config(
     layout: &WorktreeLayout,
     cmd: &SnapCommand,
 ) -> Result<String, OffrigError> {
-    let cli_rig = match cmd {
-        SnapCommand::Ls { rig, .. }
-        | SnapCommand::Build { rig, .. }
-        | SnapCommand::Save { rig, .. }
-        | SnapCommand::Inspect { rig, .. }
-        | SnapCommand::Rollback { rig, .. }
-        | SnapCommand::Prune { rig, .. }
-        | SnapCommand::Rm { rig, .. } => rig.as_deref(),
-    };
-    let rig = cfg.effective_rig(cli_rig);
+    let rig = cfg.effective_rig(cmd.rig());
     if rig != "local" {
         return Err(OffrigError::Config(format!(
             "Rig `{rig}` is not supported in M2 (only `--rig local` is implemented; ssh and daytona Rigs land in M4)"
@@ -704,6 +695,7 @@ pub async fn run_snap_with_config(
             // Replace current Worktree's persistent Sandbox non-interactively.
             let existing = provider
                 .list_sandboxes(&SandboxFilter {
+                    id: None,
                     kind: Some(SandboxKind::Sandbox),
                     worktree_hash: Some(layout.worktree_hash.clone()),
                     repo_id: None,
@@ -847,15 +839,7 @@ pub async fn run_sandbox_with_config(
     layout: &WorktreeLayout,
     cmd: &SandboxCommand,
 ) -> Result<String, OffrigError> {
-    let cli_rig = match cmd {
-        SandboxCommand::Ls { rig, .. }
-        | SandboxCommand::Status { rig, .. }
-        | SandboxCommand::Stop { rig, .. }
-        | SandboxCommand::Rm { rig, .. }
-        | SandboxCommand::Reset { rig }
-        | SandboxCommand::Resize { rig, .. } => rig.as_deref(),
-    };
-    let rig = cfg.effective_rig(cli_rig);
+    let rig = cfg.effective_rig(cmd.rig());
     if rig != "local" {
         return Err(OffrigError::Config(format!(
             "Rig `{rig}` is not supported in M2 (only `--rig local` is implemented; ssh and daytona Rigs land in M4)"
@@ -866,6 +850,7 @@ pub async fn run_sandbox_with_config(
         SandboxCommand::Ls { all, json, .. } => {
             let sandboxes = provider
                 .list_sandboxes(&SandboxFilter {
+                    id: None,
                     kind: None,
                     worktree_hash: None,
                     repo_id: (!*all).then(|| layout.repo_id.clone()),
@@ -904,7 +889,21 @@ pub async fn run_sandbox_with_config(
         }
 
         SandboxCommand::Status { target, json, .. } => {
-            let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
+            let mut sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
+            // Hydrate detailed container resources + applied-lock-hash when queried by explicit target.
+            if target.is_some()
+                && let Some(detailed) = provider
+                    .list_sandboxes(&SandboxFilter {
+                        id: Some(sb.id.clone()),
+                        include_ephemeral: true,
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_iter()
+                    .next()
+            {
+                sb = detailed;
+            }
             let (env_drifted, lock_drifted) = if sb.worktree_hash == layout.worktree_hash {
                 let caps = provider.probe().await?;
                 let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
@@ -1027,6 +1026,7 @@ pub async fn run_sandbox_with_config(
 
             let existing = provider
                 .list_sandboxes(&SandboxFilter {
+                    id: None,
                     kind: Some(SandboxKind::Sandbox),
                     worktree_hash: Some(layout.worktree_hash.clone()),
                     repo_id: None,
@@ -1059,22 +1059,16 @@ pub async fn run_sandbox_with_config(
                     command, lock_hash, ..
                 } = &deps_plan
             {
-                let stream = provider.open_worker_stream(&created.id).await?;
-                let session = WorkerSession::connect(
-                    stream,
-                    ClientHello {
-                        protocol_version: PROTOCOL_VERSION,
-                        client_version: env!("CARGO_PKG_VERSION").to_string(),
-                    },
-                    ProtocolLimits::from_env()?,
+                apply_incremental_deps_on_sandbox(
+                    provider,
+                    &created.id,
+                    layout,
+                    cfg,
+                    command,
+                    lock_hash,
+                    false,
                 )
                 .await?;
-                let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
-                let _ = sync_engine.push(&session, &layout.root).await?;
-                let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-                run_deps_command_on_session(&session, command, env, false).await?;
-                session.record_lock_hash(lock_hash.clone()).await?;
-                let _ = session.close().await;
             }
 
             Ok(format!(
@@ -1130,6 +1124,7 @@ async fn find_current_worktree_sandbox(
 ) -> Result<SandboxInfo, OffrigError> {
     provider
         .list_sandboxes(&SandboxFilter {
+            id: None,
             kind: Some(SandboxKind::Sandbox),
             worktree_hash: Some(layout.worktree_hash.clone()),
             repo_id: None,

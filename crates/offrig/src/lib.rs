@@ -124,15 +124,7 @@ pub async fn run_cli() -> ExitCode {
                     | SnapCommand::Inspect { json: true, .. }
                     | SnapCommand::Prune { json: true, .. }
             );
-            let cli_rig = match &cmd {
-                SnapCommand::Ls { rig, .. }
-                | SnapCommand::Build { rig, .. }
-                | SnapCommand::Save { rig, .. }
-                | SnapCommand::Inspect { rig, .. }
-                | SnapCommand::Rollback { rig, .. }
-                | SnapCommand::Prune { rig, .. }
-                | SnapCommand::Rm { rig, .. } => rig.as_deref(),
-            };
+            let cli_rig = cmd.rig();
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(io_err) => {
@@ -164,14 +156,7 @@ pub async fn run_cli() -> ExitCode {
                 cmd,
                 SandboxCommand::Ls { json: true, .. } | SandboxCommand::Status { json: true, .. }
             );
-            let cli_rig = match &cmd {
-                SandboxCommand::Ls { rig, .. }
-                | SandboxCommand::Status { rig, .. }
-                | SandboxCommand::Stop { rig, .. }
-                | SandboxCommand::Rm { rig, .. }
-                | SandboxCommand::Reset { rig }
-                | SandboxCommand::Resize { rig, .. } => rig.as_deref(),
-            };
+            let cli_rig = cmd.rig();
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(io_err) => {

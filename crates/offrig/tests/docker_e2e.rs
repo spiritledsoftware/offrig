@@ -662,8 +662,8 @@ memory_mib = 256
     for snap_id in cleanup_snapshots {
         let _ = provider.delete_snapshot(&snap_id).await;
     }
-    // Prune any leftover base_intermediate from custom_repo test.
-    let _ = run_snap_with_config(
+    // Prune any leftover base_intermediate from custom_repo test and assert prune succeeds cleanly.
+    run_snap_with_config(
         &provider,
         &cfg1,
         &l1,
@@ -675,7 +675,8 @@ memory_mib = 256
             rig: Some("local".to_string()),
         },
     )
-    .await;
+    .await
+    .expect("snap prune must succeed cleanly without SnapshotInUse conflicts");
 
     result.unwrap();
 }

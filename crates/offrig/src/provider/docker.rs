@@ -26,7 +26,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 
-use crate::config::MIN_MEMORY_MIB;
 use crate::provider::base_image::{
     base_intermediate_tag, base_snapshot_tag, build_dockerfile_tar_context,
     build_wrapper_tar_context, render_curated_derived_dockerfile, render_custom_wrapper_dockerfile,
@@ -37,7 +36,7 @@ use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, CreateSandboxReq, DockerTransport, Provider,
     ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
     SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind,
-    SnapshotMeta, SnapshotRef, TargetArch,
+    SnapshotMeta, SnapshotRef, TargetArch, validate_resource_spec,
 };
 
 pub const ENV_DOCKER_TIMEOUT_SECS: &str = "OFFRIG_DOCKER_TIMEOUT_SECS";
@@ -385,7 +384,7 @@ impl DockerProvider {
                 status_code: 404, ..
             }) => {}
             Err(err) => {
-                return Err(self.map_control_err("failed inspecting base image", err));
+                return Err(self.map_control_err("failed inspecting parent Base Snapshot", err));
             }
         }
 
@@ -420,7 +419,7 @@ impl DockerProvider {
         let inspected = control
             .inspect_image(image)
             .await
-            .map_err(|err| self.map_control_err("failed inspecting pulled base image", err))?;
+            .map_err(|err| self.map_control_err("failed inspecting pulled Base Snapshot", err))?;
         Ok(inspected.config.and_then(|c| c.user))
     }
 
@@ -501,7 +500,12 @@ impl DockerProvider {
         Ok((raw_tag, inspected.config.and_then(|c| c.user)))
     }
 
-    fn base_snapshot_labels(&self, arch: TargetArch, env_hash: &str) -> HashMap<String, String> {
+    fn base_snapshot_labels(
+        &self,
+        arch: TargetArch,
+        env_hash: &str,
+        parent_env_hash: Option<&str>,
+    ) -> HashMap<String, String> {
         let mut labels = HashMap::new();
         labels.insert("dev.offrig.managed".to_string(), "true".to_string());
         labels.insert(
@@ -509,52 +513,13 @@ impl DockerProvider {
             SnapshotKind::Base.as_label().to_string(),
         );
         labels.insert("dev.offrig.env_hash".to_string(), env_hash.to_string());
+        if let Some(parent) = parent_env_hash {
+            labels.insert("dev.offrig.parent_env_hash".to_string(), parent.to_string());
+        }
         labels.insert("dev.offrig.arch".to_string(), arch.as_str().to_string());
         labels.insert("dev.offrig.created_at".to_string(), now_rfc3339());
         labels.insert("dev.offrig.schema".to_string(), "1".to_string());
         labels
-    }
-
-    fn validate_resources(
-        &self,
-        caps: &RigCapabilities,
-        resources: &ResourceSpec,
-        reject_disk: bool,
-    ) -> Result<(), ProviderError> {
-        if reject_disk && resources.disk_mib.is_some() {
-            return Err(ProviderError::InvalidResource(
-                "DockerProvider does not support resizing `disk_mib` (Docker Engine has no portable live rootfs quota resize)".to_string(),
-            ));
-        }
-        if let Some(cpu) = resources.cpu {
-            if cpu < 1 {
-                return Err(ProviderError::InvalidResource(
-                    "`cpu` must be at least 1".to_string(),
-                ));
-            }
-            if let Some(max_cpu) = caps.max_cpu
-                && cpu > max_cpu
-            {
-                return Err(ProviderError::InvalidResource(format!(
-                    "requested `cpu = {cpu}` exceeds Docker host capacity (`max_cpu = {max_cpu}`)"
-                )));
-            }
-        }
-        if let Some(mem) = resources.memory_mib {
-            if mem < MIN_MEMORY_MIB {
-                return Err(ProviderError::InvalidResource(format!(
-                    "`memory_mib` must be at least {MIN_MEMORY_MIB} MiB"
-                )));
-            }
-            if let Some(max_mem) = caps.max_memory_mib
-                && mem > max_mem
-            {
-                return Err(ProviderError::InvalidResource(format!(
-                    "requested `memory_mib = {mem}` exceeds Docker host capacity (`max_memory_mib = {max_mem}` MiB)"
-                )));
-            }
-        }
-        Ok(())
     }
 
     fn compute_docker_limits(
@@ -881,9 +846,9 @@ impl Provider for DockerProvider {
             }
         }
 
-        let labels = self.base_snapshot_labels(spec.arch, &spec.env_hash);
         match &spec.build {
             BaseSnapshotBuild::CuratedDefault { dockerfile } => {
+                let labels = self.base_snapshot_labels(spec.arch, &spec.env_hash, None);
                 let tar_bytes = build_dockerfile_tar_context(dockerfile)?;
                 self.build_image_from_tar_bytes(&tag, tar_bytes, labels, spec.no_cache)
                     .await?;
@@ -911,7 +876,10 @@ impl Provider for DockerProvider {
                     mise_files,
                     setup.as_deref(),
                 );
-                let tar_bytes = build_wrapper_tar_context(&derived_df, mise_files)?;
+                let tar_bytes =
+                    build_wrapper_tar_context(&derived_df, mise_files, setup.as_deref())?;
+                let labels =
+                    self.base_snapshot_labels(spec.arch, &spec.env_hash, Some(base_env_hash));
                 self.build_image_from_tar_bytes(&tag, tar_bytes, labels, spec.no_cache)
                     .await?;
             }
@@ -929,7 +897,9 @@ impl Provider for DockerProvider {
                     mise_files,
                     setup.as_deref(),
                 );
-                let tar_bytes = build_wrapper_tar_context(&wrapper_df, mise_files)?;
+                let tar_bytes =
+                    build_wrapper_tar_context(&wrapper_df, mise_files, setup.as_deref())?;
+                let labels = self.base_snapshot_labels(spec.arch, &spec.env_hash, None);
                 self.build_image_from_tar_bytes(&tag, tar_bytes, labels, spec.no_cache)
                     .await?;
             }
@@ -958,7 +928,9 @@ impl Provider for DockerProvider {
                     mise_files,
                     setup.as_deref(),
                 );
-                let tar_bytes = build_wrapper_tar_context(&wrapper_df, mise_files)?;
+                let tar_bytes =
+                    build_wrapper_tar_context(&wrapper_df, mise_files, setup.as_deref())?;
+                let labels = self.base_snapshot_labels(spec.arch, &spec.env_hash, Some(raw_hash));
                 self.build_image_from_tar_bytes(&tag, tar_bytes, labels, spec.no_cache)
                     .await?;
             }
@@ -1207,7 +1179,7 @@ impl Provider for DockerProvider {
 
     async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
         let probed = self.probed_daemon().await?;
-        self.validate_resources(&probed.caps, &req.resources, false)?;
+        validate_resource_spec("DockerProvider", &probed.caps, &req.resources, false)?;
         if req.resources.disk_mib.is_some() && !req.quiet_warnings {
             eprintln!(
                 "offrig: warning: `[resources].disk_mib` is not enforced by DockerProvider and will be ignored"
@@ -1373,7 +1345,7 @@ impl Provider for DockerProvider {
         resources: &ResourceSpec,
     ) -> Result<SandboxInfo, ProviderError> {
         let probed = self.probed_daemon().await?;
-        self.validate_resources(&probed.caps, resources, true)?;
+        validate_resource_spec("DockerProvider", &probed.caps, resources, true)?;
         if resources.cpu.is_none() && resources.memory_mib.is_none() {
             return Err(ProviderError::InvalidResource(
                 "specify at least one of `--cpu` or `--memory` to resize a Sandbox".to_string(),
@@ -1406,6 +1378,13 @@ impl Provider for DockerProvider {
         &self,
         filter: &SandboxFilter,
     ) -> Result<Vec<SandboxInfo>, ProviderError> {
+        if let Some(ref target_id) = filter.id {
+            return match self.inspect_sandbox_info(&target_id.0).await {
+                Ok(info) => Ok(vec![info]),
+                Err(ProviderError::SandboxNotFound(_)) => Ok(Vec::new()),
+                Err(err) => Err(err),
+            };
+        }
         let control = self.control().await?;
         let mut label_filters = vec!["dev.offrig.managed=true".to_string()];
         if let Some(kind) = filter.kind {

@@ -16,7 +16,7 @@ pub const CURATED_UBUNTU_2404_DOCKERFILE: &str =
 const BASE_HASH_DOMAIN_PREFIX: &[u8] = b"offrig-base-v1\0";
 const ENV_V2_DOMAIN_PREFIX: &[u8] = b"offrig-env-v2\0";
 const RAW_DOCKERFILE_DOMAIN_PREFIX: &[u8] = b"offrig-raw-df-v1\0";
-pub const WRAPPER_TEMPLATE_VERSION: &str = "wrapper-v2";
+pub const WRAPPER_SCHEMA_VERSION: &str = "wrapper-v2";
 
 /// Compute the content-addressed Layer-0 **Base Snapshot** `env_hash` for the
 /// zero-customization curated Ubuntu 24.04 fast path.
@@ -59,7 +59,7 @@ pub fn compute_env_v2_hash(
     hasher.update(ENV_V2_DOMAIN_PREFIX);
     hasher.update(arch.as_str().as_bytes());
     hasher.update(b"\0");
-    hasher.update(WRAPPER_TEMPLATE_VERSION.as_bytes());
+    hasher.update(WRAPPER_SCHEMA_VERSION.as_bytes());
     hasher.update(b"\0");
     hasher.update(source_kind.as_bytes());
     hasher.update(b"\0");
@@ -117,22 +117,34 @@ pub fn saved_snapshot_tag(name: &str) -> String {
     format!("offrig/saved:{name}")
 }
 
-/// Pack a `Dockerfile` plus optional `offrig-mise/<rel>` files into an in-memory tar archive.
+/// Pack a `Dockerfile` string into an in-memory tar archive for image build.
 pub fn build_dockerfile_tar_context(dockerfile: &str) -> Result<Vec<u8>, ProviderError> {
-    build_wrapper_tar_context(dockerfile, &[])
+    build_wrapper_tar_context(dockerfile, &[], None)
 }
 
-/// Pack a generated wrapper `Dockerfile` plus detected `mise` config files under `offrig-mise/`
-/// into an in-memory tar archive for `bollard::Docker::build_image`.
+/// Pack a generated wrapper `Dockerfile`, optional detected `mise` config files under
+/// `offrig-mise/`, and an optional multiline `offrig-setup.sh` script into an in-memory
+/// tar archive for `bollard::Docker::build_image`.
 pub fn build_wrapper_tar_context(
     dockerfile: &str,
     mise_files: &[(String, Vec<u8>)],
+    setup: Option<&str>,
 ) -> Result<Vec<u8>, ProviderError> {
     let mut builder = tar::Builder::new(Vec::new());
     append_tar_bytes(&mut builder, "Dockerfile", dockerfile.as_bytes(), 0o644)?;
     for (rel_path, bytes) in mise_files {
         let tar_path = format!("offrig-mise/{rel_path}");
         append_tar_bytes(&mut builder, &tar_path, bytes, 0o644)?;
+    }
+    if let Some(script) = setup
+        && !script.trim().is_empty()
+    {
+        let body = if script.ends_with('\n') {
+            script.to_string()
+        } else {
+            format!("{script}\n")
+        };
+        append_tar_bytes(&mut builder, "offrig-setup.sh", body.as_bytes(), 0o755)?;
     }
     let mut tar_bytes = builder.into_inner().map_err(|err| {
         ProviderError::ImageBuild(format!("failed finalizing build context: {err}"))
@@ -180,15 +192,7 @@ pub fn render_curated_derived_dockerfile(
     }
 
     append_mise_layer(&mut out, mise_files, Some("ubuntu:ubuntu"));
-
-    if let Some(setup_cmd) = setup
-        && !setup_cmd.trim().is_empty()
-    {
-        out.push_str(&format!(
-            "RUN {}\n",
-            escape_dockerfile_run(setup_cmd.trim())
-        ));
-    }
+    append_setup_layer(&mut out, setup, Some("ubuntu:ubuntu"));
 
     out.push_str("WORKDIR /workspace\n");
     out
@@ -279,18 +283,27 @@ pub fn render_custom_wrapper_dockerfile(
     }
 
     append_mise_layer(&mut out, mise_files, user_trimmed);
-
-    if let Some(setup_cmd) = setup
-        && !setup_cmd.trim().is_empty()
-    {
-        out.push_str(&format!(
-            "RUN {}\n",
-            escape_dockerfile_run(setup_cmd.trim())
-        ));
-    }
+    append_setup_layer(&mut out, setup, user_trimmed);
 
     out.push_str("WORKDIR /workspace\n");
     out
+}
+
+fn append_setup_layer(out: &mut String, setup: Option<&str>, chown_user: Option<&str>) {
+    let Some(script) = setup else {
+        return;
+    };
+    if script.trim().is_empty() {
+        return;
+    }
+    if let Some(owner) = chown_user {
+        out.push_str(&format!(
+            "COPY --chown={owner} offrig-setup.sh /tmp/offrig-setup.sh\n"
+        ));
+    } else {
+        out.push_str("COPY offrig-setup.sh /tmp/offrig-setup.sh\n");
+    }
+    out.push_str("RUN /bin/sh -e /tmp/offrig-setup.sh && rm -f /tmp/offrig-setup.sh\n");
 }
 
 fn append_mise_layer(out: &mut String, mise_files: &[(String, Vec<u8>)], chown_user: Option<&str>) {
@@ -320,10 +333,6 @@ fn append_mise_layer(out: &mut String, mise_files: &[(String, Vec<u8>)], chown_u
          mise install --yes && mise reshim; \\\n\
          cd / && rm -rf /tmp/offrig-mise\n"
     ));
-}
-
-fn escape_dockerfile_run(script: &str) -> String {
-    script.replace('\n', " \\\n")
 }
 
 fn shell_single_quote(raw: &str) -> String {
@@ -999,12 +1008,26 @@ COPY ["src", "/app/src"]
             Some("1000"),
             &["ripgrep".to_string()],
             &mise,
-            Some("echo hi"),
+            Some("echo line1\necho line2"),
         );
         assert!(df.contains("MISE_TRUSTED_CONFIG_PATHS=/workspace"));
         assert!(df.contains("USER 1000"));
         assert!(df.contains("mise trust '/tmp/offrig-mise/.config/mise.toml'"));
         assert!(df.contains("mise trust '/tmp/offrig-mise/.tool-versions'"));
         assert!(!df.contains("mise trust --all"));
+        assert!(df.contains("COPY --chown=1000 offrig-setup.sh /tmp/offrig-setup.sh"));
+        assert!(df.contains("RUN /bin/sh -e /tmp/offrig-setup.sh && rm -f /tmp/offrig-setup.sh"));
+
+        let tar_bytes =
+            build_wrapper_tar_context(&df, &mise, Some("echo line1\necho line2")).unwrap();
+        let mut archive = tar::Archive::new(io::Cursor::new(tar_bytes));
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"Dockerfile".to_string()));
+        assert!(names.contains(&"offrig-setup.sh".to_string()));
+        assert!(names.contains(&"offrig-mise/.config/mise.toml".to_string()));
     }
 }
