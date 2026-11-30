@@ -12,7 +12,8 @@ use crate::wire::{
 };
 use crate::{
     ClientHello, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
-    ServerHello, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest, SyncPlanResponse,
+    ServerHello, SnapshotPrepSummary, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest,
+    SyncPlanResponse,
 };
 
 /// Client-side multiplexed session to an `offrigd` **Worker** over any byte stream.
@@ -112,6 +113,45 @@ impl WorkerSession {
             ControlResponse::Error(err) => Err(err.into()),
             other => Err(ProtocolError::InvalidFrame(format!(
                 "unexpected ControlResponse for RunResizePty: {other:?}"
+            ))),
+        }
+    }
+
+    /// Strip synced source files and sync state inside a Layer-1 builder **Sandbox**
+    /// while preserving **Remote-only paths** prior to committing a **Deps Snapshot**.
+    pub async fn snapshot_prep(
+        &self,
+        remote_only: Vec<String>,
+    ) -> Result<SnapshotPrepSummary, ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::SnapshotPrep { remote_only })
+            .await?
+        {
+            ControlResponse::SnapshotPrep {
+                files_removed,
+                dirs_pruned,
+            } => Ok(SnapshotPrepSummary {
+                files_removed,
+                dirs_pruned,
+            }),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for SnapshotPrep: {other:?}"
+            ))),
+        }
+    }
+
+    /// Persist the applied `lock_hash` in `/var/lib/offrig/applied-lock-hash` after
+    /// an incremental dependency update in Layer 2.
+    pub async fn record_lock_hash(&self, lock_hash: String) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::RecordLockHash { lock_hash })
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for RecordLockHash: {other:?}"
             ))),
         }
     }

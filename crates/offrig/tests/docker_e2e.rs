@@ -1,4 +1,4 @@
-//! Real-Docker E2E tests for M1 (`SPI-1470`).
+//! Real-Docker E2E tests for M1 (`SPI-1470`) and M2 (`SPI-1471`).
 //!
 //! Marked `#[ignore]` so default `cargo test --workspace` stays green on hosts
 //! without Docker (such as macOS GitHub Actions runners). Run locally or in CI with:
@@ -11,10 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use offrig::cli::{JsonMode, RunArgs};
+use offrig::cli::{JsonMode, RunArgs, SandboxCommand, SnapBuildTarget, SnapCommand};
+use offrig::commands::{run_sandbox_with_config, run_snap_with_config};
+use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig};
 use offrig::provider::docker::{DockerProvider, LocalDockerTransport};
-use offrig::provider::{Provider, SandboxFilter, SandboxId};
-use offrig::runner::{RunIoConfig, run_with_provider};
+use offrig::provider::{
+    DockerTransport, Provider, SandboxFilter, SandboxId, SnapshotFilter, SnapshotId, SnapshotKind,
+};
+use offrig::runner::{RunIoConfig, run_with_provider, run_with_provider_and_config};
+use offrig::sync::WorktreeLayout;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -55,14 +60,23 @@ fn non_interactive_io() -> RunIoConfig {
 
 fn json_run_args() -> RunArgs {
     RunArgs {
-        rig: "local".to_string(),
+        rig: Some("local".to_string()),
         env: Vec::new(),
         json: Some(JsonMode::Summary),
         report_file: None,
         tty: false,
         no_tty: true,
+        isolated: false,
+        recreate: false,
         no_daemon: true,
     }
+}
+
+fn load_isolated_config(worktree_root: &Path) -> ResolvedConfig {
+    ResolvedConfig::load_with_env(worktree_root, |k| {
+        (k == ENV_OFFRIG_CONFIG).then(|| "/dev/null".to_string())
+    })
+    .unwrap()
 }
 
 #[tokio::test]
@@ -86,6 +100,7 @@ async fn docker_local_rig_end_to_end_m1() {
     );
     let provider = DockerProvider::new(transport).unwrap();
     let caps = provider.probe().await.unwrap();
+    let layout = WorktreeLayout::discover(&repo).unwrap();
 
     // Track created Sandbox so we always clean up at the end.
     let mut created_sandbox: Option<SandboxId> = None;
@@ -110,6 +125,7 @@ async fn docker_local_rig_end_to_end_m1() {
                     "echo USER=$(id -un); ",
                     "echo PID1=$(tr '\\0' ' ' < /proc/1/cmdline); ",
                     "echo IN_SB=$OFFRIG_IN_SANDBOX; ",
+                    "echo MISE_TRUST=$MISE_TRUSTED_CONFIG_PATHS; ",
                     "echo ENV=$OFFRIG_TEST_VAR; ",
                     "echo CWD=$(pwd); ",
                     "echo FILE=$(cat hello.txt); ",
@@ -128,13 +144,13 @@ async fn docker_local_rig_end_to_end_m1() {
         .map_err(|e| format!("Run 1 failed: {e}"))?;
 
         let sandboxes = provider
-            .list_sandboxes(&SandboxFilter::default())
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(layout.worktree_hash.clone()),
+                ..Default::default()
+            })
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(sb) = sandboxes
-            .iter()
-            .find(|s| s.labels.get("dev.offrig.repo").map(String::as_str) == Some("demo-repo"))
-        {
+        if let Some(sb) = sandboxes.first() {
             created_sandbox = Some(sb.id.clone());
             assert_eq!(sb.arch, Some(caps.arch));
         }
@@ -145,6 +161,7 @@ async fn docker_local_rig_end_to_end_m1() {
         assert!(out1.contains("USER=ubuntu"), "out1={out1}");
         assert!(out1.contains("offrigd supervisor"), "out1={out1}");
         assert!(out1.contains("IN_SB=1"), "out1={out1}");
+        assert!(out1.contains("MISE_TRUST=/workspace"), "out1={out1}");
         assert!(out1.contains("ENV=hello"), "out1={out1}");
         assert!(out1.contains("CWD=/workspace/sub"), "out1={out1}");
         assert!(out1.contains("FILE=hello-docker"), "out1={out1}");
@@ -192,10 +209,7 @@ async fn docker_local_rig_end_to_end_m1() {
         assert_eq!(r3.exit_code, 0);
         assert_eq!(r3.report.stdout.as_deref().unwrap().trim(), "keep");
 
-        // 4. Atomic `offrigd` hot-upgrade while PID 1 `offrigd supervisor` is running:
-        //    replace `/usr/local/lib/offrig/offrigd` with a 1-byte-extended valid ELF copy
-        //    so `--fingerprint` mismatches; next Run must hot-upgrade via `--replace`
-        //    without ETXTBSY while PID 1 keeps running.
+        // 4. Atomic `offrigd` hot-upgrade while PID 1 `offrigd supervisor` is running.
         let r_mutate = run_with_provider(
             &provider,
             &json_run_args(),
@@ -235,12 +249,14 @@ async fn docker_local_rig_end_to_end_m1() {
 
         // 5. PTY mode inside Docker allocates a real TTY.
         let pty_args = RunArgs {
-            rig: "local".to_string(),
+            rig: Some("local".to_string()),
             env: Vec::new(),
             json: None,
             report_file: None,
             tty: true,
             no_tty: false,
+            isolated: false,
+            recreate: false,
             no_daemon: true,
         };
         let r4 = run_with_provider(
@@ -281,6 +297,386 @@ async fn docker_local_rig_end_to_end_m1() {
     if let Some(sb_id) = created_sandbox {
         let _ = provider.delete_sandbox(&sb_id).await;
     }
+
+    result.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon and linux-musl offrigd"]
+async fn docker_local_rig_end_to_end_m2() {
+    let tmp = TempDir::new("m2");
+    let wt1 = tmp.path().join("m2-wt1");
+    let wt2 = tmp.path().join("m2-wt2");
+    let custom_repo = tmp.path().join("m2-custom-df");
+
+    fs::create_dir_all(wt1.join(".git/worktrees/wt2")).unwrap();
+    fs::create_dir_all(&wt2).unwrap();
+    fs::write(wt1.join(".git/worktrees/wt2/commondir"), "../..\n").unwrap();
+    fs::write(
+        wt1.join(".git/config"),
+        format!(
+            "[remote \"origin\"]\n\turl = https://github.com/spiritledsoftware/offrig-m2-test-{}.git\n",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        wt2.join(".git"),
+        format!("gitdir: {}\n", wt1.join(".git/worktrees/wt2").display()),
+    )
+    .unwrap();
+
+    let repo_toml = r#"
+[deps]
+lockfiles = ["deps.lock"]
+command = "mkdir -p /workspace/node_modules/pkg && cat /workspace/deps.lock > /workspace/node_modules/pkg/ver.txt"
+
+[resources]
+cpu = 1
+memory_mib = 256
+"#;
+    for (dir, who) in [(&wt1, "wt1"), (&wt2, "wt2")] {
+        fs::write(dir.join("offrig.toml"), repo_toml).unwrap();
+        fs::write(dir.join("deps.lock"), b"m2-lock-v1\n").unwrap();
+        fs::write(dir.join("who.txt"), who.as_bytes()).unwrap();
+    }
+
+    // Custom Dockerfile repo testing non-root USER preservation + .dockerignore.
+    fs::create_dir_all(custom_repo.join(".git")).unwrap();
+    fs::write(
+        custom_repo.join("Dockerfile"),
+        "FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b\n\
+         COPY baked.txt /etc/baked.txt\n\
+         USER 1000\n",
+    )
+    .unwrap();
+    fs::write(custom_repo.join("baked.txt"), b"custom-df-ok\n").unwrap();
+    fs::write(custom_repo.join(".dockerignore"), "ignored.secret\n").unwrap();
+    fs::write(custom_repo.join("ignored.secret"), b"secret").unwrap();
+    fs::write(
+        custom_repo.join("offrig.toml"),
+        "[env]\ndockerfile = \"Dockerfile\"\n[deps]\nenabled = false\n",
+    )
+    .unwrap();
+
+    let transport = Arc::new(
+        LocalDockerTransport::discover()
+            .await
+            .expect("local Docker required"),
+    );
+    let provider = DockerProvider::new(transport.clone()).unwrap();
+    let l1 = WorktreeLayout::discover(&wt1).unwrap();
+    let l2 = WorktreeLayout::discover(&wt2).unwrap();
+    let lc = WorktreeLayout::discover(&custom_repo).unwrap();
+    let cfg1 = load_isolated_config(&wt1);
+    let cfg2 = load_isolated_config(&wt2);
+    let cfgc = load_isolated_config(&custom_repo);
+    let saved_name = format!("m2-e2e-save-{}", std::process::id());
+
+    let mut cleanup_sandboxes: Vec<SandboxId> = Vec::new();
+    let mut cleanup_snapshots: Vec<SnapshotId> = Vec::new();
+
+    let result: Result<(), String> = async {
+        // 1. Build Layer-1 Deps Snapshot via SnapshotPrep and inspect committed OCI image
+        //    to prove no `dev.offrig.worktree` label or `offrigd supervisor` Cmd leaked!
+        run_snap_with_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &SnapCommand::Build {
+                target: SnapBuildTarget::All,
+                force: false,
+                no_cache: false,
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .map_err(|e| format!("snap build failed: {e}"))?;
+
+        let deps_snaps = provider
+            .list_snapshots(&SnapshotFilter {
+                kind: Some(SnapshotKind::Deps),
+                repo: Some(l1.repo_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(deps_snaps.len(), 1);
+        cleanup_snapshots.push(deps_snaps[0].id.clone());
+        assert!(!deps_snaps[0].labels.contains_key("dev.offrig.worktree"));
+        assert!(
+            !deps_snaps[0]
+                .labels
+                .contains_key("dev.offrig.worktree_path")
+        );
+
+        // Inspect committed Deps image via bollard to confirm Cmd does NOT contain `offrigd`.
+        let docker = transport
+            .connect(std::time::Duration::from_secs(10))
+            .await
+            .map_err(|e| e.to_string())?;
+        let inspected_deps = docker
+            .inspect_image(&deps_snaps[0].tag)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cmd_joined = inspected_deps
+            .config
+            .and_then(|c| c.cmd)
+            .unwrap_or_default()
+            .join(" ");
+        assert!(
+            !cmd_joined.contains("offrigd"),
+            "committed Deps Snapshot must not inherit offrigd supervisor Cmd: {cmd_joined:?}"
+        );
+
+        // 2. Two linked Worktrees run concurrently sharing that single Layer-1 Deps Snapshot.
+        let cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo WHO=$(cat who.txt) DEP=$(cat node_modules/pkg/ver.txt)".to_string(),
+        ];
+        let run_args = json_run_args();
+        let (r1, r2) = tokio::join!(
+            run_with_provider_and_config(
+                &provider,
+                &cfg1,
+                &l1,
+                &run_args,
+                &cmd,
+                non_interactive_io(),
+                false,
+            ),
+            run_with_provider_and_config(
+                &provider,
+                &cfg2,
+                &l2,
+                &run_args,
+                &cmd,
+                non_interactive_io(),
+                false,
+            )
+        );
+        let r1 = r1.map_err(|e| format!("wt1 run failed: {e}"))?;
+        let r2 = r2.map_err(|e| format!("wt2 run failed: {e}"))?;
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r2.exit_code, 0);
+        assert!(
+            r1.report
+                .stdout
+                .as_deref()
+                .unwrap()
+                .contains("WHO=wt1 DEP=m2-lock-v1")
+        );
+        assert!(
+            r2.report
+                .stdout
+                .as_deref()
+                .unwrap()
+                .contains("WHO=wt2 DEP=m2-lock-v1")
+        );
+
+        for sb in provider
+            .list_sandboxes(&SandboxFilter {
+                repo_id: Some(l1.repo_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            cleanup_sandboxes.push(sb.id);
+        }
+
+        // 3. Live `sandbox resize` up and down (validates Moby MemorySwap pairing).
+        run_sandbox_with_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &SandboxCommand::Resize {
+                target: None,
+                cpu: Some(2),
+                memory: Some(512),
+                disk: None,
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .map_err(|e| format!("resize up failed: {e}"))?;
+
+        run_sandbox_with_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &SandboxCommand::Resize {
+                target: None,
+                cpu: Some(1),
+                memory: Some(256),
+                disk: None,
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .map_err(|e| format!("resize down failed: {e}"))?;
+
+        // 4. Modify -> `snap save` -> modify -> `snap rollback` -> verify restored!
+        run_with_provider_and_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &json_run_args(),
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo saved-val > /workspace/node_modules/pkg/state.txt".to_string(),
+            ],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .map_err(|e| format!("mutate before save failed: {e}"))?;
+
+        run_snap_with_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &SnapCommand::Save {
+                name: saved_name.clone(),
+                force: true,
+                allow_secrets: false,
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .map_err(|e| format!("snap save failed: {e}"))?;
+
+        if let Some(saved) = provider
+            .list_snapshots(&SnapshotFilter {
+                kind: Some(SnapshotKind::Saved),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|s| s.name.as_deref() == Some(saved_name.as_str()))
+        {
+            cleanup_snapshots.push(saved.id);
+        }
+
+        run_with_provider_and_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &json_run_args(),
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo overwritten > /workspace/node_modules/pkg/state.txt".to_string(),
+            ],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .map_err(|e| format!("mutate after save failed: {e}"))?;
+
+        run_snap_with_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &SnapCommand::Rollback {
+                name: saved_name.clone(),
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .map_err(|e| format!("snap rollback failed: {e}"))?;
+
+        // Refresh cleanup list since rollback created a new Sandbox container.
+        for sb in provider
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(l1.worktree_hash.clone()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            cleanup_sandboxes.push(sb.id);
+        }
+
+        let r_rb = run_with_provider_and_config(
+            &provider,
+            &cfg1,
+            &l1,
+            &json_run_args(),
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "cat /workspace/node_modules/pkg/state.txt".to_string(),
+            ],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .map_err(|e| format!("verify rollback failed: {e}"))?;
+        assert_eq!(r_rb.report.stdout.as_deref().unwrap().trim(), "saved-val");
+
+        // 5. Custom `env.dockerfile` preserves non-root USER 1000 & MISE_TRUSTED_CONFIG_PATHS=/workspace.
+        let r_custom = run_with_provider_and_config(
+            &provider,
+            &cfgc,
+            &lc,
+            &json_run_args(),
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo UID=$(id -u) BAKED=$(cat /etc/baked.txt) TRUST=$MISE_TRUSTED_CONFIG_PATHS"
+                    .to_string(),
+            ],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .map_err(|e| format!("custom dockerfile run failed: {e}"))?;
+        assert_eq!(r_custom.exit_code, 0);
+        let out_c = r_custom.report.stdout.as_deref().unwrap_or("");
+        assert!(out_c.contains("UID=1000"), "out_c={out_c}");
+        assert!(out_c.contains("BAKED=custom-df-ok"), "out_c={out_c}");
+        assert!(out_c.contains("TRUST=/workspace"), "out_c={out_c}");
+
+        for sb in provider
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(lc.worktree_hash.clone()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            cleanup_sandboxes.push(sb.id);
+        }
+
+        Ok(())
+    }
+    .await;
+
+    for sb_id in cleanup_sandboxes {
+        let _ = provider.delete_sandbox(&sb_id).await;
+    }
+    for snap_id in cleanup_snapshots {
+        let _ = provider.delete_snapshot(&snap_id).await;
+    }
+    // Prune any leftover base_intermediate from custom_repo test and assert prune succeeds cleanly.
+    run_snap_with_config(
+        &provider,
+        &cfg1,
+        &l1,
+        &SnapCommand::Prune {
+            keep: 2,
+            older_than: None,
+            dry_run: false,
+            json: true,
+            rig: Some("local".to_string()),
+        },
+    )
+    .await
+    .expect("snap prune must succeed cleanly without SnapshotInUse conflicts");
 
     result.unwrap();
 }

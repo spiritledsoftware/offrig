@@ -12,6 +12,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`environment-and-security.md`](environment-and-security.md) | Layered `offrig.toml` schema, curated base image and `/var/cache/offrig`, zero-config detection, secret trust boundary, ephemeral git auth, `ctime` secret scan, cgroup memory guard |
 | [`../research/daytona.md`](../research/daytona.md) | Verified Daytona REST API, live sandbox snapshots, SSH gateway, lifecycle, and M4 verification checklist |
 | [`../research/host-runtime-and-transport.md`](../research/host-runtime-and-transport.md) | Docker/Podman socket tunneling, `bollard`, `openssh` vs. `russh`, `yamux`, and `overlay2` vs. `btrfs` CoW trade-offs |
+| [`../research/m2-runtime-and-crates.md`](../research/m2-runtime-and-crates.md) | `toml` 1.x span diagnostics, `mise` trust/shims in `/workspace`, BuildKit `.dockerignore`, Docker `/commit` merge & `/update` swap invariants |
 
 ## Scope
 

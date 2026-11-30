@@ -401,6 +401,7 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
             .sync_plan(SyncPlanRequest::FullManifest {
                 manifest_digest: digest_v1,
                 entries: entries_v1.clone(),
+                remote_only: Vec::new(),
             })
             .await
             .unwrap();
@@ -452,7 +453,8 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
         assert_eq!(
             session
                 .sync_plan(SyncPlanRequest::CheckDigest {
-                    manifest_digest: digest_v1
+                    manifest_digest: digest_v1,
+                    remote_only: Vec::new(),
                 })
                 .await
                 .unwrap(),
@@ -469,7 +471,8 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
         assert_eq!(
             session
                 .sync_plan(SyncPlanRequest::CheckDigest {
-                    manifest_digest: digest_v1
+                    manifest_digest: digest_v1,
+                    remote_only: Vec::new(),
                 })
                 .await
                 .unwrap(),
@@ -483,6 +486,7 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
             .sync_plan(SyncPlanRequest::FullManifest {
                 manifest_digest: digest_v2,
                 entries: entries_v2,
+                remote_only: Vec::new(),
             })
             .await
             .unwrap();
@@ -534,6 +538,7 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
             .sync_plan(SyncPlanRequest::FullManifest {
                 manifest_digest: digest_v3,
                 entries: entries_v3,
+                remote_only: Vec::new(),
             })
             .await
             .unwrap();
@@ -556,12 +561,132 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
         assert_eq!(
             session
                 .sync_plan(SyncPlanRequest::CheckDigest {
-                    manifest_digest: digest_v3
+                    manifest_digest: digest_v3,
+                    remote_only: Vec::new(),
                 })
                 .await
                 .unwrap(),
             SyncPlanResponse::UpToDate
         );
+        session.close().await.unwrap();
+        let _ = child.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn m2_check_digest_invalidates_on_remote_only_change_snapshot_prep_and_record_lock_hash() {
+    let tmp = TempDir::new("m2-worker");
+    let ws = tmp.path().join("ws");
+    let st = tmp.path().join("state");
+    fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+    fs::write(ws.join("node_modules/pkg/index.js"), b"dep").unwrap();
+    fs::create_dir_all(ws.join("dist")).unwrap();
+    fs::write(ws.join("dist/out.js"), b"generated").unwrap();
+
+    let src_bytes = b"fn main() {}\n";
+    let entries = vec![SyncEntry {
+        path: "src/main.rs".to_string(),
+        kind: SyncEntryKind::File {
+            mode: 0o644,
+            size: src_bytes.len() as u64,
+            blake3: *blake3::hash(src_bytes).as_bytes(),
+        },
+    }];
+    let digest = compute_manifest_digest(&entries);
+    let rules_v1 = vec!["dist/".to_string()];
+
+    // Sync initial files with configured remote_only rules + record lock hash.
+    let lock_hash = "c".repeat(64);
+    {
+        let (mut child, session) = spawn_worker(&ws, &st).await;
+        assert_eq!(session.server_hello().applied_lock_hash, None);
+
+        let SyncPlanResponse::NeedBlobs { sync_id, .. } = session
+            .sync_plan(SyncPlanRequest::FullManifest {
+                manifest_digest: digest,
+                entries: entries.clone(),
+                remote_only: rules_v1.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected NeedBlobs");
+        };
+        let blob = build_zstd_blob_stream(&[("src/main.rs", 0o644, src_bytes)]);
+        let mut writer = session
+            .open_sync_blob(SyncBlobStart {
+                sync_id,
+                compression: SyncCompression::Zstd,
+            })
+            .await
+            .unwrap();
+        writer.write_all(&blob).await.unwrap();
+        let _ = writer.finish().await.unwrap();
+
+        // CheckDigest with same rules hits UpToDate, while changed rules return NeedFullManifest.
+        assert_eq!(
+            session
+                .sync_plan(SyncPlanRequest::CheckDigest {
+                    manifest_digest: digest,
+                    remote_only: rules_v1.clone(),
+                })
+                .await
+                .unwrap(),
+            SyncPlanResponse::UpToDate
+        );
+        assert_eq!(
+            session
+                .sync_plan(SyncPlanRequest::CheckDigest {
+                    manifest_digest: digest,
+                    remote_only: vec!["dist/".to_string(), "extra/".to_string()],
+                })
+                .await
+                .unwrap(),
+            SyncPlanResponse::NeedFullManifest
+        );
+
+        // RecordLockHash rejects invalid hash and persists valid 64-hex hash.
+        assert!(
+            session
+                .record_lock_hash("not-hex".to_string())
+                .await
+                .is_err()
+        );
+        session.record_lock_hash(lock_hash.clone()).await.unwrap();
+
+        session.close().await.unwrap();
+        let _ = child.wait().await;
+    }
+
+    // Fresh Worker advertises applied_lock_hash in ServerHello, then SnapshotPrep strips
+    // synced source + sync-state.bin + applied-lock-hash while preserving remote-only dirs.
+    {
+        let (mut child, session) = spawn_worker(&ws, &st).await;
+        assert_eq!(
+            session.server_hello().applied_lock_hash.as_deref(),
+            Some(lock_hash.as_str())
+        );
+
+        let prep = session.snapshot_prep(rules_v1).await.unwrap();
+        assert_eq!(prep.files_removed, 1);
+        assert_eq!(prep.dirs_pruned, 1);
+
+        session.close().await.unwrap();
+        let _ = child.wait().await;
+    }
+
+    assert!(!ws.join("src/main.rs").exists());
+    assert!(!ws.join("src").exists());
+    assert!(ws.join("node_modules/pkg/index.js").exists());
+    assert!(ws.join("dist/out.js").exists());
+    assert!(!st.join("sync-state.bin").exists());
+    assert!(!st.join("applied-lock-hash").exists());
+
+    // After SnapshotPrep, a fresh Worker reports neither manifest_digest nor applied_lock_hash.
+    {
+        let (mut child, session) = spawn_worker(&ws, &st).await;
+        assert_eq!(session.server_hello().manifest_digest, None);
+        assert_eq!(session.server_hello().applied_lock_hash, None);
         session.close().await.unwrap();
         let _ = child.wait().await;
     }

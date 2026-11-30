@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::OffrigError;
 
@@ -23,12 +23,12 @@ pub enum JsonMode {
     name = "offrig",
     version,
     about = "Offload local commands onto snapshotted remote containers and VMs",
-    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig version"
+    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|init|status|version> [ARGS]..."
 )]
 pub struct RunArgs {
-    /// Target Rig name (defaults to `local` in M1).
-    #[arg(long, default_value = "local")]
-    pub rig: String,
+    /// Target Rig name (overrides `offrig.local.toml`, `offrig.toml`, and `config.toml`).
+    #[arg(long)]
+    pub rig: Option<String>,
 
     /// Pass an environment variable (`KEY=VAL`, or `KEY` from the local environment).
     #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
@@ -56,9 +56,305 @@ pub struct RunArgs {
     #[arg(short = 'T', long = "no-tty", conflicts_with = "tty")]
     pub no_tty: bool,
 
-    /// Bypass the Local daemon (accepted as a no-op in M1 for M3 script compatibility).
+    /// Run inside a fresh ephemeral Sandbox forked from Layer 1/0 and delete it on exit.
+    #[arg(long = "isolated", conflicts_with = "recreate")]
+    pub isolated: bool,
+
+    /// Reset the Worktree's persistent Sandbox from the current Base/Deps Snapshot before running.
+    #[arg(long = "recreate", conflicts_with = "isolated")]
+    pub recreate: bool,
+
+    /// Bypass the Local daemon (accepted as a no-op until M3).
     #[arg(long = "no-daemon")]
     pub no_daemon: bool,
+}
+
+/// Arguments for `offrig shell`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig shell",
+    about = "Open an interactive shell inside the Worktree's Sandbox"
+)]
+pub struct ShellArgs {
+    /// Target Rig name.
+    #[arg(long)]
+    pub rig: Option<String>,
+
+    /// Pass an environment variable (`KEY=VAL`, or `KEY` from the local environment).
+    #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
+    pub env: Vec<String>,
+
+    /// Force PTY allocation even when local stdin is not a TTY.
+    #[arg(short = 't', long = "tty")]
+    pub tty: bool,
+
+    /// Open the shell in a fresh ephemeral Sandbox deleted on exit.
+    #[arg(long = "isolated", conflicts_with = "recreate")]
+    pub isolated: bool,
+
+    /// Reset the Worktree's persistent Sandbox before opening the shell.
+    #[arg(long = "recreate", conflicts_with = "isolated")]
+    pub recreate: bool,
+
+    /// Skip syncing local Worktree files before opening the shell.
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
+
+    /// Read-only mode (forward-compatible no-op until M3 write-back).
+    #[arg(long = "ro")]
+    pub ro: bool,
+
+    /// Bypass the Local daemon (accepted as a no-op until M3).
+    #[arg(long = "no-daemon")]
+    pub no_daemon: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SnapKindArg {
+    Base,
+    Deps,
+    Saved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SnapBuildTarget {
+    Base,
+    Deps,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(name = "offrig snap", about = "Manage Base, Deps, and Saved Snapshots")]
+pub struct SnapCli {
+    #[command(subcommand)]
+    pub command: SnapCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SnapCommand {
+    /// List Snapshots managed by offrig.
+    Ls {
+        /// Filter by Snapshot kind (`base`, `deps`, or `saved`).
+        #[arg(long)]
+        kind: Option<SnapKindArg>,
+        /// Include Deps/Saved Snapshots across all repositories.
+        #[arg(long)]
+        all: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Build Layer-0 Base and/or Layer-1 Deps Snapshots for the current Worktree.
+    Build {
+        /// Target layer to build (`base`, `deps`, or `all`).
+        #[arg(value_enum, default_value_t = SnapBuildTarget::All)]
+        target: SnapBuildTarget,
+        /// Rebuild even when a cached Snapshot already exists.
+        #[arg(long)]
+        force: bool,
+        /// Disable image layer cache during Base Snapshot builds.
+        #[arg(long = "no-cache")]
+        no_cache: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Capture a named Saved Snapshot from the current Worktree's persistent Sandbox.
+    Save {
+        /// Snapshot name (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
+        name: String,
+        /// Overwrite an existing Saved Snapshot with the same name.
+        #[arg(long)]
+        force: bool,
+        /// Allow saving without secret scan blocking (forward-compatible no-op until M5).
+        #[arg(long = "allow-secrets")]
+        allow_secrets: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Show detailed metadata for a Snapshot (by Saved name, tag, or ID prefix).
+    Inspect {
+        target: String,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Non-interactively replace the current Worktree's Sandbox with a fork of Saved Snapshot `<NAME>`.
+    Rollback {
+        name: String,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Prune old Deps, unreferenced Base, and intermediate Snapshots while protecting Saved and active Snapshots.
+    Prune {
+        /// Number of newest Deps Snapshots to keep per `(repo, arch)` (default: 2).
+        #[arg(long, default_value_t = 2)]
+        keep: usize,
+        /// Only prune Snapshots older than `<pos_int><m|h|d|w>` (e.g. `7d`, `24h`).
+        #[arg(long = "older-than")]
+        older_than: Option<String>,
+        /// Show what would be pruned without deleting anything.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Delete one Snapshot by Saved name, tag, or ID prefix (refuses if in use by any Sandbox).
+    Rm {
+        target: String,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+}
+
+impl SnapCommand {
+    pub fn rig(&self) -> Option<&str> {
+        match self {
+            Self::Ls { rig, .. }
+            | Self::Build { rig, .. }
+            | Self::Save { rig, .. }
+            | Self::Inspect { rig, .. }
+            | Self::Rollback { rig, .. }
+            | Self::Prune { rig, .. }
+            | Self::Rm { rig, .. } => rig.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig sandbox",
+    about = "Manage persistent Worktree Sandboxes"
+)]
+pub struct SandboxCli {
+    #[command(subcommand)]
+    pub command: SandboxCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SandboxCommand {
+    /// List Sandboxes managed by offrig.
+    Ls {
+        /// Include Sandboxes from all repositories and any ephemeral Sandboxes.
+        #[arg(long)]
+        all: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Show detailed status for the current Worktree's Sandbox or a named target.
+    Status {
+        target: Option<String>,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Stop the current Worktree's Sandbox, a named target, or `--all` Sandboxes (idempotent).
+    Stop {
+        #[arg(conflicts_with = "all")]
+        target: Option<String>,
+        /// Stop all managed persistent Sandboxes.
+        #[arg(long, conflicts_with = "target")]
+        all: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Delete the current Worktree's Sandbox, a named target, or `--all` Sandboxes.
+    Rm {
+        #[arg(conflicts_with = "all")]
+        target: Option<String>,
+        /// Delete all managed persistent Sandboxes.
+        #[arg(long, conflicts_with = "target")]
+        all: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Build/ensure target Snapshots first, then delete and re-fork the current Worktree's Sandbox.
+    Reset {
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+    /// Live-resize CPU and/or memory limits on the current Worktree's Sandbox or a named target.
+    Resize {
+        target: Option<String>,
+        /// Target vCPU count (>= 1).
+        #[arg(long)]
+        cpu: Option<u32>,
+        /// Target memory limit in MiB (>= 64).
+        #[arg(long)]
+        memory: Option<u64>,
+        /// Target disk limit in MiB (rejected on Providers without live disk resize).
+        #[arg(long)]
+        disk: Option<u64>,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
+}
+
+impl SandboxCommand {
+    pub fn rig(&self) -> Option<&str> {
+        match self {
+            Self::Ls { rig, .. }
+            | Self::Status { rig, .. }
+            | Self::Stop { rig, .. }
+            | Self::Rm { rig, .. }
+            | Self::Reset { rig }
+            | Self::Resize { rig, .. } => rig.as_deref(),
+        }
+    }
+}
+
+/// Arguments for `offrig init`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig init",
+    about = "Generate a starter offrig.toml from detected lockfiles and mise config"
+)]
+pub struct InitArgs {
+    /// Overwrite an existing `offrig.toml`.
+    #[arg(long)]
+    pub force: bool,
+    /// Print generated `offrig.toml` to stdout instead of writing a file.
+    #[arg(long)]
+    pub stdout: bool,
+}
+
+/// Arguments for `offrig status`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig status",
+    about = "Show active Rig, Worktree, Environment, Deps Snapshot, and Sandbox status"
+)]
+pub struct StatusArgs {
+    /// Emit schema_version 1 JSON output.
+    #[arg(long)]
+    pub json: bool,
+    /// Target Rig name.
+    #[arg(long)]
+    pub rig: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -82,6 +378,11 @@ pub enum ParsedCommand {
         args: RunArgs,
         cmd: Vec<String>,
     },
+    Shell(ShellArgs),
+    Snap(SnapCommand),
+    Sandbox(SandboxCommand),
+    Init(InitArgs),
+    Status(StatusArgs),
     Loopback {
         worker: Option<PathBuf>,
         cmd: Vec<String>,
@@ -96,6 +397,7 @@ pub struct CliParseError {
     pub json_mode: Option<JsonMode>,
     pub report_file: Option<PathBuf>,
     pub rig: String,
+    pub management_json: bool,
 }
 
 /// Parse an argv slice (`args[0]` = program name) using a deterministic pre-scanner
@@ -109,6 +411,34 @@ where
     let raw: Vec<String> = argv.into_iter().map(Into::into).collect();
     let tail = if raw.len() > 1 { &raw[1..] } else { &[] };
     parse_tokens(tail, false)
+}
+
+fn parse_subcommand_clap<T: Parser>(
+    name: &str,
+    tokens: &[String],
+) -> Result<Result<T, String>, Box<CliParseError>> {
+    let mut sub_argv = vec![name.to_string()];
+    sub_argv.extend_from_slice(tokens);
+    let wants_json = tokens.iter().any(|t| t == "--json");
+    match T::try_parse_from(&sub_argv) {
+        Ok(parsed) => Ok(Ok(parsed)),
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                Ok(Err(err.to_string()))
+            } else {
+                Err(Box::new(CliParseError {
+                    error: OffrigError::Cli(err.to_string().trim().to_string()),
+                    json_mode: None,
+                    report_file: None,
+                    rig: "local".to_string(),
+                    management_json: wants_json,
+                }))
+            }
+        }
+    }
 }
 
 fn parse_tokens(
@@ -136,39 +466,55 @@ fn parse_tokens(
                         json_mode: None,
                         report_file: None,
                         rig: "local".to_string(),
+                        management_json: false,
                     }));
                 }
                 return Ok(ParsedCommand::Version);
             }
             "_loopback" => {
-                let mut lb_argv = vec!["offrig _loopback".to_string()];
-                lb_argv.extend_from_slice(&tokens[1..]);
-                match LoopbackArgs::try_parse_from(&lb_argv) {
-                    Ok(parsed) => {
-                        return Ok(ParsedCommand::Loopback {
-                            worker: parsed.worker,
-                            cmd: parsed.cmd,
-                        });
-                    }
-                    Err(err) => {
-                        if matches!(
-                            err.kind(),
-                            clap::error::ErrorKind::DisplayHelp
-                                | clap::error::ErrorKind::DisplayVersion
-                        ) {
-                            return Ok(ParsedCommand::Help(err.to_string()));
-                        }
-                        return Err(Box::new(CliParseError {
-                            error: OffrigError::Cli(err.to_string().trim().to_string()),
-                            json_mode: None,
-                            report_file: None,
-                            rig: "local".to_string(),
-                        }));
-                    }
-                }
+                return match parse_subcommand_clap::<LoopbackArgs>(
+                    "offrig _loopback",
+                    &tokens[1..],
+                )? {
+                    Ok(parsed) => Ok(ParsedCommand::Loopback {
+                        worker: parsed.worker,
+                        cmd: parsed.cmd,
+                    }),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
             }
             "run" => {
                 return parse_tokens(&tokens[1..], true);
+            }
+            "shell" => {
+                return match parse_subcommand_clap::<ShellArgs>("offrig shell", &tokens[1..])? {
+                    Ok(args) => Ok(ParsedCommand::Shell(args)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "snap" => {
+                return match parse_subcommand_clap::<SnapCli>("offrig snap", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Snap(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "sandbox" => {
+                return match parse_subcommand_clap::<SandboxCli>("offrig sandbox", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Sandbox(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "init" => {
+                return match parse_subcommand_clap::<InitArgs>("offrig init", &tokens[1..])? {
+                    Ok(args) => Ok(ParsedCommand::Init(args)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "status" => {
+                return match parse_subcommand_clap::<StatusArgs>("offrig status", &tokens[1..])? {
+                    Ok(args) => Ok(ParsedCommand::Status(args)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
             }
             other if RESERVED_SUBCOMMANDS.contains(&other) => {
                 return Err(Box::new(CliParseError {
@@ -179,6 +525,7 @@ fn parse_tokens(
                     json_mode: None,
                     report_file: None,
                     rig: "local".to_string(),
+                    management_json: false,
                 }));
             }
             _ => {}
@@ -250,9 +597,12 @@ fn parse_tokens(
                 json_mode: hint_ctx.json_mode,
                 report_file: hint_ctx.report_file,
                 rig: hint_ctx.rig,
+                management_json: false,
             }));
         }
     };
+
+    let rig_for_err = run_args.rig.clone().unwrap_or_else(|| "local".to_string());
 
     let cmd: Vec<String> = match cmd_start {
         Some(idx) if idx < tokens.len() => tokens[idx..].to_vec(),
@@ -264,7 +614,8 @@ fn parse_tokens(
                 ),
                 json_mode: run_args.json,
                 report_file: run_args.report_file.clone(),
-                rig: run_args.rig.clone(),
+                rig: rig_for_err,
+                management_json: false,
             }));
         }
     };
@@ -281,7 +632,8 @@ fn parse_tokens(
                 ),
                 json_mode: run_args.json,
                 report_file: run_args.report_file.clone(),
-                rig: run_args.rig.clone(),
+                rig: rig_for_err,
+                management_json: false,
             }));
         }
         if RESERVED_SUBCOMMANDS.contains(&first_cmd) {
@@ -292,7 +644,8 @@ fn parse_tokens(
                 )),
                 json_mode: run_args.json,
                 report_file: run_args.report_file.clone(),
-                rig: run_args.rig.clone(),
+                rig: rig_for_err,
+                management_json: false,
             }));
         }
     }
@@ -305,7 +658,8 @@ fn parse_tokens(
             ),
             json_mode: run_args.json,
             report_file: run_args.report_file.clone(),
-            rig: run_args.rig.clone(),
+            rig: rig_for_err,
+            management_json: false,
         }));
     }
 
@@ -360,14 +714,23 @@ fn render_top_level_help() -> String {
     let mut buf = Vec::new();
     let _ = cmd.write_long_help(&mut buf);
     let mut text = String::from_utf8_lossy(&buf).into_owned();
-    text.push_str("\nReserved subcommands:\n");
+    text.push_str("\nSubcommands:\n");
     text.push_str(
         "  run       Execute a command in the Worktree's Sandbox (same as direct offload)\n",
     );
-    text.push_str("  version   Print CLI and wire protocol version information\n");
+    text.push_str("  shell     Open an interactive shell inside the Worktree's Sandbox\n");
+    text.push_str("  snap      Manage Base, Deps, and Saved Snapshots (ls/build/save/inspect/rollback/prune/rm)\n");
     text.push_str(
-        "  shell, snap, sandbox, rig, daemon, init, status, doctor, shim  (planned M2-M6)\n",
+        "  sandbox   Manage persistent Worktree Sandboxes (ls/status/stop/reset/rm/resize)\n",
     );
+    text.push_str(
+        "  init      Generate a starter offrig.toml from detected lockfiles and mise config\n",
+    );
+    text.push_str(
+        "  status    Show active Rig, Worktree, Environment, Deps Snapshot, and Sandbox status\n",
+    );
+    text.push_str("  version   Print CLI and wire protocol version information\n");
+    text.push_str("  rig, daemon, doctor, shim  (reserved, planned M3-M6)\n");
     text
 }
 
@@ -424,12 +787,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_direct_double_dash_and_run_subcommand_forms() {
-        let direct =
-            parse_argv(["offrig", "--json", "-e", "FOO=1", "ls", "-la", "--help"]).unwrap();
+    fn parses_direct_double_dash_run_and_m2_subcommands() {
+        let direct = parse_argv([
+            "offrig",
+            "--json",
+            "--isolated",
+            "-e",
+            "FOO=1",
+            "ls",
+            "-la",
+            "--help",
+        ])
+        .unwrap();
         match direct {
             ParsedCommand::Run { args, cmd } => {
                 assert_eq!(args.json, Some(JsonMode::Summary));
+                assert!(args.isolated);
+                assert!(!args.recreate);
+                assert_eq!(args.rig, None);
                 assert_eq!(args.env, vec!["FOO=1"]);
                 assert_eq!(cmd, vec!["ls", "-la", "--help"]);
             }
@@ -437,11 +812,11 @@ mod tests {
         }
 
         let explicit =
-            parse_argv(["offrig", "--json=stream", "--", "version", "--verbose"]).unwrap();
+            parse_argv(["offrig", "--json=stream", "--", "status", "--verbose"]).unwrap();
         match explicit {
             ParsedCommand::Run { args, cmd } => {
                 assert_eq!(args.json, Some(JsonMode::Stream));
-                assert_eq!(cmd, vec!["version", "--verbose"]);
+                assert_eq!(cmd, vec!["status", "--verbose"]);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -450,6 +825,7 @@ mod tests {
             "offrig",
             "run",
             "-T",
+            "--recreate",
             "--rig",
             "local",
             "cargo",
@@ -460,12 +836,58 @@ mod tests {
         match sub {
             ParsedCommand::Run { args, cmd } => {
                 assert!(args.no_tty);
-                assert_eq!(args.rig, "local");
+                assert!(args.recreate);
+                assert_eq!(args.rig.as_deref(), Some("local"));
                 assert_eq!(cmd, vec!["cargo", "test", "--nocapture"]);
             }
             other => panic!("unexpected {other:?}"),
         }
 
+        assert!(matches!(
+            parse_argv(["offrig", "status", "--json"]).unwrap(),
+            ParsedCommand::Status(StatusArgs { json: true, .. })
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "shell", "--isolated", "--no-sync"]).unwrap(),
+            ParsedCommand::Shell(ShellArgs {
+                isolated: true,
+                no_sync: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_argv([
+                "offrig",
+                "snap",
+                "prune",
+                "--keep",
+                "0",
+                "--older-than",
+                "7d",
+                "--dry-run"
+            ])
+            .unwrap(),
+            ParsedCommand::Snap(SnapCommand::Prune {
+                keep: 0,
+                dry_run: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_argv([
+                "offrig", "sandbox", "resize", "--cpu", "4", "--memory", "2048"
+            ])
+            .unwrap(),
+            ParsedCommand::Sandbox(SandboxCommand::Resize {
+                cpu: Some(4),
+                memory: Some(2048),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "init", "--stdout"]).unwrap(),
+            ParsedCommand::Init(InitArgs { stdout: true, .. })
+        ));
         assert_eq!(
             parse_argv(["offrig", "version"]).unwrap(),
             ParsedCommand::Version
@@ -473,18 +895,21 @@ mod tests {
     }
 
     #[test]
-    fn guards_reserved_subcommands_and_preserves_json_error_context() {
-        let err = parse_argv(["offrig", "status"]).unwrap_err();
+    fn guards_reserved_subcommands_conflicts_and_preserves_json_error_context() {
+        let err = parse_argv(["offrig", "doctor"]).unwrap_err();
         assert_eq!(err.error.exit_code(), 125);
-        assert!(err.error.to_string().contains("offrig -- status"));
+        assert!(err.error.to_string().contains("offrig -- doctor"));
 
         let err2 = parse_argv(["offrig", "--json", "shell"]).unwrap_err();
         assert_eq!(err2.json_mode, Some(JsonMode::Summary));
         assert!(err2.error.to_string().contains("offrig [OPTIONS] -- shell"));
 
-        let err3 = parse_argv(["offrig", "--json", "--unknown-flag", "echo"]).unwrap_err();
-        assert_eq!(err3.json_mode, Some(JsonMode::Summary));
+        let err3 = parse_argv(["offrig", "--isolated", "--recreate", "echo"]).unwrap_err();
         assert_eq!(err3.error.exit_code(), 125);
+
+        let err4 = parse_argv(["offrig", "--json", "--unknown-flag", "echo"]).unwrap_err();
+        assert_eq!(err4.json_mode, Some(JsonMode::Summary));
+        assert_eq!(err4.error.exit_code(), 125);
     }
 
     #[test]

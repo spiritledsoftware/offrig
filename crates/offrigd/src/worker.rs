@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use offrig_protocol::{
     ErrorCode, ErrorFrame, PROTOCOL_VERSION, ProtocolError, ProtocolLimits, PtySpec, RunComplete,
-    RunResponder, RunSignalKind, RunStart, RunStdinReader, ServerHello, SyncBlobReader,
-    SyncBlobResponder, SyncBlobStart, SyncPlanRequest, SyncPlanResponse, WorkerHandler,
-    WorkerServer, validate_relative_cwd,
+    RunResponder, RunSignalKind, RunStart, RunStdinReader, ServerHello, SnapshotPrepSummary,
+    SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncPlanRequest, SyncPlanResponse,
+    WorkerHandler, WorkerServer, validate_relative_cwd,
 };
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -132,6 +132,7 @@ impl WorkerHandler for ProcessWorkerHandler {
             pid: std::process::id(),
             manifest_digest: self.sync.current_manifest_digest(),
             started_marker_ns: self.started_marker_ns,
+            applied_lock_hash: self.sync.current_applied_lock_hash(),
         }
     }
 
@@ -149,6 +150,40 @@ impl WorkerHandler for ProcessWorkerHandler {
                 .await
                 .map_err(|err| {
                     ErrorFrame::new(ErrorCode::Internal, format!("sync plan task failed: {err}"))
+                })?
+        })
+    }
+
+    fn handle_snapshot_prep(
+        &self,
+        remote_only: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
+        let sync = Arc::clone(&self.sync);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sync.handle_snapshot_prep(remote_only))
+                .await
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::Internal,
+                        format!("snapshot prep task failed: {err}"),
+                    )
+                })?
+        })
+    }
+
+    fn handle_record_lock_hash(
+        &self,
+        lock_hash: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
+        let sync = Arc::clone(&self.sync);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sync.handle_record_lock_hash(lock_hash))
+                .await
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::Internal,
+                        format!("record lock hash task failed: {err}"),
+                    )
                 })?
         })
     }

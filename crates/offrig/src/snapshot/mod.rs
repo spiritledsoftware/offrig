@@ -1,0 +1,1431 @@
+//! Layer-0/1/Saved **Snapshot** planning, zero-config `mise`/lockfile detection,
+//! Layer-1 builder orchestration (`SnapshotPrep`), target resolution, and prune planning.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use offrig_protocol::{
+    ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunEvent, RunStart, WorkerSession,
+};
+use serde::Serialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::config::{BaseImageSource, ResolvedConfig, ResolvedDepsConfig};
+use crate::error::OffrigError;
+use crate::provider::base_image::{
+    CURATED_UBUNTU_2404_DOCKERFILE, compute_base_env_hash, compute_custom_dockerfile_hash,
+    compute_env_v2_hash,
+};
+use crate::provider::{
+    BaseSnapshotBuild, BaseSnapshotSpec, CreateSandboxReq, Provider, SandboxFilter, SandboxId,
+    SandboxInfo, SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta,
+    SnapshotRef, TargetArch,
+};
+use crate::sync::{SyncEngine, WorktreeLayout};
+
+const DEPS_HASH_DOMAIN_PREFIX: &[u8] = b"offrig-deps-v1\0";
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// All `mise` toolchain files inspected at the **Worktree** root in deterministic order.
+pub const MISE_ROOT_FILES: &[&str] = &[
+    ".tool-versions",
+    ".config/mise.toml",
+    ".mise.toml",
+    "mise.toml",
+];
+
+/// JS/TS lockfiles in strict mutual-exclusion priority order.
+const JS_LOCKFILES: &[(&str, &str)] = &[
+    ("pnpm-lock.yaml", "CI=1 pnpm install --frozen-lockfile"),
+    ("bun.lock", "bun install --frozen-lockfile"),
+    ("bun.lockb", "bun install --frozen-lockfile"),
+    ("package-lock.json", "npm ci"),
+];
+
+/// Non-JS ecosystem lockfiles in canonical polyglot order.
+const OTHER_LOCKFILES: &[(&str, &str)] = &[
+    ("uv.lock", "uv sync --frozen"),
+    ("Cargo.lock", "cargo fetch --locked"),
+    ("go.sum", "go mod download"),
+];
+
+/// Source of an active `[deps]` plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepsPlanSource {
+    Configured,
+    AutoDetected,
+}
+
+/// Resolved dependency installation plan for a **Worktree**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepsPlan {
+    Disabled,
+    None,
+    Active {
+        lockfiles: Vec<String>,
+        command: String,
+        lock_hash: String,
+        source: DepsPlanSource,
+        warnings: Vec<String>,
+    },
+}
+
+impl DepsPlan {
+    pub fn lock_hash(&self) -> Option<&str> {
+        match self {
+            Self::Active { lock_hash, .. } => Some(lock_hash.as_str()),
+            Self::Disabled | Self::None => None,
+        }
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        match self {
+            Self::Active { warnings, .. } => warnings,
+            Self::Disabled | Self::None => &[],
+        }
+    }
+}
+
+/// Detected root lockfiles + warnings before config overrides are merged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetectedRootDeps {
+    pub lockfiles: Vec<String>,
+    pub command: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Collect all present `mise` toolchain files at `worktree_root` in canonical order.
+pub fn detect_mise_files(worktree_root: &Path) -> Result<Vec<(String, Vec<u8>)>, OffrigError> {
+    let mut found = Vec::new();
+    for &rel in MISE_ROOT_FILES {
+        let full = worktree_root.join(rel);
+        if full.is_file() {
+            let bytes = fs::read(&full)?;
+            found.push((rel.to_string(), bytes));
+        }
+    }
+    Ok(found)
+}
+
+/// Scan direct children of `worktree_root` across the 4 ecosystem slots in canonical order.
+pub fn detect_root_lockfiles(worktree_root: &Path) -> DetectedRootDeps {
+    let mut lockfiles = Vec::new();
+    let mut commands = Vec::new();
+    let mut warnings = Vec::new();
+
+    // Slot 1: JS/TS (mutually exclusive priority).
+    let mut found_js: Vec<(&str, &str)> = Vec::new();
+    for &(file, cmd) in JS_LOCKFILES {
+        if worktree_root.join(file).is_file() {
+            found_js.push((file, cmd));
+        }
+    }
+    if let Some(&(chosen_file, chosen_cmd)) = found_js.first() {
+        lockfiles.push(chosen_file.to_string());
+        commands.push(chosen_cmd);
+        // Count distinct managers (`bun.lock` and `bun.lockb` are both bun).
+        let managers: Vec<&str> = found_js
+            .iter()
+            .map(|(f, _)| js_manager_name(f))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if managers.len() > 1 {
+            let names: Vec<&str> = found_js.iter().map(|(f, _)| *f).collect();
+            warnings.push(format!(
+                "multiple JS lockfiles found at Worktree root ({}); using `{chosen_file}` \
+                 (pin `[deps]` in `offrig.toml` to choose explicitly)",
+                names.join(", ")
+            ));
+        }
+    }
+
+    // Slots 2–4: Python, Rust, Go.
+    for &(file, cmd) in OTHER_LOCKFILES {
+        if worktree_root.join(file).is_file() {
+            lockfiles.push(file.to_string());
+            commands.push(cmd);
+        }
+    }
+
+    let command = (!commands.is_empty()).then(|| commands.join(" && "));
+    DetectedRootDeps {
+        lockfiles,
+        command,
+        warnings,
+    }
+}
+
+fn js_manager_name(lockfile: &str) -> &'static str {
+    match lockfile {
+        "pnpm-lock.yaml" => "pnpm",
+        "bun.lock" | "bun.lockb" => "bun",
+        "package-lock.json" => "npm",
+        _ => "js",
+    }
+}
+
+fn known_lockfile_slot_and_cmd(file: &str) -> Option<(usize, &'static str)> {
+    for &(lf, cmd) in JS_LOCKFILES {
+        if file == lf {
+            return Some((0, cmd));
+        }
+    }
+    for (idx, &(lf, cmd)) in OTHER_LOCKFILES.iter().enumerate() {
+        if file == lf {
+            return Some((idx + 1, cmd));
+        }
+    }
+    None
+}
+
+/// Resolve the final `[deps]` plan combining explicit config and zero-config detection,
+/// and compute its deterministic `lock_hash`.
+pub fn resolve_deps_plan(
+    worktree_root: &Path,
+    deps_cfg: &ResolvedDepsConfig,
+    arch: TargetArch,
+    env_hash: &str,
+) -> Result<DepsPlan, OffrigError> {
+    if !deps_cfg.enabled {
+        return Ok(DepsPlan::Disabled);
+    }
+
+    let detected = detect_root_lockfiles(worktree_root);
+    let (lockfiles, command, source, warnings) = match (&deps_cfg.lockfiles, &deps_cfg.command) {
+        (Some(lfs), Some(cmd)) => (
+            lfs.clone(),
+            cmd.clone(),
+            DepsPlanSource::Configured,
+            Vec::new(),
+        ),
+        (None, Some(cmd)) => {
+            if detected.lockfiles.is_empty() {
+                return Err(OffrigError::Config(
+                    "`[deps].command` is set but no recognized lockfiles exist at the Worktree root; \
+                     set `[deps].lockfiles = [...]` explicitly or set `[deps] enabled = false`"
+                        .to_string(),
+                ));
+            }
+            (
+                detected.lockfiles,
+                cmd.clone(),
+                DepsPlanSource::Configured,
+                detected.warnings,
+            )
+        }
+        (Some(lfs), None) => {
+            let inferred_cmd = infer_command_from_configured_lockfiles(lfs)?;
+            (
+                lfs.clone(),
+                inferred_cmd,
+                DepsPlanSource::Configured,
+                Vec::new(),
+            )
+        }
+        (None, None) => match detected.command {
+            Some(cmd) => (
+                detected.lockfiles,
+                cmd,
+                DepsPlanSource::AutoDetected,
+                detected.warnings,
+            ),
+            None => return Ok(DepsPlan::None),
+        },
+    };
+
+    let lock_hash = compute_lock_hash(worktree_root, arch, env_hash, &command, &lockfiles)?;
+    Ok(DepsPlan::Active {
+        lockfiles,
+        command,
+        lock_hash,
+        source,
+        warnings,
+    })
+}
+
+fn infer_command_from_configured_lockfiles(lockfiles: &[String]) -> Result<String, OffrigError> {
+    let mut slot_cmds: BTreeMap<usize, &'static str> = BTreeMap::new();
+    let mut js_managers: BTreeSet<&'static str> = BTreeSet::new();
+    for lf in lockfiles {
+        let Some((slot, cmd)) = known_lockfile_slot_and_cmd(lf) else {
+            return Err(OffrigError::Config(format!(
+                "cannot infer `[deps].command` for custom lockfile `{lf}`; \
+                 specify `[deps].command` in `offrig.toml`"
+            )));
+        };
+        if slot == 0 {
+            js_managers.insert(js_manager_name(lf));
+            if js_managers.len() > 1 {
+                return Err(OffrigError::Config(
+                    "`[deps].lockfiles` lists multiple JS package managers without `[deps].command`; \
+                     specify `[deps].command` explicitly"
+                        .to_string(),
+                ));
+            }
+        }
+        slot_cmds.entry(slot).or_insert(cmd);
+    }
+    Ok(slot_cmds.into_values().collect::<Vec<_>>().join(" && "))
+}
+
+/// Compute `BLAKE3("offrig-deps-v1\0" || arch || env_hash || command || sorted (rel_path, blake3))`,
+/// rejecting missing or Worktree-escaping lockfiles.
+pub fn compute_lock_hash(
+    worktree_root: &Path,
+    arch: TargetArch,
+    env_hash: &str,
+    command: &str,
+    lockfiles: &[String],
+) -> Result<String, OffrigError> {
+    if lockfiles.is_empty() {
+        return Err(OffrigError::Config(
+            "`deps.lockfiles` matched zero files".to_string(),
+        ));
+    }
+    let canonical_root = fs::canonicalize(worktree_root)?;
+    let mut hashed_files: Vec<(String, [u8; 32])> = Vec::with_capacity(lockfiles.len());
+
+    for rel in lockfiles {
+        let full = worktree_root.join(rel);
+        if !full.is_file() {
+            return Err(OffrigError::Config(format!(
+                "configured lockfile `{rel}` does not exist in Worktree `{}`",
+                worktree_root.display()
+            )));
+        }
+        let canon = fs::canonicalize(&full)?;
+        if !canon.starts_with(&canonical_root) {
+            return Err(OffrigError::Config(format!(
+                "configured lockfile `{rel}` escapes the Worktree root"
+            )));
+        }
+        let bytes = fs::read(&canon)?;
+        let digest = *blake3::hash(&bytes).as_bytes();
+        hashed_files.push((rel.clone(), digest));
+    }
+    hashed_files.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    hashed_files.dedup_by(|a, b| a.0 == b.0);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DEPS_HASH_DOMAIN_PREFIX);
+    hasher.update(arch.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(env_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(command.as_bytes());
+    hasher.update(b"\0");
+    for (rel, digest) in hashed_files {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&digest);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Plan the Layer-0 **Base Snapshot** spec (`ADR-0010`) for a **Worktree**.
+pub fn plan_base_snapshot(
+    worktree_root: &Path,
+    cfg: &ResolvedConfig,
+    arch: TargetArch,
+    force_rebuild: bool,
+    no_cache: bool,
+) -> Result<BaseSnapshotSpec, OffrigError> {
+    let mise_files = detect_mise_files(worktree_root)?;
+    let packages = cfg.env.packages.clone();
+    let setup = cfg.env.setup.clone();
+
+    match &cfg.env.source {
+        BaseImageSource::Curated => {
+            let base_env_hash = compute_base_env_hash(arch, CURATED_UBUNTU_2404_DOCKERFILE);
+            if packages.is_empty() && mise_files.is_empty() && setup.is_none() {
+                Ok(BaseSnapshotSpec {
+                    arch,
+                    env_hash: base_env_hash,
+                    build: BaseSnapshotBuild::CuratedDefault {
+                        dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+                    },
+                    force_rebuild,
+                    no_cache,
+                })
+            } else {
+                let env_hash = compute_env_v2_hash(
+                    arch,
+                    "curated-derived",
+                    &base_env_hash,
+                    &packages,
+                    &mise_files,
+                    setup.as_deref(),
+                );
+                Ok(BaseSnapshotSpec {
+                    arch,
+                    env_hash,
+                    build: BaseSnapshotBuild::CuratedDerived {
+                        base_dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+                        base_env_hash,
+                        packages,
+                        mise_files,
+                        setup,
+                    },
+                    force_rebuild,
+                    no_cache,
+                })
+            }
+        }
+        BaseImageSource::Image { image } => {
+            let env_hash = compute_env_v2_hash(
+                arch,
+                "custom-image",
+                image,
+                &packages,
+                &mise_files,
+                setup.as_deref(),
+            );
+            Ok(BaseSnapshotSpec {
+                arch,
+                env_hash,
+                build: BaseSnapshotBuild::CustomImage {
+                    image: image.clone(),
+                    packages,
+                    mise_files,
+                    setup,
+                },
+                force_rebuild,
+                no_cache,
+            })
+        }
+        BaseImageSource::Dockerfile { dockerfile } => {
+            let raw_hash = compute_custom_dockerfile_hash(worktree_root, dockerfile, arch)?;
+            let env_hash = compute_env_v2_hash(
+                arch,
+                "custom-dockerfile",
+                &raw_hash,
+                &packages,
+                &mise_files,
+                setup.as_deref(),
+            );
+            Ok(BaseSnapshotSpec {
+                arch,
+                env_hash,
+                build: BaseSnapshotBuild::CustomDockerfile {
+                    worktree_root: worktree_root.to_path_buf(),
+                    dockerfile_rel_path: dockerfile.clone(),
+                    raw_hash,
+                    packages,
+                    mise_files,
+                    setup,
+                },
+                force_rebuild,
+                no_cache,
+            })
+        }
+    }
+}
+
+/// Lookup result when resolving a Layer-1 **Deps Snapshot** for `(arch, env_hash, repo)`.
+#[derive(Debug, Clone)]
+pub enum DepsSnapshotLookup {
+    Exact(SnapshotInfo),
+    Closest(SnapshotInfo),
+    Missing,
+}
+
+/// Resolved parent Snapshot from which a new Layer-2 **Sandbox** should fork.
+#[derive(Debug, Clone)]
+pub struct NewSandboxParent {
+    pub snapshot: SnapshotRef,
+    pub initial_lock_hash: String,
+    pub needs_incremental_deps: bool,
+}
+
+/// Internal `SnapshotStore` facade over `&dyn Provider` handling 3-layer resolution,
+/// builder orchestration (`SnapshotPrep`), Saved Snapshot validation, and prune planning.
+pub struct SnapshotStore<'a> {
+    provider: &'a dyn Provider,
+}
+
+impl<'a> SnapshotStore<'a> {
+    pub fn new(provider: &'a dyn Provider) -> Self {
+        Self { provider }
+    }
+
+    pub async fn ensure_base(&self, spec: &BaseSnapshotSpec) -> Result<SnapshotRef, OffrigError> {
+        Ok(self.provider.ensure_base_snapshot(spec).await?)
+    }
+
+    /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)`.
+    pub async fn lookup_deps(
+        &self,
+        arch: TargetArch,
+        env_hash: &str,
+        repo_id: &str,
+        target_lock_hash: &str,
+    ) -> Result<DepsSnapshotLookup, OffrigError> {
+        let mut snaps = self
+            .provider
+            .list_snapshots(&SnapshotFilter {
+                kind: Some(SnapshotKind::Deps),
+                env_hash: Some(env_hash.to_string()),
+                repo: Some(repo_id.to_string()),
+                lock_hash: None,
+                arch: Some(arch),
+                include_intermediate: false,
+            })
+            .await?;
+
+        // Sort newest first (`created_at` desc, tie-break `id` desc).
+        snaps.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.0.cmp(&a.id.0))
+        });
+
+        if let Some(exact) = snaps
+            .iter()
+            .find(|s| s.lock_hash.as_deref() == Some(target_lock_hash))
+        {
+            return Ok(DepsSnapshotLookup::Exact(exact.clone()));
+        }
+        if let Some(closest) = snaps.into_iter().next() {
+            return Ok(DepsSnapshotLookup::Closest(closest));
+        }
+        Ok(DepsSnapshotLookup::Missing)
+    }
+
+    /// Resolve the parent Layer-1 or Layer-0 Snapshot for creating a brand-new Sandbox
+    /// (persistent, `--recreate`, or `--isolated`), auto-building the initial Layer-1
+    /// **Deps Snapshot** when `[deps]` is active and none exists yet.
+    pub async fn resolve_parent_for_new_sandbox(
+        &self,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        deps_plan: &DepsPlan,
+        quiet: bool,
+    ) -> Result<NewSandboxParent, OffrigError> {
+        let DepsPlan::Active { lock_hash, .. } = deps_plan else {
+            return Ok(NewSandboxParent {
+                snapshot: base_ref.clone(),
+                initial_lock_hash: String::new(),
+                needs_incremental_deps: false,
+            });
+        };
+
+        match self
+            .lookup_deps(
+                base_ref.arch,
+                &base_ref.env_hash,
+                &layout.repo_id,
+                lock_hash,
+            )
+            .await?
+        {
+            DepsSnapshotLookup::Exact(snap) => Ok(NewSandboxParent {
+                snapshot: snapshot_info_to_ref(&snap, base_ref.arch),
+                initial_lock_hash: lock_hash.clone(),
+                needs_incremental_deps: false,
+            }),
+            DepsSnapshotLookup::Closest(snap) => {
+                if !quiet {
+                    eprintln!(
+                        "offrig: forking from closest Deps Snapshot `{}` (incremental update will run in Layer 2)",
+                        snap.tag
+                    );
+                }
+                let prev_lock = snap.lock_hash.clone().unwrap_or_default();
+                Ok(NewSandboxParent {
+                    snapshot: snapshot_info_to_ref(&snap, base_ref.arch),
+                    initial_lock_hash: prev_lock,
+                    needs_incremental_deps: true,
+                })
+            }
+            DepsSnapshotLookup::Missing => {
+                let built = self
+                    .build_deps_snapshot(layout, cfg, base_ref, deps_plan, quiet)
+                    .await?;
+                Ok(NewSandboxParent {
+                    snapshot: built,
+                    initial_lock_hash: lock_hash.clone(),
+                    needs_incremental_deps: false,
+                })
+            }
+        }
+    }
+
+    /// Spin up an ephemeral `SandboxKind::Builder`, sync the normal **Worktree**,
+    /// execute `[deps].command`, invoke `0x01` `SnapshotPrep`, commit the Layer-1
+    /// **Deps Snapshot**, and unconditionally delete the builder (including on error/signal).
+    pub async fn build_deps_snapshot(
+        &self,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        deps_plan: &DepsPlan,
+        quiet: bool,
+    ) -> Result<SnapshotRef, OffrigError> {
+        let DepsPlan::Active {
+            command, lock_hash, ..
+        } = deps_plan
+        else {
+            return Err(OffrigError::Config(
+                "cannot build a Deps Snapshot: no `[deps]` command is active for this Worktree"
+                    .to_string(),
+            ));
+        };
+
+        if !quiet {
+            eprintln!(
+                "offrig: building Deps Snapshot for `{}` ({})...",
+                layout.repo_id,
+                &lock_hash[..lock_hash.len().min(12)]
+            );
+        }
+
+        let builder = self
+            .provider
+            .create_sandbox(&CreateSandboxReq {
+                kind: SandboxKind::Builder,
+                snapshot: base_ref.clone(),
+                worktree_hash: layout.worktree_hash.clone(),
+                worktree_path: layout.root.to_string_lossy().into_owned(),
+                repo_id: layout.repo_id.clone(),
+                repo_slug: layout.repo_slug.clone(),
+                lock_hash: lock_hash.clone(),
+                resources: cfg.resources.to_resource_spec(),
+                quiet_warnings: quiet,
+            })
+            .await?;
+
+        let builder_id = builder.id.clone();
+        let build_result = self
+            .execute_builder_pipeline(
+                &builder_id,
+                layout,
+                cfg,
+                base_ref,
+                command,
+                lock_hash,
+                quiet,
+            )
+            .await;
+
+        // Unconditional cleanup with bounded timeout even on error or signal interruption.
+        let _ =
+            tokio::time::timeout(CLEANUP_TIMEOUT, self.provider.delete_sandbox(&builder_id)).await;
+
+        build_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_builder_pipeline(
+        &self,
+        builder_id: &SandboxId,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        command: &str,
+        lock_hash: &str,
+        quiet: bool,
+    ) -> Result<SnapshotRef, OffrigError> {
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+
+        let work = async {
+            self.provider.start_sandbox(builder_id).await?;
+            let stream = self.provider.open_worker_stream(builder_id).await?;
+            let limits = ProtocolLimits::from_env()?;
+            let session = WorkerSession::connect(
+                stream,
+                ClientHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+                limits,
+            )
+            .await?;
+
+            let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+            let _ = sync_engine.push(&session, &layout.root).await?;
+
+            let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+            run_deps_command_on_session(&session, command, env, quiet).await?;
+
+            let _prep = session.snapshot_prep(cfg.sync.remote_only.clone()).await?;
+            let _ = session.close().await;
+
+            let captured = self
+                .provider
+                .capture_snapshot(
+                    builder_id,
+                    &SnapshotMeta {
+                        kind: SnapshotKind::Deps,
+                        name: None,
+                        env_hash: base_ref.env_hash.clone(),
+                        repo: Some(layout.repo_id.clone()),
+                        lock_hash: Some(lock_hash.to_string()),
+                        arch: base_ref.arch,
+                        source_sandbox: None,
+                    },
+                )
+                .await?;
+            Ok(captured)
+        };
+
+        tokio::select! {
+            res = work => res,
+            _ = sigint.recv() => Err(OffrigError::Cli("Deps Snapshot build interrupted by SIGINT".to_string())),
+            _ = sigterm.recv() => Err(OffrigError::Cli("Deps Snapshot build interrupted by SIGTERM".to_string())),
+        }
+    }
+}
+
+/// Run `[deps].command` inside an already-open `WorkerSession` (used by both Layer-1
+/// builders and Layer-2 incremental updates), failing fast if exit code != 0.
+pub async fn run_deps_command_on_session(
+    session: &WorkerSession,
+    command: &str,
+    env: Vec<(String, String)>,
+    quiet: bool,
+) -> Result<(), OffrigError> {
+    let handle = session
+        .start_run(RunStart {
+            run_id: 0,
+            argv: vec!["sh".to_string(), "-c".to_string(), command.to_string()],
+            cwd: None,
+            env,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await?;
+    let (_stdin, mut output) = handle.split();
+    let mut captured_err = Vec::new();
+    let mut complete = None;
+    while let Some(ev) = output.next_event().await? {
+        match ev {
+            RunEvent::Stdout(bytes) => {
+                if !quiet {
+                    use std::io::Write;
+                    let _ = std::io::stderr().write_all(&bytes);
+                }
+                captured_err.extend_from_slice(&bytes);
+            }
+            RunEvent::Stderr(bytes) => {
+                if !quiet {
+                    use std::io::Write;
+                    let _ = std::io::stderr().write_all(&bytes);
+                }
+                captured_err.extend_from_slice(&bytes);
+            }
+            RunEvent::Complete(c) => {
+                complete = Some(c);
+                break;
+            }
+        }
+    }
+    let Some(c) = complete else {
+        return Err(OffrigError::Sync(
+            "deps command substream closed without completion".to_string(),
+        ));
+    };
+    if c.exit_code != 0 {
+        let tail = String::from_utf8_lossy(&captured_err);
+        let snippet = tail
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(OffrigError::Config(format!(
+            "`[deps].command` (`{command}`) failed with exit code {}{}",
+            c.exit_code,
+            if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(":\n{snippet}")
+            }
+        )));
+    }
+    Ok(())
+}
+
+pub fn snapshot_info_to_ref(info: &SnapshotInfo, fallback_arch: TargetArch) -> SnapshotRef {
+    SnapshotRef {
+        id: info.id.clone(),
+        tag: info.tag.clone(),
+        env_hash: info.env_hash.clone(),
+        arch: info.arch.unwrap_or(fallback_arch),
+    }
+}
+
+/// Validate a **Saved Snapshot** name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+pub fn validate_saved_snapshot_name(name: &str) -> Result<(), OffrigError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(OffrigError::Cli(format!(
+            "invalid Saved Snapshot name `{name}`: must be 1..=64 characters matching `[A-Za-z0-9][A-Za-z0-9._-]*`"
+        )));
+    }
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(OffrigError::Cli(format!(
+            "invalid Saved Snapshot name `{name}`: must start with `[A-Za-z0-9]` and contain only `[A-Za-z0-9._-]`"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a Snapshot target argument in strict priority order:
+/// 1. Saved Snapshot name (`<target>`)
+/// 2. Exact tag
+/// 3. Exact ID (with or without `sha256:` prefix)
+/// 4. Unique ≥4-character ID prefix (with or without `sha256:`)
+pub fn resolve_snapshot_target(
+    snapshots: &[SnapshotInfo],
+    target: &str,
+) -> Result<SnapshotInfo, OffrigError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(OffrigError::Cli(
+            "Snapshot target must not be empty".to_string(),
+        ));
+    }
+
+    if let Some(saved) = snapshots
+        .iter()
+        .find(|s| s.kind == SnapshotKind::Saved && s.name.as_deref() == Some(trimmed))
+    {
+        return Ok(saved.clone());
+    }
+
+    if let Some(by_tag) = snapshots.iter().find(|s| s.tag == trimmed) {
+        return Ok(by_tag.clone());
+    }
+
+    let target_bare = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if let Some(by_id) = snapshots.iter().find(|s| {
+        let id_bare = s.id.0.strip_prefix("sha256:").unwrap_or(&s.id.0);
+        s.id.0 == trimmed || id_bare == target_bare
+    }) {
+        return Ok(by_id.clone());
+    }
+
+    if target_bare.len() >= 4 {
+        let matches: Vec<&SnapshotInfo> = snapshots
+            .iter()
+            .filter(|s| {
+                let id_bare = s.id.0.strip_prefix("sha256:").unwrap_or(&s.id.0);
+                s.id.0.starts_with(trimmed) || id_bare.starts_with(target_bare)
+            })
+            .collect();
+        match matches.len() {
+            1 => return Ok(matches[0].clone()),
+            n if n > 1 => {
+                let ids: Vec<&str> = matches.iter().map(|s| s.tag.as_str()).collect();
+                return Err(OffrigError::Cli(format!(
+                    "Snapshot target `{trimmed}` is ambiguous ({n} matches: {})",
+                    ids.join(", ")
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    Err(OffrigError::Provider(
+        crate::provider::ProviderError::SnapshotNotFound(trimmed.to_string()),
+    ))
+}
+
+/// Parse `--older-than <pos_int><m|h|d|w>` into a `time::Duration`.
+pub fn parse_older_than(raw: &str) -> Result<time::Duration, OffrigError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return Err(OffrigError::Cli(format!(
+            "invalid `--older-than` duration `{raw}` (expected `<positive_int><m|h|d|w>`, e.g. `7d`, `24h`)"
+        )));
+    }
+    let (num_str, unit) = trimmed.split_at(trimmed.len() - 1);
+    let val: i64 = num_str.parse().map_err(|_| {
+        OffrigError::Cli(format!(
+            "invalid `--older-than` duration `{raw}` (expected `<positive_int><m|h|d|w>`)"
+        ))
+    })?;
+    if val <= 0 {
+        return Err(OffrigError::Cli(format!(
+            "`--older-than` duration `{raw}` must be greater than zero"
+        )));
+    }
+    let dur = match unit {
+        "m" => time::Duration::minutes(val),
+        "h" => time::Duration::hours(val),
+        "d" => time::Duration::days(val),
+        "w" => time::Duration::weeks(val),
+        _ => {
+            return Err(OffrigError::Cli(format!(
+                "invalid `--older-than` unit `{unit}` in `{raw}` (expected `m`, `h`, `d`, or `w`)"
+            )));
+        }
+    };
+    Ok(dur)
+}
+
+/// Result of planning a `offrig snap prune` operation.
+#[derive(Debug, Clone, Default)]
+pub struct PrunePlan {
+    pub to_delete: Vec<SnapshotInfo>,
+    pub kept: Vec<SnapshotInfo>,
+}
+
+/// Compute which Snapshots to prune while preserving all invariants:
+/// - Saved Snapshots are NEVER pruned (even with `--keep 0`).
+/// - Any Snapshot referenced by any active Sandbox is NEVER pruned.
+/// - Top `keep_per_repo` newest Deps Snapshots per `(repo, arch)` are kept.
+/// - Parent Base Snapshots matching `env_hash` of any kept Deps, any Saved,
+///   any active Sandbox, or `current_env_hash` are kept.
+/// - Unreferenced `BaseIntermediate` images are pruned.
+pub fn plan_prune(
+    snapshots: &[SnapshotInfo],
+    sandboxes: &[SandboxInfo],
+    keep_per_repo: usize,
+    older_than: Option<time::Duration>,
+    current_env_hash: Option<&str>,
+    now: OffsetDateTime,
+) -> PrunePlan {
+    let cutoff = older_than.map(|d| now - d);
+
+    let active_refs: BTreeSet<&str> = sandboxes
+        .iter()
+        .flat_map(|sb| {
+            sb.image
+                .as_deref()
+                .into_iter()
+                .chain(sb.image_id.as_deref())
+        })
+        .collect();
+
+    let is_in_use = |s: &SnapshotInfo| -> bool {
+        active_refs.contains(s.id.0.as_str()) || active_refs.contains(s.tag.as_str())
+    };
+
+    let passes_age_filter = |s: &SnapshotInfo| -> bool {
+        let Some(cut) = cutoff else {
+            return true;
+        };
+        let Some(ref created) = s.created_at else {
+            return false;
+        };
+        OffsetDateTime::parse(created, &Rfc3339)
+            .map(|ts| ts < cut)
+            .unwrap_or(false)
+    };
+
+    let mut protected_ids: BTreeSet<String> = BTreeSet::new();
+    let mut protected_env_hashes: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(cur) = current_env_hash
+        && !cur.is_empty()
+    {
+        protected_env_hashes.insert(cur.to_string());
+    }
+    for sb in sandboxes {
+        if !sb.env_hash.is_empty() {
+            protected_env_hashes.insert(sb.env_hash.clone());
+        }
+    }
+
+    // 1. Always protect named Saved Snapshots and anything actively referenced by a Sandbox.
+    for s in snapshots {
+        if (s.kind == SnapshotKind::Saved && s.name.is_some()) || is_in_use(s) {
+            protected_ids.insert(s.id.0.clone());
+            if !s.env_hash.is_empty() {
+                protected_env_hashes.insert(s.env_hash.clone());
+            }
+        }
+    }
+
+    // 2. Group Deps Snapshots by `(repo, arch)` and protect the newest `keep_per_repo`.
+    let mut deps_groups: BTreeMap<(String, String), Vec<&SnapshotInfo>> = BTreeMap::new();
+    for s in snapshots {
+        if s.kind == SnapshotKind::Deps {
+            let key = (
+                s.repo.clone().unwrap_or_default(),
+                s.arch.map(|a| a.as_str().to_string()).unwrap_or_default(),
+            );
+            deps_groups.entry(key).or_default().push(s);
+        }
+    }
+    for mut group in deps_groups.into_values() {
+        group.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.0.cmp(&a.id.0))
+        });
+        for s in group.into_iter().take(keep_per_repo) {
+            protected_ids.insert(s.id.0.clone());
+            if !s.env_hash.is_empty() {
+                protected_env_hashes.insert(s.env_hash.clone());
+            }
+        }
+    }
+
+    // 2a. Any Deps Snapshot kept by `--older-than` (newer than the cutoff) also protects its
+    //     parent Base Snapshot (and transitively any parent BaseIntermediate).
+    for s in snapshots {
+        if s.kind == SnapshotKind::Deps && !passes_age_filter(s) {
+            protected_ids.insert(s.id.0.clone());
+            if !s.env_hash.is_empty() {
+                protected_env_hashes.insert(s.env_hash.clone());
+            }
+        }
+    }
+
+    // 2b. Propagate protection from kept/protected Base Snapshots to their parent Base or
+    //     BaseIntermediate Snapshots (e.g. CuratedDerived -> CuratedDefault,
+    //     CustomDockerfile wrapper -> BaseIntermediate) so parent layers are never pruned
+    //     while a child Base Snapshot is kept.
+    loop {
+        let mut added = false;
+        for s in snapshots {
+            if s.kind == SnapshotKind::Base {
+                let base_kept = protected_ids.contains(&s.id.0)
+                    || protected_env_hashes.contains(&s.env_hash)
+                    || !passes_age_filter(s);
+                if base_kept
+                    && let Some(parent_hash) = s.parent_env_hash.as_deref()
+                    && !parent_hash.is_empty()
+                    && protected_env_hashes.insert(parent_hash.to_string())
+                {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // 3. Classify every Snapshot.
+    let mut to_delete = Vec::new();
+    let mut kept = Vec::new();
+
+    for s in snapshots {
+        let should_keep = match s.kind {
+            SnapshotKind::Saved => {
+                s.name.is_some() || protected_ids.contains(&s.id.0) || !passes_age_filter(s)
+            }
+            SnapshotKind::Deps => protected_ids.contains(&s.id.0) || !passes_age_filter(s),
+            SnapshotKind::Base => {
+                protected_ids.contains(&s.id.0)
+                    || protected_env_hashes.contains(&s.env_hash)
+                    || !passes_age_filter(s)
+            }
+            SnapshotKind::BaseIntermediate => {
+                protected_ids.contains(&s.id.0)
+                    || protected_env_hashes.contains(&s.env_hash)
+                    || !passes_age_filter(s)
+            }
+        };
+
+        if should_keep {
+            kept.push(s.clone());
+        } else {
+            to_delete.push(s.clone());
+        }
+    }
+
+    // Delete leaf Snapshots before derived Base, root Base, and BaseIntermediate to avoid
+    // parent-in-use conflicts during sequential deletion.
+    to_delete.sort_by_key(|s| match s.kind {
+        SnapshotKind::Saved | SnapshotKind::Deps => 0u8,
+        SnapshotKind::Base if s.parent_env_hash.is_some() => 1u8,
+        SnapshotKind::Base => 2u8,
+        SnapshotKind::BaseIntermediate => 3u8,
+    });
+
+    PrunePlan { to_delete, kept }
+}
+
+/// Open a `WorkerSession`, sync the Worktree, run `[deps].command`, and record `applied-lock-hash`
+/// on a newly forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+pub async fn apply_incremental_deps_on_sandbox(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+    layout: &WorktreeLayout,
+    cfg: &ResolvedConfig,
+    command: &str,
+    lock_hash: &str,
+    quiet: bool,
+) -> Result<(), OffrigError> {
+    let stream = provider.open_worker_stream(sandbox_id).await?;
+    let session = WorkerSession::connect(
+        stream,
+        ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        ProtocolLimits::from_env()?,
+    )
+    .await?;
+    let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+    let _ = sync_engine.push(&session, &layout.root).await?;
+    let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+    run_deps_command_on_session(&session, command, env, quiet).await?;
+    session.record_lock_hash(lock_hash.to_string()).await?;
+    let _ = session.close().await;
+    Ok(())
+}
+
+/// Ensure a snapshot is not referenced by any existing Sandbox (helper for `snap rm`).
+pub async fn ensure_snapshot_not_in_use(
+    provider: &dyn Provider,
+    snap: &SnapshotInfo,
+) -> Result<(), OffrigError> {
+    let sandboxes = provider
+        .list_sandboxes(&SandboxFilter {
+            include_ephemeral: true,
+            ..Default::default()
+        })
+        .await?;
+    if let Some(sb) = sandboxes.iter().find(|sb| {
+        sb.image_id.as_deref() == Some(snap.id.0.as_str())
+            || sb.image.as_deref() == Some(snap.tag.as_str())
+    }) {
+        return Err(OffrigError::Provider(
+            crate::provider::ProviderError::SnapshotInUse(format!(
+                "{} (used by Sandbox `{}`)",
+                snap.tag, sb.name
+            )),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ResourceSpec, SandboxState, SnapshotId};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "offrig-snap-unit-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn detects_polyglot_lockfiles_and_warns_on_multiple_js_managers() {
+        let dir = temp_dir("detect");
+        fs::write(dir.join("package-lock.json"), b"{}").unwrap();
+        fs::write(dir.join("pnpm-lock.yaml"), b"lockfileVersion: 9\n").unwrap();
+        fs::write(dir.join("Cargo.lock"), b"version = 3\n").unwrap();
+        fs::write(dir.join("uv.lock"), b"version = 1\n").unwrap();
+        fs::write(dir.join("go.sum"), b"mod v1\n").unwrap();
+
+        let detected = detect_root_lockfiles(&dir);
+        assert_eq!(
+            detected.lockfiles,
+            vec!["pnpm-lock.yaml", "uv.lock", "Cargo.lock", "go.sum"]
+        );
+        assert_eq!(
+            detected.command.as_deref(),
+            Some(
+                "CI=1 pnpm install --frozen-lockfile && uv sync --frozen && cargo fetch --locked && go mod download"
+            )
+        );
+        assert_eq!(detected.warnings.len(), 1);
+        assert!(detected.warnings[0].contains("pnpm-lock.yaml"));
+        assert!(detected.warnings[0].contains("package-lock.json"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_deps_overrides_and_disabled_mode() {
+        let dir = temp_dir("partial");
+        fs::write(dir.join("Cargo.lock"), b"v1").unwrap();
+
+        // Disabled opts out cleanly.
+        let disabled = resolve_deps_plan(
+            &dir,
+            &ResolvedDepsConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            TargetArch::X86_64,
+            "env1",
+        )
+        .unwrap();
+        assert_eq!(disabled, DepsPlan::Disabled);
+
+        // Lockfiles-only with known lockfile infers command.
+        let lf_only = resolve_deps_plan(
+            &dir,
+            &ResolvedDepsConfig {
+                enabled: true,
+                auto_update: false,
+                lockfiles: Some(vec!["Cargo.lock".to_string()]),
+                command: None,
+            },
+            TargetArch::X86_64,
+            "env1",
+        )
+        .unwrap();
+        match lf_only {
+            DepsPlan::Active { command, .. } => assert_eq!(command, "cargo fetch --locked"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Lockfiles-only with custom unknown lockfile fails fast asking for `[deps].command`.
+        fs::write(dir.join("custom.lock"), b"x").unwrap();
+        let err = resolve_deps_plan(
+            &dir,
+            &ResolvedDepsConfig {
+                enabled: true,
+                auto_update: false,
+                lockfiles: Some(vec!["custom.lock".to_string()]),
+                command: None,
+            },
+            TargetArch::X86_64,
+            "env1",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[deps].command"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keep_zero_protects_saved_active_sandbox_and_parent_bases() {
+        let now = OffsetDateTime::parse("2026-11-30T12:00:00Z", &Rfc3339).unwrap();
+        let mk = |id: &str,
+                  tag: &str,
+                  kind: SnapshotKind,
+                  env: &str,
+                  repo: Option<&str>,
+                  created: &str| {
+            SnapshotInfo {
+                id: SnapshotId(id.to_string()),
+                tag: tag.to_string(),
+                kind,
+                name: (kind == SnapshotKind::Saved)
+                    .then(|| tag.trim_start_matches("offrig/saved:").to_string()),
+                env_hash: env.to_string(),
+                parent_env_hash: None,
+                repo: repo.map(str::to_owned),
+                lock_hash: (kind == SnapshotKind::Deps).then(|| format!("lock-{id}")),
+                arch: Some(TargetArch::X86_64),
+                created_at: Some(created.to_string()),
+                size_bytes: Some(100),
+                source_sandbox: None,
+                labels: BTreeMap::new(),
+            }
+        };
+
+        let snaps = vec![
+            mk(
+                "b1",
+                "offrig/base:x86_64-111",
+                SnapshotKind::Base,
+                "env-saved",
+                None,
+                "2026-11-01T00:00:00Z",
+            ),
+            mk(
+                "b2",
+                "offrig/base:x86_64-222",
+                SnapshotKind::Base,
+                "env-orphan",
+                None,
+                "2026-11-01T00:00:00Z",
+            ),
+            mk(
+                "r1",
+                "offrig/base-raw:x86_64-333",
+                SnapshotKind::BaseIntermediate,
+                "raw",
+                None,
+                "2026-11-01T00:00:00Z",
+            ),
+            mk(
+                "d1",
+                "offrig/deps:repo-x86_64-a",
+                SnapshotKind::Deps,
+                "env-orphan",
+                Some("repo"),
+                "2026-11-02T00:00:00Z",
+            ),
+            mk(
+                "d2",
+                "offrig/deps:repo-x86_64-b",
+                SnapshotKind::Deps,
+                "env-active",
+                Some("repo"),
+                "2026-11-03T00:00:00Z",
+            ),
+            mk(
+                "s1",
+                "offrig/saved:checkpoint",
+                SnapshotKind::Saved,
+                "env-saved",
+                Some("repo"),
+                "2026-11-01T00:00:00Z",
+            ),
+        ];
+        let sandboxes = vec![SandboxInfo {
+            id: SandboxId("sb1".to_string()),
+            name: "offrig-repo-1".to_string(),
+            kind: SandboxKind::Sandbox,
+            state: SandboxState::Stopped,
+            env_hash: "env-active".to_string(),
+            lock_hash: "lock-d2".to_string(),
+            applied_lock_hash: None,
+            worktree_hash: "wt".to_string(),
+            worktree_path: None,
+            repo_id: Some("repo".to_string()),
+            image: Some("offrig/deps:repo-x86_64-b".to_string()),
+            image_id: Some("d2".to_string()),
+            arch: Some(TargetArch::X86_64),
+            created_at: None,
+            resources: ResourceSpec::default(),
+            labels: BTreeMap::new(),
+        }];
+
+        let plan = plan_prune(&snaps, &sandboxes, 0, None, None, now);
+        let del_ids: Vec<&str> = plan.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        let keep_ids: Vec<&str> = plan.kept.iter().map(|s| s.id.0.as_str()).collect();
+
+        // d1 (orphan deps), b2 (orphan base), r1 (intermediate) are pruned.
+        assert_eq!(del_ids, vec!["d1", "b2", "r1"]);
+        // s1 (saved), b1 (saved's parent base), d2 (active sandbox image) are protected!
+        assert!(keep_ids.contains(&"s1"));
+        assert!(keep_ids.contains(&"b1"));
+        assert!(keep_ids.contains(&"d2"));
+
+        // Verify a kept child Base protects its parent BaseIntermediate (via `parent_env_hash`).
+        let mut child_base = mk(
+            "b-child",
+            "offrig/base:x86_64-child",
+            SnapshotKind::Base,
+            "env-cur",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        child_base.parent_env_hash = Some("raw-parent".to_string());
+        let raw_parent = mk(
+            "r-parent",
+            "offrig/base-raw:x86_64-parent",
+            SnapshotKind::BaseIntermediate,
+            "raw-parent",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        let raw_orphan = mk(
+            "r-orphan",
+            "offrig/base-raw:x86_64-orphan",
+            SnapshotKind::BaseIntermediate,
+            "raw-orphan",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        let plan2 = plan_prune(
+            &[child_base.clone(), raw_parent.clone(), raw_orphan.clone()],
+            &[],
+            0,
+            None,
+            Some("env-cur"),
+            now,
+        );
+        let del2: Vec<&str> = plan2.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(del2, vec!["r-orphan"]);
+
+        // Verify an age-kept Deps Snapshot (`--keep 0 --older-than 7d`) also protects its older
+        // parent Base and transitive BaseIntermediate.
+        let recent_deps = mk(
+            "d-recent",
+            "offrig/deps:repo-x86_64-recent",
+            SnapshotKind::Deps,
+            "env-cur",
+            Some("repo"),
+            "2026-11-29T12:00:00Z",
+        );
+        let plan3 = plan_prune(
+            &[child_base.clone(), raw_parent, raw_orphan, recent_deps],
+            &[],
+            0,
+            Some(time::Duration::days(7)),
+            None,
+            now,
+        );
+        let del3: Vec<&str> = plan3.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(del3, vec!["r-orphan"]);
+
+        // Verify CuratedDerived Base (parent_env_hash: Some) is deleted BEFORE its parent
+        // CuratedDefault Base (parent_env_hash: None), and untagged superseded Saved images
+        // are pruned first.
+        let parent_base = mk(
+            "b-root",
+            "offrig/base:x86_64-root",
+            SnapshotKind::Base,
+            "raw-parent",
+            None,
+            "2026-11-01T00:00:00Z",
+        );
+        let mut untagged_saved = mk(
+            "s-dangling",
+            "sha256:dangling",
+            SnapshotKind::Saved,
+            "env-cur",
+            Some("repo"),
+            "2026-11-01T00:00:00Z",
+        );
+        untagged_saved.name = None;
+        let plan4 = plan_prune(
+            &[parent_base, child_base, untagged_saved],
+            &[],
+            0,
+            None,
+            None,
+            now,
+        );
+        let del4: Vec<&str> = plan4.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(del4, vec!["s-dangling", "b-child", "b-root"]);
+    }
+
+    #[test]
+    fn validates_saved_names_and_older_than_durations() {
+        assert!(validate_saved_snapshot_name("before-upgrade_1.0").is_ok());
+        assert!(validate_saved_snapshot_name("").is_err());
+        assert!(validate_saved_snapshot_name("-bad").is_err());
+        assert!(validate_saved_snapshot_name("bad/name").is_err());
+        assert!(validate_saved_snapshot_name(&"a".repeat(65)).is_err());
+
+        assert_eq!(
+            parse_older_than("30m").unwrap(),
+            time::Duration::minutes(30)
+        );
+        assert_eq!(parse_older_than("12h").unwrap(), time::Duration::hours(12));
+        assert_eq!(parse_older_than("7d").unwrap(), time::Duration::days(7));
+        assert_eq!(parse_older_than("2w").unwrap(), time::Duration::weeks(2));
+        assert!(parse_older_than("0d").is_err());
+        assert!(parse_older_than("-1d").is_err());
+        assert!(parse_older_than("5x").is_err());
+    }
+}

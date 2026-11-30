@@ -183,12 +183,25 @@ pub fn compute_manifest_digest(entries: &[SyncEntry]) -> [u8; 32] {
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum SyncPlanRequest {
     /// 1-RTT fast-path check when `ServerHello.manifest_digest` matched local.
-    CheckDigest { manifest_digest: [u8; 32] },
+    CheckDigest {
+        manifest_digest: [u8; 32],
+        #[serde(default)]
+        remote_only: Vec<String>,
+    },
     /// Full manifest diff request when digest missed or remote drifted.
     FullManifest {
         manifest_digest: [u8; 32],
         entries: Vec<SyncEntry>,
+        #[serde(default)]
+        remote_only: Vec<String>,
     },
+}
+
+/// Summary returned by `offrigd` after `ControlRequest::SnapshotPrep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPrepSummary {
+    pub files_removed: u64,
+    pub dirs_pruned: u64,
 }
 
 /// Response returned by `offrigd` for `ControlRequest::SyncPlan`.

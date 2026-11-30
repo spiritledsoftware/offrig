@@ -1,23 +1,37 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::process::Command;
 
-use crate::provider::base_image::base_snapshot_tag;
+use crate::provider::base_image::{
+    base_intermediate_tag, base_snapshot_tag, deps_snapshot_tag, saved_snapshot_tag,
+};
 use crate::provider::{
-    BaseSnapshotSpec, BoxedStream, CreateSandboxReq, Provider, ProviderError, ResourceSpec,
-    RigCapabilities, SandboxFilter, SandboxId, SandboxInfo, SandboxState, SnapshotFilter,
-    SnapshotId, SnapshotInfo, SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch,
+    BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, CreateSandboxReq, Provider, ProviderError,
+    ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
+    SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind, SnapshotMeta,
+    SnapshotRef, TargetArch, validate_resource_spec,
 };
 
 #[derive(Debug, Default)]
 struct FakeState {
-    snapshots: BTreeMap<String, SnapshotInfo>,
+    snapshots: BTreeMap<String, FakeSnapshot>,
     sandboxes: BTreeMap<String, FakeSandbox>,
     next_id: u64,
+    base_build_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct FakeSnapshot {
+    info: SnapshotInfo,
+    data_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -27,12 +41,14 @@ struct FakeSandbox {
     state_dir: PathBuf,
 }
 
-/// In-memory `Provider` adapter backed by a local `offrigd` subprocess and temp
-/// directories, enabling full client-to-Worker E2E tests without Docker.
+/// In-memory + directory-backed `Provider` adapter backed by a local `offrigd`
+/// subprocess, enabling full M1/M2 client-to-Worker E2E tests without Docker.
 pub struct FakeProvider {
     arch: TargetArch,
     worker_bin: PathBuf,
     root_dir: PathBuf,
+    max_cpu: Option<u32>,
+    max_memory_mib: Option<u64>,
     state: Arc<Mutex<FakeState>>,
 }
 
@@ -43,6 +59,8 @@ impl FakeProvider {
             arch,
             worker_bin,
             root_dir,
+            max_cpu: Some(16),
+            max_memory_mib: Some(32_768),
             state: Arc::new(Mutex::new(FakeState::default())),
         }
     }
@@ -53,20 +71,40 @@ impl FakeProvider {
             .ok()
             .and_then(|s| s.sandboxes.get(&id.0).map(|sb| sb.workspace_dir.clone()))
     }
+
+    pub fn base_build_count(&self) -> u64 {
+        self.state.lock().map(|s| s.base_build_count).unwrap_or(0)
+    }
+
+    /// Backdate a snapshot's `created_at` timestamp (for deterministic `--older-than` tests).
+    pub fn set_snapshot_created_at(&self, id: &SnapshotId, rfc3339: &str) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(snap) = guard.snapshots.get_mut(&id.0)
+        {
+            snap.info.created_at = Some(rfc3339.to_string());
+            snap.info
+                .labels
+                .insert("dev.offrig.created_at".to_string(), rfc3339.to_string());
+        }
+    }
+
+    fn caps(&self) -> RigCapabilities {
+        RigCapabilities {
+            arch: self.arch,
+            supports_dind: false,
+            supports_host_docker: false,
+            supports_resize: true,
+            supports_live_snapshot: false,
+            max_cpu: self.max_cpu,
+            max_memory_mib: self.max_memory_mib,
+        }
+    }
 }
 
 #[async_trait]
 impl Provider for FakeProvider {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
-        Ok(RigCapabilities {
-            arch: self.arch,
-            supports_dind: false,
-            supports_host_docker: false,
-            supports_resize: false,
-            supports_live_snapshot: false,
-            max_cpu: None,
-            max_memory_mib: None,
-        })
+        Ok(self.caps())
     }
 
     async fn ensure_base_snapshot(
@@ -75,29 +113,116 @@ impl Provider for FakeProvider {
     ) -> Result<SnapshotRef, ProviderError> {
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
         let tag = base_snapshot_tag(spec.arch, &spec.env_hash);
-        if let Some(existing) = guard
-            .snapshots
-            .values()
-            .find(|s| s.kind == SnapshotKind::Base && s.env_hash == spec.env_hash)
+
+        if !spec.force_rebuild
+            && let Some(existing) = guard
+                .snapshots
+                .values()
+                .find(|s| s.info.kind == SnapshotKind::Base && s.info.env_hash == spec.env_hash)
         {
             return Ok(SnapshotRef {
-                id: existing.id.clone(),
-                tag: existing.tag.clone(),
-                env_hash: existing.env_hash.clone(),
+                id: existing.info.id.clone(),
+                tag: existing.info.tag.clone(),
+                env_hash: existing.info.env_hash.clone(),
                 arch: spec.arch,
             });
         }
+
+        // If rebuilding an existing tag, drop the old entry for that tag so list_snapshots stays clean.
+        guard.snapshots.retain(|_, s| s.info.tag != tag);
+
+        // Record intermediate image for CustomDockerfile so prune tests exercise it too.
+        if let BaseSnapshotBuild::CustomDockerfile { raw_hash, .. } = &spec.build {
+            let raw_tag = base_intermediate_tag(spec.arch, raw_hash);
+            if !guard.snapshots.values().any(|s| s.info.tag == raw_tag) {
+                guard.next_id += 1;
+                let rid = SnapshotId(format!("fake-raw-{}", guard.next_id));
+                let created_at = now_rfc3339();
+                let mut labels = BTreeMap::new();
+                labels.insert("dev.offrig.managed".to_string(), "true".to_string());
+                labels.insert(
+                    "dev.offrig.kind".to_string(),
+                    SnapshotKind::BaseIntermediate.as_label().to_string(),
+                );
+                labels.insert("dev.offrig.env_hash".to_string(), raw_hash.clone());
+                labels.insert(
+                    "dev.offrig.arch".to_string(),
+                    spec.arch.as_str().to_string(),
+                );
+                labels.insert("dev.offrig.created_at".to_string(), created_at.clone());
+                guard.snapshots.insert(
+                    rid.0.clone(),
+                    FakeSnapshot {
+                        info: SnapshotInfo {
+                            id: rid,
+                            tag: raw_tag,
+                            kind: SnapshotKind::BaseIntermediate,
+                            name: None,
+                            env_hash: raw_hash.clone(),
+                            parent_env_hash: None,
+                            repo: None,
+                            lock_hash: None,
+                            arch: Some(spec.arch),
+                            created_at: Some(created_at),
+                            size_bytes: Some(1024),
+                            source_sandbox: None,
+                            labels,
+                        },
+                        data_dir: None,
+                    },
+                );
+            }
+        }
+
         guard.next_id += 1;
+        guard.base_build_count += 1;
         let id = SnapshotId(format!("fake-snap-{}", guard.next_id));
+        let created_at = now_rfc3339();
+        let mut labels = BTreeMap::new();
+        labels.insert("dev.offrig.managed".to_string(), "true".to_string());
+        labels.insert("dev.offrig.kind".to_string(), "base".to_string());
+        labels.insert("dev.offrig.env_hash".to_string(), spec.env_hash.clone());
+        let parent_env_hash = match &spec.build {
+            BaseSnapshotBuild::CuratedDerived { base_env_hash, .. } => {
+                labels.insert(
+                    "dev.offrig.parent_env_hash".to_string(),
+                    base_env_hash.clone(),
+                );
+                Some(base_env_hash.clone())
+            }
+            BaseSnapshotBuild::CustomDockerfile { raw_hash, .. } => {
+                labels.insert("dev.offrig.parent_env_hash".to_string(), raw_hash.clone());
+                Some(raw_hash.clone())
+            }
+            BaseSnapshotBuild::CuratedDefault { .. } | BaseSnapshotBuild::CustomImage { .. } => {
+                None
+            }
+        };
+        labels.insert(
+            "dev.offrig.arch".to_string(),
+            spec.arch.as_str().to_string(),
+        );
+        labels.insert("dev.offrig.created_at".to_string(), created_at.clone());
+
         guard.snapshots.insert(
             id.0.clone(),
-            SnapshotInfo {
-                id: id.clone(),
-                tag: tag.clone(),
-                kind: SnapshotKind::Base,
-                env_hash: spec.env_hash.clone(),
-                arch: Some(spec.arch),
-                created_at: None,
+            FakeSnapshot {
+                info: SnapshotInfo {
+                    id: id.clone(),
+                    tag: tag.clone(),
+                    kind: SnapshotKind::Base,
+                    name: None,
+                    env_hash: spec.env_hash.clone(),
+                    parent_env_hash,
+                    repo: None,
+                    lock_hash: None,
+                    arch: Some(spec.arch),
+                    created_at: Some(created_at),
+                    size_bytes: Some(4096),
+                    source_sandbox: None,
+                    labels,
+                },
+                data_dir: None,
             },
         );
         Ok(SnapshotRef {
@@ -110,12 +235,109 @@ impl Provider for FakeProvider {
 
     async fn capture_snapshot(
         &self,
-        _sandbox_id: &SandboxId,
-        _meta: &SnapshotMeta,
+        sandbox_id: &SandboxId,
+        meta: &SnapshotMeta,
     ) -> Result<SnapshotRef, ProviderError> {
-        Err(ProviderError::Unsupported {
-            provider: "fake",
-            operation: "capture_snapshot (M2)",
+        let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+        let sb = guard
+            .sandboxes
+            .get(&sandbox_id.0)
+            .ok_or_else(|| ProviderError::SandboxNotFound(sandbox_id.0.clone()))?
+            .clone();
+
+        let tag = match meta.kind {
+            SnapshotKind::Deps => {
+                let repo = meta.repo.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Deps Snapshot requires repo".to_string())
+                })?;
+                let lock = meta.lock_hash.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Deps Snapshot requires lock_hash".to_string())
+                })?;
+                deps_snapshot_tag(repo, meta.arch, lock)
+            }
+            SnapshotKind::Saved => {
+                let name = meta.name.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Saved Snapshot requires name".to_string())
+                })?;
+                saved_snapshot_tag(name)
+            }
+            other => {
+                return Err(ProviderError::Other(format!(
+                    "capture_snapshot unsupported kind {other:?}"
+                )));
+            }
+        };
+
+        // Overwrite any existing snapshot with the exact same tag (e.g. `snap save --force`).
+        guard.snapshots.retain(|_, s| s.info.tag != tag);
+
+        guard.next_id += 1;
+        let id = SnapshotId(format!("fake-snap-{}", guard.next_id));
+        let snap_dir = self.root_dir.join("_snapshots").join(&id.0);
+        let snap_ws = snap_dir.join("workspace");
+        let snap_st = snap_dir.join("state");
+        let _ = fs::remove_dir_all(&snap_dir);
+        fs::create_dir_all(&snap_ws).map_err(|e| ProviderError::Other(e.to_string()))?;
+        fs::create_dir_all(&snap_st).map_err(|e| ProviderError::Other(e.to_string()))?;
+        copy_dir_recursive(&sb.workspace_dir, &snap_ws)
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
+        copy_dir_recursive(&sb.state_dir, &snap_st)
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
+
+        let created_at = now_rfc3339();
+        let mut labels = BTreeMap::new();
+        labels.insert("dev.offrig.managed".to_string(), "true".to_string());
+        labels.insert(
+            "dev.offrig.kind".to_string(),
+            meta.kind.as_label().to_string(),
+        );
+        labels.insert("dev.offrig.env_hash".to_string(), meta.env_hash.clone());
+        labels.insert(
+            "dev.offrig.arch".to_string(),
+            meta.arch.as_str().to_string(),
+        );
+        labels.insert("dev.offrig.created_at".to_string(), created_at.clone());
+        if let Some(ref repo) = meta.repo {
+            labels.insert("dev.offrig.repo".to_string(), repo.clone());
+        }
+        if let Some(ref lock) = meta.lock_hash {
+            labels.insert("dev.offrig.lock_hash".to_string(), lock.clone());
+        }
+        if let Some(ref name) = meta.name {
+            labels.insert("dev.offrig.name".to_string(), name.clone());
+        }
+        if let Some(ref src) = meta.source_sandbox {
+            labels.insert("dev.offrig.source_sandbox".to_string(), src.clone());
+        }
+
+        let size_bytes = dir_size_bytes(&snap_dir);
+        guard.snapshots.insert(
+            id.0.clone(),
+            FakeSnapshot {
+                info: SnapshotInfo {
+                    id: id.clone(),
+                    tag: tag.clone(),
+                    kind: meta.kind,
+                    name: meta.name.clone(),
+                    env_hash: meta.env_hash.clone(),
+                    parent_env_hash: None,
+                    repo: meta.repo.clone(),
+                    lock_hash: meta.lock_hash.clone(),
+                    arch: Some(meta.arch),
+                    created_at: Some(created_at),
+                    size_bytes: Some(size_bytes),
+                    source_sandbox: meta.source_sandbox.clone(),
+                    labels,
+                },
+                data_dir: Some(snap_dir),
+            },
+        );
+
+        Ok(SnapshotRef {
+            id,
+            tag,
+            env_hash: meta.env_hash.clone(),
+            arch: meta.arch,
         })
     }
 
@@ -127,56 +349,157 @@ impl Provider for FakeProvider {
         Ok(guard
             .snapshots
             .values()
-            .filter(|s| filter.kind.is_none_or(|k| s.kind == k))
-            .filter(|s| filter.env_hash.as_deref().is_none_or(|h| s.env_hash == h))
-            .filter(|s| filter.arch.is_none_or(|a| s.arch == Some(a)))
-            .cloned()
+            .filter(|s| {
+                !(s.info.kind == SnapshotKind::BaseIntermediate
+                    && !filter.include_intermediate
+                    && filter.kind != Some(SnapshotKind::BaseIntermediate))
+            })
+            .filter(|s| filter.kind.is_none_or(|k| s.info.kind == k))
+            .filter(|s| {
+                filter
+                    .env_hash
+                    .as_deref()
+                    .is_none_or(|h| s.info.env_hash == h)
+            })
+            .filter(|s| {
+                filter
+                    .repo
+                    .as_deref()
+                    .is_none_or(|r| s.info.repo.as_deref() == Some(r))
+            })
+            .filter(|s| {
+                filter
+                    .lock_hash
+                    .as_deref()
+                    .is_none_or(|l| s.info.lock_hash.as_deref() == Some(l))
+            })
+            .filter(|s| filter.arch.is_none_or(|a| s.info.arch == Some(a)))
+            .map(|s| s.info.clone())
             .collect())
     }
 
     async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
-        guard
+        let snap = guard
+            .snapshots
+            .get(&id.0)
+            .ok_or_else(|| ProviderError::SnapshotNotFound(id.0.clone()))?;
+        let snap_id_str = snap.info.id.0.clone();
+        let snap_tag = snap.info.tag.clone();
+
+        // Refuse deleting a Snapshot currently referenced by any Sandbox.
+        let in_use = guard.sandboxes.values().any(|sb| {
+            sb.info.image_id.as_deref() == Some(snap_id_str.as_str())
+                || sb.info.image.as_deref() == Some(snap_tag.as_str())
+        });
+        if in_use {
+            return Err(ProviderError::SnapshotInUse(snap_tag));
+        }
+
+        let removed = guard
             .snapshots
             .remove(&id.0)
             .ok_or_else(|| ProviderError::SnapshotNotFound(id.0.clone()))?;
+        if let Some(dir) = removed.data_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
     async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
+        validate_resource_spec("FakeProvider", &self.caps(), &req.resources, false)?;
+        if req.resources.disk_mib.is_some() && !req.quiet_warnings {
+            eprintln!(
+                "offrig: warning: `[resources].disk_mib` is not enforced by FakeProvider and will be ignored"
+            );
+        }
+
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
         guard.next_id += 1;
-        let id_str = format!("fake-sb-{}", guard.next_id);
+        let seq = guard.next_id;
+        let id_str = format!("fake-sb-{seq}");
         let short = &req.worktree_hash[..req.worktree_hash.len().min(12)];
-        let name = format!("offrig-{}-{short}", req.repo_slug);
+        let name = match req.kind {
+            SandboxKind::Sandbox => format!("offrig-{}-{short}", req.repo_slug),
+            SandboxKind::Isolated => format!("offrig-iso-{}-{seq:08x}", req.repo_slug),
+            SandboxKind::Builder => format!("offrig-builder-{}-{seq:08x}", req.repo_slug),
+        };
         let base_dir = self.root_dir.join(&id_str);
         let workspace_dir = base_dir.join("workspace");
         let state_dir = base_dir.join("state");
-        std::fs::create_dir_all(&workspace_dir)
-            .map_err(|err| ProviderError::Other(err.to_string()))?;
-        std::fs::create_dir_all(&state_dir).map_err(|err| ProviderError::Other(err.to_string()))?;
+        fs::create_dir_all(&workspace_dir).map_err(|err| ProviderError::Other(err.to_string()))?;
+        fs::create_dir_all(&state_dir).map_err(|err| ProviderError::Other(err.to_string()))?;
 
+        // Fork filesystem contents from the parent Snapshot if it has captured state.
+        if let Some(snap_data) = guard
+            .snapshots
+            .get(&req.snapshot.id.0)
+            .and_then(|s| s.data_dir.clone())
+        {
+            let snap_ws = snap_data.join("workspace");
+            if snap_ws.is_dir() {
+                copy_dir_recursive(&snap_ws, &workspace_dir)
+                    .map_err(|e| ProviderError::Other(e.to_string()))?;
+            }
+            let snap_st = snap_data.join("state");
+            if snap_st.is_dir() {
+                copy_dir_recursive(&snap_st, &state_dir)
+                    .map_err(|e| ProviderError::Other(e.to_string()))?;
+            }
+        }
+
+        let created_at = now_rfc3339();
         let mut labels = BTreeMap::new();
         labels.insert("dev.offrig.managed".to_string(), "true".to_string());
-        labels.insert("dev.offrig.kind".to_string(), "sandbox".to_string());
-        labels.insert("dev.offrig.worktree".to_string(), req.worktree_hash.clone());
         labels.insert(
-            "dev.offrig.worktree_path".to_string(),
-            req.worktree_path.clone(),
+            "dev.offrig.kind".to_string(),
+            req.kind.as_label().to_string(),
         );
-        labels.insert("dev.offrig.repo".to_string(), req.repo_slug.clone());
+        if req.kind != SandboxKind::Builder {
+            labels.insert("dev.offrig.worktree".to_string(), req.worktree_hash.clone());
+            labels.insert(
+                "dev.offrig.worktree_path".to_string(),
+                req.worktree_path.clone(),
+            );
+        }
+        labels.insert("dev.offrig.repo".to_string(), req.repo_id.clone());
         labels.insert(
             "dev.offrig.env_hash".to_string(),
             req.snapshot.env_hash.clone(),
         );
+        if !req.lock_hash.is_empty() {
+            labels.insert("dev.offrig.lock_hash".to_string(), req.lock_hash.clone());
+        }
+        labels.insert(
+            "dev.offrig.arch".to_string(),
+            req.snapshot.arch.as_str().to_string(),
+        );
+        labels.insert("dev.offrig.created_at".to_string(), created_at.clone());
 
         let info = SandboxInfo {
             id: SandboxId(id_str.clone()),
             name,
+            kind: req.kind,
             state: SandboxState::Created,
             env_hash: req.snapshot.env_hash.clone(),
-            worktree_hash: req.worktree_hash.clone(),
+            lock_hash: req.lock_hash.clone(),
+            applied_lock_hash: read_local_applied_lock_hash(&state_dir),
+            worktree_hash: if req.kind == SandboxKind::Builder {
+                String::new()
+            } else {
+                req.worktree_hash.clone()
+            },
+            worktree_path: (req.kind != SandboxKind::Builder).then(|| req.worktree_path.clone()),
+            repo_id: Some(req.repo_id.clone()),
+            image: Some(req.snapshot.tag.clone()),
+            image_id: Some(req.snapshot.id.0.clone()),
             arch: Some(req.snapshot.arch),
+            created_at: Some(created_at),
+            resources: ResourceSpec {
+                cpu: req.resources.cpu,
+                memory_mib: req.resources.memory_mib,
+                disk_mib: None,
+            },
             labels,
         };
 
@@ -217,19 +540,34 @@ impl Provider for FakeProvider {
             .sandboxes
             .remove(&id.0)
             .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-        let _ = std::fs::remove_dir_all(sb.workspace_dir.parent().unwrap_or(&sb.workspace_dir));
+        let _ = fs::remove_dir_all(sb.workspace_dir.parent().unwrap_or(&sb.workspace_dir));
         Ok(())
     }
 
     async fn resize_sandbox(
         &self,
-        _id: &SandboxId,
-        _resources: &ResourceSpec,
+        id: &SandboxId,
+        resources: &ResourceSpec,
     ) -> Result<SandboxInfo, ProviderError> {
-        Err(ProviderError::Unsupported {
-            provider: "fake",
-            operation: "resize_sandbox (M2)",
-        })
+        validate_resource_spec("FakeProvider", &self.caps(), resources, true)?;
+        if resources.cpu.is_none() && resources.memory_mib.is_none() {
+            return Err(ProviderError::InvalidResource(
+                "specify at least one of `--cpu` or `--memory` to resize a Sandbox".to_string(),
+            ));
+        }
+        let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+        let sb = guard
+            .sandboxes
+            .get_mut(&id.0)
+            .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
+        if let Some(cpu) = resources.cpu {
+            sb.info.resources.cpu = Some(cpu);
+        }
+        if let Some(mem) = resources.memory_mib {
+            sb.info.resources.memory_mib = Some(mem);
+        }
+        sb.info.applied_lock_hash = read_local_applied_lock_hash(&sb.state_dir);
+        Ok(sb.info.clone())
     }
 
     async fn list_sandboxes(
@@ -241,17 +579,31 @@ impl Provider for FakeProvider {
             .sandboxes
             .values()
             .filter(|sb| {
+                if let Some(kind) = filter.kind {
+                    sb.info.kind == kind
+                } else if filter.include_ephemeral {
+                    true
+                } else {
+                    sb.info.kind == SandboxKind::Sandbox
+                }
+            })
+            .filter(|sb| {
                 filter
                     .worktree_hash
                     .as_deref()
                     .is_none_or(|h| sb.info.worktree_hash == h)
             })
             .filter(|sb| {
-                filter.repo_slug.as_deref().is_none_or(|r| {
-                    sb.info.labels.get("dev.offrig.repo").map(String::as_str) == Some(r)
-                })
+                filter
+                    .repo_id
+                    .as_deref()
+                    .is_none_or(|r| sb.info.repo_id.as_deref() == Some(r))
             })
-            .map(|sb| sb.info.clone())
+            .map(|sb| {
+                let mut info = sb.info.clone();
+                info.applied_lock_hash = read_local_applied_lock_hash(&sb.state_dir);
+                info
+            })
             .collect())
     }
 
@@ -292,6 +644,64 @@ impl Provider for FakeProvider {
             _child: child,
         }))
     }
+}
+
+fn read_local_applied_lock_hash(state_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(state_dir.join("applied-lock-hash")).ok()?;
+    let trimmed = raw.trim();
+    (trimmed.len() == 64
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then(|| trimmed.to_string())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&src_path)?;
+            let _ = fs::remove_file(&dst_path);
+            symlink(target, &dst_path)?;
+        } else if ft.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else if meta.file_type().is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
 struct ChildStdioStream {

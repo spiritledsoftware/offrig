@@ -52,6 +52,8 @@ pub struct ServerHello {
     pub pid: u32,
     pub manifest_digest: Option<[u8; 32]>,
     pub started_marker_ns: u64,
+    #[serde(default)]
+    pub applied_lock_hash: Option<String>,
 }
 
 /// Client handshake reply sent after validating `ServerHello`.
@@ -85,8 +87,22 @@ pub enum RunSignalKind {
 pub enum ControlRequest {
     Ping,
     SyncPlan(SyncPlanRequest),
-    RunSignal { run_id: u64, signal: RunSignalKind },
-    RunResizePty { run_id: u64, cols: u16, rows: u16 },
+    RunSignal {
+        run_id: u64,
+        signal: RunSignalKind,
+    },
+    RunResizePty {
+        run_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    SnapshotPrep {
+        #[serde(default)]
+        remote_only: Vec<String>,
+    },
+    RecordLockHash {
+        lock_hash: String,
+    },
 }
 
 /// Unary response returned on a `0x01` Control RPC substream.
@@ -96,6 +112,10 @@ pub enum ControlResponse {
     Pong,
     Ok,
     SyncPlan(SyncPlanResponse),
+    SnapshotPrep {
+        files_removed: u64,
+        dirs_pruned: u64,
+    },
     Error(ErrorFrame),
 }
 

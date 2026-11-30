@@ -71,6 +71,7 @@ ENV LANG=en_US.UTF-8 \
     TURBO_CACHE_DIR=/var/cache/offrig/turbo \
     MISE_DATA_DIR=/var/cache/offrig/mise \
     MISE_CACHE_DIR=/var/cache/offrig/mise-cache \
+    MISE_TRUSTED_CONFIG_PATHS=/workspace \
     PATH="/var/cache/offrig/mise/shims:/var/cache/offrig/pnpm-home:/var/cache/offrig/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 USER ubuntu

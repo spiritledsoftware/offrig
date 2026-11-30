@@ -12,11 +12,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::cli::{JsonMode, RunArgs, resolve_env_flags};
+use crate::cli::{JsonMode, RunArgs, ShellArgs};
+use crate::config::ResolvedConfig;
 use crate::error::OffrigError;
-use crate::provider::base_image::curated_base_snapshot_spec;
 use crate::provider::{
-    CreateSandboxReq, Provider, ResourceSpec, SandboxFilter, SandboxInfo, SandboxState,
+    CreateSandboxReq, Provider, SandboxFilter, SandboxId, SandboxInfo, SandboxKind, SandboxState,
+    SnapshotRef,
+};
+use crate::snapshot::{
+    DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan, run_deps_command_on_session,
 };
 use crate::sync::{SyncEngine, SyncStats, WorktreeLayout};
 use crate::telemetry::{
@@ -27,6 +31,19 @@ use crate::telemetry::{
 const STDIN_BUF_BYTES: usize = 16 * 1024;
 const STDIN_CHANNEL_CAPACITY: usize = 8;
 const FORCE_KILL_TIMEOUT: Duration = Duration::from_millis(250);
+const ISOLATED_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Non-login interactive shell trampoline preserving Sandbox `ENV PATH` / `mise` shims.
+pub fn shell_trampoline_argv() -> Vec<String> {
+    vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "if [ -n \"${SHELL:-}\" ] && [ -x \"$SHELL\" ]; then exec \"$SHELL\" -i; \
+         elif [ -x /bin/bash ]; then exec /bin/bash -i; \
+         else exec /bin/sh -i; fi"
+            .to_string(),
+    ]
+}
 
 /// RAII guard restoring local terminal settings on exit or error.
 struct RawTerminalGuard {
@@ -77,17 +94,8 @@ pub struct RunExecutionResult {
     pub report: RunReport,
 }
 
-/// Validate the requested **Rig** name for M1 (single source of truth shared by `lib.rs` and `runner.rs`).
-pub fn validate_rig_name(rig: &str) -> Result<(), OffrigError> {
-    if rig != "local" {
-        return Err(OffrigError::Config(format!(
-            "unknown Rig `{rig}` (M1 supports `--rig local`; ssh and daytona Rigs land in M4)"
-        )));
-    }
-    Ok(())
-}
-
-/// Execute an M1 end-to-end **Run** against any `Provider` (`DockerProvider` or `FakeProvider`).
+/// Execute an end-to-end **Run** against any `Provider` (`DockerProvider` or `FakeProvider`),
+/// loading layered config from the Worktree automatically.
 pub async fn run_with_provider(
     provider: &dyn Provider,
     args: &RunArgs,
@@ -95,60 +103,394 @@ pub async fn run_with_provider(
     cwd: &Path,
     io_cfg: RunIoConfig,
 ) -> Result<RunExecutionResult, OffrigError> {
-    let started = Instant::now();
+    let layout = WorktreeLayout::discover(cwd)?;
+    let cfg = ResolvedConfig::load(&layout.root)?;
+    run_with_provider_and_config(provider, &cfg, &layout, args, cmd, io_cfg, false).await
+}
 
-    validate_rig_name(&args.rig)?;
+/// Execute an interactive `offrig shell` session against any `Provider`.
+pub async fn shell_with_provider(
+    provider: &dyn Provider,
+    args: &ShellArgs,
+    cwd: &Path,
+    io_cfg: RunIoConfig,
+) -> Result<u8, OffrigError> {
+    if !io_cfg.stdin_is_tty && !args.tty {
+        return Err(OffrigError::Cli(
+            "`offrig shell` requires an interactive TTY (pass `-t` to force PTY allocation)"
+                .to_string(),
+        ));
+    }
+    let layout = WorktreeLayout::discover(cwd)?;
+    let cfg = ResolvedConfig::load(&layout.root)?;
+    let run_args = RunArgs {
+        rig: args.rig.clone(),
+        env: args.env.clone(),
+        json: None,
+        report_file: None,
+        tty: true,
+        no_tty: false,
+        isolated: args.isolated,
+        recreate: args.recreate,
+        no_daemon: args.no_daemon,
+    };
+    let res = run_with_provider_and_config(
+        provider,
+        &cfg,
+        &layout,
+        &run_args,
+        &shell_trampoline_argv(),
+        io_cfg,
+        args.no_sync,
+    )
+    .await?;
+    Ok(res.exit_code)
+}
+
+/// Core **Run** engine accepting an already-loaded `ResolvedConfig` and `WorktreeLayout`
+/// (used directly by tests and `shell_with_provider`).
+pub async fn run_with_provider_and_config(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    args: &RunArgs,
+    cmd: &[String],
+    io_cfg: RunIoConfig,
+    skip_sync: bool,
+) -> Result<RunExecutionResult, OffrigError> {
+    let started = Instant::now();
+    let effective_rig = cfg.effective_rig(args.rig.as_deref());
+    cfg.validate_m2_activation(&effective_rig)?;
 
     if let Some(ref report_path) = args.report_file {
         validate_report_file_path(report_path)?;
     }
 
-    let mut remote_env = resolve_env_flags(&args.env, |k| std::env::var(k).ok())?;
+    let mut remote_env = cfg.resolve_run_env(&args.env, |k| std::env::var(k).ok())?;
     let use_pty = should_allocate_pty(args, io_cfg);
     if use_pty {
         apply_pty_term_defaults(&mut remote_env);
     }
 
-    let layout = WorktreeLayout::discover(cwd)?;
+    let quiet = args.json.is_some();
     let caps = provider.probe().await?;
-    let base_spec = curated_base_snapshot_spec(caps.arch);
-    let base_ref = provider.ensure_base_snapshot(&base_spec).await?;
+    let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
+    let store = SnapshotStore::new(provider);
+    let base_ref = store.ensure_base(&base_spec).await?;
+    let deps_plan = resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_ref.env_hash)?;
 
-    let sandbox =
-        ensure_persistent_sandbox(provider, &layout, &base_ref, args.json.is_none()).await?;
-    let sandbox_name = sandbox.name.clone();
+    if !quiet {
+        for warn in deps_plan.warnings() {
+            eprintln!("offrig: warning: {warn}");
+        }
+    }
 
-    let stream = provider.open_worker_stream(&sandbox.id).await?;
-    let limits = ProtocolLimits::from_env()?;
-    let session = WorkerSession::connect(
-        stream,
-        ClientHello {
-            protocol_version: PROTOCOL_VERSION,
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
-        },
-        limits,
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+
+    let acquired = acquire_sandbox_for_run(
+        provider,
+        &store,
+        layout,
+        cfg,
+        &base_ref,
+        &deps_plan,
+        args.isolated,
+        args.recreate,
+        quiet,
+        &mut sigint,
+        &mut sigterm,
     )
     .await?;
 
-    let sync_engine = SyncEngine::default();
-    let (sync_stats, skipped_symlinks) = sync_engine.push(&session, &layout.root).await?;
+    let cleanup_id = acquired.ephemeral_id.clone();
+    let exec_result = execute_on_acquired_sandbox(
+        provider,
+        cfg,
+        layout,
+        &effective_rig,
+        args,
+        cmd,
+        remote_env,
+        use_pty,
+        io_cfg,
+        skip_sync,
+        &deps_plan,
+        acquired,
+        started,
+        &mut sigint,
+        &mut sigterm,
+    )
+    .await;
 
-    if !skipped_symlinks.is_empty() && args.json.is_none() {
-        eprintln!(
-            "offrig: skipped {} escaping/absolute symlink(s): {}",
-            skipped_symlinks.len(),
-            skipped_symlinks.join(", ")
-        );
+    if let Some(iso_id) = cleanup_id {
+        let _ =
+            tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id)).await;
     }
 
-    if args.json == Some(JsonMode::Stream) {
-        emit_ndjson(&StreamEvent::SyncComplete {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            rig: args.rig.clone(),
-            sandbox: sandbox_name.clone(),
-            sync: sync_stats.clone(),
-        })?;
+    exec_result
+}
+
+struct AcquiredSandbox {
+    sandbox: SandboxInfo,
+    ephemeral_id: Option<SandboxId>,
+    needs_incremental_deps: bool,
+    is_newly_created: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_sandbox_for_run(
+    provider: &dyn Provider,
+    store: &SnapshotStore<'_>,
+    layout: &WorktreeLayout,
+    cfg: &ResolvedConfig,
+    base_ref: &SnapshotRef,
+    deps_plan: &DepsPlan,
+    isolated: bool,
+    recreate: bool,
+    quiet: bool,
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+) -> Result<AcquiredSandbox, OffrigError> {
+    if isolated {
+        let parent = store
+            .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
+            .await?;
+        let created = provider
+            .create_sandbox(&CreateSandboxReq {
+                kind: SandboxKind::Isolated,
+                snapshot: parent.snapshot,
+                worktree_hash: layout.worktree_hash.clone(),
+                worktree_path: layout.root.to_string_lossy().into_owned(),
+                repo_id: layout.repo_id.clone(),
+                repo_slug: layout.repo_slug.clone(),
+                lock_hash: parent.initial_lock_hash,
+                resources: cfg.resources.to_resource_spec(),
+                quiet_warnings: quiet,
+            })
+            .await?;
+        let iso_id = created.id.clone();
+        let start_res: Result<(), OffrigError> = tokio::select! {
+            res = provider.start_sandbox(&iso_id) => res.map_err(OffrigError::from),
+            _ = sigint.recv() => Err(OffrigError::Cli("isolated Run interrupted by SIGINT during Sandbox start".to_string())),
+            _ = sigterm.recv() => Err(OffrigError::Cli("isolated Run interrupted by SIGTERM during Sandbox start".to_string())),
+        };
+        if let Err(err) = start_res {
+            let _ =
+                tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
+                    .await;
+            return Err(err);
+        }
+        return Ok(AcquiredSandbox {
+            sandbox: created,
+            ephemeral_id: Some(iso_id),
+            needs_incremental_deps: parent.needs_incremental_deps,
+            is_newly_created: true,
+        });
     }
+
+    let existing = provider
+        .list_sandboxes(&SandboxFilter {
+            kind: Some(SandboxKind::Sandbox),
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            repo_id: None,
+            include_ephemeral: false,
+        })
+        .await?;
+
+    if recreate {
+        // Build/ensure target Snapshots BEFORE deleting the existing persistent Sandbox.
+        let parent = store
+            .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
+            .await?;
+        for old in existing {
+            provider.delete_sandbox(&old.id).await?;
+        }
+        let created = provider
+            .create_sandbox(&CreateSandboxReq {
+                kind: SandboxKind::Sandbox,
+                snapshot: parent.snapshot,
+                worktree_hash: layout.worktree_hash.clone(),
+                worktree_path: layout.root.to_string_lossy().into_owned(),
+                repo_id: layout.repo_id.clone(),
+                repo_slug: layout.repo_slug.clone(),
+                lock_hash: parent.initial_lock_hash,
+                resources: cfg.resources.to_resource_spec(),
+                quiet_warnings: quiet,
+            })
+            .await?;
+        provider.start_sandbox(&created.id).await?;
+        return Ok(AcquiredSandbox {
+            sandbox: created,
+            ephemeral_id: None,
+            needs_incremental_deps: parent.needs_incremental_deps,
+            is_newly_created: true,
+        });
+    }
+
+    if let Some(sb) = existing.into_iter().next() {
+        if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash && !quiet {
+            match provider.recreate_hint(&sb) {
+                Some(hint) => eprintln!(
+                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
+                     reusing it intact (run `{hint}` or pass `--recreate` to rebuild).",
+                    sb.name
+                ),
+                None => eprintln!(
+                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
+                     reusing it intact (pass `--recreate` to rebuild).",
+                    sb.name
+                ),
+            }
+        }
+        if sb.state != SandboxState::Running {
+            provider.start_sandbox(&sb.id).await?;
+        }
+        return Ok(AcquiredSandbox {
+            sandbox: sb,
+            ephemeral_id: None,
+            needs_incremental_deps: false,
+            is_newly_created: false,
+        });
+    }
+
+    let parent = store
+        .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
+        .await?;
+    let created = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: parent.snapshot,
+            worktree_hash: layout.worktree_hash.clone(),
+            worktree_path: layout.root.to_string_lossy().into_owned(),
+            repo_id: layout.repo_id.clone(),
+            repo_slug: layout.repo_slug.clone(),
+            lock_hash: parent.initial_lock_hash,
+            resources: cfg.resources.to_resource_spec(),
+            quiet_warnings: quiet,
+        })
+        .await?;
+    provider.start_sandbox(&created.id).await?;
+    Ok(AcquiredSandbox {
+        sandbox: created,
+        ephemeral_id: None,
+        needs_incremental_deps: parent.needs_incremental_deps,
+        is_newly_created: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_on_acquired_sandbox(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    effective_rig: &str,
+    args: &RunArgs,
+    cmd: &[String],
+    remote_env: Vec<(String, String)>,
+    use_pty: bool,
+    io_cfg: RunIoConfig,
+    skip_sync: bool,
+    deps_plan: &DepsPlan,
+    acquired: AcquiredSandbox,
+    started: Instant,
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+) -> Result<RunExecutionResult, OffrigError> {
+    let sandbox = acquired.sandbox;
+    let sandbox_name = sandbox.name.clone();
+    let quiet = args.json.is_some();
+
+    let setup_work = async {
+        let stream = provider.open_worker_stream(&sandbox.id).await?;
+        let limits = ProtocolLimits::from_env()?;
+        let session = WorkerSession::connect(
+            stream,
+            ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            limits,
+        )
+        .await?;
+
+        let sync_stats = if skip_sync {
+            None
+        } else {
+            let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+            let (stats, skipped_symlinks) = sync_engine.push(&session, &layout.root).await?;
+            if !skipped_symlinks.is_empty() && !quiet {
+                eprintln!(
+                    "offrig: skipped {} escaping/absolute symlink(s): {}",
+                    skipped_symlinks.len(),
+                    skipped_symlinks.join(", ")
+                );
+            }
+            if args.json == Some(JsonMode::Stream) {
+                emit_ndjson(&StreamEvent::SyncComplete {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    rig: effective_rig.to_string(),
+                    sandbox: sandbox_name.clone(),
+                    sync: stats.clone(),
+                })?;
+            }
+            Some(stats)
+        };
+
+        // Handle Layer-2 incremental dependency update (closest-snapshot fallback on a new
+        // Sandbox, or lockfile drift on an existing persistent Sandbox).
+        if let DepsPlan::Active {
+            command: deps_cmd,
+            lock_hash: target_lock_hash,
+            ..
+        } = deps_plan
+        {
+            if acquired.needs_incremental_deps {
+                if !quiet {
+                    eprintln!("offrig: updating dependencies incrementally in `{sandbox_name}`...");
+                }
+                let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+                run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
+                session.record_lock_hash(target_lock_hash.clone()).await?;
+            } else if !acquired.is_newly_created {
+                let effective_applied = session
+                    .server_hello()
+                    .applied_lock_hash
+                    .as_deref()
+                    .or_else(|| sandbox.effective_lock_hash());
+                if effective_applied != Some(target_lock_hash.as_str()) {
+                    if cfg.deps.auto_update {
+                        if !quiet {
+                            eprintln!(
+                                "offrig: lockfile changed; running `[deps].command` incrementally in `{sandbox_name}`..."
+                            );
+                        }
+                        let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+                        run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
+                        session.record_lock_hash(target_lock_hash.clone()).await?;
+                    } else if !quiet {
+                        eprintln!(
+                            "offrig: lockfile changed since Sandbox `{sandbox_name}` was prepared; \
+                             reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
+                             or run `offrig sandbox reset`)."
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok::<(WorkerSession, Option<SyncStats>), OffrigError>((session, sync_stats))
+    };
+
+    let (session, sync_stats) = tokio::select! {
+        res = setup_work => res?,
+        _ = sigint.recv() => {
+            return Err(OffrigError::Cli("Run interrupted by SIGINT before command start".to_string()));
+        }
+        _ = sigterm.recv() => {
+            return Err(OffrigError::Cli("Run interrupted by SIGTERM before command start".to_string()));
+        }
+    };
 
     let pty_spec = use_pty.then(|| query_terminal_size(io_cfg.stdin_is_tty));
     let stdin_closed = !use_pty && !io_cfg.forward_local_stdin;
@@ -169,7 +511,7 @@ pub async fn run_with_provider(
         emit_ndjson(&StreamEvent::RunStart {
             schema_version: TELEMETRY_SCHEMA_VERSION,
             run_id,
-            rig: args.rig.clone(),
+            rig: effective_rig.to_string(),
             sandbox: sandbox_name.clone(),
             argv: cmd.to_vec(),
         })?;
@@ -213,8 +555,6 @@ pub async fn run_with_provider(
         None
     };
 
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigwinch = if use_pty {
         Some(signal(SignalKind::window_change())?)
     } else {
@@ -291,7 +631,7 @@ pub async fn run_with_provider(
                     RunSignalKind::Int,
                     int_count,
                     use_pty,
-                    args.json.is_none(),
+                    !quiet,
                 )
                 .await
                 {
@@ -308,7 +648,7 @@ pub async fn run_with_provider(
                     RunSignalKind::Term,
                     term_count,
                     false,
-                    args.json.is_none(),
+                    !quiet,
                 )
                 .await
                 {
@@ -350,9 +690,10 @@ pub async fn run_with_provider(
 
     if let Some(err) = stream_err {
         return emit_failure_and_return(
+            effective_rig,
             args,
             Some(sandbox_name),
-            Some(sync_stats),
+            sync_stats,
             duration_ms,
             String::from_utf8_lossy(&captured_stdout).into_owned(),
             String::from_utf8_lossy(&captured_stderr).into_owned(),
@@ -366,9 +707,10 @@ pub async fn run_with_provider(
         (c.exit_code, c.signal, c.peak_memory_bytes, c.cpu_ms)
     } else {
         return emit_failure_and_return(
+            effective_rig,
             args,
             Some(sandbox_name),
-            Some(sync_stats),
+            sync_stats,
             duration_ms,
             String::from_utf8_lossy(&captured_stdout).into_owned(),
             String::from_utf8_lossy(&captured_stderr).into_owned(),
@@ -383,9 +725,9 @@ pub async fn run_with_provider(
         exit_code,
         signal: sig_num,
         duration_ms,
-        rig: args.rig.clone(),
+        rig: effective_rig.to_string(),
         sandbox: Some(sandbox_name),
-        sync: Some(sync_stats),
+        sync: sync_stats,
         writeback: None,
         stdout: (args.json == Some(JsonMode::Summary))
             .then(|| String::from_utf8_lossy(&captured_stdout).into_owned()),
@@ -469,7 +811,9 @@ pub fn emit_error_report(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_failure_and_return(
+    effective_rig: &str,
     args: &RunArgs,
     sandbox: Option<String>,
     sync: Option<SyncStats>,
@@ -479,7 +823,7 @@ fn emit_failure_and_return(
     err: OffrigError,
 ) -> Result<RunExecutionResult, OffrigError> {
     let ctx = ErrorEnvelopeContext {
-        rig: args.rig.clone(),
+        rig: effective_rig.to_string(),
         sandbox,
         sync,
         duration_ms,
@@ -493,54 +837,6 @@ fn emit_failure_and_return(
         exit_code: err.exit_code(),
         report,
     })
-}
-
-async fn ensure_persistent_sandbox(
-    provider: &dyn Provider,
-    layout: &WorktreeLayout,
-    base_ref: &crate::provider::SnapshotRef,
-    allow_stderr_notice: bool,
-) -> Result<SandboxInfo, OffrigError> {
-    let existing = provider
-        .list_sandboxes(&SandboxFilter {
-            worktree_hash: Some(layout.worktree_hash.clone()),
-            repo_slug: None,
-        })
-        .await?;
-
-    if let Some(sb) = existing.into_iter().next() {
-        if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash && allow_stderr_notice {
-            match provider.recreate_hint(&sb) {
-                Some(hint) => eprintln!(
-                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
-                     reusing it intact (run `{hint}` to recreate).",
-                    sb.name
-                ),
-                None => eprintln!(
-                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
-                     reusing it intact.",
-                    sb.name
-                ),
-            }
-        }
-        if sb.state != SandboxState::Running {
-            provider.start_sandbox(&sb.id).await?;
-        }
-        return Ok(sb);
-    }
-
-    let created = provider
-        .create_sandbox(&CreateSandboxReq {
-            snapshot: base_ref.clone(),
-            worktree_hash: layout.worktree_hash.clone(),
-            worktree_path: layout.root.to_string_lossy().into_owned(),
-            repo_slug: layout.repo_slug.clone(),
-            lock_hash: String::new(),
-            resources: ResourceSpec::default(),
-        })
-        .await?;
-    provider.start_sandbox(&created.id).await?;
-    Ok(created)
 }
 
 fn should_allocate_pty(args: &RunArgs, io_cfg: RunIoConfig) -> bool {
