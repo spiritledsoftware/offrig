@@ -68,6 +68,9 @@ fn json_run_args() -> RunArgs {
         no_tty: true,
         isolated: false,
         recreate: false,
+        ro: false,
+        pull: Vec::new(),
+        conflict: None,
         no_daemon: true,
     }
 }
@@ -257,6 +260,9 @@ async fn docker_local_rig_end_to_end_m1() {
             no_tty: false,
             isolated: false,
             recreate: false,
+            ro: false,
+            pull: Vec::new(),
+            conflict: None,
             no_daemon: true,
         };
         let r4 = run_with_provider(
@@ -679,4 +685,152 @@ memory_mib = 256
     .expect("snap prune must succeed cleanly without SnapshotInUse conflicts");
 
     result.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon and linux-musl offrigd"]
+async fn docker_local_rig_end_to_end_m3() {
+    use offrig::daemon::ENV_DAEMON_SOCK;
+
+    let tmp = TempDir::new("m3");
+    let main_repo = tmp.path().join("m3-main");
+    let linked_wt = tmp.path().join("m3-linked");
+    let sock_path = tmp.path().join("sock").join("daemon.sock");
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(
+        &main_repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://ghp_docker_secret@github.com/spiritledsoftware/demo.git",
+        ],
+    );
+    fs::write(main_repo.join("src.txt"), b"v1\n").unwrap();
+    run_git(&main_repo, &["add", "src.txt"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat", linked_wt.to_str().unwrap()],
+    );
+    fs::write(linked_wt.join("src.txt"), b"v1\ndirty-line\n").unwrap();
+
+    let transport = Arc::new(
+        LocalDockerTransport::discover()
+            .await
+            .expect("Docker daemon must be reachable"),
+    );
+    let provider = DockerProvider::new(transport).expect("DockerProvider init");
+    let layout = WorktreeLayout::discover(&linked_wt).unwrap();
+    let bin = env!("CARGO_BIN_EXE_offrig");
+
+    let run_cli = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .current_dir(&linked_wt)
+            .args(args)
+            .env(ENV_OFFRIG_CONFIG, "/dev/null")
+            .env(ENV_DAEMON_SOCK, &sock_path)
+            .output()
+            .expect("spawn offrig")
+    };
+
+    // 1. Remote file edit Write-back + `git rev-parse HEAD` + `git diff` via Local daemon.
+    let out1 = run_cli(&[
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "git rev-parse HEAD && git diff -- src.txt && cat .git/config && printf 'formatted-remotely\n' > src.txt",
+    ]);
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let s1 = j1["stdout"].as_str().unwrap_or("");
+    assert!(s1.contains("+dirty-line"), "s1={s1}");
+    assert!(
+        s1.contains("https://github.com/spiritledsoftware/demo.git"),
+        "s1={s1}"
+    );
+    assert!(!s1.contains("ghp_docker_secret"), "token leaked: {s1}");
+    assert_eq!(
+        fs::read_to_string(linked_wt.join("src.txt")).unwrap(),
+        "formatted-remotely\n"
+    );
+
+    // 2. Local edit conflict -> exit 124 without clobbering, then `offrig sync pull --force`.
+    let wt_for_edit = linked_wt.clone();
+    let edit_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        fs::write(wt_for_edit.join("src.txt"), b"local-conflict-ver\n").unwrap();
+    });
+    let out2 = run_cli(&[
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "sleep 0.6; printf 'remote-conflict-ver\n' > src.txt",
+    ]);
+    edit_thread.join().unwrap();
+    assert_eq!(
+        out2.status.code(),
+        Some(124),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(linked_wt.join("src.txt")).unwrap(),
+        "local-conflict-ver\n"
+    );
+
+    let out3 = run_cli(&["sync", "pull", "--force", "--json"]);
+    assert_eq!(
+        out3.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(linked_wt.join("src.txt")).unwrap(),
+        "remote-conflict-ver\n"
+    );
+
+    let _ = run_cli(&["daemon", "stop"]);
+    for sb in provider
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+    {
+        let _ = provider.delete_sandbox(&sb.id).await;
+    }
 }

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use offrig_protocol::RemoteOnlyRules;
+use offrig_protocol::{GlobRuleSet, RemoteOnlyRules};
 use serde::{Deserialize, Serialize};
 use toml::Spanned;
 
@@ -19,7 +19,7 @@ pub const DEFAULT_GIT_MAX_BYTES: u64 = 104_857_600;
 pub const MIN_MEMORY_MIB: u64 = 64;
 
 /// Which of the 3 configuration layers were discovered on disk.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedConfigLayers {
     pub user_global: Option<PathBuf>,
     pub repo: Option<PathBuf>,
@@ -27,7 +27,7 @@ pub struct LoadedConfigLayers {
 }
 
 /// Source for the Layer-0 **Base Snapshot**.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BaseImageSource {
     #[default]
@@ -41,7 +41,7 @@ pub enum BaseImageSource {
 }
 
 /// Resolved `[env]` section after merging all layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedEnvConfig {
     pub source: BaseImageSource,
     pub packages: Vec<String>,
@@ -49,7 +49,7 @@ pub struct ResolvedEnvConfig {
 }
 
 /// Resolved `[deps]` section after merging all layers (before zero-config auto-detection).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedDepsConfig {
     pub enabled: bool,
     pub auto_update: bool,
@@ -69,7 +69,7 @@ impl Default for ResolvedDepsConfig {
 }
 
 /// Resolved `[sync].git` mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncGitMode {
     #[default]
@@ -78,13 +78,35 @@ pub enum SyncGitMode {
     Off,
 }
 
+/// Resolved `[sync].conflict` policy governing smart **Write-back** local-edit conflicts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncConflictPolicy {
+    #[default]
+    Fail,
+    Overwrite,
+    KeepLocal,
+}
+
+impl SyncConflictPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::Overwrite => "overwrite",
+            Self::KeepLocal => "keep-local",
+        }
+    }
+}
+
 /// Resolved `[sync]` section after merging all layers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSyncConfig {
     pub remote_only: Vec<String>,
     pub include: Vec<String>,
     pub git: SyncGitMode,
     pub git_max_bytes: u64,
+    #[serde(default)]
+    pub conflict: SyncConflictPolicy,
 }
 
 impl Default for ResolvedSyncConfig {
@@ -94,12 +116,13 @@ impl Default for ResolvedSyncConfig {
             include: Vec::new(),
             git: SyncGitMode::Auto,
             git_max_bytes: DEFAULT_GIT_MAX_BYTES,
+            conflict: SyncConflictPolicy::Fail,
         }
     }
 }
 
 /// Resolved `[resources]` section after merging all layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedResourcesConfig {
     pub cpu: Option<u32>,
     pub memory_mib: Option<u64>,
@@ -118,7 +141,7 @@ impl ResolvedResourcesConfig {
 }
 
 /// Resolved `[run].docker` mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockerMode {
     #[default]
@@ -128,14 +151,14 @@ pub enum DockerMode {
 }
 
 /// One parsed `[run].ports` mapping (`local:remote`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PortMapping {
     pub local: u16,
     pub remote: u16,
 }
 
 /// One resolved `[run.env]` map directive after `false`-drop merging.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnvDirective {
     Passthrough,
@@ -143,7 +166,7 @@ pub enum EnvDirective {
 }
 
 /// Resolved `[run]` section after merging all layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedRunConfig {
     pub docker: DockerMode,
     pub secrets: Vec<String>,
@@ -152,7 +175,7 @@ pub struct ResolvedRunConfig {
 }
 
 /// Fully merged and validated configuration for a **Worktree**.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub layers: LoadedConfigLayers,
     pub default_rig: Option<String>,
@@ -221,21 +244,14 @@ impl ResolvedConfig {
             .unwrap_or_else(|| "local".to_string())
     }
 
-    /// Enforce forward-compatible M3–M5 activation guards: fail fast (exit `125`)
+    /// Enforce forward-compatible M4–M5 activation guards: fail fast (exit `125`)
     /// naming the unimplemented milestone only when a Run / shell / build actively uses it.
     pub fn validate_m2_activation(&self, effective_rig: &str) -> Result<(), OffrigError> {
         if effective_rig != "local" {
             return Err(OffrigError::Config(format!(
-                "Rig `{effective_rig}` is not supported in M2 (only `--rig local` is implemented; \
+                "Rig `{effective_rig}` is not supported yet (only `--rig local` is implemented; \
                  ssh and daytona Rigs land in M4)"
             )));
-        }
-        if !self.sync.include.is_empty() {
-            return Err(OffrigError::Config(
-                "`sync.include` is configured in this repository but is not implemented yet \
-                 (planned in M3)"
-                    .to_string(),
-            ));
         }
         if !self.run.secrets.is_empty() {
             return Err(OffrigError::Config(
@@ -413,6 +429,7 @@ struct SyncSection {
     include: Option<Vec<Spanned<String>>>,
     git: Option<Spanned<String>>,
     git_max_bytes: Option<Spanned<u64>>,
+    conflict: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -886,13 +903,13 @@ fn validate_worktree_relative_path(raw: &str, field_name: &str) -> Result<(), St
     if trimmed.is_empty() {
         return Err(format!("`{field_name}` entry `{raw}` has an empty path"));
     }
-    for (idx, seg) in trimmed.split('/').enumerate() {
+    for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(format!(
                 "`{field_name}` entry `{raw}` escapes or contains invalid segment `{seg}`"
             ));
         }
-        if idx == 0 && seg == ".git" {
+        if seg == ".git" {
             return Err(format!(
                 "`{field_name}` entry `{raw}` must not target `.git`"
             ));
@@ -923,6 +940,7 @@ struct ConfigLayerMerger {
     sync_include: Vec<String>,
     sync_git: SyncGitMode,
     sync_git_max_bytes: Option<u64>,
+    sync_conflict: SyncConflictPolicy,
     resources: ResolvedResourcesConfig,
     run_docker: DockerMode,
     run_secrets: Vec<String>,
@@ -1150,19 +1168,15 @@ impl ConfigLayerMerger {
         if let Some(include) = sync.include {
             for item in include {
                 let raw = item.get_ref().as_str();
-                let (negated, body) = match raw.strip_prefix('!') {
-                    Some(t) => (true, t),
-                    None => (false, raw),
-                };
-                // Validate BEFORE `!` cancellation so checked-in `offrig.toml` can never
+                let body = raw.strip_prefix('!').unwrap_or(raw);
+                // Validate BEFORE storing so checked-in `offrig.toml` can never
                 // reference escaping or `.git` paths even if later negated.
                 validate_worktree_relative_path(body, "sync.include")
                     .map_err(|msg| spanned_error(path, src, item.span().start, msg))?;
-                if negated {
-                    self.sync_include.retain(|p| p != body);
-                } else if !self.sync_include.iter().any(|p| p == body) {
-                    self.sync_include.push(body.to_string());
-                }
+                GlobRuleSet::validate_pattern(raw)
+                    .map_err(|msg| spanned_error(path, src, item.span().start, msg))?;
+                // Preserve layer order so `!` glob negation evaluates across layers.
+                self.sync_include.push(raw.to_string());
             }
         }
         if let Some(git) = sync.git {
@@ -1184,6 +1198,24 @@ impl ConfigLayerMerger {
         }
         if let Some(max_bytes) = sync.git_max_bytes {
             self.sync_git_max_bytes = Some(*max_bytes.get_ref());
+        }
+        if let Some(conflict) = sync.conflict {
+            self.sync_conflict = match conflict.get_ref().as_str() {
+                "fail" => SyncConflictPolicy::Fail,
+                "overwrite" => SyncConflictPolicy::Overwrite,
+                "keep-local" => SyncConflictPolicy::KeepLocal,
+                other => {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        conflict.span().start,
+                        format!(
+                            "invalid `sync.conflict` value `{other}` \
+                             (expected \"fail\", \"overwrite\", or \"keep-local\")"
+                        ),
+                    ));
+                }
+            };
         }
         Ok(())
     }
@@ -1389,6 +1421,7 @@ impl ConfigLayerMerger {
                 include: self.sync_include,
                 git: self.sync_git,
                 git_max_bytes: self.sync_git_max_bytes.unwrap_or(DEFAULT_GIT_MAX_BYTES),
+                conflict: self.sync_conflict,
             },
             resources: self.resources,
             run: ResolvedRunConfig {

@@ -1,0 +1,957 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use offrig::cli::{ConflictPolicyArg, JsonMode, RunArgs};
+use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig, SyncConflictPolicy};
+use offrig::daemon::client::{
+    DaemonConnectOutcome, best_effort_invalidate_sandbox_at, connect_or_start_with_spawner,
+    query_daemon_status, stop_daemon,
+};
+use offrig::daemon::ipc::DaemonSyncPullRequest;
+use offrig::daemon::pool::{ProviderFactory, StaticProviderFactory};
+use offrig::daemon::server::BoundDaemonServer;
+use offrig::daemon::{DaemonConfig, DaemonPaths, ENV_DAEMON_SOCK};
+use offrig::provider::fake::FakeProvider;
+use offrig::provider::{Provider, SandboxFilter};
+use offrig::runner::{
+    RunIoConfig, build_daemon_run_request, run_via_daemon_stream, run_with_provider_and_config,
+    sync_pull_via_daemon_stream, sync_pull_with_provider,
+};
+use offrig::sync::WorktreeLayout;
+
+static TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("offrig-m3-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn offrig_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
+}
+
+fn offrigd_bin() -> PathBuf {
+    let exe = offrig_bin();
+    let sibling = exe
+        .parent()
+        .unwrap()
+        .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
+    if sibling.is_file() {
+        return sibling;
+    }
+    let target_debug = exe.parent().unwrap().parent().unwrap();
+    let direct = target_debug.join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
+    if direct.is_file() {
+        return direct;
+    }
+    panic!(
+        "offrigd binary not found (run `cargo build -p offrigd` first); checked {} and {}",
+        sibling.display(),
+        direct.display()
+    );
+}
+
+fn non_interactive_io() -> RunIoConfig {
+    RunIoConfig {
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        forward_local_stdin: false,
+    }
+}
+
+fn base_run_args() -> RunArgs {
+    RunArgs {
+        rig: Some("local".to_string()),
+        env: Vec::new(),
+        json: Some(JsonMode::Summary),
+        report_file: None,
+        tty: false,
+        no_tty: true,
+        isolated: false,
+        recreate: false,
+        ro: false,
+        pull: Vec::new(),
+        conflict: None,
+        no_daemon: false,
+    }
+}
+
+fn load_isolated_config(worktree_root: &Path) -> ResolvedConfig {
+    ResolvedConfig::load_with_env(worktree_root, |k| {
+        (k == ENV_OFFRIG_CONFIG).then(|| "/dev/null".to_string())
+    })
+    .unwrap()
+}
+
+fn make_daemon_config(dir: &Path, digest: &str, idle_secs: u64) -> DaemonConfig {
+    DaemonConfig {
+        paths: DaemonPaths::from_socket_path(dir.join("daemon.sock")),
+        idle_timeout: Duration::from_secs(idle_secs),
+        start_timeout: Duration::from_secs(5),
+        max_watches: 32,
+        build_digest: digest.to_string(),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git must be installed");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn daemon_concurrent_cold_start_status_stop_and_two_tier_idle_exit() {
+    let tmp = TempDir::new("cold-start");
+    let sock_dir = tmp.path().join("run");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let provider = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("sb")));
+    let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(provider));
+
+    // 1. Concurrent cold auto-start: 8 parallel callers must spawn the daemon exactly once.
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let cfg = make_daemon_config(&sock_dir, "digest-v1", 1);
+        let fac = Arc::clone(&factory);
+        let spawns = Arc::clone(&spawn_count);
+        handles.push(tokio::spawn(async move {
+            connect_or_start_with_spawner(&cfg, false, |c| {
+                spawns.fetch_add(1, Ordering::AcqRel);
+                let bound = BoundDaemonServer::bind(c.clone(), Arc::clone(&fac))?;
+                if let Some(server) = bound {
+                    tokio::spawn(async move {
+                        let _ = server.serve().await;
+                    });
+                }
+                Ok(())
+            })
+            .await
+        }));
+    }
+    for h in handles {
+        let outcome = h.await.unwrap().unwrap();
+        assert!(matches!(outcome, DaemonConnectOutcome::Connected { .. }));
+    }
+    assert_eq!(
+        spawn_count.load(Ordering::Acquire),
+        1,
+        "daemon.lock must serialize cold auto-start to exactly one spawn"
+    );
+
+    // 2. `daemon status` reports running: true and MUST NOT reset the idle timer -> daemon self-exits!
+    let cfg = make_daemon_config(&sock_dir, "digest-v1", 1);
+    let st = query_daemon_status(&cfg).await.unwrap();
+    assert!(st.running);
+    assert_eq!(st.schema_version, 1);
+    assert_eq!(st.active_runs, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let cur = query_daemon_status(&cfg).await.unwrap();
+        if !cur.running {
+            exited = true;
+            break;
+        }
+    }
+    assert!(
+        exited,
+        "daemon must idle self-exit even when `daemon status` is polled repeatedly"
+    );
+
+    // 3. Real CLI subprocess `offrig daemon start`, `status --json`, and idempotent `stop`.
+    let cli_sock = tmp.path().join("cli-daemon.sock");
+    let start_out = Command::new(offrig_bin())
+        .args(["daemon", "start"])
+        .env(ENV_DAEMON_SOCK, &cli_sock)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    let status_out = Command::new(offrig_bin())
+        .args(["daemon", "status", "--json"])
+        .env(ENV_DAEMON_SOCK, &cli_sock)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["schema_version"], 1);
+    assert_eq!(status_json["running"], true);
+
+    let stop_out = Command::new(offrig_bin())
+        .args(["daemon", "stop"])
+        .env(ENV_DAEMON_SOCK, &cli_sock)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+
+    // Idempotent second stop exits 0 and status reports running: false.
+    let stop2 = Command::new(offrig_bin())
+        .args(["daemon", "stop"])
+        .env(ENV_DAEMON_SOCK, &cli_sock)
+        .output()
+        .unwrap();
+    assert!(stop2.status.success());
+
+    let status_stopped = Command::new(offrig_bin())
+        .args(["daemon", "status", "--json"])
+        .env(ENV_DAEMON_SOCK, &cli_sock)
+        .output()
+        .unwrap();
+    assert!(status_stopped.status.success());
+    let stopped_json: serde_json::Value = serde_json::from_slice(&status_stopped.stdout).unwrap();
+    assert_eq!(stopped_json["running"], false);
+}
+
+#[tokio::test]
+async fn daemon_version_self_heal_busy_fallback_and_recreate_refusal() {
+    let tmp = TempDir::new("self-heal");
+    let sock_dir = tmp.path().join("run");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("hello.txt"), b"hi").unwrap();
+
+    let provider = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("sb")));
+    let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(provider));
+
+    // Start v1 daemon.
+    let cfg_v1 = make_daemon_config(&sock_dir, "digest-v1", 30);
+    let server_v1 = BoundDaemonServer::bind(cfg_v1.clone(), Arc::clone(&factory))
+        .unwrap()
+        .unwrap();
+    let v1_task = tokio::spawn(async move { server_v1.serve().await });
+
+    // 1. Idle v1 daemon is replaced automatically when a v2 client connects!
+    let cfg_v2 = make_daemon_config(&sock_dir, "digest-v2", 30);
+    let mut spawned_v2 = false;
+    let outcome = connect_or_start_with_spawner(&cfg_v2, false, |c| {
+        spawned_v2 = true;
+        let bound = BoundDaemonServer::bind(c.clone(), Arc::clone(&factory))?;
+        if let Some(s) = bound {
+            tokio::spawn(async move {
+                let _ = s.serve().await;
+            });
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(spawned_v2, "v2 daemon must replace idle v1 daemon");
+    let DaemonConnectOutcome::Connected {
+        stream: run_stream,
+        build_digest,
+        ..
+    } = outcome
+    else {
+        panic!("expected Connected to v2 daemon");
+    };
+    assert_eq!(build_digest, "digest-v2");
+    v1_task.await.unwrap().unwrap();
+
+    // 2. Start a slow Run on v2 daemon so `active_runs == 1`.
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let rcfg = load_isolated_config(&repo);
+    let args = base_run_args();
+    let slow_req = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 0.8; echo done".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let slow_args = args.clone();
+    let slow_task = tokio::spawn(async move {
+        run_via_daemon_stream(run_stream, &slow_args, slow_req, non_interactive_io()).await
+    });
+
+    // Wait until daemon reports `active_runs == 1`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = query_daemon_status(&cfg_v2).await.unwrap();
+        if st.active_runs >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for active run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. While v2 daemon is busy, a v3 client receives `FallbackBusy { active_runs: 1 }`!
+    let cfg_v3 = make_daemon_config(&sock_dir, "digest-v3", 30);
+    let busy_outcome = connect_or_start_with_spawner(&cfg_v3, false, |_| {
+        panic!("must NOT spawn when older daemon is busy");
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        busy_outcome,
+        DaemonConnectOutcome::FallbackBusy { active_runs: 1 }
+    ));
+
+    // 4. While active_runs > 0 on this Worktree, `--recreate` refuses fast with exit 125!
+    let DaemonConnectOutcome::Connected {
+        stream: rec_stream, ..
+    } = connect_or_start_with_spawner(&cfg_v2, false, |_| Ok(()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let mut rec_args = base_run_args();
+    rec_args.recreate = true;
+    let rec_req = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &rec_args,
+        &["true".to_string()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let rec_res = run_via_daemon_stream(rec_stream, &rec_args, rec_req, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(rec_res.exit_code, 125);
+    assert!(
+        rec_res
+            .report
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("--recreate"),
+        "err={:?}",
+        rec_res.report.error
+    );
+
+    let slow_res = slow_task.await.unwrap().unwrap();
+    assert_eq!(slow_res.exit_code, 0);
+    assert!(slow_res.report.stdout.as_deref().unwrap().contains("done"));
+
+    let _ = stop_daemon(&cfg_v2).await;
+}
+
+#[tokio::test]
+async fn daemon_warm_pool_reuse_invalidate_reconnect_and_fast_watched_index() {
+    let tmp = TempDir::new("warm-pool");
+    let sock_dir = tmp.path().join("run");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    for i in 0..20 {
+        fs::write(repo.join(format!("file_{i}.txt")), format!("content-{i}")).unwrap();
+    }
+
+    let provider = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("sb")));
+    let factory = Arc::new(StaticProviderFactory::new(
+        Arc::clone(&provider) as Arc<dyn Provider>
+    ));
+    let dcfg = make_daemon_config(&sock_dir, "digest-warm", 30);
+    let server = BoundDaemonServer::bind(dcfg.clone(), factory)
+        .unwrap()
+        .unwrap();
+    let _srv_task = tokio::spawn(async move { server.serve().await });
+
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let rcfg = load_isolated_config(&repo);
+    let args = base_run_args();
+
+    // Run 1: populates Sandbox, warm pooled session, and watched index.
+    let DaemonConnectOutcome::Connected { stream: s1, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req1 = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &["true".to_string()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res1 = run_via_daemon_stream(s1, &args, req1, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res1.exit_code, 0);
+    assert!(!res1.report.sync.as_ref().unwrap().fast_path);
+
+    // Run 2: unchanged Worktree reuses warm session and hits watched fast-path!
+    let DaemonConnectOutcome::Connected { stream: s2, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req2 = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &["true".to_string()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res2 = run_via_daemon_stream(s2, &args, req2, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res2.exit_code, 0);
+    let sync2 = res2.report.sync.as_ref().unwrap();
+    assert!(sync2.fast_path, "expected fast-path hit on warm Run");
+    assert_eq!(sync2.files_uploaded, 0);
+    assert!(
+        sync2.duration_ms < 25,
+        "warm watched index sync took {}ms",
+        sync2.duration_ms
+    );
+
+    let st = query_daemon_status(&dcfg).await.unwrap();
+    assert_eq!(st.pooled_sessions.len(), 1);
+    assert!(st.pooled_sessions[0].connected);
+    assert_eq!(st.watched_worktrees.len(), 1);
+
+    // InvalidateSandbox evicts the warm pooled session cleanly.
+    let sb_id = st.pooled_sessions[0].sandbox_id.clone();
+    best_effort_invalidate_sandbox_at(&dcfg.paths, &dcfg.build_digest, "local", Some(&sb_id), None)
+        .await;
+    let st_after = query_daemon_status(&dcfg).await.unwrap();
+    assert!(st_after.pooled_sessions.is_empty());
+
+    // Run 3 reconnects cleanly, then stop Sandbox behind daemon's back to test 1-shot reconnect!
+    let DaemonConnectOutcome::Connected { stream: s3, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req3 = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &["echo".to_string(), "reconnected".to_string()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res3 = run_via_daemon_stream(s3, &args, req3, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res3.exit_code, 0);
+
+    // Stop Sandbox without invalidating daemon -> Run 4 must transparently recover via 1-shot reconnect.
+    let sbs = provider
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    provider.stop_sandbox(&sbs[0].id).await.unwrap();
+
+    let DaemonConnectOutcome::Connected { stream: s4, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req4 = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &["echo".to_string(), "after-stop".to_string()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res4 = run_via_daemon_stream(s4, &args, req4, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res4.exit_code, 0);
+    assert!(
+        res4.report
+            .stdout
+            .as_deref()
+            .unwrap()
+            .contains("after-stop")
+    );
+
+    let _ = stop_daemon(&dcfg).await;
+}
+
+#[tokio::test]
+async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e1_concurrent_runs()
+{
+    let tmp = TempDir::new("wb-e2e");
+    let sock_dir = tmp.path().join("run");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    fs::write(repo.join("a.txt"), b"a-v1").unwrap();
+    fs::write(repo.join("b.txt"), b"b-v1").unwrap();
+    fs::write(repo.join("gone.txt"), b"delete-me").unwrap();
+    fs::write(repo.join("tool.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(repo.join("tool.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let provider = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("sb")));
+    let factory = Arc::new(StaticProviderFactory::new(
+        Arc::clone(&provider) as Arc<dyn Provider>
+    ));
+    let dcfg = make_daemon_config(&sock_dir, "digest-wb", 30);
+    let server = BoundDaemonServer::bind(dcfg.clone(), factory)
+        .unwrap()
+        .unwrap();
+    let _srv_task = tokio::spawn(async move { server.serve().await });
+
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let rcfg = load_isolated_config(&repo);
+
+    // 0. `offrig sync pull` before any Sandbox exists fails fast with SandboxNotFound (exit 125).
+    let no_sb_err = sync_pull_with_provider(
+        provider.as_ref(),
+        &rcfg,
+        &layout,
+        "local",
+        Vec::new(),
+        SyncConflictPolicy::Fail,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(no_sb_err.exit_code(), 125);
+    assert_eq!(no_sb_err.error_code(), "sandbox_not_found");
+
+    // 1. Remote edit, create, chmod, symlink, delete + non-zero exit 7 -> ALL write back!
+    let args = base_run_args();
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf 'a-v2' > a.txt; printf 'created' > new.txt; chmod +x tool.sh; ln -s a.txt link.txt; rm gone.txt; exit 7".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res = run_via_daemon_stream(stream, &args, req, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 7);
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "a-v2");
+    assert_eq!(fs::read_to_string(repo.join("new.txt")).unwrap(), "created");
+    assert!(!repo.join("gone.txt").exists());
+    assert_eq!(
+        fs::metadata(repo.join("tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_link(repo.join("link.txt")).unwrap(),
+        PathBuf::from("a.txt")
+    );
+    let wb1 = res.report.writeback.as_ref().unwrap();
+    assert_eq!(wb1.files_written, 4);
+    assert_eq!(wb1.files_deleted, 1);
+
+    // 2. Abnormal exit (remote SIGKILL) skips Write-back and preserves local `a.txt`.
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req_kill = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf 'corrupt' > a.txt; kill -9 $$".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res_kill = run_via_daemon_stream(stream, &args, req_kill, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res_kill.report.signal, Some(9));
+    assert_eq!(
+        res_kill
+            .report
+            .writeback
+            .as_ref()
+            .unwrap()
+            .skipped_reason
+            .as_deref(),
+        Some("remote_signal")
+    );
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "a-v2");
+
+    // 3. `--ro` skips Write-back; `--ro --pull target/art.bin` pulls only the matched Remote-only artifact!
+    let mut ro_pull_args = base_run_args();
+    ro_pull_args.ro = true;
+    ro_pull_args.pull = vec!["target/art.bin".to_string()];
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req_ro = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &ro_pull_args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf 'ro-ignored' > a.txt; mkdir -p target && printf 'BIN123' > target/art.bin"
+                .to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res_ro = run_via_daemon_stream(stream, &ro_pull_args, req_ro, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res_ro.exit_code, 0);
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "a-v2");
+    assert_eq!(
+        fs::read_to_string(repo.join("target/art.bin")).unwrap(),
+        "BIN123"
+    );
+
+    // 4. Atomic exit-124 conflict refusal: remote edits `a.txt` & `b.txt` and exits 5 while
+    //    local edits `a.txt` mid-Run -> exit 124 (precedence over 5), ZERO local mutations!
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req_conflict = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 0.35; printf 'remote-a' > a.txt; printf 'remote-b' > b.txt; exit 5".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let repo_for_edit = repo.clone();
+    let local_edit = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fs::write(repo_for_edit.join("a.txt"), b"local-edit-a").unwrap();
+    });
+    let res_conflict = run_via_daemon_stream(stream, &args, req_conflict, non_interactive_io())
+        .await
+        .unwrap();
+    local_edit.await.unwrap();
+
+    assert_eq!(res_conflict.exit_code, 124);
+    assert_eq!(
+        res_conflict.report.error.as_ref().unwrap().code,
+        "writeback_conflict"
+    );
+    let wb_c = res_conflict.report.writeback.as_ref().unwrap();
+    assert_eq!(wb_c.conflicts, vec!["a.txt"]);
+    assert_eq!(wb_c.remote_exit_code, Some(5));
+    // Atomic guarantee: NEITHER `a.txt` NOR `b.txt` was touched locally!
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "local-edit-a"
+    );
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "b-v1");
+
+    // 5. `offrig sync pull --conflict=keep-local` applies clean `b.txt` while keeping local `a.txt`.
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let (_sb, pull_kl) = sync_pull_via_daemon_stream(
+        stream,
+        DaemonSyncPullRequest {
+            layout: layout.clone(),
+            config: rcfg.clone(),
+            rig: "local".to_string(),
+            pull_globs: Vec::new(),
+            conflict_policy: SyncConflictPolicy::KeepLocal,
+            quiet: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pull_kl.conflicts, vec!["a.txt"]);
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "local-edit-a"
+    );
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "remote-b");
+
+    // 6. `offrig sync pull --force` (Overwrite) overwrites `a.txt` even after Sandbox is stopped!
+    let sbs = provider
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    provider.stop_sandbox(&sbs[0].id).await.unwrap();
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let (_sb, pull_force) = sync_pull_via_daemon_stream(
+        stream,
+        DaemonSyncPullRequest {
+            layout: layout.clone(),
+            config: rcfg.clone(),
+            rig: "local".to_string(),
+            pull_globs: Vec::new(),
+            conflict_policy: SyncConflictPolicy::Overwrite,
+            quiet: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pull_force.files_written, 1);
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "remote-a");
+
+    // 7. E1 concurrent-Run scenario WITHOUT false conflicts:
+    //    Run A and Run B both start at `a.txt == "remote-a"`.
+    //    Run A edits `a.txt` -> "from-A" and finishes first.
+    //    Run B edits `other.txt` -> "from-B" (leaving `a.txt` untouched) and finishes second.
+    //    Run B MUST succeed with exit 0 and ZERO false conflict on `a.txt`!
+    let DaemonConnectOutcome::Connected { stream: sa, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let DaemonConnectOutcome::Connected {
+        stream: sb_stream, ..
+    } = connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req_a = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 0.1; printf 'from-A' > a.txt".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let req_b = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 0.45; printf 'from-B' > other.txt".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+
+    let (res_a, res_b) = tokio::join!(
+        run_via_daemon_stream(sa, &args, req_a, non_interactive_io()),
+        run_via_daemon_stream(sb_stream, &args, req_b, non_interactive_io()),
+    );
+    assert_eq!(res_a.unwrap().exit_code, 0);
+    assert_eq!(
+        res_b.unwrap().exit_code,
+        0,
+        "Run B must NOT suffer a false conflict from Run A's committed edit on a.txt (E1)"
+    );
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "from-A");
+    assert_eq!(
+        fs::read_to_string(repo.join("other.txt")).unwrap(),
+        "from-B"
+    );
+
+    // 8. `--conflict=overwrite` CLI flag on Run overwrites a conflicting local edit cleanly.
+    let mut ow_args = base_run_args();
+    ow_args.conflict = Some(ConflictPolicyArg::Overwrite);
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+    let req_ow = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &ow_args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 0.25; printf 'remote-win' > a.txt".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let repo_ow = repo.clone();
+    let edit_ow = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fs::write(repo_ow.join("a.txt"), b"local-lose").unwrap();
+    });
+    let res_ow = run_via_daemon_stream(stream, &ow_args, req_ow, non_interactive_io())
+        .await
+        .unwrap();
+    edit_ow.await.unwrap();
+    assert_eq!(res_ow.exit_code, 0);
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "remote-win"
+    );
+
+    let _ = stop_daemon(&dcfg).await;
+}
+
+#[tokio::test]
+async fn linked_worktree_git_commands_and_credential_stripping_work_end_to_end() {
+    let tmp = TempDir::new("linked-git-e2e");
+    let main_repo = tmp.path().join("main");
+    let linked_wt = tmp.path().join("linked");
+    fs::create_dir_all(&main_repo).unwrap();
+
+    git(&main_repo, &["init", "-b", "main"]);
+    git(
+        &main_repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://ghp_secret_leak_check@github.com/org/demo.git",
+        ],
+    );
+    fs::write(main_repo.join("app.txt"), b"line1\n").unwrap();
+    git(&main_repo, &["add", "app.txt"]);
+    git(&main_repo, &["commit", "-m", "init"]);
+    git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat", linked_wt.to_str().unwrap()],
+    );
+
+    // Dirty a tracked file in the linked worktree so `git diff` has output!
+    fs::write(linked_wt.join("app.txt"), b"line1\nline2\n").unwrap();
+
+    let provider = FakeProvider::new(offrigd_bin(), tmp.path().join("sb"));
+    let layout = WorktreeLayout::discover(&linked_wt).unwrap();
+    let cfg = load_isolated_config(&linked_wt);
+    let mut args = base_run_args();
+    args.no_daemon = true;
+
+    let res = run_with_provider_and_config(
+        &provider,
+        &cfg,
+        &layout,
+        &args,
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "git rev-parse HEAD && git diff -- app.txt && cat .git/config".to_string(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr={:?}", res.report.stderr);
+    let out = res.report.stdout.as_deref().unwrap();
+    assert!(out.contains("+line2"), "expected git diff output: {out}");
+    assert!(
+        out.contains("https://github.com/org/demo.git"),
+        "expected sanitized origin URL: {out}"
+    );
+    assert!(
+        !out.contains("ghp_secret_leak_check"),
+        "credential token MUST NOT appear in /workspace/.git/config: {out}"
+    );
+}

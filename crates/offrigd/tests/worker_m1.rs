@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use offrig_protocol::{
     BlobFileHeader, ClientHello, ErrorCode, PROTOCOL_VERSION, ProtocolError, ProtocolLimits,
-    PtySpec, RunEvent, RunSignalKind, RunStart, SyncBlobStart, SyncCompression, SyncEntry,
-    SyncEntryKind, SyncPlanRequest, SyncPlanResponse, WorkerSession, compute_manifest_digest,
+    PtySpec, RunEvent, RunSignalKind, RunStart, SyncBlobDirection, SyncBlobStart, SyncCompression,
+    SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse, SyncScope, WorkerSession,
+    compute_manifest_digest,
 };
 use rustix::process::{Pid, Signal, kill_process};
 use tokio::process::{Child, Command};
@@ -402,6 +403,9 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
                 manifest_digest: digest_v1,
                 entries: entries_v1.clone(),
                 remote_only: Vec::new(),
+                sync_include: Vec::new(),
+                scope: SyncScope::Workspace,
+                clean_untracked_git_objects: false,
             })
             .await
             .unwrap();
@@ -419,6 +423,9 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
             .open_sync_blob(SyncBlobStart {
                 sync_id,
                 compression: SyncCompression::Zstd,
+                scope: SyncScope::Workspace,
+                direction: SyncBlobDirection::Push,
+                pull_paths: Vec::new(),
             })
             .await
             .unwrap();
@@ -455,6 +462,8 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: digest_v1,
                     remote_only: Vec::new(),
+                    sync_include: Vec::new(),
+                    scope: SyncScope::Workspace,
                 })
                 .await
                 .unwrap(),
@@ -473,6 +482,8 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: digest_v1,
                     remote_only: Vec::new(),
+                    sync_include: Vec::new(),
+                    scope: SyncScope::Workspace,
                 })
                 .await
                 .unwrap(),
@@ -487,6 +498,9 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
                 manifest_digest: digest_v2,
                 entries: entries_v2,
                 remote_only: Vec::new(),
+                sync_include: Vec::new(),
+                scope: SyncScope::Workspace,
+                clean_untracked_git_objects: false,
             })
             .await
             .unwrap();
@@ -501,6 +515,9 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
             .open_sync_blob(SyncBlobStart {
                 sync_id,
                 compression: SyncCompression::Zstd,
+                scope: SyncScope::Workspace,
+                direction: SyncBlobDirection::Push,
+                pull_paths: Vec::new(),
             })
             .await
             .unwrap();
@@ -539,6 +556,9 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
                 manifest_digest: digest_v3,
                 entries: entries_v3,
                 remote_only: Vec::new(),
+                sync_include: Vec::new(),
+                scope: SyncScope::Workspace,
+                clean_untracked_git_objects: false,
             })
             .await
             .unwrap();
@@ -563,6 +583,8 @@ async fn sync_plan_blob_fastpath_drift_recovery_and_remote_only_protection() {
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: digest_v3,
                     remote_only: Vec::new(),
+                    sync_include: Vec::new(),
+                    scope: SyncScope::Workspace,
                 })
                 .await
                 .unwrap(),
@@ -606,6 +628,9 @@ async fn m2_check_digest_invalidates_on_remote_only_change_snapshot_prep_and_rec
                 manifest_digest: digest,
                 entries: entries.clone(),
                 remote_only: rules_v1.clone(),
+                sync_include: Vec::new(),
+                scope: SyncScope::Workspace,
+                clean_untracked_git_objects: false,
             })
             .await
             .unwrap()
@@ -617,6 +642,9 @@ async fn m2_check_digest_invalidates_on_remote_only_change_snapshot_prep_and_rec
             .open_sync_blob(SyncBlobStart {
                 sync_id,
                 compression: SyncCompression::Zstd,
+                scope: SyncScope::Workspace,
+                direction: SyncBlobDirection::Push,
+                pull_paths: Vec::new(),
             })
             .await
             .unwrap();
@@ -629,6 +657,8 @@ async fn m2_check_digest_invalidates_on_remote_only_change_snapshot_prep_and_rec
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: digest,
                     remote_only: rules_v1.clone(),
+                    sync_include: Vec::new(),
+                    scope: SyncScope::Workspace,
                 })
                 .await
                 .unwrap(),
@@ -639,6 +669,8 @@ async fn m2_check_digest_invalidates_on_remote_only_change_snapshot_prep_and_rec
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: digest,
                     remote_only: vec!["dist/".to_string(), "extra/".to_string()],
+                    sync_include: Vec::new(),
+                    scope: SyncScope::Workspace,
                 })
                 .await
                 .unwrap(),

@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod daemon;
 pub mod error;
 pub mod loopback;
 pub mod provider;
@@ -14,16 +15,28 @@ use std::sync::Arc;
 
 use offrig_protocol::PROTOCOL_VERSION;
 
-use crate::cli::{JsonMode, ParsedCommand, SandboxCommand, SnapCommand, parse_argv};
+use crate::cli::{
+    DaemonCommand, JsonMode, ParsedCommand, SandboxCommand, SnapCommand, SyncCommand, parse_argv,
+};
 use crate::commands::{emit_management_error, run_init, run_sandbox, run_snap, run_status};
-use crate::config::ResolvedConfig;
+use crate::config::{ResolvedConfig, SyncConflictPolicy};
+use crate::daemon::DaemonConfig;
+use crate::daemon::client::{
+    DaemonConnectOutcome, connect_or_start, format_daemon_status, query_daemon_status,
+    start_daemon, stop_daemon,
+};
+use crate::daemon::ipc::DaemonSyncPullRequest;
+use crate::daemon::pool::DefaultProviderFactory;
+use crate::daemon::server::BoundDaemonServer;
 use crate::error::OffrigError;
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::runner::{
-    RunIoConfig, emit_error_report, run_with_provider_and_config, shell_with_provider,
+    RunIoConfig, SyncPullEnvelope, build_daemon_run_request, emit_error_report,
+    run_via_daemon_stream, run_with_provider_and_config, shell_args_to_run_args,
+    shell_trampoline_argv, sync_pull_via_daemon_stream, sync_pull_with_provider,
 };
 use crate::sync::WorktreeLayout;
-use crate::telemetry::ErrorEnvelopeContext;
+use crate::telemetry::{ErrorEnvelopeContext, TELEMETRY_SCHEMA_VERSION};
 
 /// Top-level CLI entrypoint executed by `main`.
 pub async fn run_cli() -> ExitCode {
@@ -65,6 +78,8 @@ pub async fn run_cli() -> ExitCode {
                 }
             }
         }
+        ParsedCommand::Daemon(cmd) => handle_daemon_command(cmd).await,
+        ParsedCommand::Sync(cmd) => handle_sync_command(cmd).await,
         ParsedCommand::Init(args) => {
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -201,31 +216,12 @@ pub async fn run_cli() -> ExitCode {
                 eprintln!("offrig: {err}");
                 return ExitCode::from(err.exit_code());
             }
-            let provider = match build_local_docker_provider_after_rig_check(
-                &cwd,
-                args.rig.as_deref(),
-            )
-            .await
-            {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("offrig: {err}");
-                    return ExitCode::from(err.exit_code());
-                }
-            };
-            match shell_with_provider(&provider, &args, &cwd, io_cfg).await {
-                Ok(code) => ExitCode::from(code),
-                Err(err) => {
-                    eprintln!("offrig: {err}");
-                    ExitCode::from(err.exit_code())
-                }
-            }
+            let run_args = shell_args_to_run_args(&args);
+            let cmd = shell_trampoline_argv();
+            execute_cli_run(&cwd, &run_args, &cmd, io_cfg, args.no_sync).await
         }
         ParsedCommand::Run { args, cmd } => {
             let early_rig = args.rig.clone().unwrap_or_else(|| "local".to_string());
-            let early_ctx =
-                |rig: &str| ErrorEnvelopeContext::early(rig, args.json == Some(JsonMode::Summary));
-
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(io_err) => {
@@ -233,39 +229,106 @@ pub async fn run_cli() -> ExitCode {
                     emit_error_report(
                         args.json,
                         args.report_file.as_deref(),
-                        early_ctx(&early_rig),
+                        ErrorEnvelopeContext::early(
+                            &early_rig,
+                            args.json == Some(JsonMode::Summary),
+                        ),
                         &err,
                     );
                     return ExitCode::from(err.exit_code());
                 }
             };
+            execute_cli_run(&cwd, &args, &cmd, RunIoConfig::detect(), false).await
+        }
+    }
+}
 
-            let layout = match WorktreeLayout::discover(&cwd) {
-                Ok(l) => l,
+async fn execute_cli_run(
+    cwd: &std::path::Path,
+    args: &crate::cli::RunArgs,
+    cmd: &[String],
+    io_cfg: RunIoConfig,
+    skip_sync: bool,
+) -> ExitCode {
+    let early_rig = args.rig.clone().unwrap_or_else(|| "local".to_string());
+    let early_ctx =
+        |rig: &str| ErrorEnvelopeContext::early(rig, args.json == Some(JsonMode::Summary));
+
+    let layout = match WorktreeLayout::discover(cwd) {
+        Ok(l) => l,
+        Err(err) => {
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&early_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let cfg = match ResolvedConfig::load(&layout.root) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&early_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let effective_rig = cfg.effective_rig(args.rig.as_deref());
+    let daemon_req = match build_daemon_run_request(&cfg, &layout, args, cmd, io_cfg, skip_sync) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&effective_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+
+    // Route through the Local daemon unless `--no-daemon` was passed.
+    if !args.no_daemon {
+        match DaemonConfig::from_env() {
+            Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
+                Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
+                    return match run_via_daemon_stream(stream, args, daemon_req, io_cfg).await {
+                        Ok(res) => ExitCode::from(res.exit_code),
+                        Err(err) => {
+                            emit_error_report(
+                                args.json,
+                                args.report_file.as_deref(),
+                                early_ctx(&effective_rig),
+                                &err,
+                            );
+                            ExitCode::from(err.exit_code())
+                        }
+                    };
+                }
+                Ok(DaemonConnectOutcome::FallbackBusy { active_runs }) => {
+                    if args.json.is_none() {
+                        eprintln!(
+                            "offrig: warning: older Local daemon is serving {active_runs} active Run(s); \
+                             falling back to in-process execution (`--no-daemon`) for this Run"
+                        );
+                    }
+                }
                 Err(err) => {
                     emit_error_report(
                         args.json,
                         args.report_file.as_deref(),
-                        early_ctx(&early_rig),
+                        early_ctx(&effective_rig),
                         &err,
                     );
                     return ExitCode::from(err.exit_code());
                 }
-            };
-            let cfg = match ResolvedConfig::load(&layout.root) {
-                Ok(c) => c,
-                Err(err) => {
-                    emit_error_report(
-                        args.json,
-                        args.report_file.as_deref(),
-                        early_ctx(&early_rig),
-                        &err,
-                    );
-                    return ExitCode::from(err.exit_code());
-                }
-            };
-            let effective_rig = cfg.effective_rig(args.rig.as_deref());
-            if let Err(err) = cfg.validate_m2_activation(&effective_rig) {
+            },
+            Err(err) => {
                 emit_error_report(
                     args.json,
                     args.report_file.as_deref(),
@@ -274,54 +337,251 @@ pub async fn run_cli() -> ExitCode {
                 );
                 return ExitCode::from(err.exit_code());
             }
+        }
+    }
 
-            let transport = match LocalDockerTransport::discover().await {
-                Ok(t) => Arc::new(t),
-                Err(prov_err) => {
-                    let err = OffrigError::Provider(prov_err);
-                    emit_error_report(
-                        args.json,
-                        args.report_file.as_deref(),
-                        early_ctx(&effective_rig),
-                        &err,
-                    );
-                    return ExitCode::from(err.exit_code());
+    // Direct in-process fallback (`--no-daemon` or busy older daemon).
+    let transport = match LocalDockerTransport::discover().await {
+        Ok(t) => Arc::new(t),
+        Err(prov_err) => {
+            let err = OffrigError::Provider(prov_err);
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&effective_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let provider = match DockerProvider::new(transport) {
+        Ok(p) => p,
+        Err(prov_err) => {
+            let err = OffrigError::Provider(prov_err);
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&effective_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+
+    match run_with_provider_and_config(&provider, &cfg, &layout, args, cmd, io_cfg, skip_sync).await
+    {
+        Ok(res) => ExitCode::from(res.exit_code),
+        Err(err) => {
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&effective_rig),
+                &err,
+            );
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+async fn handle_daemon_command(cmd: DaemonCommand) -> ExitCode {
+    let wants_json = matches!(cmd, DaemonCommand::Status { json: true });
+    let cfg = match DaemonConfig::from_env() {
+        Ok(c) => c,
+        Err(err) => {
+            emit_management_error(wants_json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+
+    match cmd {
+        DaemonCommand::Start => match start_daemon(&cfg).await {
+            Ok(pid) => {
+                println!(
+                    "Local daemon running (pid {pid}, socket {})",
+                    cfg.paths.socket_path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("offrig: {err}");
+                ExitCode::from(err.exit_code())
+            }
+        },
+        DaemonCommand::Stop => match stop_daemon(&cfg).await {
+            Ok(true) => {
+                println!("Stopped Local daemon.");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("Local daemon is not running.");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("offrig: {err}");
+                ExitCode::from(err.exit_code())
+            }
+        },
+        DaemonCommand::Status { json } => match query_daemon_status(&cfg).await {
+            Ok(report) => {
+                if json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(text) => println!("{text}"),
+                        Err(err) => {
+                            let e = OffrigError::Sync(err.to_string());
+                            emit_management_error(true, &e);
+                            return ExitCode::from(e.exit_code());
+                        }
+                    }
+                } else {
+                    print!("{}", format_daemon_status(&report));
                 }
-            };
-
-            let provider = match DockerProvider::new(transport) {
-                Ok(p) => p,
-                Err(prov_err) => {
-                    let err = OffrigError::Provider(prov_err);
-                    emit_error_report(
-                        args.json,
-                        args.report_file.as_deref(),
-                        early_ctx(&effective_rig),
-                        &err,
-                    );
-                    return ExitCode::from(err.exit_code());
-                }
-            };
-
-            match run_with_provider_and_config(
-                &provider,
-                &cfg,
-                &layout,
-                &args,
-                &cmd,
-                RunIoConfig::detect(),
-                false,
-            )
-            .await
-            {
-                Ok(res) => ExitCode::from(res.exit_code),
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                emit_management_error(json, &err);
+                ExitCode::from(err.exit_code())
+            }
+        },
+        DaemonCommand::Run => {
+            let factory = Arc::new(DefaultProviderFactory);
+            match BoundDaemonServer::bind(cfg, factory) {
+                Ok(Some(server)) => match server.serve().await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("offrig daemon: {err}");
+                        ExitCode::from(err.exit_code())
+                    }
+                },
+                Ok(None) => ExitCode::SUCCESS,
                 Err(err) => {
-                    emit_error_report(
-                        args.json,
-                        args.report_file.as_deref(),
-                        early_ctx(&effective_rig),
-                        &err,
-                    );
+                    eprintln!("offrig daemon: {err}");
+                    ExitCode::from(err.exit_code())
+                }
+            }
+        }
+    }
+}
+
+async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
+    match cmd {
+        SyncCommand::Pull {
+            force,
+            conflict,
+            pull,
+            rig,
+            json,
+            no_daemon,
+        } => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(io_err) => {
+                    let err = OffrigError::Io(io_err);
+                    emit_management_error(json, &err);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let layout = match WorktreeLayout::discover(&cwd) {
+                Ok(l) => l,
+                Err(err) => {
+                    emit_management_error(json, &err);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let cfg = match ResolvedConfig::load(&layout.root) {
+                Ok(c) => c,
+                Err(err) => {
+                    emit_management_error(json, &err);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let effective_rig = cfg.effective_rig(rig.as_deref());
+            if let Err(err) = cfg.validate_m2_activation(&effective_rig) {
+                emit_management_error(json, &err);
+                return ExitCode::from(err.exit_code());
+            }
+
+            let conflict_policy = if force {
+                SyncConflictPolicy::Overwrite
+            } else if let Some(c) = conflict {
+                c.to_policy()
+            } else {
+                cfg.sync.conflict
+            };
+
+            let pull_result = if !no_daemon {
+                match DaemonConfig::from_env() {
+                    Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
+                        Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
+                            let req = DaemonSyncPullRequest {
+                                layout: layout.clone(),
+                                config: cfg.clone(),
+                                rig: effective_rig.clone(),
+                                pull_globs: pull.clone(),
+                                conflict_policy,
+                                quiet: json,
+                            };
+                            Some(sync_pull_via_daemon_stream(stream, req).await)
+                        }
+                        Ok(DaemonConnectOutcome::FallbackBusy { active_runs }) => {
+                            if !json {
+                                eprintln!(
+                                    "offrig: warning: older Local daemon is serving {active_runs} active Run(s); \
+                                     falling back to in-process pull (`--no-daemon`)"
+                                );
+                            }
+                            None
+                        }
+                        Err(err) => Some(Err(err)),
+                    },
+                    Err(err) => Some(Err(err)),
+                }
+            } else {
+                None
+            };
+
+            let result = match pull_result {
+                Some(res) => res,
+                None => {
+                    match build_local_docker_provider_after_rig_check(&cwd, rig.as_deref()).await {
+                        Ok(provider) => {
+                            sync_pull_with_provider(
+                                &provider,
+                                &cfg,
+                                &layout,
+                                &effective_rig,
+                                pull,
+                                conflict_policy,
+                                json,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+
+            match result {
+                Ok((sandbox, writeback)) => {
+                    if json {
+                        let env = SyncPullEnvelope {
+                            schema_version: TELEMETRY_SCHEMA_VERSION,
+                            rig: effective_rig,
+                            sandbox,
+                            writeback,
+                        };
+                        if let Ok(text) = serde_json::to_string_pretty(&env) {
+                            println!("{text}");
+                        }
+                    } else {
+                        println!(
+                            "Pulled {} written, {} deleted from Sandbox `{sandbox}` ({} ms)",
+                            writeback.files_written, writeback.files_deleted, writeback.duration_ms
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    emit_management_error(json, &err);
                     ExitCode::from(err.exit_code())
                 }
             }
@@ -338,7 +598,7 @@ async fn build_local_docker_provider_after_rig_check(
     let effective_rig = cfg.effective_rig(cli_rig);
     if effective_rig != "local" {
         return Err(OffrigError::Config(format!(
-            "Rig `{effective_rig}` is not supported in M2 (only `--rig local` is implemented; \
+            "Rig `{effective_rig}` is not supported yet (only `--rig local` is implemented; \
              ssh and daytona Rigs land in M4)"
         )));
     }

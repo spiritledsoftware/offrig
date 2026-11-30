@@ -649,13 +649,18 @@ impl<'a> SnapshotStore<'a> {
             )
             .await?;
 
-            let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+            let sync_engine = SyncEngine::from_sync_config(
+                cfg.sync.remote_only.clone(),
+                cfg.sync.include.clone(),
+            )?;
             let _ = sync_engine.push(&session, &layout.root).await?;
 
             let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
             run_deps_command_on_session(&session, command, env, quiet).await?;
 
-            let _prep = session.snapshot_prep(cfg.sync.remote_only.clone()).await?;
+            let _prep = session
+                .snapshot_prep_with_include(cfg.sync.remote_only.clone(), cfg.sync.include.clone())
+                .await?;
             let _ = session.close().await;
 
             let captured = self

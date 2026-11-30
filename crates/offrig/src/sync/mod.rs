@@ -1,20 +1,25 @@
+pub mod git_view;
+pub mod ignore_matcher;
+pub mod index;
+pub mod writeback;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ignore::WalkBuilder;
 use offrig_protocol::{
-    BlobFileHeader, RemoteOnlyRules, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
-    SyncPlanRequest, SyncPlanResponse, WorkerSession, compute_manifest_digest, normalize_file_mode,
-    validate_relative_path, validate_relative_symlink_target,
+    BlobFileHeader, RemoteOnlyRules, SyncBlobDirection, SyncBlobStart, SyncCompression, SyncEntry,
+    SyncEntryKind, SyncPlanRequest, SyncPlanResponse, SyncScope, WorkerSession,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::OffrigError;
+use crate::sync::index::{
+    GitTrackedCache, WorktreeHashCache, index_cache_path, scan_worktree_with_cache,
+};
 
 const HASH_BUF_BYTES: usize = 64 * 1024;
 const ZSTD_LEVEL: i32 = 3;
@@ -23,7 +28,7 @@ const REPO_COMMON_DIR_DOMAIN_PREFIX: &[u8] = b"offrig-repo-v1\0git-common-dir\0"
 
 /// Resolved local **Worktree** identity, shared repository identity (`ADR-0009`),
 /// and relative `cwd`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeLayout {
     pub root: PathBuf,
     pub relative_cwd: Option<String>,
@@ -392,7 +397,7 @@ pub fn sanitize_slug(raw: &str) -> String {
 }
 
 /// Filter seam controlling which paths are excluded during local **Worktree** walks
-/// and which configured `sync.remote_only` rules are propagated to `offrigd`.
+/// and which configured `sync.remote_only` / `sync.include` rules are propagated to `offrigd`.
 pub trait SyncFilter: Send + Sync {
     fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool;
 
@@ -403,6 +408,10 @@ pub trait SyncFilter: Send + Sync {
     fn remote_only_patterns(&self) -> &[String] {
         &[]
     }
+
+    fn sync_include_patterns(&self) -> &[String] {
+        &[]
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -410,32 +419,44 @@ pub struct DefaultM1SyncFilter;
 
 impl SyncFilter for DefaultM1SyncFilter {
     fn is_excluded(&self, rel_path: &str, _is_dir: bool) -> bool {
-        if rel_path == ".git" || rel_path.starts_with(".git/") {
+        if rel_path.split('/').any(|s| s == ".git") {
             return true;
         }
         RemoteOnlyRules::is_builtin_remote_only(rel_path)
     }
 }
 
-/// Configured **Worktree** sync filter combining `.git/` exclusion, built-in
-/// **Remote-only paths**, and layered `sync.remote_only` patterns.
+/// Configured **Worktree** sync filter combining `.git` exclusion, built-in
+/// **Remote-only paths**, layered `sync.remote_only` patterns, and jailed `sync.include` patterns.
 #[derive(Debug, Clone)]
 pub struct ConfiguredSyncFilter {
     patterns: Vec<String>,
+    include_patterns: Vec<String>,
     rules: RemoteOnlyRules,
 }
 
 impl ConfiguredSyncFilter {
     pub fn new(patterns: Vec<String>) -> Result<Self, OffrigError> {
+        Self::with_include(patterns, Vec::new())
+    }
+
+    pub fn with_include(
+        patterns: Vec<String>,
+        include_patterns: Vec<String>,
+    ) -> Result<Self, OffrigError> {
         let rules = RemoteOnlyRules::new(&patterns)
             .map_err(|msg| OffrigError::Config(format!("invalid sync.remote_only rule: {msg}")))?;
-        Ok(Self { patterns, rules })
+        Ok(Self {
+            patterns,
+            include_patterns,
+            rules,
+        })
     }
 }
 
 impl SyncFilter for ConfiguredSyncFilter {
     fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool {
-        if rel_path == ".git" || rel_path.starts_with(".git/") {
+        if rel_path.split('/').any(|s| s == ".git") {
             return true;
         }
         if is_dir {
@@ -446,7 +467,7 @@ impl SyncFilter for ConfiguredSyncFilter {
     }
 
     fn should_prune_dir(&self, rel_path: &str) -> bool {
-        if rel_path == ".git" || rel_path.starts_with(".git/") {
+        if rel_path.split('/').any(|s| s == ".git") {
             return true;
         }
         self.rules.should_prune_dir(rel_path)
@@ -455,10 +476,14 @@ impl SyncFilter for ConfiguredSyncFilter {
     fn remote_only_patterns(&self) -> &[String] {
         &self.patterns
     }
+
+    fn sync_include_patterns(&self) -> &[String] {
+        &self.include_patterns
+    }
 }
 
 /// Telemetry stats returned for every delta push phase.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncStats {
     pub files_checked: u64,
     pub files_uploaded: u64,
@@ -476,7 +501,16 @@ pub struct LocalManifest {
     pub skipped_symlinks: Vec<String>,
 }
 
-/// Stateless one-shot delta push engine (`ignore` + BLAKE3 + `zstd`).
+impl LocalManifest {
+    pub fn to_entry_map(&self) -> BTreeMap<String, SyncEntryKind> {
+        self.entries
+            .iter()
+            .map(|e| (e.path.clone(), e.kind.clone()))
+            .collect()
+    }
+}
+
+/// Delta push engine (`ignore` + persisted BLAKE3 cache + `zstd`).
 pub struct SyncEngine {
     filter: Arc<dyn SyncFilter>,
 }
@@ -500,104 +534,43 @@ impl SyncEngine {
         )?)))
     }
 
-    /// Walk `worktree_root` honoring `.gitignore` / `.git/info/exclude` / global gitignore
-    /// (with `.hidden(false)` so dotfiles like `.github/` are synced), pruning `.git/` and
-    /// `SyncFilter` exclusions, normalizing file modes, and computing `manifest_digest`.
-    pub fn scan(&self, worktree_root: &Path) -> Result<LocalManifest, OffrigError> {
-        let root = worktree_root.to_path_buf();
-        let filter = Arc::clone(&self.filter);
-
-        let mut builder = WalkBuilder::new(&root);
-        builder
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .parents(true)
-            .follow_links(false);
-
-        let root_for_filter = root.clone();
-        builder.filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let Ok(rel) = entry.path().strip_prefix(&root_for_filter) else {
-                return false;
-            };
-            let rel_posix = path_to_posix(rel);
-            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            if is_dir {
-                !filter.should_prune_dir(&rel_posix)
-            } else {
-                !filter.is_excluded(&rel_posix, false)
-            }
-        });
-
-        let mut entries = Vec::new();
-        let mut skipped_symlinks = Vec::new();
-
-        for result in builder.build() {
-            let dent = result.map_err(|err| OffrigError::Sync(err.to_string()))?;
-            if dent.depth() == 0 {
-                continue;
-            }
-            let path = dent.path();
-            let rel = path
-                .strip_prefix(&root)
-                .map_err(|err| OffrigError::Sync(err.to_string()))?;
-            let rel_posix = path_to_posix(rel);
-
-            let meta = fs::symlink_metadata(path)?;
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                continue;
-            }
-
-            if self.filter.is_excluded(&rel_posix, false) {
-                continue;
-            }
-
-            if validate_relative_path(&rel_posix).is_err() {
-                continue;
-            }
-
-            if ft.is_symlink() {
-                let raw_target = fs::read_link(path)?;
-                let Some(target_str) = raw_target.to_str() else {
-                    skipped_symlinks.push(format!("{rel_posix} (non-UTF-8 symlink target)"));
-                    continue;
-                };
-                if validate_relative_symlink_target(&rel_posix, target_str).is_err() {
-                    skipped_symlinks.push(format!("{rel_posix} -> {target_str}"));
-                    continue;
-                }
-                entries.push(SyncEntry {
-                    path: rel_posix,
-                    kind: SyncEntryKind::Symlink {
-                        target: target_str.to_string(),
-                    },
-                });
-            } else if ft.is_file() {
-                let mode = normalize_file_mode(meta.permissions().mode());
-                let (size, blake3) = hash_file(path)?;
-                entries.push(SyncEntry {
-                    path: rel_posix,
-                    kind: SyncEntryKind::File { mode, size, blake3 },
-                });
-            }
-        }
-
-        entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-        let digest = compute_manifest_digest(&entries);
-        Ok(LocalManifest {
-            digest,
-            entries,
-            skipped_symlinks,
-        })
+    pub fn from_sync_config(
+        remote_only: Vec<String>,
+        sync_include: Vec<String>,
+    ) -> Result<Self, OffrigError> {
+        Ok(Self::with_filter(Arc::new(
+            ConfiguredSyncFilter::with_include(remote_only, sync_include)?,
+        )))
     }
 
-    /// Push local **Worktree** deltas onto `session`, returning sync telemetry stats
-    /// plus any skipped-symlink warning lines for the caller to report if desired.
+    /// Walk `worktree_root` honoring `.gitignore`, `.offrigignore`, `.git/info/exclude`,
+    /// global gitignore, git-tracked precedence over built-in **Remote-only paths**, and
+    /// jailed `sync.include` globs, reusing the persisted BLAKE3 stat cache.
+    pub fn scan(&self, worktree_root: &Path) -> Result<LocalManifest, OffrigError> {
+        let canonical = fs::canonicalize(worktree_root)?;
+        let wt_hash = blake3::hash(canonical.to_string_lossy().as_bytes())
+            .to_hex()
+            .to_string();
+        let cache_file = index_cache_path(&wt_hash);
+        let mut hash_cache = cache_file
+            .as_deref()
+            .map(WorktreeHashCache::load)
+            .unwrap_or_default();
+        let mut git_tracked = GitTrackedCache::default();
+        let manifest = scan_worktree_with_cache(
+            &canonical,
+            self.filter.remote_only_patterns(),
+            self.filter.sync_include_patterns(),
+            &mut hash_cache,
+            &mut git_tracked,
+        )?;
+        if let Some(ref p) = cache_file {
+            hash_cache.save_if_dirty(p);
+        }
+        Ok(manifest)
+    }
+
+    /// Push local **Worktree** deltas onto `session`, scanning locally first.
     pub async fn push(
         &self,
         session: &WorkerSession,
@@ -606,21 +579,41 @@ impl SyncEngine {
         let started = Instant::now();
         let root = worktree_root.to_path_buf();
         let filter = Arc::clone(&self.filter);
-        let remote_only = self.filter.remote_only_patterns().to_vec();
         let manifest =
             tokio::task::spawn_blocking(move || SyncEngine::with_filter(filter).scan(&root))
                 .await
                 .map_err(|err| OffrigError::Sync(format!("local scan task failed: {err}")))??;
+        let (stats, skipped, _) = self
+            .push_manifest(session, worktree_root, &manifest, None, started)
+            .await?;
+        Ok((stats, skipped))
+    }
 
+    /// Push an already-built `LocalManifest` (e.g. from the **Local daemon**'s live watcher)
+    /// onto `session`, returning `(SyncStats, skipped_symlinks, committed_digest)`.
+    pub async fn push_manifest(
+        &self,
+        session: &WorkerSession,
+        worktree_root: &Path,
+        manifest: &LocalManifest,
+        known_remote_digest: Option<[u8; 32]>,
+        started: Instant,
+    ) -> Result<(SyncStats, Vec<String>, [u8; 32]), OffrigError> {
+        let remote_only = self.filter.remote_only_patterns().to_vec();
+        let sync_include = self.filter.sync_include_patterns().to_vec();
         let files_checked = manifest.entries.len() as u64;
-        let skipped = manifest.skipped_symlinks;
+        let skipped = manifest.skipped_symlinks.clone();
 
-        // 1-RTT unchanged fast-path when Worker advertised the same manifest digest.
-        if session.server_hello().manifest_digest == Some(manifest.digest) {
+        // 1-RTT unchanged fast-path when Worker advertised (or pooled session tracked)
+        // the same manifest digest.
+        let remote_hint = known_remote_digest.or(session.server_hello().manifest_digest);
+        if remote_hint == Some(manifest.digest) {
             match session
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: manifest.digest,
                     remote_only: remote_only.clone(),
+                    sync_include: sync_include.clone(),
+                    scope: SyncScope::Workspace,
                 })
                 .await?
             {
@@ -635,6 +628,7 @@ impl SyncEngine {
                             fast_path: true,
                         },
                         skipped,
+                        manifest.digest,
                     ));
                 }
                 SyncPlanResponse::NeedFullManifest => {}
@@ -651,6 +645,9 @@ impl SyncEngine {
                 manifest_digest: manifest.digest,
                 entries: manifest.entries.clone(),
                 remote_only,
+                sync_include,
+                scope: SyncScope::Workspace,
+                clean_untracked_git_objects: false,
             })
             .await?;
 
@@ -665,6 +662,7 @@ impl SyncEngine {
                     fast_path: true,
                 },
                 skipped,
+                manifest.digest,
             )),
             SyncPlanResponse::Applied { deleted, .. } => Ok((
                 SyncStats {
@@ -676,19 +674,18 @@ impl SyncEngine {
                     fast_path: false,
                 },
                 skipped,
+                manifest.digest,
             )),
             SyncPlanResponse::NeedBlobs { sync_id, paths } => {
-                let entry_map: BTreeMap<String, SyncEntryKind> = manifest
-                    .entries
-                    .into_iter()
-                    .map(|e| (e.path, e.kind))
-                    .collect();
-
+                let entry_map = manifest.to_entry_map();
                 let worktree_owned = worktree_root.to_path_buf();
                 let mut blob_writer = session
                     .open_sync_blob(SyncBlobStart {
                         sync_id,
                         compression: SyncCompression::Zstd,
+                        scope: SyncScope::Workspace,
+                        direction: SyncBlobDirection::Push,
+                        pull_paths: Vec::new(),
                     })
                     .await?;
 
@@ -720,6 +717,7 @@ impl SyncEngine {
                         fast_path: false,
                     },
                     skipped,
+                    ack.manifest_digest,
                 ))
             }
             SyncPlanResponse::NeedFullManifest => Err(OffrigError::Sync(
@@ -827,22 +825,6 @@ impl Write for ChannelWriter {
     fn flush(&mut self) -> io::Result<()> {
         self.flush_buf()
     }
-}
-
-fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
-    let mut file = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut total = 0u64;
-    let mut buf = [0u8; HASH_BUF_BYTES];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        hasher.update(&buf[..n]);
-    }
-    Ok((total, *hasher.finalize().as_bytes()))
 }
 
 pub(crate) fn path_to_posix(path: &Path) -> String {

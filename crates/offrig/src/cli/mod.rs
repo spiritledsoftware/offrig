@@ -2,13 +2,33 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::config::SyncConflictPolicy;
 use crate::error::OffrigError;
 
-/// All 11 reserved management subcommands from `docs/architecture/overview.md`.
+/// All 12 reserved management subcommands from `docs/architecture/overview.md`.
 pub const RESERVED_SUBCOMMANDS: &[&str] = &[
-    "run", "shell", "snap", "sandbox", "rig", "daemon", "init", "status", "doctor", "shim",
+    "run", "shell", "snap", "sandbox", "sync", "rig", "daemon", "init", "status", "doctor", "shim",
     "version",
 ];
+
+/// CLI value enum for `--conflict <fail|overwrite|keep-local>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConflictPolicyArg {
+    Fail,
+    Overwrite,
+    #[value(name = "keep-local")]
+    KeepLocal,
+}
+
+impl ConflictPolicyArg {
+    pub fn to_policy(self) -> SyncConflictPolicy {
+        match self {
+            Self::Fail => SyncConflictPolicy::Fail,
+            Self::Overwrite => SyncConflictPolicy::Overwrite,
+            Self::KeepLocal => SyncConflictPolicy::KeepLocal,
+        }
+    }
+}
 
 /// Structured output format requested by `--json[=summary|stream]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -64,7 +84,19 @@ pub struct RunArgs {
     #[arg(long = "recreate", conflicts_with = "isolated")]
     pub recreate: bool,
 
-    /// Bypass the Local daemon (accepted as a no-op until M3).
+    /// Read-only mode: skip automatic source Write-back after the Run (may be combined with `--pull`).
+    #[arg(long = "ro")]
+    pub ro: bool,
+
+    /// Pull remote files matching `<GLOB>` back to the local Worktree after the Run (repeatable).
+    #[arg(long = "pull", value_name = "GLOB")]
+    pub pull: Vec<String>,
+
+    /// Conflict policy for smart Write-back (`fail`, `overwrite`, or `keep-local`).
+    #[arg(long = "conflict", value_enum)]
+    pub conflict: Option<ConflictPolicyArg>,
+
+    /// Bypass the Local daemon and run in-process.
     #[arg(long = "no-daemon")]
     pub no_daemon: bool,
 }
@@ -100,11 +132,19 @@ pub struct ShellArgs {
     #[arg(long = "no-sync")]
     pub no_sync: bool,
 
-    /// Read-only mode (forward-compatible no-op until M3 write-back).
+    /// Read-only mode: skip automatic source Write-back on clean shell exit.
     #[arg(long = "ro")]
     pub ro: bool,
 
-    /// Bypass the Local daemon (accepted as a no-op until M3).
+    /// Pull remote files matching `<GLOB>` back to the local Worktree on clean exit (repeatable).
+    #[arg(long = "pull", value_name = "GLOB")]
+    pub pull: Vec<String>,
+
+    /// Conflict policy for smart Write-back (`fail`, `overwrite`, or `keep-local`).
+    #[arg(long = "conflict", value_enum)]
+    pub conflict: Option<ConflictPolicyArg>,
+
+    /// Bypass the Local daemon and run in-process.
     #[arg(long = "no-daemon")]
     pub no_daemon: bool,
 }
@@ -369,6 +409,70 @@ struct LoopbackArgs {
     cmd: Vec<String>,
 }
 
+/// Arguments for `offrig daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig daemon",
+    about = "Manage the per-user Local daemon (file watcher + warm connection pool)"
+)]
+pub struct DaemonCli {
+    #[command(subcommand)]
+    pub command: DaemonCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the Local daemon in the background (idempotent).
+    Start,
+    /// Stop the running Local daemon cleanly (idempotent).
+    Stop,
+    /// Show Local daemon status, watched Worktrees, and pooled Worker sessions.
+    Status {
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal foreground daemon entrypoint spawned by auto-start / `daemon start`.
+    #[command(hide = true)]
+    Run,
+}
+
+/// Arguments for `offrig sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig sync",
+    about = "Synchronize files between the local Worktree and its persistent Sandbox"
+)]
+pub struct SyncCli {
+    #[command(subcommand)]
+    pub command: SyncCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SyncCommand {
+    /// Pull remote modifications from the Worktree's persistent Sandbox back to the local Worktree.
+    Pull {
+        /// Overwrite locally modified files (shorthand for `--conflict=overwrite`).
+        #[arg(long = "force", conflicts_with = "conflict")]
+        force: bool,
+        /// Conflict policy (`fail`, `overwrite`, or `keep-local`).
+        #[arg(long = "conflict", value_enum)]
+        conflict: Option<ConflictPolicyArg>,
+        /// Additionally pull remote files matching `<GLOB>` (repeatable).
+        #[arg(long = "pull", value_name = "GLOB")]
+        pull: Vec<String>,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Bypass the Local daemon and pull in-process.
+        #[arg(long = "no-daemon")]
+        no_daemon: bool,
+    },
+}
+
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
@@ -381,6 +485,8 @@ pub enum ParsedCommand {
     Shell(ShellArgs),
     Snap(SnapCommand),
     Sandbox(SandboxCommand),
+    Sync(SyncCommand),
+    Daemon(DaemonCommand),
     Init(InitArgs),
     Status(StatusArgs),
     Loopback {
@@ -504,6 +610,18 @@ fn parse_tokens(
                     Err(help) => Ok(ParsedCommand::Help(help)),
                 };
             }
+            "sync" => {
+                return match parse_subcommand_clap::<SyncCli>("offrig sync", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Sync(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "daemon" => {
+                return match parse_subcommand_clap::<DaemonCli>("offrig daemon", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Daemon(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
             "init" => {
                 return match parse_subcommand_clap::<InitArgs>("offrig init", &tokens[1..])? {
                     Ok(args) => Ok(ParsedCommand::Init(args)),
@@ -553,7 +671,10 @@ fn parse_tokens(
         }
 
         // Known flags that take a separate value token when written without `=`.
-        if matches!(tok, "--rig" | "-e" | "--env" | "--report-file") {
+        if matches!(
+            tok,
+            "--rig" | "-e" | "--env" | "--report-file" | "--pull" | "--conflict"
+        ) {
             flag_tokens.push(tokens[i].clone());
             i += 1;
             if i < tokens.len() {
@@ -723,6 +844,8 @@ fn render_top_level_help() -> String {
     text.push_str(
         "  sandbox   Manage persistent Worktree Sandboxes (ls/status/stop/reset/rm/resize)\n",
     );
+    text.push_str("  sync      Pull remote changes back to the local Worktree (pull)\n");
+    text.push_str("  daemon    Manage the Local daemon (start/stop/status)\n");
     text.push_str(
         "  init      Generate a starter offrig.toml from detected lockfiles and mise config\n",
     );
@@ -730,7 +853,7 @@ fn render_top_level_help() -> String {
         "  status    Show active Rig, Worktree, Environment, Deps Snapshot, and Sandbox status\n",
     );
     text.push_str("  version   Print CLI and wire protocol version information\n");
-    text.push_str("  rig, daemon, doctor, shim  (reserved, planned M3-M6)\n");
+    text.push_str("  rig, doctor, shim  (reserved, planned M4-M6)\n");
     text
 }
 
@@ -937,5 +1060,81 @@ mod tests {
             "error must never echo secret values: {bad_err}"
         );
         assert!(resolve_env_flags(&["".to_string()], |_| None).is_err());
+    }
+
+    #[test]
+    fn parses_m3_daemon_sync_pull_and_writeback_flags() {
+        let run = parse_argv([
+            "offrig",
+            "--ro",
+            "--pull",
+            "dist/**",
+            "--pull",
+            "*.log",
+            "--conflict",
+            "keep-local",
+            "cargo",
+            "test",
+            "--ro",
+        ])
+        .unwrap();
+        match run {
+            ParsedCommand::Run { args, cmd } => {
+                assert!(args.ro);
+                assert_eq!(args.pull, vec!["dist/**", "*.log"]);
+                assert_eq!(args.conflict, Some(ConflictPolicyArg::KeepLocal));
+                assert_eq!(cmd, vec!["cargo", "test", "--ro"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_argv(["offrig", "daemon", "start"]).unwrap(),
+            ParsedCommand::Daemon(DaemonCommand::Start)
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "daemon", "stop"]).unwrap(),
+            ParsedCommand::Daemon(DaemonCommand::Stop)
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "daemon", "status", "--json"]).unwrap(),
+            ParsedCommand::Daemon(DaemonCommand::Status { json: true })
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "daemon", "run"]).unwrap(),
+            ParsedCommand::Daemon(DaemonCommand::Run)
+        ));
+
+        assert!(matches!(
+            parse_argv([
+                "offrig",
+                "sync",
+                "pull",
+                "--force",
+                "--pull",
+                "dist/**",
+                "--json",
+                "--no-daemon",
+            ])
+            .unwrap(),
+            ParsedCommand::Sync(SyncCommand::Pull {
+                force: true,
+                conflict: None,
+                json: true,
+                no_daemon: true,
+                ..
+            })
+        ));
+
+        // `--force` and `--conflict` conflict cleanly.
+        assert!(parse_argv(["offrig", "sync", "pull", "--force", "--conflict", "fail"]).is_err());
+
+        // `sync` is reserved when preceded by Run flags without `--`, and allowed after `--`.
+        let err = parse_argv(["offrig", "--json", "sync"]).unwrap_err();
+        assert!(err.error.to_string().contains("offrig [OPTIONS] -- sync"));
+        assert!(matches!(
+            parse_argv(["offrig", "--", "sync"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["sync"]
+        ));
     }
 }

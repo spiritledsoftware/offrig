@@ -12,7 +12,8 @@ use offrig_protocol::{
     ErrorCode, ErrorFrame, PROTOCOL_VERSION, ProtocolError, ProtocolLimits, PtySpec, RunComplete,
     RunResponder, RunSignalKind, RunStart, RunStdinReader, ServerHello, SnapshotPrepSummary,
     SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncPlanRequest, SyncPlanResponse,
-    WorkerHandler, WorkerServer, validate_relative_cwd,
+    WorkerHandler, WorkerServer, WritebackCommitRequest, WritebackCommitResponse,
+    WritebackHashEntry, WritebackPlanRequest, WritebackPlanResponse, validate_relative_cwd,
 };
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -133,6 +134,7 @@ impl WorkerHandler for ProcessWorkerHandler {
             manifest_digest: self.sync.current_manifest_digest(),
             started_marker_ns: self.started_marker_ns,
             applied_lock_hash: self.sync.current_applied_lock_hash(),
+            git_manifest_digest: self.sync.current_git_manifest_digest(),
         }
     }
 
@@ -157,17 +159,20 @@ impl WorkerHandler for ProcessWorkerHandler {
     fn handle_snapshot_prep(
         &self,
         remote_only: Vec<String>,
+        sync_include: Vec<String>,
     ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
         let sync = Arc::clone(&self.sync);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || sync.handle_snapshot_prep(remote_only))
-                .await
-                .map_err(|err| {
-                    ErrorFrame::new(
-                        ErrorCode::Internal,
-                        format!("snapshot prep task failed: {err}"),
-                    )
-                })?
+            tokio::task::spawn_blocking(move || {
+                sync.handle_snapshot_prep(remote_only, sync_include)
+            })
+            .await
+            .map_err(|err| {
+                ErrorFrame::new(
+                    ErrorCode::Internal,
+                    format!("snapshot prep task failed: {err}"),
+                )
+            })?
         })
     }
 
@@ -183,6 +188,60 @@ impl WorkerHandler for ProcessWorkerHandler {
                     ErrorFrame::new(
                         ErrorCode::Internal,
                         format!("record lock hash task failed: {err}"),
+                    )
+                })?
+        })
+    }
+
+    fn handle_writeback_plan(
+        &self,
+        req: WritebackPlanRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WritebackPlanResponse, ErrorFrame>> + Send + '_>> {
+        let sync = Arc::clone(&self.sync);
+        let limits = self.limits.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sync.handle_writeback_plan(req, &limits))
+                .await
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::Internal,
+                        format!("writeback plan task failed: {err}"),
+                    )
+                })?
+        })
+    }
+
+    fn handle_writeback_hash_paths(
+        &self,
+        paths: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<WritebackHashEntry>, ErrorFrame>> + Send + '_>>
+    {
+        let sync = Arc::clone(&self.sync);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sync.handle_writeback_hash_paths(paths))
+                .await
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::Internal,
+                        format!("writeback hash task failed: {err}"),
+                    )
+                })?
+        })
+    }
+
+    fn handle_writeback_commit(
+        &self,
+        req: WritebackCommitRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WritebackCommitResponse, ErrorFrame>> + Send + '_>>
+    {
+        let sync = Arc::clone(&self.sync);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sync.handle_writeback_commit(req))
+                .await
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::Internal,
+                        format!("writeback commit task failed: {err}"),
                     )
                 })?
         })

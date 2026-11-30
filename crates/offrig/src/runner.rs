@@ -1,31 +1,48 @@
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use offrig_protocol::{
-    ClientHello, PROTOCOL_VERSION, ProtocolLimits, PtySpec, RunEvent, RunSignalKind, RunStart,
-    WorkerSession,
+    GlobRuleSet, ProtocolError, ProtocolLimits, PtySpec, RunEvent, RunSignalKind, RunStart,
+    SyncEntryKind, WorkerSession,
 };
 use rustix::stdio::stdin as raw_stdin;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
+use serde::Serialize;
 use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::cli::{JsonMode, RunArgs, ShellArgs};
-use crate::config::ResolvedConfig;
+use crate::config::{ResolvedConfig, SyncConflictPolicy};
+use crate::daemon::ipc::{
+    DaemonClientControl, DaemonEvent, DaemonRequest, DaemonRunRequest, DaemonSyncPullRequest,
+    IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN, IPC_KIND_STDOUT, read_ipc_envelope,
+    write_ipc_chunked, write_ipc_control,
+};
+use crate::daemon::pool::{DaemonPool, PooledSlot, connect_worker_session};
 use crate::error::OffrigError;
 use crate::provider::{
-    CreateSandboxReq, Provider, SandboxFilter, SandboxId, SandboxInfo, SandboxKind, SandboxState,
-    SnapshotRef,
+    CreateSandboxReq, Provider, ProviderError, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
+    SandboxState, SnapshotRef,
 };
 use crate::snapshot::{
     DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan, run_deps_command_on_session,
 };
-use crate::sync::{SyncEngine, SyncStats, WorktreeLayout};
+use crate::sync::git_view::{GitObjectHashCache, push_git_view, synthesize_git_view};
+use crate::sync::index::{WatchedWorktreeIndex, git_cache_path};
+use crate::sync::writeback::{
+    WritebackOptions, WritebackOutcome, run_writeback, skipped_writeback_stats,
+};
+use crate::sync::{LocalManifest, SyncEngine, SyncStats, WorktreeLayout};
 use crate::telemetry::{
     ErrorEnvelopeContext, ReportError, RunReport, RunTelemetry, StreamEvent,
-    TELEMETRY_SCHEMA_VERSION, Utf8StreamCarry, validate_report_file_path, write_report_file_atomic,
+    TELEMETRY_SCHEMA_VERSION, Utf8StreamCarry, WritebackStats, validate_report_file_path,
+    write_report_file_atomic,
 };
 
 const STDIN_BUF_BYTES: usize = 16 * 1024;
@@ -87,14 +104,130 @@ impl RunIoConfig {
     }
 }
 
-/// Result of executing a **Run** through `run_with_provider`.
+/// Result of executing a **Run** through `run_with_provider` or the **Local daemon**.
 #[derive(Debug)]
 pub struct RunExecutionResult {
     pub exit_code: u8,
     pub report: RunReport,
 }
 
-/// Execute an end-to-end **Run** against any `Provider` (`DockerProvider` or `FakeProvider`),
+/// `schema_version: 1` JSON envelope emitted by `offrig sync pull --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncPullEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub sandbox: String,
+    pub writeback: WritebackStats,
+}
+
+/// Control messages fed from either local terminal/signals or daemon IPC into `execute_run_core`.
+#[derive(Debug)]
+pub enum RunInputControl {
+    Stdin(Vec<u8>),
+    StdinEof,
+    Signal {
+        signal: RunSignalKind,
+        forced_abort: bool,
+    },
+    ResizePty {
+        cols: u16,
+        rows: u16,
+    },
+    ClientDisconnected,
+}
+
+/// Shared execution sink streaming warnings, sync/write-back events, and raw stdio
+/// identically for direct `--no-daemon` mode and **Local daemon** IPC mode.
+#[async_trait]
+pub trait ExecutionSink: Send {
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError>;
+    async fn sync_complete(&mut self, sandbox: &str, stats: &SyncStats) -> Result<(), OffrigError>;
+    async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError>;
+    async fn stdout(&mut self, bytes: &[u8]) -> Result<(), OffrigError>;
+    async fn stderr(&mut self, bytes: &[u8]) -> Result<(), OffrigError>;
+    async fn writeback_complete(
+        &mut self,
+        sandbox: &str,
+        stats: &WritebackStats,
+    ) -> Result<(), OffrigError>;
+}
+
+/// Structured error returned by [`execute_run_core`] preserving telemetry context.
+#[derive(Debug)]
+pub struct CoreRunError {
+    pub error: OffrigError,
+    pub sandbox: Option<String>,
+    pub sync: Option<SyncStats>,
+    pub writeback: Option<WritebackStats>,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub remote_exit_code: Option<i32>,
+}
+
+/// Structured error returned by [`execute_sync_pull_core`].
+#[derive(Debug)]
+pub struct CoreSyncPullError {
+    pub error: OffrigError,
+    pub sandbox: Option<String>,
+    pub writeback: Option<WritebackStats>,
+}
+
+// ---------------------------------------------------------------------------
+// High-level request builder & direct Provider entrypoints (`--no-daemon` / tests)
+// ---------------------------------------------------------------------------
+
+/// Build a [`DaemonRunRequest`] locally in the CLI process so caller env vars,
+/// `WorktreeLayout`, `ResolvedConfig`, and TTY settings never skew against the daemon.
+pub fn build_daemon_run_request(
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    args: &RunArgs,
+    cmd: &[String],
+    io_cfg: RunIoConfig,
+    skip_sync: bool,
+) -> Result<DaemonRunRequest, OffrigError> {
+    let effective_rig = cfg.effective_rig(args.rig.as_deref());
+    cfg.validate_m2_activation(&effective_rig)?;
+
+    if let Some(ref report_path) = args.report_file {
+        validate_report_file_path(report_path)?;
+    }
+
+    let mut remote_env = cfg.resolve_run_env(&args.env, |k| std::env::var(k).ok())?;
+    let use_pty = should_allocate_pty(args, io_cfg);
+    if use_pty {
+        apply_pty_term_defaults(&mut remote_env);
+    }
+
+    let pty = use_pty.then(|| query_terminal_size(io_cfg.stdin_is_tty));
+    let stdin_closed = !use_pty && !io_cfg.forward_local_stdin;
+    let conflict_policy = args
+        .conflict
+        .map(|c| c.to_policy())
+        .unwrap_or(cfg.sync.conflict);
+
+    Ok(DaemonRunRequest {
+        layout: layout.clone(),
+        config: cfg.clone(),
+        rig: effective_rig,
+        cmd: cmd.to_vec(),
+        remote_env,
+        pty,
+        stdin_closed,
+        isolated: args.isolated,
+        recreate: args.recreate,
+        skip_sync,
+        ro: args.ro,
+        pull_globs: args.pull.clone(),
+        conflict_policy,
+        quiet: args.json.is_some(),
+        capture_streams: args.json == Some(JsonMode::Summary),
+        emit_stream_events: args.json == Some(JsonMode::Stream),
+    })
+}
+
+/// Execute an end-to-end **Run** directly against any `Provider` (`DockerProvider` or `FakeProvider`),
 /// loading layered config from the Worktree automatically.
 pub async fn run_with_provider(
     provider: &dyn Provider,
@@ -108,7 +241,7 @@ pub async fn run_with_provider(
     run_with_provider_and_config(provider, &cfg, &layout, args, cmd, io_cfg, false).await
 }
 
-/// Execute an interactive `offrig shell` session against any `Provider`.
+/// Execute an interactive `offrig shell` session directly against any `Provider`.
 pub async fn shell_with_provider(
     provider: &dyn Provider,
     args: &ShellArgs,
@@ -123,17 +256,7 @@ pub async fn shell_with_provider(
     }
     let layout = WorktreeLayout::discover(cwd)?;
     let cfg = ResolvedConfig::load(&layout.root)?;
-    let run_args = RunArgs {
-        rig: args.rig.clone(),
-        env: args.env.clone(),
-        json: None,
-        report_file: None,
-        tty: true,
-        no_tty: false,
-        isolated: args.isolated,
-        recreate: args.recreate,
-        no_daemon: args.no_daemon,
-    };
+    let run_args = shell_args_to_run_args(args);
     let res = run_with_provider_and_config(
         provider,
         &cfg,
@@ -147,8 +270,49 @@ pub async fn shell_with_provider(
     Ok(res.exit_code)
 }
 
-/// Core **Run** engine accepting an already-loaded `ResolvedConfig` and `WorktreeLayout`
-/// (used directly by tests and `shell_with_provider`).
+pub fn shell_args_to_run_args(args: &ShellArgs) -> RunArgs {
+    RunArgs {
+        rig: args.rig.clone(),
+        env: args.env.clone(),
+        json: None,
+        report_file: None,
+        tty: true,
+        no_tty: false,
+        isolated: args.isolated,
+        recreate: args.recreate,
+        ro: args.ro,
+        pull: args.pull.clone(),
+        conflict: args.conflict,
+        no_daemon: args.no_daemon,
+    }
+}
+
+/// Execute `offrig sync pull` directly against any `Provider` (`--no-daemon` or tests).
+pub async fn sync_pull_with_provider(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    rig: &str,
+    pull_globs: Vec<String>,
+    conflict_policy: SyncConflictPolicy,
+    quiet: bool,
+) -> Result<(String, WritebackStats), OffrigError> {
+    let req = DaemonSyncPullRequest {
+        layout: layout.clone(),
+        config: cfg.clone(),
+        rig: rig.to_string(),
+        pull_globs,
+        conflict_policy,
+        quiet,
+    };
+    let mut sink = LocalTerminalSink::new(None, rig, &[], quiet);
+    execute_sync_pull_core(provider, None, req, &mut sink)
+        .await
+        .map_err(|e| e.error)
+}
+
+/// Core direct (`--no-daemon`) **Run** engine accepting an already-loaded `ResolvedConfig`
+/// and `WorktreeLayout`.
 pub async fn run_with_provider_and_config(
     provider: &dyn Provider,
     cfg: &ResolvedConfig,
@@ -158,68 +322,434 @@ pub async fn run_with_provider_and_config(
     io_cfg: RunIoConfig,
     skip_sync: bool,
 ) -> Result<RunExecutionResult, OffrigError> {
-    let started = Instant::now();
-    let effective_rig = cfg.effective_rig(args.rig.as_deref());
-    cfg.validate_m2_activation(&effective_rig)?;
+    let req = build_daemon_run_request(cfg, layout, args, cmd, io_cfg, skip_sync)?;
+    let use_pty = req.pty.is_some();
+    let effective_rig = req.rig.clone();
 
-    if let Some(ref report_path) = args.report_file {
-        validate_report_file_path(report_path)?;
+    let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+    let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
+        RawTerminalGuard::enter()
+    } else {
+        None
+    };
+
+    let stdin_pump = spawn_local_stdin_pump(io_cfg, req.stdin_closed, use_pty, input_tx.clone());
+    let signal_pump = spawn_local_signal_pump(use_pty, io_cfg.stdin_is_tty, !req.quiet, input_tx);
+
+    let mut sink = LocalTerminalSink::new(args.json, &effective_rig, cmd, req.quiet);
+    let res = execute_run_core(provider, None, req, input_rx, &mut sink).await;
+
+    if let Some(h) = stdin_pump {
+        h.abort();
+    }
+    signal_pump.abort();
+    drop(_raw_guard);
+    sink.finish_streams()?;
+
+    finalize_run_output(args, &effective_rig, res)
+}
+
+// ---------------------------------------------------------------------------
+// Thin-client daemon proxy entrypoints (`Run`, `shell`, `sync pull`)
+// ---------------------------------------------------------------------------
+
+/// Proxy a **Run** or `offrig shell` over an already-connected `daemon.sock` stream.
+pub async fn run_via_daemon_stream(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+) -> Result<RunExecutionResult, OffrigError> {
+    let limits = ProtocolLimits::from_env().unwrap_or_default();
+    let use_pty = req.pty.is_some();
+    let effective_rig = req.rig.clone();
+    let cmd = req.cmd.clone();
+    let quiet = req.quiet;
+    let stdin_closed = req.stdin_closed;
+
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+
+    {
+        let mut w = writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonRequest::Run(Box::new(req)), &limits).await?;
     }
 
-    let mut remote_env = cfg.resolve_run_env(&args.env, |k| std::env::var(k).ok())?;
-    let use_pty = should_allocate_pty(args, io_cfg);
-    if use_pty {
-        apply_pty_term_defaults(&mut remote_env);
-    }
+    let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
+        RawTerminalGuard::enter()
+    } else {
+        None
+    };
 
-    let quiet = args.json.is_some();
-    let caps = provider.probe().await?;
-    let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
-    let store = SnapshotStore::new(provider);
-    let base_ref = store.ensure_base(&base_spec).await?;
-    let deps_plan = resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_ref.env_hash)?;
+    let (input_tx, mut input_rx) = mpsc::channel::<RunInputControl>(32);
+    let stdin_pump = spawn_local_stdin_pump(io_cfg, stdin_closed, use_pty, input_tx.clone());
+    let signal_pump = spawn_local_signal_pump(use_pty, io_cfg.stdin_is_tty, !quiet, input_tx);
 
-    if !quiet {
-        for warn in deps_plan.warnings() {
-            eprintln!("offrig: warning: {warn}");
+    let writer_for_ctl = Arc::clone(&writer);
+    let ctl_limits = limits.clone();
+    let forward_task = tokio::spawn(async move {
+        while let Some(ctl) = input_rx.recv().await {
+            let mut w = writer_for_ctl.lock().await;
+            let res = match ctl {
+                RunInputControl::Stdin(bytes) => {
+                    write_ipc_chunked(&mut *w, IPC_KIND_STDIN, &bytes, &ctl_limits).await
+                }
+                RunInputControl::StdinEof => {
+                    write_ipc_control(&mut *w, &DaemonClientControl::StdinEof, &ctl_limits).await
+                }
+                RunInputControl::Signal {
+                    signal,
+                    forced_abort,
+                } => {
+                    write_ipc_control(
+                        &mut *w,
+                        &DaemonClientControl::Signal {
+                            signal,
+                            forced_abort,
+                        },
+                        &ctl_limits,
+                    )
+                    .await
+                }
+                RunInputControl::ResizePty { cols, rows } => {
+                    write_ipc_control(
+                        &mut *w,
+                        &DaemonClientControl::ResizePty { cols, rows },
+                        &ctl_limits,
+                    )
+                    .await
+                }
+                RunInputControl::ClientDisconnected => break,
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut sink = LocalTerminalSink::new(args.json, &effective_rig, &cmd, quiet);
+    let mut outcome: Option<Result<RunExecutionResult, Box<CoreRunError>>> = None;
+
+    while let Some((kind, payload)) = read_ipc_envelope(&mut reader, &limits).await? {
+        match kind {
+            IPC_KIND_STDOUT => {
+                sink.stdout(&payload).await?;
+            }
+            IPC_KIND_STDERR => {
+                sink.stderr(&payload).await?;
+            }
+            IPC_KIND_CONTROL => {
+                let ev: DaemonEvent = rmp_serde::from_slice(&payload).map_err(|err| {
+                    OffrigError::Sync(format!("malformed DaemonEvent frame: {err}"))
+                })?;
+                match ev {
+                    DaemonEvent::Warning { message } => {
+                        sink.warning(message).await?;
+                    }
+                    DaemonEvent::SyncComplete { sandbox, sync } => {
+                        sink.sync_complete(&sandbox, &sync).await?;
+                    }
+                    DaemonEvent::RunStarted { run_id, sandbox } => {
+                        sink.run_started(run_id, &sandbox).await?;
+                    }
+                    DaemonEvent::WritebackComplete { sandbox, writeback } => {
+                        sink.writeback_complete(&sandbox, &writeback).await?;
+                    }
+                    DaemonEvent::RunFinished { exit_code, report } => {
+                        outcome = Some(Ok(RunExecutionResult {
+                            exit_code,
+                            report: *report,
+                        }));
+                        break;
+                    }
+                    DaemonEvent::Error {
+                        exit_code,
+                        code,
+                        message,
+                        sandbox,
+                        sync,
+                        writeback,
+                        remote_exit_code,
+                    } => {
+                        let err = reconstruct_ipc_error(
+                            exit_code,
+                            &code,
+                            message,
+                            writeback
+                                .as_ref()
+                                .map(|w| w.conflicts.clone())
+                                .unwrap_or_default(),
+                            remote_exit_code,
+                        );
+                        outcome = Some(Err(Box::new(CoreRunError {
+                            error: err,
+                            sandbox,
+                            sync,
+                            writeback,
+                            duration_ms: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            remote_exit_code,
+                        })));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
+    if let Some(h) = stdin_pump {
+        h.abort();
+    }
+    signal_pump.abort();
+    forward_task.abort();
+    drop(_raw_guard);
+    sink.finish_streams()?;
+
+    let final_res = outcome.unwrap_or_else(|| {
+        Err(Box::new(CoreRunError {
+            error: OffrigError::Sync(
+                "Local daemon disconnected before RunFinished was received".to_string(),
+            ),
+            sandbox: None,
+            sync: None,
+            writeback: None,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            remote_exit_code: None,
+        }))
+    });
+
+    finalize_run_output(args, &effective_rig, final_res)
+}
+
+/// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream.
+pub async fn sync_pull_via_daemon_stream(
+    mut stream: UnixStream,
+    req: DaemonSyncPullRequest,
+) -> Result<(String, WritebackStats), OffrigError> {
+    let limits = ProtocolLimits::from_env().unwrap_or_default();
+    let quiet = req.quiet;
+    write_ipc_control(
+        &mut stream,
+        &DaemonRequest::SyncPull(Box::new(req)),
+        &limits,
+    )
+    .await?;
+
+    while let Some((kind, payload)) = read_ipc_envelope(&mut stream, &limits).await? {
+        if kind != IPC_KIND_CONTROL {
+            continue;
+        }
+        let ev: DaemonEvent = rmp_serde::from_slice(&payload)
+            .map_err(|err| OffrigError::Sync(format!("malformed DaemonEvent frame: {err}")))?;
+        match ev {
+            DaemonEvent::Warning { message } => {
+                if !quiet {
+                    eprintln!("offrig: warning: {message}");
+                }
+            }
+            DaemonEvent::SyncPullFinished { sandbox, writeback } => {
+                return Ok((sandbox, writeback));
+            }
+            DaemonEvent::Error {
+                exit_code,
+                code,
+                message,
+                writeback,
+                remote_exit_code,
+                ..
+            } => {
+                return Err(reconstruct_ipc_error(
+                    exit_code,
+                    &code,
+                    message,
+                    writeback.map(|w| w.conflicts).unwrap_or_default(),
+                    remote_exit_code,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Err(OffrigError::Sync(
+        "Local daemon disconnected before SyncPullFinished was received".to_string(),
+    ))
+}
+
+fn reconstruct_ipc_error(
+    exit_code: u8,
+    code: &str,
+    message: String,
+    conflicts: Vec<String>,
+    remote_exit_code: Option<i32>,
+) -> OffrigError {
+    if exit_code == 124 || code == "writeback_conflict" {
+        return OffrigError::WritebackConflict {
+            paths: conflicts,
+            remote_exit_code,
+        };
+    }
+    if exit_code == 127 || code == "command_not_found" {
+        return OffrigError::Protocol(ProtocolError::Remote {
+            code: offrig_protocol::ErrorCode::CommandNotFound,
+            message,
+        });
+    }
+    if exit_code == 126 || code == "command_not_executable" {
+        return OffrigError::Protocol(ProtocolError::Remote {
+            code: offrig_protocol::ErrorCode::CommandNotExecutable,
+            message,
+        });
+    }
+    match code {
+        "cli_error" => OffrigError::Cli(message),
+        "config_error" => OffrigError::Config(message),
+        "sandbox_not_found" => OffrigError::Provider(ProviderError::SandboxNotFound(message)),
+        _ => OffrigError::Sync(message),
+    }
+}
+
+fn finalize_run_output(
+    args: &RunArgs,
+    effective_rig: &str,
+    res: Result<RunExecutionResult, Box<CoreRunError>>,
+) -> Result<RunExecutionResult, OffrigError> {
+    match res {
+        Ok(exec) => {
+            if let Some(ref report_path) = args.report_file {
+                write_report_file_atomic(report_path, &exec.report)?;
+            }
+            match args.json {
+                Some(JsonMode::Summary) => {
+                    let line = serde_json::to_string_pretty(&exec.report)
+                        .map_err(|err| OffrigError::ReportFile(err.to_string()))?;
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout, "{line}")?;
+                    stdout.flush()?;
+                }
+                Some(JsonMode::Stream) => {
+                    emit_ndjson(&StreamEvent::RunComplete {
+                        report: Box::new(exec.report.without_streams()),
+                    })?;
+                }
+                None => {}
+            }
+            Ok(exec)
+        }
+        Err(core_err) => emit_failure_and_return(
+            effective_rig,
+            args,
+            core_err.sandbox,
+            core_err.sync,
+            core_err.writeback,
+            core_err.duration_ms,
+            core_err.stdout,
+            core_err.stderr,
+            core_err.error,
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Core Execution Engine (used identically by DaemonServer & --no-daemon)
+// ---------------------------------------------------------------------------
+
+/// Shared **Run** core executed by both the **Local daemon** (with `pool: Some(...)`)
+/// and `--no-daemon` (with `pool: None`).
+pub async fn execute_run_core(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonRunRequest,
+    mut input_rx: mpsc::Receiver<RunInputControl>,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    let started = Instant::now();
+    let early_err = |err: OffrigError| {
+        Box::new(CoreRunError {
+            error: err,
+            sandbox: None,
+            sync: None,
+            writeback: None,
+            duration_ms: elapsed_ms(started),
+            stdout: String::new(),
+            stderr: String::new(),
+            remote_exit_code: None,
+        })
+    };
+
+    req.config
+        .validate_m2_activation(&req.rig)
+        .map_err(early_err)?;
+    GlobRuleSet::new(&req.pull_globs)
+        .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
+
+    // Guard `--recreate` against active concurrent Runs on the same Worktree Sandbox.
+    if req.recreate
+        && !req.isolated
+        && let Some(ref p) = pool
+    {
+        let active = p
+            .active_runs_for_worktree(&req.rig, &req.layout.worktree_hash)
+            .await;
+        if active > 0 {
+            return Err(early_err(OffrigError::Cli(format!(
+                "cannot `--recreate` Sandbox while {active} active Run(s) are in flight on this Worktree"
+            ))));
+        }
+        p.invalidate_sandbox(&req.rig, None, Some(&req.layout.worktree_hash))
+            .await;
+    }
+
+    let caps = provider
+        .probe()
+        .await
+        .map_err(OffrigError::from)
+        .map_err(early_err)?;
+    let base_spec = plan_base_snapshot(&req.layout.root, &req.config, caps.arch, false, false)
+        .map_err(early_err)?;
+    let store = SnapshotStore::new(provider);
+    let base_ref = store.ensure_base(&base_spec).await.map_err(early_err)?;
+    let deps_plan = resolve_deps_plan(
+        &req.layout.root,
+        &req.config.deps,
+        caps.arch,
+        &base_ref.env_hash,
+    )
+    .map_err(early_err)?;
+
+    for warn in deps_plan.warnings() {
+        sink.warning(warn.to_string()).await.map_err(early_err)?;
+    }
 
     let acquired = acquire_sandbox_for_run(
         provider,
         &store,
-        layout,
-        cfg,
+        &req.layout,
+        &req.config,
         &base_ref,
         &deps_plan,
-        args.isolated,
-        args.recreate,
-        quiet,
-        &mut sigint,
-        &mut sigterm,
+        req.isolated,
+        req.recreate,
+        req.quiet,
+        sink,
     )
-    .await?;
+    .await
+    .map_err(early_err)?;
 
     let cleanup_id = acquired.ephemeral_id.clone();
-    let exec_result = execute_on_acquired_sandbox(
+    let res = execute_on_acquired_sandbox_core(
         provider,
-        cfg,
-        layout,
-        &effective_rig,
-        args,
-        cmd,
-        remote_env,
-        use_pty,
-        io_cfg,
-        skip_sync,
+        pool,
+        &req,
         &deps_plan,
         acquired,
         started,
-        &mut sigint,
-        &mut sigterm,
+        &mut input_rx,
+        sink,
     )
     .await;
 
@@ -228,7 +758,171 @@ pub async fn run_with_provider_and_config(
             tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id)).await;
     }
 
-    exec_result
+    res
+}
+
+/// Shared `offrig sync pull` core executed by both the **Local daemon** and `--no-daemon`.
+pub async fn execute_sync_pull_core(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonSyncPullRequest,
+    sink: &mut dyn ExecutionSink,
+) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
+    let early_err = |err: OffrigError| {
+        Box::new(CoreSyncPullError {
+            error: err,
+            sandbox: None,
+            writeback: None,
+        })
+    };
+
+    req.config
+        .validate_m2_activation(&req.rig)
+        .map_err(early_err)?;
+    GlobRuleSet::new(&req.pull_globs)
+        .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
+
+    let existing = provider
+        .list_sandboxes(&SandboxFilter {
+            kind: Some(SandboxKind::Sandbox),
+            worktree_hash: Some(req.layout.worktree_hash.clone()),
+            repo_id: None,
+            include_ephemeral: false,
+        })
+        .await
+        .map_err(OffrigError::from)
+        .map_err(early_err)?;
+
+    let Some(sandbox) = existing.into_iter().next() else {
+        return Err(early_err(OffrigError::Provider(
+            ProviderError::SandboxNotFound(format!(
+                "no persistent Sandbox exists for Worktree `{}` (run a command first to create one)",
+                req.layout.root.display()
+            )),
+        )));
+    };
+
+    if sandbox.state != SandboxState::Running {
+        provider
+            .start_sandbox(&sandbox.id)
+            .await
+            .map_err(OffrigError::from)
+            .map_err(early_err)?;
+    }
+
+    let sandbox_name = sandbox.name.clone();
+    let watched_index: Option<Arc<WatchedWorktreeIndex>> = match &pool {
+        Some(p) => Some(p.get_or_create_watch(&req.layout).await),
+        None => None,
+    };
+
+    let wb_opts = WritebackOptions {
+        ro: false,
+        pull_globs: req.pull_globs.clone(),
+        conflict_policy: req.conflict_policy,
+        remote_only: req.config.sync.remote_only.clone(),
+        sync_include: req.config.sync.include.clone(),
+        remote_exit_code: None,
+    };
+
+    let outcome = if let Some(ref p) = pool {
+        let slot = p
+            .get_or_create_slot(&req.rig, &sandbox.id.0, &req.layout.worktree_hash)
+            .await;
+        let _run_guard = p.begin_run(Some(Arc::clone(&slot)));
+        let _sync_gate = slot.lock_sync_gate().await;
+
+        let (mut session, was_reused) =
+            slot.get_or_connect(provider, &sandbox.id)
+                .await
+                .map_err(|error| {
+                    Box::new(CoreSyncPullError {
+                        error,
+                        sandbox: Some(sandbox_name.clone()),
+                        writeback: None,
+                    })
+                })?;
+
+        let first = run_writeback(
+            &session,
+            &req.layout.root,
+            &wb_opts,
+            None,
+            watched_index.as_deref(),
+        )
+        .await;
+
+        let outcome = match first {
+            Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
+                session = slot
+                    .reconnect_after_transport_error(provider, &sandbox.id, &session)
+                    .await
+                    .map_err(|error| {
+                        Box::new(CoreSyncPullError {
+                            error,
+                            sandbox: Some(sandbox_name.clone()),
+                            writeback: None,
+                        })
+                    })?;
+                run_writeback(
+                    &session,
+                    &req.layout.root,
+                    &wb_opts,
+                    None,
+                    watched_index.as_deref(),
+                )
+                .await
+            }
+            other => other,
+        }
+        .map_err(|error| {
+            Box::new(CoreSyncPullError {
+                error,
+                sandbox: Some(sandbox_name.clone()),
+                writeback: None,
+            })
+        })?;
+
+        if let WritebackOutcome::Completed {
+            new_remote_digest: Some(d),
+            ..
+        } = &outcome
+        {
+            slot.set_remote_manifest_digest(Some(*d)).await;
+        }
+        outcome
+    } else {
+        let session = connect_worker_session(provider, &sandbox.id)
+            .await
+            .map_err(|error| {
+                Box::new(CoreSyncPullError {
+                    error,
+                    sandbox: Some(sandbox_name.clone()),
+                    writeback: None,
+                })
+            })?;
+        let res = run_writeback(&session, &req.layout.root, &wb_opts, None, None).await;
+        let _ = session.shutdown().await;
+        res.map_err(|error| {
+            Box::new(CoreSyncPullError {
+                error,
+                sandbox: Some(sandbox_name.clone()),
+                writeback: None,
+            })
+        })?
+    };
+
+    match outcome {
+        WritebackOutcome::Completed { stats, .. } => {
+            let _ = sink.writeback_complete(&sandbox_name, &stats).await;
+            Ok((sandbox_name, stats))
+        }
+        WritebackOutcome::Conflict { stats, error } => Err(Box::new(CoreSyncPullError {
+            error,
+            sandbox: Some(sandbox_name),
+            writeback: Some(stats),
+        })),
+    }
 }
 
 struct AcquiredSandbox {
@@ -249,8 +943,7 @@ async fn acquire_sandbox_for_run(
     isolated: bool,
     recreate: bool,
     quiet: bool,
-    sigint: &mut tokio::signal::unix::Signal,
-    sigterm: &mut tokio::signal::unix::Signal,
+    sink: &mut dyn ExecutionSink,
 ) -> Result<AcquiredSandbox, OffrigError> {
     if isolated {
         let parent = store
@@ -270,16 +963,11 @@ async fn acquire_sandbox_for_run(
             })
             .await?;
         let iso_id = created.id.clone();
-        let start_res: Result<(), OffrigError> = tokio::select! {
-            res = provider.start_sandbox(&iso_id) => res.map_err(OffrigError::from),
-            _ = sigint.recv() => Err(OffrigError::Cli("isolated Run interrupted by SIGINT during Sandbox start".to_string())),
-            _ = sigterm.recv() => Err(OffrigError::Cli("isolated Run interrupted by SIGTERM during Sandbox start".to_string())),
-        };
-        if let Err(err) = start_res {
+        if let Err(err) = provider.start_sandbox(&iso_id).await {
             let _ =
                 tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
                     .await;
-            return Err(err);
+            return Err(err.into());
         }
         return Ok(AcquiredSandbox {
             sandbox: created,
@@ -299,7 +987,6 @@ async fn acquire_sandbox_for_run(
         .await?;
 
     if recreate {
-        // Build/ensure target Snapshots BEFORE deleting the existing persistent Sandbox.
         let parent = store
             .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
             .await?;
@@ -329,19 +1016,20 @@ async fn acquire_sandbox_for_run(
     }
 
     if let Some(sb) = existing.into_iter().next() {
-        if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash && !quiet {
-            match provider.recreate_hint(&sb) {
-                Some(hint) => eprintln!(
-                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
+        if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash {
+            let msg = match provider.recreate_hint(&sb) {
+                Some(hint) => format!(
+                    "Sandbox `{}` was created from an older Base Snapshot; \
                      reusing it intact (run `{hint}` or pass `--recreate` to rebuild).",
                     sb.name
                 ),
-                None => eprintln!(
-                    "offrig: Sandbox `{}` was created from an older Base Snapshot; \
+                None => format!(
+                    "Sandbox `{}` was created from an older Base Snapshot; \
                      reusing it intact (pass `--recreate` to rebuild).",
                     sb.name
                 ),
-            }
+            };
+            sink.warning(msg).await?;
         }
         if sb.state != SandboxState::Running {
             provider.start_sandbox(&sb.id).await?;
@@ -379,198 +1067,119 @@ async fn acquire_sandbox_for_run(
     })
 }
 
+struct PreRunSetup {
+    session: Arc<WorkerSession>,
+    slot: Option<Arc<PooledSlot>>,
+    sync_stats: Option<SyncStats>,
+    pre_run_manifest: Option<BTreeMap<String, SyncEntryKind>>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn execute_on_acquired_sandbox(
+async fn execute_on_acquired_sandbox_core(
     provider: &dyn Provider,
-    cfg: &ResolvedConfig,
-    layout: &WorktreeLayout,
-    effective_rig: &str,
-    args: &RunArgs,
-    cmd: &[String],
-    remote_env: Vec<(String, String)>,
-    use_pty: bool,
-    io_cfg: RunIoConfig,
-    skip_sync: bool,
+    pool: Option<Arc<DaemonPool>>,
+    req: &DaemonRunRequest,
     deps_plan: &DepsPlan,
     acquired: AcquiredSandbox,
     started: Instant,
-    sigint: &mut tokio::signal::unix::Signal,
-    sigterm: &mut tokio::signal::unix::Signal,
-) -> Result<RunExecutionResult, OffrigError> {
-    let sandbox = acquired.sandbox;
+    input_rx: &mut mpsc::Receiver<RunInputControl>,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    let sandbox = acquired.sandbox.clone();
     let sandbox_name = sandbox.name.clone();
-    let quiet = args.json.is_some();
 
-    let setup_work = async {
-        let stream = provider.open_worker_stream(&sandbox.id).await?;
-        let limits = ProtocolLimits::from_env()?;
-        let session = WorkerSession::connect(
-            stream,
-            ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: env!("CARGO_PKG_VERSION").to_string(),
-            },
-            limits,
-        )
-        .await?;
-
-        let sync_stats = if skip_sync {
-            None
-        } else {
-            let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
-            let (stats, skipped_symlinks) = sync_engine.push(&session, &layout.root).await?;
-            if !skipped_symlinks.is_empty() && !quiet {
-                eprintln!(
-                    "offrig: skipped {} escaping/absolute symlink(s): {}",
-                    skipped_symlinks.len(),
-                    skipped_symlinks.join(", ")
-                );
-            }
-            if args.json == Some(JsonMode::Stream) {
-                emit_ndjson(&StreamEvent::SyncComplete {
-                    schema_version: TELEMETRY_SCHEMA_VERSION,
-                    rig: effective_rig.to_string(),
-                    sandbox: sandbox_name.clone(),
-                    sync: stats.clone(),
-                })?;
-            }
-            Some(stats)
-        };
-
-        // Handle Layer-2 incremental dependency update (closest-snapshot fallback on a new
-        // Sandbox, or lockfile drift on an existing persistent Sandbox).
-        if let DepsPlan::Active {
-            command: deps_cmd,
-            lock_hash: target_lock_hash,
-            ..
-        } = deps_plan
-        {
-            if acquired.needs_incremental_deps {
-                if !quiet {
-                    eprintln!("offrig: updating dependencies incrementally in `{sandbox_name}`...");
-                }
-                let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-                run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
-                session.record_lock_hash(target_lock_hash.clone()).await?;
-            } else if !acquired.is_newly_created {
-                let effective_applied = session
-                    .server_hello()
-                    .applied_lock_hash
-                    .as_deref()
-                    .or_else(|| sandbox.effective_lock_hash());
-                if effective_applied != Some(target_lock_hash.as_str()) {
-                    if cfg.deps.auto_update {
-                        if !quiet {
-                            eprintln!(
-                                "offrig: lockfile changed; running `[deps].command` incrementally in `{sandbox_name}`..."
-                            );
-                        }
-                        let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-                        run_deps_command_on_session(&session, deps_cmd, deps_env, quiet).await?;
-                        session.record_lock_hash(target_lock_hash.clone()).await?;
-                    } else if !quiet {
-                        eprintln!(
-                            "offrig: lockfile changed since Sandbox `{sandbox_name}` was prepared; \
-                             reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
-                             or run `offrig sandbox reset`)."
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok::<(WorkerSession, Option<SyncStats>), OffrigError>((session, sync_stats))
+    let watched_index: Option<Arc<WatchedWorktreeIndex>> = match &pool {
+        Some(p) => Some(p.get_or_create_watch(&req.layout).await),
+        None => None,
     };
 
-    let (session, sync_stats) = tokio::select! {
-        res = setup_work => res?,
-        _ = sigint.recv() => {
-            return Err(OffrigError::Cli("Run interrupted by SIGINT before command start".to_string()));
-        }
-        _ = sigterm.recv() => {
-            return Err(OffrigError::Cli("Run interrupted by SIGTERM before command start".to_string()));
-        }
+    let slot: Option<Arc<PooledSlot>> = match (&pool, req.isolated) {
+        (Some(p), false) => Some(
+            p.get_or_create_slot(&req.rig, &sandbox.id.0, &req.layout.worktree_hash)
+                .await,
+        ),
+        _ => None,
+    };
+    let _active_run_guard = pool.as_ref().map(|p| p.begin_run(slot.clone()));
+
+    let setup = perform_pre_run_setup(
+        provider,
+        pool.as_ref(),
+        slot.clone(),
+        watched_index.as_deref(),
+        req,
+        deps_plan,
+        &acquired,
+        sink,
+    )
+    .await
+    .map_err(|error| {
+        Box::new(CoreRunError {
+            error,
+            sandbox: Some(sandbox_name.clone()),
+            sync: None,
+            writeback: None,
+            duration_ms: elapsed_ms(started),
+            stdout: String::new(),
+            stderr: String::new(),
+            remote_exit_code: None,
+        })
+    })?;
+
+    let PreRunSetup {
+        session,
+        slot,
+        sync_stats,
+        pre_run_manifest,
+    } = setup;
+
+    let fail_with = |error: OffrigError,
+                     captured_stdout: &[u8],
+                     captured_stderr: &[u8],
+                     writeback: Option<WritebackStats>,
+                     remote_exit_code: Option<i32>| {
+        Box::new(CoreRunError {
+            error,
+            sandbox: Some(sandbox_name.clone()),
+            sync: sync_stats.clone(),
+            writeback,
+            duration_ms: elapsed_ms(started),
+            stdout: String::from_utf8_lossy(captured_stdout).into_owned(),
+            stderr: String::from_utf8_lossy(captured_stderr).into_owned(),
+            remote_exit_code,
+        })
     };
 
-    let pty_spec = use_pty.then(|| query_terminal_size(io_cfg.stdin_is_tty));
-    let stdin_closed = !use_pty && !io_cfg.forward_local_stdin;
-
-    let run = session
+    let run = match session
         .start_run(RunStart {
             run_id: 0,
-            argv: cmd.to_vec(),
-            cwd: layout.relative_cwd.clone(),
-            env: remote_env,
-            stdin_closed,
-            pty: pty_spec,
+            argv: req.cmd.clone(),
+            cwd: req.layout.relative_cwd.clone(),
+            env: req.remote_env.clone(),
+            stdin_closed: req.stdin_closed,
+            pty: req.pty,
         })
-        .await?;
-    let run_id = run.run_id();
-
-    if args.json == Some(JsonMode::Stream) {
-        emit_ndjson(&StreamEvent::RunStart {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            run_id,
-            rig: effective_rig.to_string(),
-            sandbox: sandbox_name.clone(),
-            argv: cmd.to_vec(),
-        })?;
-    }
-
-    let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
-        RawTerminalGuard::enter()
-    } else {
-        None
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if slot.is_none() {
+                let _ = session.shutdown().await;
+            }
+            return Err(fail_with(err.into(), &[], &[], None, None));
+        }
     };
+    let run_id = run.run_id();
+    sink.run_started(run_id, &sandbox_name)
+        .await
+        .map_err(|e| fail_with(e, &[], &[], None, None))?;
 
     let (mut run_stdin, mut run_output) = run.split();
-
-    let stdin_task = if io_cfg.forward_local_stdin && !stdin_closed {
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(STDIN_CHANNEL_CAPACITY);
-        std::thread::spawn(move || {
-            let mut local_stdin = io::stdin().lock();
-            let mut buf = vec![0u8; STDIN_BUF_BYTES];
-            loop {
-                match local_stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        Some(tokio::spawn(async move {
-            while let Some(chunk) = stdin_rx.recv().await {
-                if run_stdin.write(&chunk).await.is_err() {
-                    break;
-                }
-            }
-            if !use_pty {
-                let _ = run_stdin.close().await;
-            }
-        }))
-    } else {
-        None
-    };
-
-    let mut sigwinch = if use_pty {
-        Some(signal(SignalKind::window_change())?)
-    } else {
-        None
-    };
-
-    let mut local_stdout = tokio::io::stdout();
-    let mut local_stderr = tokio::io::stderr();
     let mut captured_stdout = Vec::new();
     let mut captured_stderr = Vec::new();
-    let mut stdout_carry = Utf8StreamCarry::default();
-    let mut stderr_carry = Utf8StreamCarry::default();
-
-    let mut int_count: u8 = 0;
-    let mut term_count: u8 = 0;
     let mut forced_exit: Option<(i32, i32)> = None;
+    let mut received_forwarded_interrupt = false;
+    let mut client_disconnected = false;
     let mut complete_frame = None;
     let mut stream_err: Option<OffrigError> = None;
 
@@ -579,38 +1188,20 @@ async fn execute_on_acquired_sandbox(
             ev = run_output.next_event() => {
                 match ev {
                     Ok(Some(RunEvent::Stdout(bytes))) => {
-                        match args.json {
-                            None => {
-                                local_stdout.write_all(&bytes).await?;
-                                local_stdout.flush().await?;
-                            }
-                            Some(JsonMode::Summary) => {
-                                captured_stdout.extend_from_slice(&bytes);
-                            }
-                            Some(JsonMode::Stream) => {
-                                let text = stdout_carry.push(&bytes);
-                                if !text.is_empty() {
-                                    emit_ndjson(&StreamEvent::Stdout { data: text })?;
-                                }
-                            }
+                        if req.capture_streams {
+                            captured_stdout.extend_from_slice(&bytes);
                         }
+                        sink.stdout(&bytes)
+                            .await
+                            .map_err(|e| fail_with(e, &captured_stdout, &captured_stderr, None, None))?;
                     }
                     Ok(Some(RunEvent::Stderr(bytes))) => {
-                        match args.json {
-                            None => {
-                                local_stderr.write_all(&bytes).await?;
-                                local_stderr.flush().await?;
-                            }
-                            Some(JsonMode::Summary) => {
-                                captured_stderr.extend_from_slice(&bytes);
-                            }
-                            Some(JsonMode::Stream) => {
-                                let text = stderr_carry.push(&bytes);
-                                if !text.is_empty() {
-                                    emit_ndjson(&StreamEvent::Stderr { data: text })?;
-                                }
-                            }
+                        if req.capture_streams {
+                            captured_stderr.extend_from_slice(&bytes);
                         }
+                        sink.stderr(&bytes)
+                            .await
+                            .map_err(|e| fail_with(e, &captured_stdout, &captured_stderr, None, None))?;
                     }
                     Ok(Some(RunEvent::Complete(c))) => {
                         complete_frame = Some(c);
@@ -623,82 +1214,81 @@ async fn execute_on_acquired_sandbox(
                     }
                 }
             }
-            _ = sigint.recv() => {
-                int_count = int_count.saturating_add(1);
-                if let Some(forced) = handle_run_signal_escalation(
-                    &session,
-                    run_id,
-                    RunSignalKind::Int,
-                    int_count,
-                    use_pty,
-                    !quiet,
-                )
-                .await
-                {
-                    forced_exit = Some(forced);
-                    break;
+            maybe_ctl = input_rx.recv() => {
+                match maybe_ctl {
+                    Some(RunInputControl::Stdin(chunk)) => {
+                        let _ = run_stdin.write(&chunk).await;
+                    }
+                    Some(RunInputControl::StdinEof) => {
+                        if req.pty.is_none() {
+                            let _ = run_stdin.close().await;
+                        }
+                    }
+                    Some(RunInputControl::ResizePty { cols, rows }) => {
+                        let _ = session.resize_pty(run_id, cols, rows).await;
+                    }
+                    Some(RunInputControl::Signal { signal, forced_abort }) => {
+                        if forced_abort {
+                            let _ = tokio::time::timeout(
+                                FORCE_KILL_TIMEOUT,
+                                session.send_signal(run_id, RunSignalKind::Kill),
+                            )
+                            .await;
+                            let (code, sig_num) = match signal {
+                                RunSignalKind::Int => (130, 2),
+                                RunSignalKind::Term => (143, 15),
+                                _ => (137, 9),
+                            };
+                            forced_exit = Some((code, sig_num));
+                            break;
+                        } else {
+                            if req.pty.is_none()
+                                && matches!(signal, RunSignalKind::Int | RunSignalKind::Term)
+                            {
+                                received_forwarded_interrupt = true;
+                            }
+                            let _ = session.send_signal(run_id, signal).await;
+                        }
+                    }
+                    Some(RunInputControl::ClientDisconnected) => {
+                        let _ = tokio::time::timeout(
+                            FORCE_KILL_TIMEOUT,
+                            session.send_signal(run_id, RunSignalKind::Kill),
+                        )
+                        .await;
+                        client_disconnected = true;
+                        break;
+                    }
+                    None => {}
                 }
-            }
-            _ = sigterm.recv() => {
-                term_count = term_count.saturating_add(1);
-                // Even in PTY mode, a second external SIGTERM escalates to SIGKILL.
-                if let Some(forced) = handle_run_signal_escalation(
-                    &session,
-                    run_id,
-                    RunSignalKind::Term,
-                    term_count,
-                    false,
-                    !quiet,
-                )
-                .await
-                {
-                    forced_exit = Some(forced);
-                    break;
-                }
-            }
-            _ = async {
-                if let Some(ref mut s) = sigwinch {
-                    s.recv().await
-                } else {
-                    std::future::pending::<Option<()>>().await
-                }
-            } => {
-                let sz = query_terminal_size(io_cfg.stdin_is_tty);
-                let _ = session.resize_pty(run_id, sz.cols, sz.rows).await;
             }
         }
     }
-
-    if let Some(task) = stdin_task {
-        task.abort();
-    }
-    drop(_raw_guard);
-    let _ = session.close().await;
-
-    if args.json == Some(JsonMode::Stream) {
-        let tail_out = stdout_carry.finish();
-        if !tail_out.is_empty() {
-            emit_ndjson(&StreamEvent::Stdout { data: tail_out })?;
-        }
-        let tail_err = stderr_carry.finish();
-        if !tail_err.is_empty() {
-            emit_ndjson(&StreamEvent::Stderr { data: tail_err })?;
-        }
-    }
-
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if let Some(err) = stream_err {
-        return emit_failure_and_return(
-            effective_rig,
-            args,
-            Some(sandbox_name),
-            sync_stats,
-            duration_ms,
-            String::from_utf8_lossy(&captured_stdout).into_owned(),
-            String::from_utf8_lossy(&captured_stderr).into_owned(),
+        if slot.is_none() {
+            let _ = session.shutdown().await;
+        }
+        return Err(fail_with(
             err,
-        );
+            &captured_stdout,
+            &captured_stderr,
+            None,
+            None,
+        ));
+    }
+
+    if client_disconnected {
+        if slot.is_none() {
+            let _ = session.shutdown().await;
+        }
+        return Err(fail_with(
+            OffrigError::Sync("client disconnected during active Run".to_string()),
+            &captured_stdout,
+            &captured_stderr,
+            None,
+            None,
+        ));
     }
 
     let (exit_code, sig_num, peak_memory_bytes, cpu_ms) = if let Some((code, sig)) = forced_exit {
@@ -706,61 +1296,148 @@ async fn execute_on_acquired_sandbox(
     } else if let Some(c) = complete_frame {
         (c.exit_code, c.signal, c.peak_memory_bytes, c.cpu_ms)
     } else {
-        return emit_failure_and_return(
-            effective_rig,
-            args,
-            Some(sandbox_name),
-            sync_stats,
-            duration_ms,
-            String::from_utf8_lossy(&captured_stdout).into_owned(),
-            String::from_utf8_lossy(&captured_stderr).into_owned(),
-            OffrigError::Protocol(offrig_protocol::ProtocolError::InvalidFrame(
+        if slot.is_none() {
+            let _ = session.shutdown().await;
+        }
+        return Err(fail_with(
+            OffrigError::Protocol(ProtocolError::InvalidFrame(
                 "Worker closed Run substream without RunComplete".to_string(),
             )),
-        );
+            &captured_stdout,
+            &captured_stderr,
+            None,
+            None,
+        ));
     };
 
+    // Post-Run smart Write-back evaluation.
+    let oom_events: Vec<crate::telemetry::OomEvent> = Vec::new();
+    let skip_reason: Option<&'static str> = if forced_exit.is_some() {
+        Some("signal_abort")
+    } else if sig_num.is_some() {
+        Some("remote_signal")
+    } else if req.pty.is_none() && received_forwarded_interrupt && exit_code != 0 {
+        Some("signal_interrupt")
+    } else if !oom_events.is_empty() {
+        Some("oom")
+    } else if req.ro && req.pull_globs.is_empty() {
+        Some("read_only")
+    } else {
+        None
+    };
+
+    let writeback_stats = if let Some(reason) = skip_reason {
+        let stats = skipped_writeback_stats(req.conflict_policy, reason, Some(exit_code));
+        sink.writeback_complete(&sandbox_name, &stats)
+            .await
+            .map_err(|e| {
+                fail_with(
+                    e,
+                    &captured_stdout,
+                    &captured_stderr,
+                    Some(stats.clone()),
+                    Some(exit_code),
+                )
+            })?;
+        Some(stats)
+    } else {
+        let wb_opts = WritebackOptions {
+            ro: req.ro,
+            pull_globs: req.pull_globs.clone(),
+            conflict_policy: req.conflict_policy,
+            remote_only: req.config.sync.remote_only.clone(),
+            sync_include: req.config.sync.include.clone(),
+            remote_exit_code: Some(exit_code),
+        };
+        let _sync_gate = match &slot {
+            Some(s) => Some(s.lock_sync_gate().await),
+            None => None,
+        };
+        let wb_res = run_writeback(
+            &session,
+            &req.layout.root,
+            &wb_opts,
+            pre_run_manifest.as_ref(),
+            watched_index.as_deref(),
+        )
+        .await;
+        match wb_res {
+            Ok(WritebackOutcome::Completed {
+                stats,
+                new_remote_digest,
+            }) => {
+                if let (Some(s), Some(d)) = (&slot, new_remote_digest) {
+                    s.set_remote_manifest_digest(Some(d)).await;
+                }
+                sink.writeback_complete(&sandbox_name, &stats)
+                    .await
+                    .map_err(|e| {
+                        fail_with(
+                            e,
+                            &captured_stdout,
+                            &captured_stderr,
+                            Some(stats.clone()),
+                            Some(exit_code),
+                        )
+                    })?;
+                Some(stats)
+            }
+            Ok(WritebackOutcome::Conflict { stats, error }) => {
+                let _ = sink.writeback_complete(&sandbox_name, &stats).await;
+                if slot.is_none() {
+                    let _ = session.shutdown().await;
+                }
+                return Err(fail_with(
+                    error,
+                    &captured_stdout,
+                    &captured_stderr,
+                    Some(stats),
+                    Some(exit_code),
+                ));
+            }
+            Err(err) => {
+                if slot.is_none() {
+                    let _ = session.shutdown().await;
+                }
+                return Err(fail_with(
+                    err,
+                    &captured_stdout,
+                    &captured_stderr,
+                    None,
+                    Some(exit_code),
+                ));
+            }
+        }
+    };
+
+    if slot.is_none() {
+        let _ = session.shutdown().await;
+    }
+
+    let duration_ms = elapsed_ms(started);
     let report = RunReport {
         schema_version: TELEMETRY_SCHEMA_VERSION,
         exit_code,
         signal: sig_num,
         duration_ms,
-        rig: effective_rig.to_string(),
+        rig: req.rig.clone(),
         sandbox: Some(sandbox_name),
         sync: sync_stats,
-        writeback: None,
-        stdout: (args.json == Some(JsonMode::Summary))
+        writeback: writeback_stats,
+        stdout: req
+            .capture_streams
             .then(|| String::from_utf8_lossy(&captured_stdout).into_owned()),
-        stderr: (args.json == Some(JsonMode::Summary))
+        stderr: req
+            .capture_streams
             .then(|| String::from_utf8_lossy(&captured_stderr).into_owned()),
         telemetry: RunTelemetry {
             peak_memory_bytes,
             cpu_ms,
-            oom_events: Vec::new(),
+            oom_events,
             estimated_cost_usd: None,
         },
         error: None,
     };
-
-    if let Some(ref report_path) = args.report_file {
-        write_report_file_atomic(report_path, &report)?;
-    }
-
-    match args.json {
-        Some(JsonMode::Summary) => {
-            let line = serde_json::to_string_pretty(&report)
-                .map_err(|err| OffrigError::ReportFile(err.to_string()))?;
-            let mut stdout = io::stdout().lock();
-            writeln!(stdout, "{line}")?;
-            stdout.flush()?;
-        }
-        Some(JsonMode::Stream) => {
-            emit_ndjson(&StreamEvent::RunComplete {
-                report: Box::new(report.without_streams()),
-            })?;
-        }
-        None => {}
-    }
 
     let exit_u8 = u8::try_from(exit_code).unwrap_or(1);
     Ok(RunExecutionResult {
@@ -769,8 +1446,488 @@ async fn execute_on_acquired_sandbox(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn perform_pre_run_setup(
+    provider: &dyn Provider,
+    pool: Option<&Arc<DaemonPool>>,
+    slot: Option<Arc<PooledSlot>>,
+    watched_index: Option<&WatchedWorktreeIndex>,
+    req: &DaemonRunRequest,
+    deps_plan: &DepsPlan,
+    acquired: &AcquiredSandbox,
+    sink: &mut dyn ExecutionSink,
+) -> Result<PreRunSetup, OffrigError> {
+    let _sync_gate = match &slot {
+        Some(s) => Some(s.lock_sync_gate().await),
+        None => None,
+    };
+
+    // Build local manifest once (using watched index for <5ms fast path when in daemon).
+    let (local_manifest, watch_warnings) = if req.skip_sync {
+        (None, Vec::new())
+    } else if let Some(idx) = watched_index {
+        let (m, w) =
+            idx.flush_and_manifest(&req.config.sync.remote_only, &req.config.sync.include)?;
+        (Some(m), w)
+    } else {
+        let engine = SyncEngine::from_sync_config(
+            req.config.sync.remote_only.clone(),
+            req.config.sync.include.clone(),
+        )?;
+        let root = req.layout.root.clone();
+        let m = tokio::task::spawn_blocking(move || engine.scan(&root))
+            .await
+            .map_err(|err| OffrigError::Sync(format!("local scan task failed: {err}")))??;
+        (Some(Arc::new(m)), Vec::new())
+    };
+
+    for w in watch_warnings {
+        sink.warning(w).await?;
+    }
+
+    // Acquire or connect WorkerSession (with 1-shot pre-Run reconnect on reused warm session).
+    let (mut session, was_reused) = if let Some(ref s) = slot {
+        s.get_or_connect(provider, &acquired.sandbox.id).await?
+    } else {
+        (
+            connect_worker_session(provider, &acquired.sandbox.id).await?,
+            false,
+        )
+    };
+
+    let first_attempt = run_pre_command_sync_and_deps(
+        &session,
+        pool,
+        slot.as_deref(),
+        req,
+        deps_plan,
+        acquired,
+        local_manifest.as_deref(),
+        sink,
+    )
+    .await;
+
+    let sync_stats = match first_attempt {
+        Ok(stats) => stats,
+        Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
+            if let Some(ref s) = slot {
+                session = s
+                    .reconnect_after_transport_error(provider, &acquired.sandbox.id, &session)
+                    .await?;
+                run_pre_command_sync_and_deps(
+                    &session,
+                    pool,
+                    Some(s.as_ref()),
+                    req,
+                    deps_plan,
+                    acquired,
+                    local_manifest.as_deref(),
+                    sink,
+                )
+                .await?
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    let pre_run_manifest = local_manifest.as_ref().map(|m| m.to_entry_map());
+    drop(_sync_gate);
+    Ok(PreRunSetup {
+        session,
+        slot,
+        sync_stats,
+        pre_run_manifest,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pre_command_sync_and_deps(
+    session: &WorkerSession,
+    pool: Option<&Arc<DaemonPool>>,
+    slot: Option<&PooledSlot>,
+    req: &DaemonRunRequest,
+    deps_plan: &DepsPlan,
+    acquired: &AcquiredSandbox,
+    local_manifest: Option<&LocalManifest>,
+    sink: &mut dyn ExecutionSink,
+) -> Result<Option<SyncStats>, OffrigError> {
+    let sandbox_name = &acquired.sandbox.name;
+    let (known_ws_digest, known_git_digest) = match slot {
+        Some(s) => s.known_remote_digests().await,
+        None => (None, None),
+    };
+
+    let sync_stats = if let Some(manifest) = local_manifest {
+        let sync_started = Instant::now();
+        let sync_engine = SyncEngine::from_sync_config(
+            req.config.sync.remote_only.clone(),
+            req.config.sync.include.clone(),
+        )?;
+        let (stats, skipped_symlinks, committed_digest) = sync_engine
+            .push_manifest(
+                session,
+                &req.layout.root,
+                manifest,
+                known_ws_digest,
+                sync_started,
+            )
+            .await?;
+        if let Some(s) = slot {
+            s.set_remote_manifest_digest(Some(committed_digest)).await;
+        }
+        if !skipped_symlinks.is_empty() {
+            sink.warning(format!(
+                "skipped {} escaping/absolute symlink(s): {}",
+                skipped_symlinks.len(),
+                skipped_symlinks.join(", ")
+            ))
+            .await?;
+        }
+
+        // Synthesize and push isolated read-only `.git/` view.
+        let git_plan = {
+            let root = req.layout.root.clone();
+            let mode = req.config.sync.git;
+            let max_bytes = req.config.sync.git_max_bytes;
+            let wt_hash = req.layout.worktree_hash.clone();
+            if let Some(p) = pool {
+                let cache_arc = p.get_or_create_git_cache(&wt_hash).await;
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = cache_arc.lock().expect("git cache mutex");
+                    let plan = synthesize_git_view(&root, mode, max_bytes, &mut guard);
+                    if let Some(cache_file) = git_cache_path(&wt_hash) {
+                        guard.save_if_dirty(&cache_file);
+                    }
+                    plan
+                })
+                .await
+                .map_err(|err| OffrigError::Sync(format!("git view task failed: {err}")))??
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let cache_file = git_cache_path(&wt_hash);
+                    let mut cache = cache_file
+                        .as_deref()
+                        .map(GitObjectHashCache::load)
+                        .unwrap_or_default();
+                    let plan = synthesize_git_view(&root, mode, max_bytes, &mut cache);
+                    if let Some(p) = cache_file {
+                        cache.save_if_dirty(&p);
+                    }
+                    plan
+                })
+                .await
+                .map_err(|err| OffrigError::Sync(format!("git view task failed: {err}")))??
+            }
+        };
+
+        let (new_git_digest, git_warnings) =
+            push_git_view(session, git_plan, known_git_digest).await?;
+        if let Some(s) = slot {
+            s.set_remote_git_digest(new_git_digest).await;
+        }
+        for w in git_warnings {
+            sink.warning(w).await?;
+        }
+
+        sink.sync_complete(sandbox_name, &stats).await?;
+        Some(stats)
+    } else {
+        None
+    };
+
+    // Handle Layer-2 incremental dependency update.
+    if let DepsPlan::Active {
+        command: deps_cmd,
+        lock_hash: target_lock_hash,
+        ..
+    } = deps_plan
+    {
+        if acquired.needs_incremental_deps {
+            if !req.quiet {
+                sink.warning(format!(
+                    "updating dependencies incrementally in `{sandbox_name}`..."
+                ))
+                .await?;
+            }
+            let deps_env = req.config.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+            run_deps_command_on_session(session, deps_cmd, deps_env, req.quiet).await?;
+            session.record_lock_hash(target_lock_hash.clone()).await?;
+        } else if !acquired.is_newly_created {
+            let effective_applied = session
+                .server_hello()
+                .applied_lock_hash
+                .as_deref()
+                .or_else(|| acquired.sandbox.effective_lock_hash());
+            if effective_applied != Some(target_lock_hash.as_str()) {
+                if req.config.deps.auto_update {
+                    if !req.quiet {
+                        sink.warning(format!(
+                            "lockfile changed; running `[deps].command` incrementally in `{sandbox_name}`..."
+                        ))
+                        .await?;
+                    }
+                    let deps_env = req.config.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+                    run_deps_command_on_session(session, deps_cmd, deps_env, req.quiet).await?;
+                    session.record_lock_hash(target_lock_hash.clone()).await?;
+                } else {
+                    sink.warning(format!(
+                        "lockfile changed since Sandbox `{sandbox_name}` was prepared; \
+                         reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
+                         or run `offrig sandbox reset`)."
+                    ))
+                    .await?;
+                }
+            }
+        }
+    }
+
+    Ok(sync_stats)
+}
+
+fn is_reconnectable_transport_error(err: &OffrigError) -> bool {
+    matches!(
+        err,
+        OffrigError::Protocol(
+            ProtocolError::SessionClosed | ProtocolError::Transport(_) | ProtocolError::Io(_)
+        ) | OffrigError::Io(_)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Local terminal sink + local stdin/signal pumps
+// ---------------------------------------------------------------------------
+
+struct LocalTerminalSink {
+    json_mode: Option<JsonMode>,
+    rig: String,
+    cmd: Vec<String>,
+    quiet: bool,
+    stdout: tokio::io::Stdout,
+    stderr: tokio::io::Stderr,
+    stdout_carry: Utf8StreamCarry,
+    stderr_carry: Utf8StreamCarry,
+}
+
+impl LocalTerminalSink {
+    fn new(json_mode: Option<JsonMode>, rig: &str, cmd: &[String], quiet: bool) -> Self {
+        Self {
+            json_mode,
+            rig: rig.to_string(),
+            cmd: cmd.to_vec(),
+            quiet,
+            stdout: tokio::io::stdout(),
+            stderr: tokio::io::stderr(),
+            stdout_carry: Utf8StreamCarry::default(),
+            stderr_carry: Utf8StreamCarry::default(),
+        }
+    }
+
+    fn finish_streams(&mut self) -> Result<(), OffrigError> {
+        if self.json_mode == Some(JsonMode::Stream) {
+            let tail_out = self.stdout_carry.finish();
+            if !tail_out.is_empty() {
+                emit_ndjson(&StreamEvent::Stdout { data: tail_out })?;
+            }
+            let tail_err = self.stderr_carry.finish();
+            if !tail_err.is_empty() {
+                emit_ndjson(&StreamEvent::Stderr { data: tail_err })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ExecutionSink for LocalTerminalSink {
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        if !self.quiet {
+            eprintln!("offrig: warning: {message}");
+        }
+        Ok(())
+    }
+
+    async fn sync_complete(&mut self, sandbox: &str, stats: &SyncStats) -> Result<(), OffrigError> {
+        if self.json_mode == Some(JsonMode::Stream) {
+            emit_ndjson(&StreamEvent::SyncComplete {
+                schema_version: TELEMETRY_SCHEMA_VERSION,
+                rig: self.rig.clone(),
+                sandbox: sandbox.to_string(),
+                sync: stats.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError> {
+        if self.json_mode == Some(JsonMode::Stream) {
+            emit_ndjson(&StreamEvent::RunStart {
+                schema_version: TELEMETRY_SCHEMA_VERSION,
+                run_id,
+                rig: self.rig.clone(),
+                sandbox: sandbox.to_string(),
+                argv: self.cmd.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn stdout(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
+        match self.json_mode {
+            None => {
+                self.stdout.write_all(bytes).await?;
+                self.stdout.flush().await?;
+            }
+            Some(JsonMode::Summary) => {}
+            Some(JsonMode::Stream) => {
+                let text = self.stdout_carry.push(bytes);
+                if !text.is_empty() {
+                    emit_ndjson(&StreamEvent::Stdout { data: text })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stderr(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
+        match self.json_mode {
+            None => {
+                self.stderr.write_all(bytes).await?;
+                self.stderr.flush().await?;
+            }
+            Some(JsonMode::Summary) => {}
+            Some(JsonMode::Stream) => {
+                let text = self.stderr_carry.push(bytes);
+                if !text.is_empty() {
+                    emit_ndjson(&StreamEvent::Stderr { data: text })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn writeback_complete(
+        &mut self,
+        sandbox: &str,
+        stats: &WritebackStats,
+    ) -> Result<(), OffrigError> {
+        if self.json_mode == Some(JsonMode::Stream) {
+            emit_ndjson(&StreamEvent::WritebackComplete {
+                schema_version: TELEMETRY_SCHEMA_VERSION,
+                rig: self.rig.clone(),
+                sandbox: sandbox.to_string(),
+                writeback: stats.clone(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn spawn_local_stdin_pump(
+    io_cfg: RunIoConfig,
+    stdin_closed: bool,
+    use_pty: bool,
+    tx: mpsc::Sender<RunInputControl>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !io_cfg.forward_local_stdin || stdin_closed {
+        return None;
+    }
+    let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(STDIN_CHANNEL_CAPACITY);
+    std::thread::spawn(move || {
+        let mut local_stdin = io::stdin().lock();
+        let mut buf = vec![0u8; STDIN_BUF_BYTES];
+        loop {
+            match local_stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if raw_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Some(tokio::spawn(async move {
+        while let Some(chunk) = raw_rx.recv().await {
+            if tx.send(RunInputControl::Stdin(chunk)).await.is_err() {
+                break;
+            }
+        }
+        if !use_pty {
+            let _ = tx.send(RunInputControl::StdinEof).await;
+        }
+    }))
+}
+
+fn spawn_local_signal_pump(
+    use_pty: bool,
+    stdin_is_tty: bool,
+    print_notice: bool,
+    tx: mpsc::Sender<RunInputControl>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
+            return;
+        };
+        let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        let mut sigwinch = if use_pty {
+            signal(SignalKind::window_change()).ok()
+        } else {
+            None
+        };
+        let mut int_count: u8 = 0;
+        let mut term_count: u8 = 0;
+
+        loop {
+            tokio::select! {
+                _ = sigint.recv() => {
+                    int_count = int_count.saturating_add(1);
+                    let forced_abort = !use_pty && int_count >= 2;
+                    if forced_abort && print_notice {
+                        eprintln!("offrig: received second SIGINT; aborting Run");
+                    }
+                    if tx.send(RunInputControl::Signal { signal: RunSignalKind::Int, forced_abort }).await.is_err() {
+                        break;
+                    }
+                    if forced_abort {
+                        break;
+                    }
+                }
+                _ = sigterm.recv() => {
+                    term_count = term_count.saturating_add(1);
+                    let forced_abort = term_count >= 2;
+                    if forced_abort && print_notice {
+                        eprintln!("offrig: received second SIGTERM; aborting Run");
+                    }
+                    if tx.send(RunInputControl::Signal { signal: RunSignalKind::Term, forced_abort }).await.is_err() {
+                        break;
+                    }
+                    if forced_abort {
+                        break;
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigwinch {
+                        s.recv().await
+                    } else {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => {
+                    let sz = query_terminal_size(stdin_is_tty);
+                    if tx.send(RunInputControl::ResizePty { cols: sz.cols, rows: sz.rows }).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Emit a JSON error envelope (and `--report-file` if requested) when a **Run**
-/// fails before or during execution (`125`/`126`/`127`).
+/// fails before or during execution (`124`/`125`/`126`/`127`).
 pub fn emit_error_report(
     json_mode: Option<JsonMode>,
     report_file: Option<&Path>,
@@ -817,6 +1974,7 @@ fn emit_failure_and_return(
     args: &RunArgs,
     sandbox: Option<String>,
     sync: Option<SyncStats>,
+    writeback: Option<WritebackStats>,
     duration_ms: u64,
     stdout: String,
     stderr: String,
@@ -826,6 +1984,7 @@ fn emit_failure_and_return(
         rig: effective_rig.to_string(),
         sandbox,
         sync,
+        writeback,
         duration_ms,
         include_streams: args.json == Some(JsonMode::Summary),
         stdout,
@@ -888,30 +2047,6 @@ fn emit_ndjson(event: &StreamEvent) -> Result<(), OffrigError> {
     Ok(())
 }
 
-async fn handle_run_signal_escalation(
-    session: &WorkerSession,
-    run_id: u64,
-    kind: RunSignalKind,
-    count: u8,
-    forward_only: bool,
-    print_notice: bool,
-) -> Option<(i32, i32)> {
-    if forward_only || count == 1 {
-        let _ = session.send_signal(run_id, kind).await;
-        return None;
-    }
-    let _ = tokio::time::timeout(
-        FORCE_KILL_TIMEOUT,
-        session.send_signal(run_id, RunSignalKind::Kill),
-    )
-    .await;
-    let (label, exit_code, sig_num) = match kind {
-        RunSignalKind::Int => ("SIGINT", 130, 2),
-        RunSignalKind::Term => ("SIGTERM", 143, 15),
-        _ => ("signal", 137, 9),
-    };
-    if print_notice {
-        eprintln!("offrig: received second {label}; aborting Run");
-    }
-    Some((exit_code, sig_num))
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }

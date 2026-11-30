@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use offrig_protocol::{
     ClientHello, ErrorFrame, PROTOCOL_VERSION, ProtocolLimits, PtySpec, RemoteOnlyRules,
     RunComplete, RunResponder, RunSignalKind, RunStart, RunStdinReader, ServerHello,
-    SnapshotPrepSummary, SyncBlobAck, SyncBlobReader, SyncBlobResponder, SyncBlobStart,
-    SyncCompression, SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse, WorkerHandler,
-    WorkerServer, WorkerSession, compute_manifest_digest, normalize_file_mode,
-    validate_relative_cwd, validate_relative_path, validate_relative_symlink_target,
+    SnapshotPrepSummary, SyncBlobAck, SyncBlobDirection, SyncBlobReader, SyncBlobResponder,
+    SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse,
+    SyncScope, WorkerHandler, WorkerServer, WorkerSession, compute_manifest_digest,
+    normalize_file_mode, validate_relative_cwd, validate_relative_path,
+    validate_relative_symlink_target,
 };
 
 #[test]
@@ -220,6 +221,7 @@ impl WorkerHandler for M1TestHandler {
             manifest_digest: Some([7u8; 32]),
             started_marker_ns: 1,
             applied_lock_hash: Some("a".repeat(64)),
+            git_manifest_digest: None,
         }
     }
 
@@ -241,6 +243,7 @@ impl WorkerHandler for M1TestHandler {
                     sync_id: 42,
                     paths: entries.into_iter().map(|e| e.path).collect(),
                 }),
+                SyncPlanRequest::ClearGit => Ok(SyncPlanResponse::UpToDate),
             }
         })
     }
@@ -305,6 +308,7 @@ impl WorkerHandler for M1TestHandler {
     fn handle_snapshot_prep(
         &self,
         remote_only: Vec<String>,
+        _sync_include: Vec<String>,
     ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
         let recorded = Arc::clone(&self.recorded);
         Box::pin(async move {
@@ -392,6 +396,8 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
             .sync_plan(SyncPlanRequest::CheckDigest {
                 manifest_digest: [7u8; 32],
                 remote_only: vec!["dist/".to_string()],
+                sync_include: Vec::new(),
+                scope: SyncScope::Workspace,
             })
             .await
             .unwrap(),
@@ -410,6 +416,9 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
                 },
             }],
             remote_only: vec!["dist/".to_string()],
+            sync_include: Vec::new(),
+            scope: SyncScope::Workspace,
+            clean_untracked_git_objects: false,
         })
         .await
         .unwrap();
@@ -425,6 +434,9 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
         .open_sync_blob(SyncBlobStart {
             sync_id: 42,
             compression: SyncCompression::Zstd,
+            scope: SyncScope::Workspace,
+            direction: SyncBlobDirection::Push,
+            pull_paths: Vec::new(),
         })
         .await
         .unwrap();

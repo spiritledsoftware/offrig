@@ -1,0 +1,239 @@
+//! Sound top-down `.gitignore` + `.offrigignore` path matcher for **Write-back**
+//! Pass B newly-created file filtering and conservative Pass B `extra_prune_rules`.
+//!
+//! Per `docs/research/m3-daemon-and-sync-crates.md`, `ignore::gitignore::Gitignore::matched_path_or_any_parents`
+//! walks leaf-to-root (incorrectly allowing `!negation` to revive files inside an ignored
+//! parent directory). [`WorktreeIgnoreMatcher`] instead holds per-directory `Gitignore`
+//! matchers and evaluates prefixes strictly top-down with `Gitignore::matched`,
+//! short-circuiting immediately whenever an ancestor directory is ignored.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use offrig_protocol::GlobRuleSet;
+
+use crate::sync::git_view::discover_git_dirs;
+
+/// Sound top-down ignore matcher evaluating global gitignore, `.git/info/exclude`,
+/// nested `.gitignore`, and nested `.offrigignore` files.
+pub struct WorktreeIgnoreMatcher {
+    worktree_root: PathBuf,
+    global: Option<Gitignore>,
+    info_exclude: Option<Gitignore>,
+    /// Per-directory compiled `(gitignore, offrigignore)` pair keyed by relative POSIX dir path (`""` for root).
+    per_dir: HashMap<String, (Option<Gitignore>, Option<Gitignore>)>,
+}
+
+impl WorktreeIgnoreMatcher {
+    pub fn new(worktree_root: &Path) -> Self {
+        let (global, _err) = Gitignore::global();
+        let global = (!global.is_empty()).then_some(global);
+
+        let info_exclude = discover_git_dirs(worktree_root).and_then(|dirs| {
+            let p = dirs.common_dir.join("info/exclude");
+            if p.is_file() {
+                let mut builder = GitignoreBuilder::new(worktree_root);
+                let _ = builder.add(&p);
+                builder.build().ok().filter(|g| !g.is_empty())
+            } else {
+                None
+            }
+        });
+
+        Self {
+            worktree_root: worktree_root.to_path_buf(),
+            global,
+            info_exclude,
+            per_dir: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` if `rel_path` (relative POSIX path inside `worktree_root`) is ignored
+    /// by Git / `.offrigignore` semantics, evaluating ancestor directories strictly top-down
+    /// and short-circuiting as soon as any ancestor directory is ignored.
+    pub fn is_ignored(&mut self, rel_path: &str, is_dir: bool) -> bool {
+        let trimmed = rel_path.trim_matches('/');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let segments: Vec<&str> = trimmed.split('/').collect();
+        let mut prefix = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx > 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let seg_is_dir = idx + 1 < segments.len() || is_dir;
+            if self.is_single_path_ignored(&prefix, seg_is_dir) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_single_path_ignored(&mut self, rel_path: &str, is_dir: bool) -> bool {
+        let abs_path = self.worktree_root.join(rel_path);
+        let mut state: Option<bool> = None;
+
+        // Lowest precedence: global gitignore, then `.git/info/exclude`.
+        if let Some(ref g) = self.global {
+            apply_match(&mut state, g.matched(&abs_path, is_dir));
+        }
+        if let Some(ref g) = self.info_exclude {
+            apply_match(&mut state, g.matched(&abs_path, is_dir));
+        }
+
+        // Ancestor directories from root `""` down to parent of `rel_path`.
+        let ancestor_dirs = ancestor_dir_keys(rel_path);
+        for dir_key in ancestor_dirs {
+            self.ensure_dir_loaded(&dir_key);
+            if let Some((gi, oi)) = self.per_dir.get(&dir_key) {
+                if let Some(g) = gi {
+                    apply_match(&mut state, g.matched(&abs_path, is_dir));
+                }
+                if let Some(o) = oi {
+                    apply_match(&mut state, o.matched(&abs_path, is_dir));
+                }
+            }
+        }
+
+        state.unwrap_or(false)
+    }
+
+    fn ensure_dir_loaded(&mut self, dir_key: &str) {
+        if self.per_dir.contains_key(dir_key) {
+            return;
+        }
+        let dir_abs = if dir_key.is_empty() {
+            self.worktree_root.clone()
+        } else {
+            self.worktree_root.join(dir_key)
+        };
+        let gi = load_ignore_file(&dir_abs, ".gitignore");
+        let oi = load_ignore_file(&dir_abs, ".offrigignore");
+        self.per_dir.insert(dir_key.to_string(), (gi, oi));
+    }
+}
+
+fn load_ignore_file(dir_abs: &Path, file_name: &str) -> Option<Gitignore> {
+    let path = dir_abs.join(file_name);
+    if !path.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir_abs);
+    let _ = builder.add(&path);
+    builder.build().ok().filter(|g| !g.is_empty())
+}
+
+fn ancestor_dir_keys(rel_path: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() <= 1 {
+        return out;
+    }
+    let mut cur = String::new();
+    for seg in &parts[..parts.len() - 1] {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        out.push(cur.clone());
+    }
+    out
+}
+
+fn apply_match<T>(state: &mut Option<bool>, m: Match<T>) {
+    match m {
+        Match::None => {}
+        Match::Ignore(_) => *state = Some(true),
+        Match::Whitelist(_) => *state = Some(false),
+    }
+}
+
+/// Extract conservative top-level ignore patterns from `.gitignore` and `.offrigignore`
+/// suitable for `offrigd`'s zero-dependency [`GlobRuleSet`] (`extra_prune_rules`) during
+/// Pass B directory walks.
+///
+/// Only patterns supported by `GlobRuleSet` (without character-class `[...]` syntax) are
+/// emitted; any negation rules in the same files are included in order so we never
+/// over-prune a whitelisted path.
+pub fn collect_extra_prune_rules(worktree_root: &Path) -> Vec<String> {
+    let mut rules = Vec::new();
+    for filename in [".gitignore", ".offrigignore"] {
+        let path = worktree_root.join(filename);
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Skip character-class / escaped patterns that GlobRuleSet doesn't implement;
+            // client-side WorktreeIgnoreMatcher still filters them authoritatively.
+            if line.contains('[') || line.contains(']') || line.contains('\\') {
+                continue;
+            }
+            if GlobRuleSet::validate_pattern(line).is_ok() {
+                rules.push(line.to_string());
+            }
+        }
+    }
+    rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "offrig-ign-unit-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn top_down_matcher_never_revives_files_inside_ignored_parent_dir() {
+        let tmp = TempDir::new("topdown");
+        fs::write(
+            tmp.0.join(".gitignore"),
+            "build/\n!build/important.txt\n*.log\n!keep.log\n",
+        )
+        .unwrap();
+        fs::write(tmp.0.join(".offrigignore"), "scratch/\n").unwrap();
+        fs::create_dir_all(tmp.0.join("sub")).unwrap();
+        fs::write(tmp.0.join("sub/.gitignore"), "generated/\n").unwrap();
+
+        let mut matcher = WorktreeIgnoreMatcher::new(&tmp.0);
+        // Critical git semantic: because `build/` is ignored as a directory, `!build/important.txt`
+        // CANNOT revive a file inside `build/`!
+        assert!(matcher.is_ignored("build", true));
+        assert!(matcher.is_ignored("build/important.txt", false));
+        // Direct file negation works when parent dir is not ignored.
+        assert!(matcher.is_ignored("debug.log", false));
+        assert!(!matcher.is_ignored("keep.log", false));
+        // `.offrigignore` and nested `sub/.gitignore` are honored.
+        assert!(matcher.is_ignored("scratch/a.txt", false));
+        assert!(matcher.is_ignored("sub/generated/out.rs", false));
+        assert!(!matcher.is_ignored("sub/src.rs", false));
+    }
+}
