@@ -15,15 +15,12 @@ use crate::config::{
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
-use crate::provider::docker::ssh_probe_timeout;
 use crate::provider::sidecar::WorkerSidecarLocator;
-use crate::provider::ssh::{
-    check_ssh_binary, check_ssh_connectivity, probe_remote_ssh_socket_candidates,
-    probe_ssh_socket_tunnel, resolve_ssh_bin,
-};
 use crate::provider::{
     ContainerRuntimeKind, Provider, SandboxFilter, SnapshotFilter, TargetArch,
-    build_provider_for_rig_with_ssh_bin,
+    build_provider_for_rig_with_ssh_bin, check_ssh_binary, check_ssh_connectivity,
+    probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
+    ssh_probe_timeout,
 };
 use crate::telemetry::TELEMETRY_SCHEMA_VERSION;
 
@@ -234,11 +231,11 @@ pub async fn run_rig_with_paths(
                     exit_code: 0,
                 })
             }
-            Some(target) => {
-                let outcome = set_default_rig(config_path, target)?;
+            Some(rig_name) => {
+                let outcome = set_default_rig(config_path, rig_name)?;
                 Ok(RigCommandOutcome {
                     output: format!(
-                        "Set default Rig to `{target}` in `{}`.\n",
+                        "Set default Rig to `{rig_name}` in `{}`.\n",
                         outcome.path.display()
                     ),
                     exit_code: 0,
@@ -660,17 +657,17 @@ async fn run_rig_status(
         .default_rig
         .clone()
         .unwrap_or_else(|| "local".to_string());
-    let targets: Vec<RigConfig> = if all {
+    let selected_rigs: Vec<RigConfig> = if all {
         collect_all_rigs(cfg).into_iter().map(|(r, _)| r).collect()
     } else {
-        let target_name = name.unwrap_or(default_rig.as_str());
-        vec![cfg.resolve_rig(target_name)?]
+        let rig_name = name.unwrap_or(default_rig.as_str());
+        vec![cfg.resolve_rig(rig_name)?]
     };
 
-    let mut entries = Vec::with_capacity(targets.len());
+    let mut entries = Vec::with_capacity(selected_rigs.len());
     let mut all_reachable = true;
 
-    for rig in targets {
+    for rig in selected_rigs {
         let is_default = rig.name == default_rig;
         let entry = probe_single_rig_status(&rig, is_default, docker_host_env, ssh_bin).await;
         if !entry.reachable {
@@ -839,20 +836,20 @@ async fn run_rig_doctor(
         .default_rig
         .clone()
         .unwrap_or_else(|| "local".to_string());
-    let target_name = name.unwrap_or(default_rig.as_str());
+    let rig_name = name.unwrap_or(default_rig.as_str());
 
     // Keep dangling `default_rig` diagnostic-friendly in `rig doctor` (flagging it in
     // `config_valid` instead of aborting before emitting `RigDoctorEnvelope`).
-    let rig = match cfg.resolve_rig(target_name) {
+    let rig = match cfg.resolve_rig(rig_name) {
         Ok(r) => r,
         Err(_) if name.is_none() => {
             let mut checks = Vec::with_capacity(10);
             checks.push(DoctorCheck {
                 id: "config_valid".to_string(),
                 status: DoctorCheckStatus::Fail,
-                detail: format!("`default_rig = \"{target_name}\"` points to an unconfigured Rig"),
+                detail: format!("`default_rig = \"{rig_name}\"` points to an unconfigured Rig"),
                 hint: Some(format!(
-                    "Run `offrig rig default local` or `offrig rig add {target_name} ...`."
+                    "Run `offrig rig default local` or `offrig rig add {rig_name} ...`."
                 )),
             });
             for id in [
@@ -873,7 +870,7 @@ async fn run_rig_doctor(
                     hint: None,
                 });
             }
-            return finish_doctor_raw(target_name, "unknown", "-", checks, json);
+            return finish_doctor_raw(rig_name, "unknown", "-", checks, json);
         }
         Err(err) => return Err(err),
     };

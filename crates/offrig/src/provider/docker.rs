@@ -47,14 +47,6 @@ pub const DEFAULT_CONTROL_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 900;
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Resolve the SSH probe / connect timeout, honoring `OFFRIG_DOCKER_TIMEOUT_SECS`
-/// (defaulting to `15s` for remote SSH Rigs).
-pub fn ssh_probe_timeout() -> Result<Duration, ProviderError> {
-    let secs = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?
-        .unwrap_or(REMOTE_PROBE_TIMEOUT.as_secs());
-    Ok(Duration::from_secs(secs))
-}
 const STREAMING_CLIENT_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
 const WORKER_REMOTE_DIR: &str = "/usr/local/lib/offrig";
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
@@ -1442,17 +1434,19 @@ impl Provider for DockerProvider {
         // When PID 1 runs as root for `dind`/`host`, inspect the Snapshot image's declared
         // `USER` so `offrigd supervisor` chowns `/var/run/docker.sock` to it and
         // `open_worker_stream` execs `offrigd worker` as that non-root user (ADR-0012).
+        // Fail closed on inspect errors so we never leave `dev.offrig.runtime_user` unset
+        // on a `user = "0"` container.
         let runtime_user = if effective_docker_mode != DockerMode::Off {
             let img_ref = if !req.snapshot.tag.is_empty() {
                 req.snapshot.tag.as_str()
             } else {
                 req.snapshot.id.0.as_str()
             };
-            control
-                .inspect_image(img_ref)
-                .await
-                .ok()
-                .and_then(|img| img.config)
+            let inspected = control.inspect_image(img_ref).await.map_err(|err| {
+                self.map_control_err("failed inspecting Snapshot image user", err)
+            })?;
+            inspected
+                .config
                 .and_then(|c| c.user)
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty())
@@ -1643,7 +1637,7 @@ impl Provider for DockerProvider {
         // Wait 1 RTT for nested Docker readiness when `docker_mode != Off` (ADR-0012).
         let (docker_mode, _) = self.inspect_container_docker_meta(&id.0).await?;
 
-        if let Some((ready_path, failed_path, timeout_secs)) = match docker_mode {
+        if let Some((ready_path, failed_path, default_timeout_secs)) = match docker_mode {
             DockerMode::Off => None,
             DockerMode::Dind => Some((DIND_READY_PATH, DIND_FAILED_PATH, DIND_READY_TIMEOUT_SECS)),
             DockerMode::Host => Some((
@@ -1652,6 +1646,8 @@ impl Provider for DockerProvider {
                 HOST_DOCKER_READY_TIMEOUT_SECS,
             )),
         } {
+            let timeout_secs = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?
+                .unwrap_or(default_timeout_secs);
             let (exit_code, _stdout, stderr) = self
                 .exec_collect_output(
                     &id.0,
@@ -1670,7 +1666,8 @@ impl Provider for DockerProvider {
                 .await?;
             if exit_code != 0 {
                 return Err(ProviderError::Other(format!(
-                    "nested Docker (`docker = \"{}\"`) failed to become ready in Sandbox `{}`: {}",
+                    "nested Docker (`docker = \"{}\"`) failed to become ready in Sandbox `{}` \
+                     (raise timeout via {ENV_DOCKER_TIMEOUT_SECS}): {}",
                     docker_mode.as_str(),
                     id.0,
                     stderr.trim()
@@ -2063,7 +2060,7 @@ impl AsyncWrite for DockerExecStream {
     }
 }
 
-fn parse_optional_timeout_env(var: &'static str) -> Result<Option<u64>, ProviderError> {
+pub(crate) fn parse_optional_timeout_env(var: &'static str) -> Result<Option<u64>, ProviderError> {
     match std::env::var(var) {
         Ok(raw) => {
             let parsed = raw

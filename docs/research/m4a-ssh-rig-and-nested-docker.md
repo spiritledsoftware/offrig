@@ -32,7 +32,7 @@ Verified directly against `bollard 0.21.1` and `bollard-stubs 1.53.1-rc.29.3.1` 
 ## 4. Podman Docker-Compat API Notes
 
 - **Tag normalization:** Podman prefixes locally built/committed short image names with `localhost/` in `RepoTags` (e.g., `localhost/offrig/base:...`), so `list_snapshots` strips `localhost/` on `offrig/` tags.
-- **Build/pull stream errors:** Check both `info.error_detail.and_then(|d| d.message)` and `info.error` so Podman errors populating only `error` are never ignored.
+- **Build/pull stream errors:** `bollard-stubs 1.53.1` models `error_detail` (`message` + `code`) on `BuildInfo`/`CreateImageInfo` (the legacy top-level `error` field was removed upstream in `bollard 0.21`), so `DockerProvider` checks `error_detail` (`message` with `code` fallback) and immediately verifies the built/pulled image via `inspect_image`.
 - **Rootless DinD & SELinux host socket:** Rootless Podman/Docker hosts cannot run privileged nested `dockerd` reliably inside an unprivileged user namespace (`supports_dind = false` when `rootless == true`). On SELinux-enforcing Podman hosts, `HostConfig.security_opt = Some(vec!["label=disable".to_string()])` permits connecting to a bind-mounted host Podman socket.
 
 ## 5. Ubuntu 24.04 Docker Packages & In-Sandbox DinD / `offrigd`

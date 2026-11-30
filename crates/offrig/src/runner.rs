@@ -1237,8 +1237,8 @@ async fn execute_on_acquired_sandbox_core(
     {
         let short_wt = &req.layout.worktree_hash[..req.layout.worktree_hash.len().min(12)];
         let compose_project = if req.isolated {
-            let suffix = sandbox_name.rsplit('-').next().unwrap_or("iso");
-            format!("offrig-{short_wt}-{suffix}")
+            let iso_hash = blake3::hash(sandbox.id.0.as_bytes()).to_hex();
+            format!("offrig-{short_wt}-{}", &iso_hash[..8])
         } else {
             format!("offrig-{short_wt}")
         };

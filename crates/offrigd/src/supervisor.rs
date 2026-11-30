@@ -390,7 +390,7 @@ pub(crate) fn run_wait_ready(ready: &Path, failed: &Path, timeout_secs: u64) -> 
         }
         if Instant::now() >= deadline {
             eprintln!(
-                "docker_ready_timeout exceeded after {}s waiting for `{}` (configured via `--timeout-secs`)",
+                "docker_ready_timeout exceeded after {}s waiting for `{}` (raise via `OFFRIG_DOCKER_TIMEOUT_SECS`)",
                 timeout_secs.max(1),
                 ready.display()
             );

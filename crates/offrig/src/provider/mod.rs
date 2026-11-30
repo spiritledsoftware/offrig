@@ -19,6 +19,11 @@ use crate::config::{DockerMode, RigConfig, RigProviderConfig};
 use crate::error::OffrigError;
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::ssh::SshDockerTransport;
+pub use crate::provider::ssh::{
+    RemoteSocketProbeResult, check_ssh_binary, check_ssh_connectivity,
+    probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
+    ssh_probe_timeout,
+};
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}

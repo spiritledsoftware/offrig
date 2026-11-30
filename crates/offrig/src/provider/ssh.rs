@@ -31,6 +31,16 @@ const SERVER_ALIVE_COUNT_MAX: u64 = 3;
 
 static BRIDGE_NONCE: AtomicU64 = AtomicU64::new(1);
 
+/// Resolve the SSH probe / connect timeout, honoring `OFFRIG_DOCKER_TIMEOUT_SECS`
+/// (defaulting to `15s` for remote SSH Rigs).
+pub fn ssh_probe_timeout() -> Result<Duration, ProviderError> {
+    let secs = crate::provider::docker::parse_optional_timeout_env(
+        crate::provider::docker::ENV_DOCKER_TIMEOUT_SECS,
+    )?
+    .unwrap_or(15);
+    Ok(Duration::from_secs(secs))
+}
+
 /// Resolve the `ssh` binary to invoke (`OFFRIG_SSH_BIN` if non-empty, otherwise `"ssh"`).
 pub fn resolve_ssh_bin() -> String {
     std::env::var(ENV_OFFRIG_SSH_BIN)
@@ -279,9 +289,7 @@ impl SshDockerTransport {
         ssh_bin: impl Into<String>,
         socket_dir_override: Option<PathBuf>,
     ) -> Self {
-        let connect_timeout_secs = crate::provider::docker::ssh_probe_timeout()
-            .map(|d| d.as_secs())
-            .unwrap_or(15);
+        let connect_timeout_secs = ssh_probe_timeout().map(|d| d.as_secs()).unwrap_or(15);
         Self {
             host: host.into(),
             remote_socket: remote_socket.unwrap_or_else(|| DEFAULT_SSH_DOCKER_SOCKET.to_string()),
