@@ -248,6 +248,8 @@ pub struct SnapshotInfo {
     pub kind: SnapshotKind,
     pub name: Option<String>,
     pub env_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_env_hash: Option<String>,
     pub repo: Option<String>,
     pub lock_hash: Option<String>,
     pub arch: Option<TargetArch>,
@@ -307,7 +309,6 @@ pub struct CreateSandboxReq {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxFilter {
-    pub id: Option<SandboxId>,
     pub kind: Option<SandboxKind>,
     pub worktree_hash: Option<String>,
     pub repo_id: Option<String>,

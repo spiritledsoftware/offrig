@@ -716,24 +716,12 @@ pub fn compute_custom_dockerfile_hash(
     let mut files_to_hash: BTreeSet<String> = BTreeSet::new();
     match parse_dockerfile_copy_inputs(&df_text) {
         DockerfileCopyInputs::FullContextFallback => {
-            collect_context_files(
-                worktree_root,
-                worktree_root,
-                &canonical_root,
-                &ignore,
-                &mut files_to_hash,
-            )?;
+            collect_context_files(worktree_root, worktree_root, &ignore, &mut files_to_hash)?;
         }
         DockerfileCopyInputs::Referenced(specs) => {
             if !specs.is_empty() {
                 let mut all_context = BTreeSet::new();
-                collect_context_files(
-                    worktree_root,
-                    worktree_root,
-                    &canonical_root,
-                    &ignore,
-                    &mut all_context,
-                )?;
+                collect_context_files(worktree_root, worktree_root, &ignore, &mut all_context)?;
                 for spec in specs {
                     let norm_spec = spec.trim_start_matches("./").trim_matches('/');
                     if norm_spec.is_empty() || norm_spec == "." {
@@ -795,7 +783,6 @@ pub fn compute_custom_dockerfile_hash(
 fn collect_context_files(
     root: &Path,
     dir: &Path,
-    canonical_root: &Path,
     ignore: &DockerignoreRules,
     out: &mut BTreeSet<String>,
 ) -> Result<(), ProviderError> {
@@ -821,16 +808,8 @@ fn collect_context_files(
             if ignore.can_prune_dir(&rel_posix) {
                 continue;
             }
-            collect_context_files(root, &path, canonical_root, ignore, out)?;
+            collect_context_files(root, &path, ignore, out)?;
         } else if !ignore.is_ignored(&rel_posix) {
-            if meta.file_type().is_symlink()
-                && let Ok(resolved) = fs::canonicalize(&path)
-                && !resolved.starts_with(canonical_root)
-            {
-                return Err(ProviderError::ImageBuild(format!(
-                    "symlink `{rel_posix}` escapes the Worktree root"
-                )));
-            }
             out.insert(rel_posix);
         }
     }
@@ -873,21 +852,26 @@ pub fn stream_worktree_tar_context(
         tar.follow_symlinks(false);
         let res = (|| -> io::Result<()> {
             let mut files = BTreeSet::new();
-            collect_context_files(
-                &worktree_root,
-                &worktree_root,
-                &canonical_root,
-                &ignore,
-                &mut files,
-            )
-            .map_err(|err| io::Error::other(err.to_string()))?;
+            collect_context_files(&worktree_root, &worktree_root, &ignore, &mut files)
+                .map_err(|err| io::Error::other(err.to_string()))?;
             // Always ensure the Dockerfile itself is present even if matched by `.dockerignore`.
             files.insert(dockerfile_rel.clone());
             for rel in files {
                 let full = worktree_root.join(&rel);
-                if full.exists() || fs::symlink_metadata(&full).is_ok() {
-                    tar.append_path_with_name(&full, &rel)?;
+                let Ok(meta) = fs::symlink_metadata(&full) else {
+                    continue;
+                };
+                // Referenced escaping symlinks are already rejected during env_hash computation;
+                // skip any unreferenced escaping/broken symlinks rather than sending them to Docker.
+                if meta.file_type().is_symlink() {
+                    let Ok(resolved) = fs::canonicalize(&full) else {
+                        continue;
+                    };
+                    if !resolved.starts_with(&canonical_root) {
+                        continue;
+                    }
                 }
+                tar.append_path_with_name(&full, &rel)?;
             }
             let mut sink = tar.into_inner()?;
             sink.flush()?;
@@ -1029,5 +1013,43 @@ COPY ["src", "/app/src"]
         assert!(names.contains(&"Dockerfile".to_string()));
         assert!(names.contains(&"offrig-setup.sh".to_string()));
         assert!(names.contains(&"offrig-mise/.config/mise.toml".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_dockerfile_hash_ignores_unreferenced_escaping_symlinks_and_rejects_referenced() {
+        let base = std::env::temp_dir().join(format!(
+            "offrig-base-image-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let outer = base.join("outer");
+        let wt = base.join("wt");
+        fs::create_dir_all(&outer).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let outside_file = outer.join("outside.txt");
+        fs::write(&outside_file, "secret").unwrap();
+
+        fs::write(wt.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(
+            wt.join("Dockerfile"),
+            "FROM alpine:3.20\nCOPY Cargo.toml /app/\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_file, wt.join("unreferenced-link")).unwrap();
+
+        let h = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64)
+            .expect("unreferenced escaping symlink must not fail env_hash");
+        assert_eq!(h.len(), 64);
+
+        fs::write(
+            wt.join("Dockerfile"),
+            "FROM alpine:3.20\nCOPY unreferenced-link /app/\n",
+        )
+        .unwrap();
+        let err = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64)
+            .expect_err("referenced escaping symlink must be rejected");
+        assert!(err.to_string().contains("escapes the Worktree root"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

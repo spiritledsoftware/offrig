@@ -304,7 +304,6 @@ pub async fn run_status_with_config(
 
     let sandbox = provider
         .list_sandboxes(&SandboxFilter {
-            id: None,
             kind: Some(SandboxKind::Sandbox),
             worktree_hash: Some(layout.worktree_hash.clone()),
             repo_id: None,
@@ -518,6 +517,25 @@ pub async fn run_snap_with_config(
                 *force && matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All);
             let base_spec =
                 plan_base_snapshot(&layout.root, cfg, caps.arch, base_force, *no_cache)?;
+            let deps_plan = if matches!(target, SnapBuildTarget::Deps | SnapBuildTarget::All) {
+                let plan =
+                    resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
+                for w in plan.warnings() {
+                    eprintln!("offrig: warning: {w}");
+                }
+                if *target == SnapBuildTarget::Deps
+                    && matches!(plan, DepsPlan::Disabled | DepsPlan::None)
+                {
+                    return Err(OffrigError::Config(
+                        "cannot build Deps Snapshot: `[deps]` is disabled or no lockfiles were detected"
+                            .to_string(),
+                    ));
+                }
+                Some(plan)
+            } else {
+                None
+            };
+
             let base_ref = store.ensure_base(&base_spec).await?;
 
             let mut out = String::new();
@@ -529,12 +547,7 @@ pub async fn run_snap_with_config(
                 ));
             }
 
-            if matches!(target, SnapBuildTarget::Deps | SnapBuildTarget::All) {
-                let deps_plan =
-                    resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_ref.env_hash)?;
-                for w in deps_plan.warnings() {
-                    eprintln!("offrig: warning: {w}");
-                }
+            if let Some(deps_plan) = deps_plan {
                 match &deps_plan {
                     DepsPlan::Active { lock_hash, .. } => {
                         let existing = if *force {
@@ -570,12 +583,6 @@ pub async fn run_snap_with_config(
                         ));
                     }
                     DepsPlan::Disabled | DepsPlan::None => {
-                        if *target == SnapBuildTarget::Deps {
-                            return Err(OffrigError::Config(
-                                "cannot build Deps Snapshot: `[deps]` is disabled or no lockfiles were detected"
-                                    .to_string(),
-                            ));
-                        }
                         eprintln!(
                             "offrig: skipping Deps Snapshot (no lockfiles detected or `[deps]` disabled)"
                         );
@@ -695,7 +702,6 @@ pub async fn run_snap_with_config(
             // Replace current Worktree's persistent Sandbox non-interactively.
             let existing = provider
                 .list_sandboxes(&SandboxFilter {
-                    id: None,
                     kind: Some(SandboxKind::Sandbox),
                     worktree_hash: Some(layout.worktree_hash.clone()),
                     repo_id: None,
@@ -850,7 +856,6 @@ pub async fn run_sandbox_with_config(
         SandboxCommand::Ls { all, json, .. } => {
             let sandboxes = provider
                 .list_sandboxes(&SandboxFilter {
-                    id: None,
                     kind: None,
                     worktree_hash: None,
                     repo_id: (!*all).then(|| layout.repo_id.clone()),
@@ -889,21 +894,7 @@ pub async fn run_sandbox_with_config(
         }
 
         SandboxCommand::Status { target, json, .. } => {
-            let mut sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            // Hydrate detailed container resources + applied-lock-hash when queried by explicit target.
-            if target.is_some()
-                && let Some(detailed) = provider
-                    .list_sandboxes(&SandboxFilter {
-                        id: Some(sb.id.clone()),
-                        include_ephemeral: true,
-                        ..Default::default()
-                    })
-                    .await?
-                    .into_iter()
-                    .next()
-            {
-                sb = detailed;
-            }
+            let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
             let (env_drifted, lock_drifted) = if sb.worktree_hash == layout.worktree_hash {
                 let caps = provider.probe().await?;
                 let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
@@ -1026,7 +1017,6 @@ pub async fn run_sandbox_with_config(
 
             let existing = provider
                 .list_sandboxes(&SandboxFilter {
-                    id: None,
                     kind: Some(SandboxKind::Sandbox),
                     worktree_hash: Some(layout.worktree_hash.clone()),
                     repo_id: None,
@@ -1124,7 +1114,6 @@ async fn find_current_worktree_sandbox(
 ) -> Result<SandboxInfo, OffrigError> {
     provider
         .list_sandboxes(&SandboxFilter {
-            id: None,
             kind: Some(SandboxKind::Sandbox),
             worktree_hash: Some(layout.worktree_hash.clone()),
             repo_id: None,

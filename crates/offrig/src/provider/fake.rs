@@ -159,6 +159,7 @@ impl Provider for FakeProvider {
                             kind: SnapshotKind::BaseIntermediate,
                             name: None,
                             env_hash: raw_hash.clone(),
+                            parent_env_hash: None,
                             repo: None,
                             lock_hash: None,
                             arch: Some(spec.arch),
@@ -181,18 +182,22 @@ impl Provider for FakeProvider {
         labels.insert("dev.offrig.managed".to_string(), "true".to_string());
         labels.insert("dev.offrig.kind".to_string(), "base".to_string());
         labels.insert("dev.offrig.env_hash".to_string(), spec.env_hash.clone());
-        match &spec.build {
+        let parent_env_hash = match &spec.build {
             BaseSnapshotBuild::CuratedDerived { base_env_hash, .. } => {
                 labels.insert(
                     "dev.offrig.parent_env_hash".to_string(),
                     base_env_hash.clone(),
                 );
+                Some(base_env_hash.clone())
             }
             BaseSnapshotBuild::CustomDockerfile { raw_hash, .. } => {
                 labels.insert("dev.offrig.parent_env_hash".to_string(), raw_hash.clone());
+                Some(raw_hash.clone())
             }
-            BaseSnapshotBuild::CuratedDefault { .. } | BaseSnapshotBuild::CustomImage { .. } => {}
-        }
+            BaseSnapshotBuild::CuratedDefault { .. } | BaseSnapshotBuild::CustomImage { .. } => {
+                None
+            }
+        };
         labels.insert(
             "dev.offrig.arch".to_string(),
             spec.arch.as_str().to_string(),
@@ -208,6 +213,7 @@ impl Provider for FakeProvider {
                     kind: SnapshotKind::Base,
                     name: None,
                     env_hash: spec.env_hash.clone(),
+                    parent_env_hash,
                     repo: None,
                     lock_hash: None,
                     arch: Some(spec.arch),
@@ -314,6 +320,7 @@ impl Provider for FakeProvider {
                     kind: meta.kind,
                     name: meta.name.clone(),
                     env_hash: meta.env_hash.clone(),
+                    parent_env_hash: None,
                     repo: meta.repo.clone(),
                     lock_hash: meta.lock_hash.clone(),
                     arch: Some(meta.arch),
@@ -571,7 +578,6 @@ impl Provider for FakeProvider {
         Ok(guard
             .sandboxes
             .values()
-            .filter(|sb| filter.id.as_ref().is_none_or(|id| sb.info.id == *id))
             .filter(|sb| {
                 if let Some(kind) = filter.kind {
                     sb.info.kind == kind

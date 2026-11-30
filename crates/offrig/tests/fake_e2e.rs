@@ -937,6 +937,37 @@ disk_mib = 10240
     assert_eq!(snap_ls_val["snapshots"].as_array().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn snap_build_deps_fails_fast_without_building_base_when_absent_or_disabled() {
+    let wt = TempDir::new("snap-build-deps-fast-fail");
+    fs::write(wt.path().join("README.md"), b"no lockfile here\n").unwrap();
+    let layout = WorktreeLayout::discover(wt.path()).unwrap();
+    let cfg = load_isolated_config(wt.path());
+
+    let state = TempDir::new("snap-build-deps-fast-fail-state");
+    let provider = FakeProvider::new(offrigd_bin(), state.path().to_path_buf());
+
+    let err = run_snap_with_config(
+        &provider,
+        &cfg,
+        &layout,
+        &SnapCommand::Build {
+            target: SnapBuildTarget::Deps,
+            force: false,
+            no_cache: false,
+            rig: Some("local".to_string()),
+        },
+    )
+    .await
+    .expect_err("`snap build deps` must fail 125 when no lockfiles exist");
+    assert_eq!(err.exit_code(), 125);
+    assert_eq!(
+        provider.base_build_count(),
+        0,
+        "`snap build deps` must not pull/build Layer 0 before failing on missing deps"
+    );
+}
+
 #[test]
 fn m2_init_generates_valid_offrig_toml_for_zero_one_and_polyglot_lockfiles() {
     for (label, files) in [

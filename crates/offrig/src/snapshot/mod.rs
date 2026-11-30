@@ -978,6 +978,17 @@ pub fn plan_prune(
         }
     }
 
+    // 2a. Any Deps Snapshot kept by `--older-than` (newer than the cutoff) also protects its
+    //     parent Base Snapshot (and transitively any parent BaseIntermediate).
+    for s in snapshots {
+        if s.kind == SnapshotKind::Deps && !passes_age_filter(s) {
+            protected_ids.insert(s.id.0.clone());
+            if !s.env_hash.is_empty() {
+                protected_env_hashes.insert(s.env_hash.clone());
+            }
+        }
+    }
+
     // 2b. Propagate protection from kept/protected Base Snapshots to their parent Base or
     //     BaseIntermediate Snapshots (e.g. CuratedDerived -> CuratedDefault,
     //     CustomDockerfile wrapper -> BaseIntermediate) so parent layers are never pruned
@@ -990,9 +1001,9 @@ pub fn plan_prune(
                     || protected_env_hashes.contains(&s.env_hash)
                     || !passes_age_filter(s);
                 if base_kept
-                    && let Some(parent_hash) = s.labels.get("dev.offrig.parent_env_hash")
+                    && let Some(parent_hash) = s.parent_env_hash.as_deref()
                     && !parent_hash.is_empty()
-                    && protected_env_hashes.insert(parent_hash.clone())
+                    && protected_env_hashes.insert(parent_hash.to_string())
                 {
                     added = true;
                 }
@@ -1214,6 +1225,7 @@ mod tests {
                 name: (kind == SnapshotKind::Saved)
                     .then(|| tag.trim_start_matches("offrig/saved:").to_string()),
                 env_hash: env.to_string(),
+                parent_env_hash: None,
                 repo: repo.map(str::to_owned),
                 lock_hash: (kind == SnapshotKind::Deps).then(|| format!("lock-{id}")),
                 arch: Some(TargetArch::X86_64),
@@ -1304,7 +1316,7 @@ mod tests {
         assert!(keep_ids.contains(&"b1"));
         assert!(keep_ids.contains(&"d2"));
 
-        // Verify a kept child Base protects its parent BaseIntermediate (via `dev.offrig.parent_env_hash`).
+        // Verify a kept child Base protects its parent BaseIntermediate (via `parent_env_hash`).
         let mut child_base = mk(
             "b-child",
             "offrig/base:x86_64-child",
@@ -1313,10 +1325,7 @@ mod tests {
             None,
             "2026-11-01T00:00:00Z",
         );
-        child_base.labels.insert(
-            "dev.offrig.parent_env_hash".to_string(),
-            "raw-parent".to_string(),
-        );
+        child_base.parent_env_hash = Some("raw-parent".to_string());
         let raw_parent = mk(
             "r-parent",
             "offrig/base-raw:x86_64-parent",
@@ -1334,7 +1343,7 @@ mod tests {
             "2026-11-01T00:00:00Z",
         );
         let plan2 = plan_prune(
-            &[child_base, raw_parent, raw_orphan],
+            &[child_base.clone(), raw_parent.clone(), raw_orphan.clone()],
             &[],
             0,
             None,
@@ -1343,6 +1352,27 @@ mod tests {
         );
         let del2: Vec<&str> = plan2.to_delete.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(del2, vec!["r-orphan"]);
+
+        // Verify an age-kept Deps Snapshot (`--keep 0 --older-than 7d`) also protects its older
+        // parent Base and transitive BaseIntermediate.
+        let recent_deps = mk(
+            "d-recent",
+            "offrig/deps:repo-x86_64-recent",
+            SnapshotKind::Deps,
+            "env-cur",
+            Some("repo"),
+            "2026-11-29T12:00:00Z",
+        );
+        let plan3 = plan_prune(
+            &[child_base, raw_parent, raw_orphan, recent_deps],
+            &[],
+            0,
+            Some(time::Duration::days(7)),
+            None,
+            now,
+        );
+        let del3: Vec<&str> = plan3.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(del3, vec!["r-orphan"]);
     }
 
     #[test]

@@ -28,8 +28,8 @@ use tokio::sync::OnceCell;
 
 use crate::provider::base_image::{
     base_intermediate_tag, base_snapshot_tag, build_dockerfile_tar_context,
-    build_wrapper_tar_context, render_curated_derived_dockerfile, render_custom_wrapper_dockerfile,
-    stream_worktree_tar_context,
+    build_wrapper_tar_context, deps_snapshot_tag, render_curated_derived_dockerfile,
+    render_custom_wrapper_dockerfile, saved_snapshot_tag, stream_worktree_tar_context,
 };
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator, pack_worker_archive};
 use crate::provider::{
@@ -992,7 +992,7 @@ impl Provider for DockerProvider {
             Some(vec!["/bin/sh".to_string()])
         };
 
-        let (repo_name, tag_name) = match meta.kind {
+        let full_tag = match meta.kind {
             SnapshotKind::Deps => {
                 let repo = meta.repo.as_deref().ok_or_else(|| {
                     ProviderError::Other("Deps Snapshot requires `repo` metadata".to_string())
@@ -1000,17 +1000,13 @@ impl Provider for DockerProvider {
                 let lock = meta.lock_hash.as_deref().ok_or_else(|| {
                     ProviderError::Other("Deps Snapshot requires `lock_hash` metadata".to_string())
                 })?;
-                let short = &lock[..lock.len().min(12)];
-                (
-                    "offrig/deps",
-                    format!("{repo}-{}-{short}", meta.arch.as_str()),
-                )
+                deps_snapshot_tag(repo, meta.arch, lock)
             }
             SnapshotKind::Saved => {
                 let name = meta.name.as_deref().ok_or_else(|| {
                     ProviderError::Other("Saved Snapshot requires `name` metadata".to_string())
                 })?;
-                ("offrig/saved", name.to_string())
+                saved_snapshot_tag(name)
             }
             other => {
                 return Err(ProviderError::Other(format!(
@@ -1018,7 +1014,9 @@ impl Provider for DockerProvider {
                 )));
             }
         };
-        let full_tag = format!("{repo_name}:{tag_name}");
+        let (repo_name, tag_name) = full_tag
+            .split_once(':')
+            .expect("snapshot tag always contains ':'");
 
         let mut labels: HashMap<String, String> = HashMap::new();
         labels.insert("dev.offrig.managed".to_string(), "true".to_string());
@@ -1057,7 +1055,7 @@ impl Provider for DockerProvider {
         let opts = CommitContainerOptionsBuilder::default()
             .container(&sandbox_id.0)
             .repo(repo_name)
-            .tag(&tag_name)
+            .tag(tag_name)
             .pause(true)
             .build();
 
@@ -1146,6 +1144,7 @@ impl Provider for DockerProvider {
                 kind,
                 name: non_empty_label(&labels, "dev.offrig.name"),
                 env_hash: non_empty_label(&labels, "dev.offrig.env_hash").unwrap_or_default(),
+                parent_env_hash: non_empty_label(&labels, "dev.offrig.parent_env_hash"),
                 repo: non_empty_label(&labels, "dev.offrig.repo"),
                 lock_hash: non_empty_label(&labels, "dev.offrig.lock_hash"),
                 arch: non_empty_label(&labels, "dev.offrig.arch")
@@ -1378,13 +1377,6 @@ impl Provider for DockerProvider {
         &self,
         filter: &SandboxFilter,
     ) -> Result<Vec<SandboxInfo>, ProviderError> {
-        if let Some(ref target_id) = filter.id {
-            return match self.inspect_sandbox_info(&target_id.0).await {
-                Ok(info) => Ok(vec![info]),
-                Err(ProviderError::SandboxNotFound(_)) => Ok(Vec::new()),
-                Err(err) => Err(err),
-            };
-        }
         let control = self.control().await?;
         let mut label_filters = vec!["dev.offrig.managed=true".to_string()];
         if let Some(kind) = filter.kind {
@@ -1412,57 +1404,17 @@ impl Provider for DockerProvider {
             .await
             .map_err(|err| self.map_control_err("failed listing Sandboxes", err))?;
 
-        let detailed_single = filter.worktree_hash.is_some();
         let mut out = Vec::new();
         for c in containers {
             let Some(id) = c.id else {
                 continue;
             };
-            if detailed_single && let Ok(info) = self.inspect_sandbox_info(&id).await {
-                out.push(info);
-                continue;
+            match self.inspect_sandbox_info(&id).await {
+                Ok(info) => out.push(info),
+                // Skip Sandboxes removed concurrently between list and inspect.
+                Err(ProviderError::SandboxNotFound(_)) => continue,
+                Err(err) => return Err(err),
             }
-            let name = c
-                .names
-                .and_then(|mut names| names.drain(..).next())
-                .map(|n| n.trim_start_matches('/').to_string())
-                .unwrap_or_else(|| id.clone());
-            let labels: BTreeMap<String, String> =
-                c.labels.unwrap_or_default().into_iter().collect();
-            let kind = labels
-                .get("dev.offrig.kind")
-                .and_then(|k| SandboxKind::from_label(k))
-                .unwrap_or(SandboxKind::Sandbox);
-            let state = match c
-                .state
-                .map(|s| s.to_string().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("running") => SandboxState::Running,
-                Some("created") => SandboxState::Created,
-                Some("exited") | Some("stopped") => SandboxState::Stopped,
-                Some(other) => SandboxState::Other(other.to_string()),
-                None => SandboxState::Other("unknown".to_string()),
-            };
-            out.push(SandboxInfo {
-                id: SandboxId(id),
-                name,
-                kind,
-                state,
-                env_hash: non_empty_label(&labels, "dev.offrig.env_hash").unwrap_or_default(),
-                lock_hash: non_empty_label(&labels, "dev.offrig.lock_hash").unwrap_or_default(),
-                applied_lock_hash: None,
-                worktree_hash: non_empty_label(&labels, "dev.offrig.worktree").unwrap_or_default(),
-                worktree_path: non_empty_label(&labels, "dev.offrig.worktree_path"),
-                repo_id: non_empty_label(&labels, "dev.offrig.repo"),
-                image: c.image,
-                image_id: c.image_id,
-                arch: non_empty_label(&labels, "dev.offrig.arch")
-                    .and_then(|a| TargetArch::parse(&a)),
-                created_at: non_empty_label(&labels, "dev.offrig.created_at"),
-                resources: ResourceSpec::default(),
-                labels,
-            });
         }
         Ok(out)
     }

@@ -33,7 +33,7 @@ const STDIN_CHANNEL_CAPACITY: usize = 8;
 const FORCE_KILL_TIMEOUT: Duration = Duration::from_millis(250);
 const ISOLATED_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Non-login interactive shell trampoline preserving container `ENV PATH` / `mise` shims.
+/// Non-login interactive shell trampoline preserving Sandbox `ENV PATH` / `mise` shims.
 pub fn shell_trampoline_argv() -> Vec<String> {
     vec![
         "/bin/sh".to_string(),
@@ -291,7 +291,6 @@ async fn acquire_sandbox_for_run(
 
     let existing = provider
         .list_sandboxes(&SandboxFilter {
-            id: None,
             kind: Some(SandboxKind::Sandbox),
             worktree_hash: Some(layout.worktree_hash.clone()),
             repo_id: None,
