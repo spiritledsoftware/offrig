@@ -84,7 +84,8 @@ ports = [3000]
 
 When a repo specifies no custom `image` or `dockerfile`, **Base Snapshots** start from `offrig`'s digest-pinned Ubuntu glibc image (never Alpine, avoiding musl/glibc incompatibilities for native Node, Python, Rust, and Playwright binaries):
 
-- **Preinstalled system layer:** `build-essential`, `pkg-config`, `libssl-dev`, `zlib1g-dev`, `libffi-dev`, `curl`, `git`, `ripgrep`, `fd-find`, `jq`, `ca-certificates`, `locales` (`en_US.UTF-8`), `procps`, `iproute2`, `openssh-client`, and `mise` with shims on `PATH` (`/usr/local/share/mise/shims`).
+- **Runtime user and permissions:** Runs as non-root `ubuntu` (UID 1000) owning `/workspace`, `/var/lib/offrig`, and `/var/cache/offrig/*`, with passwordless `sudo` for interactive debugging and setup hooks, while `/usr/local/lib/offrig/offrigd` stays `root:root` (`0755`) ([ADR-0008](../adr/0008-non-root-sandbox-user-and-prestart-worker-injection.md)).
+- **Preinstalled system layer:** `build-essential`, `pkg-config`, `libssl-dev`, `zlib1g-dev`, `libffi-dev`, `curl`, `git`, `ripgrep`, `fd-find`, `jq`, `ca-certificates`, `locales` (`en_US.UTF-8`), `procps`, `iproute2`, `openssh-client`, `sudo`, `xz-utils`, and version-pinned `mise` with shims on `PATH` (`/var/cache/offrig/mise/shims`).
 - **Off-repo cache layout inside the Sandbox rootfs (`/var/cache/offrig/`):**
   - `PNPM_HOME` + global `~/.config/pnpm/config.yaml` (`storeDir: /var/cache/offrig/pnpm-store`, `confirmModulesPurge: false`). Because `/workspace` is native Linux filesystem rather than FUSE, standard project virtual stores hard-link directly from `/var/cache/offrig/pnpm-store` at native disk speed with zero `EXDEV` and without `cloudpid`'s TypeScript global-virtual-store resolution quirk.
   - `CARGO_HOME=/var/cache/offrig/cargo`

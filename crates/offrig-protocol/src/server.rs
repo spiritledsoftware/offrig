@@ -11,12 +11,12 @@ use crate::driver::{StreamPermit, YamuxStream, spawn_yamux_driver};
 use crate::handshake::server_handshake;
 use crate::wire::{
     ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, read_envelope, read_msgpack_frame,
+    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SYNC_WORKER_ACK, read_envelope, read_msgpack_frame,
     write_chunked_envelope, write_envelope, write_msgpack_frame, write_substream_error,
 };
 use crate::{
-    ErrorCode, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunStart, ServerHello,
-    StreamTag,
+    ErrorCode, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
+    ServerHello, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest, SyncPlanResponse,
 };
 
 /// Server-side handler trait implemented by `offrigd` (and test fakes) behind the
@@ -28,12 +28,100 @@ pub trait WorkerHandler: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    fn handle_sync_plan(
+        &self,
+        _req: SyncPlanRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SyncPlanResponse, ErrorFrame>> + Send + '_>> {
+        Box::pin(async {
+            Err(ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                "SyncPlan is not supported by this Worker",
+            ))
+        })
+    }
+
+    /// Return `true` if this handler accepts `0x02` `SyncBlob` substreams.
+    fn supports_sync_blob(&self) -> bool {
+        false
+    }
+
+    fn handle_sync_blob(
+        &self,
+        _start: SyncBlobStart,
+        _reader: SyncBlobReader,
+        responder: SyncBlobResponder,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = responder
+                .fail(ErrorFrame::new(
+                    ErrorCode::UnsupportedSubstream,
+                    "SyncBlob is not supported by this Worker",
+                ))
+                .await;
+        })
+    }
+
+    fn handle_run_signal(
+        &self,
+        _run_id: u64,
+        _signal: RunSignalKind,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn handle_run_resize_pty(
+        &self,
+        _run_id: u64,
+        _cols: u16,
+        _rows: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn handle_run(
         &self,
         req: RunStart,
         stdin: RunStdinReader,
         responder: RunResponder,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Worker-side reader for the compressed byte payload of a `0x02` `SyncBlob` substream.
+pub struct SyncBlobReader {
+    reader: tokio::io::ReadHalf<YamuxStream>,
+}
+
+impl SyncBlobReader {
+    /// Read the next chunk of compressed bytes (`Ok(0)` indicates clean client EOF).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ProtocolError> {
+        Ok(self.reader.read(buf).await?)
+    }
+
+    /// Consume the reader and return the underlying `AsyncRead` half.
+    pub fn into_inner(self) -> tokio::io::ReadHalf<YamuxStream> {
+        self.reader
+    }
+}
+
+/// Worker-side responder for finishing a `0x02` `SyncBlob` substream.
+pub struct SyncBlobResponder {
+    writer: tokio::io::WriteHalf<YamuxStream>,
+    limits: ProtocolLimits,
+}
+
+impl SyncBlobResponder {
+    pub async fn finish(mut self, ack: SyncBlobAck) -> Result<(), ProtocolError> {
+        let payload = rmp_serde::to_vec_named(&ack)?;
+        write_envelope(&mut self.writer, SYNC_WORKER_ACK, &payload, &self.limits).await?;
+        let _ = self.writer.shutdown().await;
+        Ok(())
+    }
+
+    pub async fn fail(mut self, err: ErrorFrame) -> Result<(), ProtocolError> {
+        write_substream_error(&mut self.writer, &err, &self.limits).await?;
+        let _ = self.writer.shutdown().await;
+        Ok(())
+    }
 }
 
 /// Worker-side `stdin` reader for an active `0x03` **Run** substream.
@@ -182,6 +270,9 @@ async fn dispatch_substream<H: WorkerHandler>(
         Some(StreamTag::Control) => {
             handle_control_substream(stream, handler, &limits).await;
         }
+        Some(StreamTag::SyncBlob) if handler.supports_sync_blob() => {
+            handle_sync_blob_substream(stream, handler, &limits).await;
+        }
         Some(StreamTag::RunStdio) => {
             handle_run_substream(stream, handler, &limits).await;
         }
@@ -217,10 +308,49 @@ async fn handle_control_substream<H: WorkerHandler>(
             Ok(()) => ControlResponse::Pong,
             Err(err) => ControlResponse::Error(err),
         },
+        Ok(ControlRequest::SyncPlan(req)) => match handler.handle_sync_plan(req).await {
+            Ok(resp) => ControlResponse::SyncPlan(resp),
+            Err(err) => ControlResponse::Error(err),
+        },
+        Ok(ControlRequest::RunSignal { run_id, signal }) => {
+            match handler.handle_run_signal(run_id, signal).await {
+                Ok(()) => ControlResponse::Ok,
+                Err(err) => ControlResponse::Error(err),
+            }
+        }
+        Ok(ControlRequest::RunResizePty { run_id, cols, rows }) => {
+            match handler.handle_run_resize_pty(run_id, cols, rows).await {
+                Ok(()) => ControlResponse::Ok,
+                Err(err) => ControlResponse::Error(err),
+            }
+        }
         Err(err) => ControlResponse::Error(err.to_error_frame()),
     };
     let _ = write_msgpack_frame(&mut stream, &response, limits).await;
     let _ = stream.shutdown().await;
+}
+
+async fn handle_sync_blob_substream<H: WorkerHandler>(
+    mut stream: YamuxStream,
+    handler: Arc<H>,
+    limits: &ProtocolLimits,
+) {
+    let start: SyncBlobStart = match read_msgpack_frame(&mut stream, limits).await {
+        Ok(start) => start,
+        Err(err) => {
+            let _ = write_substream_error(&mut stream, &err.to_error_frame(), limits).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+    };
+
+    let (read_half, write_half) = tokio::io::split(stream);
+    let reader = SyncBlobReader { reader: read_half };
+    let responder = SyncBlobResponder {
+        writer: write_half,
+        limits: limits.clone(),
+    };
+    handler.handle_sync_blob(start, reader, responder).await;
 }
 
 async fn handle_run_substream<H: WorkerHandler>(
@@ -282,6 +412,8 @@ mod tests {
                     .finish(RunComplete {
                         exit_code: 0,
                         signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
                     })
                     .await;
             })

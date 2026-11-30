@@ -47,7 +47,7 @@ jobs:
           for pkg in offrigd offrig-protocol; do
             echo "Checking dependency tree for ${pkg}..."
             tree_out="$(cargo tree --locked -p "${pkg}" -e normal --prefix none)"
-            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap) '; then
+            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap|ignore|tar|serde_json) '; then
               echo "::error::Forbidden dependency found in ${pkg}"
               exit 1
             fi
@@ -107,3 +107,26 @@ jobs:
           test "${proto_ver}" = "1"
         env:
           TARGET: ${{ matrix.target }}
+
+  docker-e2e:
+    name: local Docker Rig E2E (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docker-e2e-x86_64
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build static x86_64 linux-musl offrigd
+        run: cargo build --locked --release -p offrigd --target x86_64-unknown-linux-musl
+      - name: Run real-Docker M1 E2E suite
+        run: cargo test --locked -p offrig --test docker_e2e -- --ignored --test-threads=1
+        env:
+          OFFRIG_WORKER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/offrigd

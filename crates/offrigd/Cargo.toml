@@ -11,5 +11,14 @@ description = "Static Linux Worker binary running inside offrig Sandboxes"
 workspace = true
 
 [dependencies]
+blake3.workspace = true
 offrig-protocol.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "process", "rt-multi-thread", "sync"] }
+pty-process.workspace = true
+rmp-serde.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
+serde.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+zstd.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }

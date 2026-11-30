@@ -11,10 +11,23 @@ description = "Provider-agnostic CLI for offloading commands onto snapshotted re
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bollard.workspace = true
+bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+ignore.workspace = true
 offrig-protocol.workspace = true
+rmp-serde.workspace = true
+rustix = { workspace = true, features = ["stdio", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync"] }
+time.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+zstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["time"] }

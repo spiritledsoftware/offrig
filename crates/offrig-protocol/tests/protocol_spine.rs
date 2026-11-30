@@ -62,6 +62,8 @@ impl WorkerHandler for TestHandler {
                         .finish(RunComplete {
                             exit_code: 7,
                             signal: None,
+                            peak_memory_bytes: None,
+                            cpu_ms: None,
                         })
                         .await;
                 }
@@ -74,6 +76,8 @@ impl WorkerHandler for TestHandler {
                         .finish(RunComplete {
                             exit_code: 0,
                             signal: None,
+                            peak_memory_bytes: None,
+                            cpu_ms: None,
                         })
                         .await;
                 }
@@ -83,6 +87,8 @@ impl WorkerHandler for TestHandler {
                         .finish(RunComplete {
                             exit_code: 0,
                             signal: None,
+                            peak_memory_bytes: None,
+                            cpu_ms: None,
                         })
                         .await;
                 }
@@ -99,6 +105,8 @@ impl WorkerHandler for TestHandler {
                         .finish(RunComplete {
                             exit_code: 0,
                             signal: None,
+                            peak_memory_bytes: None,
+                            cpu_ms: None,
                         })
                         .await;
                 }
@@ -214,6 +222,7 @@ async fn frame_exceeding_limit_names_limit_and_env_var() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
     {
@@ -399,6 +408,7 @@ async fn max_concurrent_streams_limit_returns_typed_error_without_killing_sessio
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();
@@ -459,6 +469,7 @@ async fn max_concurrent_streams_limit_returns_typed_error_without_killing_sessio
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();
@@ -511,6 +522,7 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: false,
+            pty: None,
         })
         .await
         .unwrap();
@@ -536,7 +548,9 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
         complete,
         Some(RunComplete {
             exit_code: 7,
-            signal: None
+            signal: None,
+            peak_memory_bytes: None,
+            cpu_ms: None,
         })
     );
 
@@ -547,6 +561,7 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();
@@ -590,6 +605,7 @@ async fn multiplexed_ping_and_parallel_run_complete_while_slow_run_is_active() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();
@@ -613,6 +629,7 @@ async fn multiplexed_ping_and_parallel_run_complete_while_slow_run_is_active() {
             cwd: None,
             env: Vec::new(),
             stdin_closed: true,
+            pty: None,
         })
         .await
         .unwrap();
@@ -633,7 +650,9 @@ async fn multiplexed_ping_and_parallel_run_complete_while_slow_run_is_active() {
         slow_out.next_event().await.unwrap(),
         Some(RunEvent::Complete(RunComplete {
             exit_code: 0,
-            signal: None
+            signal: None,
+            peak_memory_bytes: None,
+            cpu_ms: None,
         }))
     );
 

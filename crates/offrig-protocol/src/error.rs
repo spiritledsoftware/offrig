@@ -8,6 +8,8 @@ pub enum ErrorCode {
     ProtocolMismatch,
     UnsupportedSubstream,
     InvalidRequest,
+    InvalidPath,
+    SyncFailed,
     CommandNotFound,
     CommandNotExecutable,
     LimitExceeded,

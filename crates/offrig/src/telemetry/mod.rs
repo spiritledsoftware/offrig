@@ -1,0 +1,309 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+
+use crate::error::OffrigError;
+use crate::sync::SyncStats;
+
+pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+static REPORT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Structured error section inside `--json`, `--json=stream`, and `--report-file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Resource & OOM telemetry block (`oom_events` populated in M5; `estimated_cost_usd`
+/// populated by priced cloud Providers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunTelemetry {
+    pub peak_memory_bytes: Option<u64>,
+    pub cpu_ms: Option<u64>,
+    pub oom_events: Vec<OomEvent>,
+    pub estimated_cost_usd: Option<f64>,
+}
+
+/// Structured OOM intervention record (empty in M1; populated by M5 memory guard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OomEvent {
+    pub pid: u32,
+    pub comm: String,
+    pub rss_bytes: u64,
+    pub limit_bytes: u64,
+    pub signal: i32,
+    pub timestamp: String,
+}
+
+/// Placeholder for M3 **Write-back** telemetry (always `null` in M1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WritebackStats {
+    pub files_written: u64,
+    pub files_deleted: u64,
+}
+
+/// Versioned JSON summary envelope (`schema_version: 1`) emitted by `--json`
+/// and written by `--report-file <path>`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RunReport {
+    pub schema_version: u32,
+    pub exit_code: i32,
+    pub signal: Option<i32>,
+    pub duration_ms: u64,
+    pub rig: String,
+    pub sandbox: Option<String>,
+    pub sync: Option<SyncStats>,
+    pub writeback: Option<WritebackStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    pub telemetry: RunTelemetry,
+    pub error: Option<ReportError>,
+}
+
+/// Context needed to construct a structured error `RunReport`.
+#[derive(Debug, Clone)]
+pub struct ErrorEnvelopeContext {
+    pub rig: String,
+    pub sandbox: Option<String>,
+    pub sync: Option<SyncStats>,
+    pub duration_ms: u64,
+    pub include_streams: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl ErrorEnvelopeContext {
+    pub fn early(rig: impl Into<String>, include_streams: bool) -> Self {
+        Self {
+            rig: rig.into(),
+            sandbox: None,
+            sync: None,
+            duration_ms: 0,
+            include_streams,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+}
+
+impl RunReport {
+    pub fn error_envelope(ctx: ErrorEnvelopeContext, err: &OffrigError) -> Self {
+        Self {
+            schema_version: TELEMETRY_SCHEMA_VERSION,
+            exit_code: i32::from(err.exit_code()),
+            signal: None,
+            duration_ms: ctx.duration_ms,
+            rig: ctx.rig,
+            sandbox: ctx.sandbox,
+            sync: ctx.sync,
+            writeback: None,
+            stdout: ctx.include_streams.then_some(ctx.stdout),
+            stderr: ctx.include_streams.then_some(ctx.stderr),
+            telemetry: RunTelemetry::default(),
+            error: Some(ReportError {
+                code: err.error_code().to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    /// Clone this report with `stdout`/`stderr` omitted (for `--report-file` and
+    /// `--json=stream`'s final `run_complete` event).
+    pub fn without_streams(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.stdout = None;
+        cloned.stderr = None;
+        cloned
+    }
+}
+
+/// NDJSON event variants emitted under `--json=stream`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    SyncComplete {
+        schema_version: u32,
+        rig: String,
+        sandbox: String,
+        sync: SyncStats,
+    },
+    RunStart {
+        schema_version: u32,
+        run_id: u64,
+        rig: String,
+        sandbox: String,
+        argv: Vec<String>,
+    },
+    Stdout {
+        data: String,
+    },
+    Stderr {
+        data: String,
+    },
+    RunComplete {
+        #[serde(flatten)]
+        report: Box<RunReport>,
+    },
+    Error {
+        schema_version: u32,
+        exit_code: i32,
+        rig: String,
+        sandbox: Option<String>,
+        error: ReportError,
+    },
+}
+
+/// Buffers up to 3 trailing incomplete UTF-8 bytes across `0x03` output chunks
+/// so valid multi-byte codepoints are never split into spurious `U+FFFD`.
+#[derive(Debug, Default)]
+pub struct Utf8StreamCarry {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamCarry {
+    pub fn push(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.extend_from_slice(chunk);
+
+        let mut out = String::new();
+        let mut slice = combined.as_slice();
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    slice = &[];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Safety by construction: `from_utf8` verified `..valid_up_to`.
+                        out.push_str(&String::from_utf8_lossy(&slice[..valid_up_to]));
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            slice = &slice[valid_up_to + invalid_len..];
+                        }
+                        None => {
+                            // Incomplete trailing multi-byte sequence (1..=3 bytes).
+                            self.pending.extend_from_slice(&slice[valid_up_to..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let leftover = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&leftover).into_owned()
+    }
+}
+
+/// Early validation of `--report-file <path>` before sync/exec starts.
+pub fn validate_report_file_path(path: &Path) -> Result<(), OffrigError> {
+    if path.as_os_str().is_empty() {
+        return Err(OffrigError::ReportFile(
+            "--report-file path must not be empty".to_string(),
+        ));
+    }
+    if path.is_dir() {
+        return Err(OffrigError::ReportFile(format!(
+            "`{}` is a directory",
+            path.display()
+        )));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(OffrigError::ReportFile(format!(
+            "parent directory `{}` does not exist",
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Write a `RunReport` JSON file atomically via sibling temp file + `rename`.
+pub fn write_report_file_atomic(path: &Path, report: &RunReport) -> Result<(), OffrigError> {
+    validate_report_file_path(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report.json");
+    let nonce = REPORT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.offrig-tmp.{}.{nonce}", std::process::id()));
+
+    let json = serde_json::to_vec_pretty(&report.without_streams())
+        .map_err(|err| OffrigError::ReportFile(format!("failed serializing report: {err}")))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&json)?;
+        f.write_all(b"\n")?;
+        f.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(OffrigError::ReportFile(format!(
+            "failed writing `{}`: {err}",
+            path.display()
+        )));
+    }
+
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        OffrigError::ReportFile(format!(
+            "failed committing report file `{}`: {err}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_carry_preserves_split_multibyte_codepoints() {
+        let rocket = "hi 🚀!".as_bytes();
+        // Split right inside the 4-byte emoji.
+        let mut carry = Utf8StreamCarry::default();
+        let part1 = carry.push(&rocket[..5]);
+        let part2 = carry.push(&rocket[5..]);
+        let tail = carry.finish();
+        assert_eq!(format!("{part1}{part2}{tail}"), "hi 🚀!");
+    }
+
+    #[test]
+    fn utf8_carry_replaces_invalid_bytes_and_trailing_truncated_sequence() {
+        let mut carry = Utf8StreamCarry::default();
+        let a = carry.push(&[b'a', 0xff, b'b', 0xf0, 0x9f]);
+        let b = carry.finish();
+        assert_eq!(a, "a\u{FFFD}b");
+        assert_eq!(b, "\u{FFFD}");
+    }
+}
