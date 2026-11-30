@@ -25,8 +25,8 @@ pub use session::{
     RunEvent, RunHandle, RunOutput, RunOutputSummary, RunStdin, SyncBlobWriter, WorkerSession,
 };
 pub use sync::{
-    BlobFileHeader, SyncBlobAck, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
-    SyncPlanRequest, SyncPlanResponse, compute_manifest_digest, normalize_file_mode,
+    BlobFileHeader, SnapshotPrepSummary, SyncBlobAck, SyncBlobStart, SyncCompression, SyncEntry,
+    SyncEntryKind, SyncPlanRequest, SyncPlanResponse, compute_manifest_digest, normalize_file_mode,
     validate_relative_cwd, validate_relative_path, validate_relative_symlink_target,
 };
 pub use wire::{

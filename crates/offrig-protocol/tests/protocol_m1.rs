@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use offrig_protocol::{
     ClientHello, ErrorFrame, PROTOCOL_VERSION, ProtocolLimits, PtySpec, RemoteOnlyRules,
-    RunComplete, RunResponder, RunSignalKind, RunStart, RunStdinReader, ServerHello, SyncBlobAck,
-    SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
-    SyncPlanRequest, SyncPlanResponse, WorkerHandler, WorkerServer, WorkerSession,
-    compute_manifest_digest, normalize_file_mode, validate_relative_cwd, validate_relative_path,
-    validate_relative_symlink_target,
+    RunComplete, RunResponder, RunSignalKind, RunStart, RunStdinReader, ServerHello,
+    SnapshotPrepSummary, SyncBlobAck, SyncBlobReader, SyncBlobResponder, SyncBlobStart,
+    SyncCompression, SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse, WorkerHandler,
+    WorkerServer, WorkerSession, compute_manifest_digest, normalize_file_mode,
+    validate_relative_cwd, validate_relative_path, validate_relative_symlink_target,
 };
 
 #[test]
@@ -43,7 +43,7 @@ fn remote_only_rules_match_all_builtin_patterns_and_ignore_deep_targets() {
         ".nox/lint",
     ] {
         assert!(
-            RemoteOnlyRules::is_remote_only(path),
+            RemoteOnlyRules::is_builtin_remote_only(path),
             "expected `{path}` to be remote-only"
         );
     }
@@ -57,8 +57,68 @@ fn remote_only_rules_match_all_builtin_patterns_and_ignore_deep_targets() {
         "my_node_modules/index.js",
     ] {
         assert!(
-            !RemoteOnlyRules::is_remote_only(synced),
+            !RemoteOnlyRules::is_builtin_remote_only(synced),
             "expected `{synced}` NOT to be remote-only"
+        );
+    }
+}
+
+#[test]
+fn remote_only_rules_support_globs_negation_dir_only_and_pruning() {
+    let rules = RemoteOnlyRules::new(&[
+        "dist/".to_string(),
+        "/build-out/**".to_string(),
+        "apps/*/generated".to_string(),
+        "*.pyc".to_string(),
+        "!node_modules/local-pkg/**".to_string(),
+        "!dist/README.md".to_string(),
+        "!apps/web/generated/keep.ts".to_string(),
+    ])
+    .unwrap();
+
+    // Built-ins remain active, with `!node_modules/local-pkg/**` overriding last-match-wins.
+    assert!(rules.is_remote_only("node_modules/react/index.js"));
+    assert!(!rules.is_remote_only("node_modules/local-pkg/index.js"));
+    assert!(!rules.is_remote_only("node_modules/local-pkg/sub/a.js"));
+
+    // Dir-only `dist/` matches directory and descendants, not a bare file named `dist`.
+    assert!(!rules.is_remote_only("dist"));
+    assert!(rules.is_remote_only_dir("dist"));
+    assert!(rules.is_remote_only("dist/bundle.js"));
+    assert!(!rules.is_remote_only("dist/README.md"));
+
+    // Anchored `/build-out/**` and `apps/*/generated`.
+    assert!(rules.is_remote_only("build-out/a/b.o"));
+    assert!(!rules.is_remote_only("sub/build-out/a.o"));
+    assert!(rules.is_remote_only("apps/api/generated/schema.ts"));
+    assert!(!rules.is_remote_only("apps/web/generated/keep.ts"));
+
+    // Unanchored single-segment wildcard `*.pyc`.
+    assert!(rules.is_remote_only("src/app/mod.pyc"));
+    assert!(!rules.is_remote_only("src/app/mod.py"));
+
+    // O(1) directory pruning: prune `target` and `node_modules/react`, do NOT prune `node_modules`
+    // or `dist` because later anchored negations reach inside them.
+    assert!(rules.should_prune_dir("target"));
+    assert!(rules.should_prune_dir("node_modules/react"));
+    assert!(!rules.should_prune_dir("node_modules"));
+    assert!(!rules.should_prune_dir("dist"));
+    assert!(rules.should_prune_dir("apps/api/generated"));
+    assert!(!rules.should_prune_dir("apps/web/generated"));
+
+    // Unanchored negation `!keep.txt` disables pruning across remote-only dirs.
+    let unanchored_neg = RemoteOnlyRules::new(&["!keep.txt".to_string()]).unwrap();
+    assert!(!unanchored_neg.should_prune_dir("target"));
+    assert!(!unanchored_neg.is_remote_only("target/keep.txt"));
+    assert!(unanchored_neg.is_remote_only("target/other.txt"));
+
+    // Validation rejects invalid patterns.
+    for bad in [
+        "", "   ", "!", "/", "!/", "a//b", "../x", "a/./b", "a\\b", "a\0b",
+    ] {
+        assert!(
+            RemoteOnlyRules::validate_pattern(bad).is_err(),
+            "expected `{bad}` to be rejected"
         );
     }
 }
@@ -142,6 +202,8 @@ struct RecordedControl {
     signals: Vec<(u64, RunSignalKind)>,
     resizes: Vec<(u64, u16, u16)>,
     blob_bytes: Vec<u8>,
+    prep_rules: Vec<Vec<String>>,
+    recorded_lock_hashes: Vec<String>,
 }
 
 struct M1TestHandler {
@@ -157,6 +219,7 @@ impl WorkerHandler for M1TestHandler {
             pid: 99,
             manifest_digest: Some([7u8; 32]),
             started_marker_ns: 1,
+            applied_lock_hash: Some("a".repeat(64)),
         }
     }
 
@@ -170,11 +233,9 @@ impl WorkerHandler for M1TestHandler {
     ) -> Pin<Box<dyn Future<Output = Result<SyncPlanResponse, ErrorFrame>> + Send + '_>> {
         Box::pin(async move {
             match req {
-                SyncPlanRequest::CheckDigest { manifest_digest }
-                    if manifest_digest == [7u8; 32] =>
-                {
-                    Ok(SyncPlanResponse::UpToDate)
-                }
+                SyncPlanRequest::CheckDigest {
+                    manifest_digest, ..
+                } if manifest_digest == [7u8; 32] => Ok(SyncPlanResponse::UpToDate),
                 SyncPlanRequest::CheckDigest { .. } => Ok(SyncPlanResponse::NeedFullManifest),
                 SyncPlanRequest::FullManifest { entries, .. } => Ok(SyncPlanResponse::NeedBlobs {
                     sync_id: 42,
@@ -241,6 +302,35 @@ impl WorkerHandler for M1TestHandler {
         })
     }
 
+    fn handle_snapshot_prep(
+        &self,
+        remote_only: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
+        let recorded = Arc::clone(&self.recorded);
+        Box::pin(async move {
+            recorded.lock().unwrap().prep_rules.push(remote_only);
+            Ok(SnapshotPrepSummary {
+                files_removed: 3,
+                dirs_pruned: 1,
+            })
+        })
+    }
+
+    fn handle_record_lock_hash(
+        &self,
+        lock_hash: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
+        let recorded = Arc::clone(&self.recorded);
+        Box::pin(async move {
+            recorded
+                .lock()
+                .unwrap()
+                .recorded_lock_hashes
+                .push(lock_hash);
+            Ok(())
+        })
+    }
+
     fn handle_run(
         &self,
         req: RunStart,
@@ -294,9 +384,14 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
 
     assert_eq!(session.server_hello().manifest_digest, Some([7u8; 32]));
     assert_eq!(
+        session.server_hello().applied_lock_hash.as_deref(),
+        Some("a".repeat(64).as_str())
+    );
+    assert_eq!(
         session
             .sync_plan(SyncPlanRequest::CheckDigest {
-                manifest_digest: [7u8; 32]
+                manifest_digest: [7u8; 32],
+                remote_only: vec!["dist/".to_string()],
             })
             .await
             .unwrap(),
@@ -314,6 +409,7 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
                     blake3: [3u8; 32],
                 },
             }],
+            remote_only: vec!["dist/".to_string()],
         })
         .await
         .unwrap();
@@ -339,6 +435,18 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
 
     session.send_signal(7, RunSignalKind::Int).await.unwrap();
     session.resize_pty(7, 132, 50).await.unwrap();
+    let prep = session
+        .snapshot_prep(vec!["dist/".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        prep,
+        SnapshotPrepSummary {
+            files_removed: 3,
+            dirs_pruned: 1,
+        }
+    );
+    session.record_lock_hash("b".repeat(64)).await.unwrap();
 
     let run = session
         .start_run(RunStart {
@@ -363,6 +471,8 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
         assert_eq!(rec.blob_bytes, b"compressed-payload");
         assert_eq!(rec.signals, vec![(7, RunSignalKind::Int)]);
         assert_eq!(rec.resizes, vec![(7, 132, 50)]);
+        assert_eq!(rec.prep_rules, vec![vec!["dist/".to_string()]]);
+        assert_eq!(rec.recorded_lock_hashes, vec!["b".repeat(64)]);
     }
 
     session.close().await.unwrap();

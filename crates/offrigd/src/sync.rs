@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use offrig_protocol::{
-    BlobFileHeader, ErrorCode, ErrorFrame, ProtocolLimits, RemoteOnlyRules, SyncBlobAck,
-    SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
-    SyncPlanRequest, SyncPlanResponse, normalize_file_mode, validate_relative_path,
+    BlobFileHeader, ErrorCode, ErrorFrame, ProtocolLimits, RemoteOnlyRules, SnapshotPrepSummary,
+    SyncBlobAck, SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncCompression, SyncEntry,
+    SyncEntryKind, SyncPlanRequest, SyncPlanResponse, normalize_file_mode, validate_relative_path,
     validate_relative_symlink_target,
 };
 use rustix::fs::{FlockOperation, OFlags, flock};
@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 const SYNC_STATE_VERSION: u32 = 1;
 const SYNC_STATE_FILE: &str = "sync-state.bin";
 const SYNC_LOCK_FILE: &str = "sync.lock";
+const APPLIED_LOCK_HASH_FILE: &str = "applied-lock-hash";
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 16;
 
@@ -26,6 +27,8 @@ const STREAM_CHANNEL_CAPACITY: usize = 16;
 struct SyncStateFile {
     version: u32,
     manifest_digest: [u8; 32],
+    #[serde(default)]
+    remote_only: Vec<String>,
     entries: BTreeMap<String, RecordedEntry>,
 }
 
@@ -46,6 +49,8 @@ enum RecordedEntry {
 
 struct StagedSyncPlan {
     manifest_digest: [u8; 32],
+    remote_only: Vec<String>,
+    rules: RemoteOnlyRules,
     expected_entries: BTreeMap<String, SyncEntryKind>,
     needed_blobs: Vec<String>,
     chmod_updates: Vec<(String, u32)>,
@@ -84,17 +89,136 @@ impl SyncManager {
         self.load_state().map(|s| s.manifest_digest)
     }
 
+    pub(crate) fn current_applied_lock_hash(&self) -> Option<String> {
+        let path = self.state_dir.join(APPLIED_LOCK_HASH_FILE);
+        let raw = fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim();
+        is_valid_sha256_or_blake3_hex(trimmed).then(|| trimmed.to_string())
+    }
+
+    pub(crate) fn handle_snapshot_prep(
+        &self,
+        remote_only: Vec<String>,
+    ) -> Result<SnapshotPrepSummary, ErrorFrame> {
+        let rules = RemoteOnlyRules::new(&remote_only)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let _lock = self.acquire_lock()?;
+
+        let mut files_removed = 0u64;
+        let mut dirs_pruned = 0u64;
+
+        if let Some(state) = self.load_state() {
+            for path in state.entries.keys() {
+                if rules.is_remote_only(path) {
+                    continue;
+                }
+                let dest = match self.verify_no_symlink_ancestors(path) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                match fs::symlink_metadata(&dest) {
+                    Ok(meta) => {
+                        if meta.file_type().is_dir() {
+                            if fs::remove_dir(&dest).is_ok() {
+                                dirs_pruned += 1;
+                            }
+                        } else {
+                            fs::remove_file(&dest).map_err(|err| {
+                                ErrorFrame::new(
+                                    ErrorCode::SyncFailed,
+                                    format!("SnapshotPrep failed deleting `{path}`: {err}"),
+                                )
+                            })?;
+                            files_removed += 1;
+                        }
+                        dirs_pruned += self.prune_empty_ancestors(&dest, &rules);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(ErrorFrame::new(
+                            ErrorCode::SyncFailed,
+                            format!("SnapshotPrep failed inspecting `{path}`: {err}"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Remove sync-state.bin and applied-lock-hash so the committed Deps Snapshot
+        // starts clean and never carries stale sync bookkeeping from the builder.
+        for file_name in [SYNC_STATE_FILE, APPLIED_LOCK_HASH_FILE] {
+            let p = self.state_dir.join(file_name);
+            if let Err(err) = fs::remove_file(&p)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(ErrorFrame::new(
+                    ErrorCode::SyncFailed,
+                    format!("SnapshotPrep failed removing `{}`: {err}", p.display()),
+                ));
+            }
+        }
+
+        Ok(SnapshotPrepSummary {
+            files_removed,
+            dirs_pruned,
+        })
+    }
+
+    pub(crate) fn handle_record_lock_hash(&self, lock_hash: String) -> Result<(), ErrorFrame> {
+        if !is_valid_sha256_or_blake3_hex(&lock_hash) {
+            return Err(ErrorFrame::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid lock_hash `{lock_hash}` (expected 64 lowercase hex characters)"),
+            ));
+        }
+        let _lock = self.acquire_lock()?;
+        fs::create_dir_all(&self.state_dir).map_err(|err| {
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!(
+                    "failed creating state dir `{}`: {err}",
+                    self.state_dir.display()
+                ),
+            )
+        })?;
+        let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.state_dir.join(format!(
+            ".applied-lock-hash.tmp.{}.{nonce}",
+            std::process::id()
+        ));
+        let dest = self.state_dir.join(APPLIED_LOCK_HASH_FILE);
+        fs::write(&tmp, format!("{lock_hash}\n")).map_err(|err| {
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed writing temp applied-lock-hash: {err}"),
+            )
+        })?;
+        fs::rename(&tmp, &dest).map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed persisting applied-lock-hash: {err}"),
+            )
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn handle_sync_plan(
         &self,
         req: SyncPlanRequest,
     ) -> Result<SyncPlanResponse, ErrorFrame> {
         let _lock = self.acquire_lock()?;
         match req {
-            SyncPlanRequest::CheckDigest { manifest_digest } => {
+            SyncPlanRequest::CheckDigest {
+                manifest_digest,
+                remote_only,
+            } => {
+                RemoteOnlyRules::new(&remote_only)
+                    .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
                 let Some(state) = self.load_state() else {
                     return Ok(SyncPlanResponse::NeedFullManifest);
                 };
-                if state.manifest_digest != manifest_digest {
+                if state.manifest_digest != manifest_digest || state.remote_only != remote_only {
                     return Ok(SyncPlanResponse::NeedFullManifest);
                 }
                 if self.verify_state_on_disk(&state) {
@@ -106,7 +230,8 @@ impl SyncManager {
             SyncPlanRequest::FullManifest {
                 manifest_digest,
                 entries,
-            } => self.plan_full_manifest(manifest_digest, entries),
+                remote_only,
+            } => self.plan_full_manifest(manifest_digest, entries, remote_only),
         }
     }
 
@@ -187,7 +312,10 @@ impl SyncManager {
         &self,
         manifest_digest: [u8; 32],
         entries: Vec<SyncEntry>,
+        remote_only: Vec<String>,
     ) -> Result<SyncPlanResponse, ErrorFrame> {
+        let rules = RemoteOnlyRules::new(&remote_only)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
         let mut incoming = BTreeMap::new();
         for entry in entries {
             validate_relative_path(&entry.path)
@@ -244,18 +372,22 @@ impl SyncManager {
         }
 
         // Only delete paths that were previously synced from the local Worktree,
-        // and never delete built-in Remote-only paths.
+        // and never delete built-in or configured Remote-only paths.
         let mut deletions = Vec::new();
         for prev_path in prev_entries.keys() {
-            if !incoming.contains_key(prev_path) && !RemoteOnlyRules::is_remote_only(prev_path) {
+            if !incoming.contains_key(prev_path) && !rules.is_remote_only(prev_path) {
                 deletions.push(prev_path.clone());
             }
         }
 
         if needed_blobs.is_empty() {
-            let (deleted, chmodded, symlinks_updated) =
-                self.apply_metadata_and_deletions(&chmod_updates, &symlink_updates, &deletions)?;
-            let new_state = self.build_recorded_state(manifest_digest, &incoming)?;
+            let (deleted, chmodded, symlinks_updated) = self.apply_metadata_and_deletions(
+                &chmod_updates,
+                &symlink_updates,
+                &deletions,
+                &rules,
+            )?;
+            let new_state = self.build_recorded_state(manifest_digest, remote_only, &incoming)?;
             self.save_state(&new_state)?;
             return Ok(SyncPlanResponse::Applied {
                 deleted,
@@ -267,6 +399,8 @@ impl SyncManager {
         let sync_id = self.next_sync_id.fetch_add(1, Ordering::Relaxed);
         let plan = StagedSyncPlan {
             manifest_digest,
+            remote_only,
+            rules,
             expected_entries: incoming,
             needed_blobs: needed_blobs.clone(),
             chmod_updates,
@@ -406,9 +540,13 @@ impl SyncManager {
             &staged.chmod_updates,
             &staged.symlink_updates,
             &staged.deletions,
+            &staged.rules,
         )?;
-        let new_state =
-            self.build_recorded_state(staged.manifest_digest, &staged.expected_entries)?;
+        let new_state = self.build_recorded_state(
+            staged.manifest_digest,
+            staged.remote_only,
+            &staged.expected_entries,
+        )?;
         self.save_state(&new_state)?;
 
         Ok(SyncBlobAck {
@@ -538,6 +676,7 @@ impl SyncManager {
         chmod_updates: &[(String, u32)],
         symlink_updates: &[(String, String)],
         deletions: &[String],
+        rules: &RemoteOnlyRules,
     ) -> Result<(u64, u64, u64), ErrorFrame> {
         let mut chmodded = 0u64;
         for (path, mode) in chmod_updates {
@@ -588,7 +727,7 @@ impl SyncManager {
 
         let mut deleted = 0u64;
         for path in deletions {
-            if RemoteOnlyRules::is_remote_only(path) {
+            if rules.is_remote_only(path) {
                 continue;
             }
             let dest = match self.verify_no_symlink_ancestors(path) {
@@ -608,7 +747,7 @@ impl SyncManager {
                         })?;
                         deleted += 1;
                     }
-                    self.prune_empty_ancestors(&dest);
+                    let _ = self.prune_empty_ancestors(&dest, rules);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -697,7 +836,8 @@ impl SyncManager {
         Ok(cur)
     }
 
-    fn prune_empty_ancestors(&self, deleted_path: &Path) {
+    fn prune_empty_ancestors(&self, deleted_path: &Path, rules: &RemoteOnlyRules) -> u64 {
+        let mut pruned = 0u64;
         let mut cur = deleted_path.parent();
         while let Some(dir) = cur {
             if dir == self.workspace_root || !dir.starts_with(&self.workspace_root) {
@@ -705,15 +845,17 @@ impl SyncManager {
             }
             if let Ok(rel) = dir.strip_prefix(&self.workspace_root)
                 && let Some(rel_str) = rel.to_str()
-                && RemoteOnlyRules::is_remote_only(rel_str)
+                && rules.is_remote_only_dir(rel_str)
             {
                 break;
             }
             if fs::remove_dir(dir).is_err() {
                 break;
             }
+            pruned += 1;
             cur = dir.parent();
         }
+        pruned
     }
 
     fn verify_state_on_disk(&self, state: &SyncStateFile) -> bool {
@@ -822,6 +964,7 @@ impl SyncManager {
     fn build_recorded_state(
         &self,
         manifest_digest: [u8; 32],
+        remote_only: Vec<String>,
         incoming: &BTreeMap<String, SyncEntryKind>,
     ) -> Result<SyncStateFile, ErrorFrame> {
         let mut entries = BTreeMap::new();
@@ -859,6 +1002,7 @@ impl SyncManager {
         Ok(SyncStateFile {
             version: SYNC_STATE_VERSION,
             manifest_digest,
+            remote_only,
             entries,
         })
     }
@@ -944,6 +1088,10 @@ enum DiskFileState {
     MatchesExact,
     MatchesContentDifferentMode,
     NeedsUpload,
+}
+
+fn is_valid_sha256_or_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn hash_file_blake3(path: &Path) -> io::Result<[u8; 32]> {

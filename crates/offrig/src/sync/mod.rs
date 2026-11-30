@@ -18,14 +18,18 @@ use crate::error::OffrigError;
 
 const HASH_BUF_BYTES: usize = 64 * 1024;
 const ZSTD_LEVEL: i32 = 3;
+const REPO_ORIGIN_DOMAIN_PREFIX: &[u8] = b"offrig-repo-v1\0origin\0";
+const REPO_COMMON_DIR_DOMAIN_PREFIX: &[u8] = b"offrig-repo-v1\0git-common-dir\0";
 
-/// Resolved local **Worktree** identity and relative `cwd`.
+/// Resolved local **Worktree** identity, shared repository identity (`ADR-0009`),
+/// and relative `cwd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeLayout {
     pub root: PathBuf,
     pub relative_cwd: Option<String>,
     pub worktree_hash: String,
     pub repo_slug: String,
+    pub repo_id: String,
 }
 
 impl WorktreeLayout {
@@ -49,12 +53,14 @@ impl WorktreeLayout {
                 .and_then(|n| n.to_str())
                 .unwrap_or("worktree"),
         );
+        let repo_id = resolve_repo_id(&root, &repo_slug, &worktree_hash);
 
         Ok(Self {
             root,
             relative_cwd: rel,
             worktree_hash,
             repo_slug,
+            repo_id,
         })
     }
 }
@@ -69,7 +75,298 @@ fn find_git_worktree_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Sanitize a **Worktree** basename into a Docker-safe slug (`[a-z0-9-]`, max 24 chars).
+/// Resolve the shared repository identity (`<slug>-<12hex>`, `ADR-0009`) purely from
+/// the filesystem without spawning `git`:
+/// 1. Normalized `[remote "origin"] url`
+/// 2. Canonical `git-common-dir`
+/// 3. `worktree_hash` fallback for non-git directories
+fn resolve_repo_id(worktree_root: &Path, fallback_slug: &str, worktree_hash: &str) -> String {
+    if let Some(common_dir) = resolve_git_common_dir(worktree_root) {
+        if let Some(origin_url) = read_git_origin_url(&common_dir)
+            && let Some(normalized) = normalize_git_remote_url(&origin_url)
+        {
+            let slug = origin_slug(&normalized).unwrap_or_else(|| fallback_slug.to_string());
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(REPO_ORIGIN_DOMAIN_PREFIX);
+            hasher.update(normalized.as_bytes());
+            let hex = hasher.finalize().to_hex();
+            return format!("{slug}-{}", &hex[..12]);
+        }
+
+        let slug = common_dir
+            .parent()
+            .filter(|_| common_dir.file_name().and_then(|n| n.to_str()) == Some(".git"))
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(sanitize_slug)
+            .unwrap_or_else(|| fallback_slug.to_string());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(REPO_COMMON_DIR_DOMAIN_PREFIX);
+        hasher.update(common_dir.to_string_lossy().as_bytes());
+        let hex = hasher.finalize().to_hex();
+        return format!("{slug}-{}", &hex[..12]);
+    }
+
+    format!(
+        "{fallback_slug}-{}",
+        &worktree_hash[..worktree_hash.len().min(12)]
+    )
+}
+
+fn resolve_git_common_dir(worktree_root: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        fs::canonicalize(&dot_git).ok()?
+    } else if meta.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let line = content.lines().next()?.trim();
+        let raw_dir = line.strip_prefix("gitdir:")?.trim();
+        if raw_dir.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw_dir);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            worktree_root.join(path)
+        };
+        fs::canonicalize(&resolved).ok()?
+    } else {
+        return None;
+    };
+
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(raw) = fs::read_to_string(&commondir_file) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+            if let Ok(canon) = fs::canonicalize(&resolved) {
+                return Some(canon);
+            }
+        }
+    }
+    Some(git_dir)
+}
+
+fn read_git_origin_url(common_dir: &Path) -> Option<String> {
+    let config_path = common_dir.join("config");
+    let content = fs::read_to_string(config_path).ok()?;
+    parse_git_config_origin_url(&content)
+}
+
+/// Pure-Rust parser extracting `[remote "origin"] url = ...` from a `.git/config` file.
+pub fn parse_git_config_origin_url(content: &str) -> Option<String> {
+    let mut in_origin_section = false;
+    let mut found: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[')
+            && let Some(end) = line.find(']')
+        {
+            let header = line[1..end].trim();
+            in_origin_section = is_origin_remote_header(header);
+            continue;
+        }
+        if !in_origin_section {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let cleaned = parse_git_config_value(val);
+            if !cleaned.is_empty() {
+                found = Some(cleaned);
+            }
+        }
+    }
+    found
+}
+
+fn is_origin_remote_header(header: &str) -> bool {
+    let mut parts = header.splitn(2, char::is_whitespace);
+    let Some(section) = parts.next() else {
+        return false;
+    };
+    if !section.eq_ignore_ascii_case("remote") {
+        return false;
+    }
+    let Some(rest) = parts.next() else {
+        return false;
+    };
+    let trimmed = rest.trim();
+    trimmed == "\"origin\""
+}
+
+fn parse_git_config_value(raw: &str) -> String {
+    let s = raw.trim();
+    let mut out = String::with_capacity(s.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Normalize a git remote URL for cross-worktree / cross-clone repository identity (`ADR-0009`).
+///
+/// Strips embedded credentials, scheme/SCP syntax differences, default ports,
+/// leading/trailing slashes, and a single trailing `.git`; lowercases the host
+/// while preserving path case.
+pub fn normalize_git_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = strip_scheme_ci(trimmed, "file://") {
+        let path_part = if let Some(after_local) = strip_prefix_ci(rest, "localhost/") {
+            after_local
+        } else {
+            rest
+        };
+        let norm_path = normalize_remote_path(path_part);
+        if norm_path.is_empty() {
+            return None;
+        }
+        return Some(format!("file/{norm_path}"));
+    }
+
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let scheme = trimmed[..scheme_pos].to_ascii_lowercase();
+        let rest = &trimmed[scheme_pos + 3..];
+        let (authority, raw_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+            None => (rest, ""),
+        };
+        let hostport = match authority.rsplit_once('@') {
+            Some((_creds, hp)) => hp,
+            None => authority,
+        };
+        let (host, port) = split_host_port(hostport);
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower.is_empty() {
+            return None;
+        }
+        let port_kept = port.filter(|p| !is_default_port(&scheme, p));
+        let norm_path = normalize_remote_path(raw_path);
+        return match (port_kept, norm_path.is_empty()) {
+            (Some(p), true) => Some(format!("{host_lower}:{p}")),
+            (Some(p), false) => Some(format!("{host_lower}:{p}/{norm_path}")),
+            (None, true) => Some(host_lower),
+            (None, false) => Some(format!("{host_lower}/{norm_path}")),
+        };
+    }
+
+    // SCP-like syntax: `[user@]host:path` (colon before any slash).
+    if let Some(colon_pos) = trimmed.find(':') {
+        let before_colon = &trimmed[..colon_pos];
+        if !before_colon.contains('/') && !before_colon.is_empty() {
+            let host = match before_colon.rsplit_once('@') {
+                Some((_creds, h)) => h,
+                None => before_colon,
+            };
+            let host_lower = host.to_ascii_lowercase();
+            if host_lower.is_empty() {
+                return None;
+            }
+            let norm_path = normalize_remote_path(&trimmed[colon_pos + 1..]);
+            return if norm_path.is_empty() {
+                Some(host_lower)
+            } else {
+                Some(format!("{host_lower}/{norm_path}"))
+            };
+        }
+    }
+
+    // Plain local filesystem path remote.
+    let norm_path = normalize_remote_path(trimmed);
+    if norm_path.is_empty() {
+        None
+    } else {
+        Some(format!("file/{norm_path}"))
+    }
+}
+
+fn strip_scheme_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    strip_prefix_ci(s, prefix)
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn split_host_port(hostport: &str) -> (&str, Option<&str>) {
+    if hostport.starts_with('[')
+        && let Some(end_bracket) = hostport.find(']')
+    {
+        let host = &hostport[..=end_bracket];
+        let rest = &hostport[end_bracket + 1..];
+        if let Some(port) = rest.strip_prefix(':')
+            && !port.is_empty()
+        {
+            return (host, Some(port));
+        }
+        return (host, None);
+    }
+    if let Some((h, p)) = hostport.rsplit_once(':')
+        && !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (h, Some(p));
+    }
+    (hostport, None)
+}
+
+fn is_default_port(scheme: &str, port: &str) -> bool {
+    matches!(
+        (scheme, port),
+        ("http", "80") | ("https", "443") | ("ssh", "22") | ("git", "9418")
+    )
+}
+
+fn normalize_remote_path(raw: &str) -> String {
+    let trimmed = raw.trim_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    stripped.trim_matches('/').to_string()
+}
+
+fn origin_slug(normalized: &str) -> Option<String> {
+    let last = normalized.rsplit('/').next()?;
+    if last.is_empty() {
+        None
+    } else {
+        Some(sanitize_slug(last))
+    }
+}
+
+/// Sanitize a **Worktree** or repository name into a Docker-safe slug (`[a-z0-9-]`, max 24 chars).
 pub fn sanitize_slug(raw: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -95,20 +392,68 @@ pub fn sanitize_slug(raw: &str) -> String {
 }
 
 /// Filter seam controlling which paths are excluded during local **Worktree** walks
-/// (M1 honors built-in **Remote-only paths**; M2/M3 layer config overrides behind this seam).
+/// and which configured `sync.remote_only` rules are propagated to `offrigd`.
 pub trait SyncFilter: Send + Sync {
-    fn is_excluded(&self, rel_path: &str) -> bool;
+    fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool;
+
+    fn should_prune_dir(&self, rel_path: &str) -> bool {
+        self.is_excluded(rel_path, true)
+    }
+
+    fn remote_only_patterns(&self) -> &[String] {
+        &[]
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultM1SyncFilter;
 
 impl SyncFilter for DefaultM1SyncFilter {
-    fn is_excluded(&self, rel_path: &str) -> bool {
+    fn is_excluded(&self, rel_path: &str, _is_dir: bool) -> bool {
         if rel_path == ".git" || rel_path.starts_with(".git/") {
             return true;
         }
-        RemoteOnlyRules::is_remote_only(rel_path)
+        RemoteOnlyRules::is_builtin_remote_only(rel_path)
+    }
+}
+
+/// Configured **Worktree** sync filter combining `.git/` exclusion, built-in
+/// **Remote-only paths**, and layered `sync.remote_only` patterns.
+#[derive(Debug, Clone)]
+pub struct ConfiguredSyncFilter {
+    patterns: Vec<String>,
+    rules: RemoteOnlyRules,
+}
+
+impl ConfiguredSyncFilter {
+    pub fn new(patterns: Vec<String>) -> Result<Self, OffrigError> {
+        let rules = RemoteOnlyRules::new(&patterns)
+            .map_err(|msg| OffrigError::Config(format!("invalid sync.remote_only rule: {msg}")))?;
+        Ok(Self { patterns, rules })
+    }
+}
+
+impl SyncFilter for ConfiguredSyncFilter {
+    fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool {
+        if rel_path == ".git" || rel_path.starts_with(".git/") {
+            return true;
+        }
+        if is_dir {
+            self.rules.is_remote_only_dir(rel_path)
+        } else {
+            self.rules.is_remote_only(rel_path)
+        }
+    }
+
+    fn should_prune_dir(&self, rel_path: &str) -> bool {
+        if rel_path == ".git" || rel_path.starts_with(".git/") {
+            return true;
+        }
+        self.rules.should_prune_dir(rel_path)
+    }
+
+    fn remote_only_patterns(&self) -> &[String] {
+        &self.patterns
     }
 }
 
@@ -149,6 +494,12 @@ impl SyncEngine {
         Self { filter }
     }
 
+    pub fn from_remote_only(patterns: Vec<String>) -> Result<Self, OffrigError> {
+        Ok(Self::with_filter(Arc::new(ConfiguredSyncFilter::new(
+            patterns,
+        )?)))
+    }
+
     /// Walk `worktree_root` honoring `.gitignore` / `.git/info/exclude` / global gitignore
     /// (with `.hidden(false)` so dotfiles like `.github/` are synced), pruning `.git/` and
     /// `SyncFilter` exclusions, normalizing file modes, and computing `manifest_digest`.
@@ -174,7 +525,12 @@ impl SyncEngine {
                 return false;
             };
             let rel_posix = path_to_posix(rel);
-            !filter.is_excluded(&rel_posix)
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if is_dir {
+                !filter.should_prune_dir(&rel_posix)
+            } else {
+                !filter.is_excluded(&rel_posix, false)
+            }
         });
 
         let mut entries = Vec::new();
@@ -190,13 +546,14 @@ impl SyncEngine {
                 .strip_prefix(&root)
                 .map_err(|err| OffrigError::Sync(err.to_string()))?;
             let rel_posix = path_to_posix(rel);
-            if self.filter.is_excluded(&rel_posix) {
-                continue;
-            }
 
             let meta = fs::symlink_metadata(path)?;
             let ft = meta.file_type();
             if ft.is_dir() {
+                continue;
+            }
+
+            if self.filter.is_excluded(&rel_posix, false) {
                 continue;
             }
 
@@ -249,6 +606,7 @@ impl SyncEngine {
         let started = Instant::now();
         let root = worktree_root.to_path_buf();
         let filter = Arc::clone(&self.filter);
+        let remote_only = self.filter.remote_only_patterns().to_vec();
         let manifest =
             tokio::task::spawn_blocking(move || SyncEngine::with_filter(filter).scan(&root))
                 .await
@@ -262,6 +620,7 @@ impl SyncEngine {
             match session
                 .sync_plan(SyncPlanRequest::CheckDigest {
                     manifest_digest: manifest.digest,
+                    remote_only: remote_only.clone(),
                 })
                 .await?
             {
@@ -291,6 +650,7 @@ impl SyncEngine {
             .sync_plan(SyncPlanRequest::FullManifest {
                 manifest_digest: manifest.digest,
                 entries: manifest.entries.clone(),
+                remote_only,
             })
             .await?;
 
@@ -485,7 +845,7 @@ fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
     Ok((total, *hasher.finalize().as_bytes()))
 }
 
-fn path_to_posix(path: &Path) -> String {
+pub(crate) fn path_to_posix(path: &Path) -> String {
     path.components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect::<Vec<_>>()
@@ -494,4 +854,125 @@ fn path_to_posix(path: &Path) -> String {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "offrig-sync-unit-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn normalizes_origin_urls_stripping_creds_schemes_ports_and_dot_git() {
+        let expected = Some("github.com/Org/MyRepo".to_string());
+        assert_eq!(
+            normalize_git_remote_url("https://github.com/Org/MyRepo.git"),
+            expected
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://user:ghp_secret@GITHUB.COM:443/Org/MyRepo/"),
+            expected
+        );
+        assert_eq!(
+            normalize_git_remote_url("ssh://git@github.com:22/Org/MyRepo.git"),
+            expected
+        );
+        assert_eq!(
+            normalize_git_remote_url("git@github.com:Org/MyRepo.git"),
+            expected
+        );
+        assert_eq!(
+            normalize_git_remote_url("git://github.com:9418/Org/MyRepo"),
+            expected
+        );
+
+        // Non-default port is preserved and path case is preserved.
+        assert_eq!(
+            normalize_git_remote_url("ssh://git@git.example.com:2222/Team/App.git"),
+            Some("git.example.com:2222/Team/App".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://user:p@ss@host.dev/Org/Repo.git"),
+            Some("host.dev/Org/Repo".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url("file:///srv/repos/Demo.git"),
+            Some("file/srv/repos/Demo".to_string())
+        );
+    }
+
+    #[test]
+    fn linked_git_worktrees_share_repo_id_with_and_without_origin() {
+        let base = temp_dir("linked-wt");
+        let main_wt = base.join("primary-dir");
+        let linked_wt = base.join("feature-branch-dir");
+        fs::create_dir_all(main_wt.join(".git/worktrees/feat")).unwrap();
+        fs::create_dir_all(&linked_wt).unwrap();
+        fs::write(main_wt.join(".git/worktrees/feat/commondir"), "../..\n").unwrap();
+        fs::write(
+            linked_wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_wt.join(".git/worktrees/feat").display()
+            ),
+        )
+        .unwrap();
+
+        // Without origin: both worktrees share git-common-dir repo_id, with distinct worktree_hash.
+        let l1 = WorktreeLayout::discover(&main_wt).unwrap();
+        let l2 = WorktreeLayout::discover(&linked_wt).unwrap();
+        assert_eq!(l1.repo_id, l2.repo_id);
+        assert_ne!(l1.worktree_hash, l2.worktree_hash);
+        assert_ne!(l1.repo_slug, l2.repo_slug);
+
+        // With origin: both share the origin-derived repo_id (matching a separate clone).
+        fs::write(
+            main_wt.join(".git/config"),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Org/SharedApp.git\n",
+        )
+        .unwrap();
+        let l1_origin = WorktreeLayout::discover(&main_wt).unwrap();
+        let l2_origin = WorktreeLayout::discover(&linked_wt).unwrap();
+        assert_eq!(l1_origin.repo_id, l2_origin.repo_id);
+        assert!(l1_origin.repo_id.starts_with("sharedapp-"));
+        assert_ne!(l1_origin.repo_id, l1.repo_id);
+
+        // Non-git directory degrades to worktree_hash.
+        let plain = base.join("plain-dir");
+        fs::create_dir_all(&plain).unwrap();
+        let lp = WorktreeLayout::discover(&plain).unwrap();
+        assert_eq!(lp.repo_id, format!("plain-dir-{}", &lp.worktree_hash[..12]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn configured_sync_filter_honors_negation_inside_builtin_remote_only_dir() {
+        let base = temp_dir("filter-neg");
+        fs::create_dir_all(base.join("node_modules/local-pkg")).unwrap();
+        fs::create_dir_all(base.join("node_modules/other-pkg")).unwrap();
+        fs::write(base.join("node_modules/local-pkg/index.js"), b"local").unwrap();
+        fs::write(base.join("node_modules/other-pkg/index.js"), b"other").unwrap();
+        fs::write(base.join("src.rs"), b"fn main(){}").unwrap();
+
+        let engine =
+            SyncEngine::from_remote_only(vec!["!node_modules/local-pkg/**".to_string()]).unwrap();
+        let manifest = engine.scan(&base).unwrap();
+        let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["node_modules/local-pkg/index.js", "src.rs"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

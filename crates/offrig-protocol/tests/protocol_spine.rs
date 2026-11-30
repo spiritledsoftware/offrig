@@ -29,6 +29,7 @@ impl TestHandler {
                 pid: 4242,
                 manifest_digest: None,
                 started_marker_ns: 1_700_000_000_000_000_000,
+                applied_lock_hash: None,
             },
             slow_started: Arc::new(Notify::new()),
             release_slow: Arc::new(Notify::new()),

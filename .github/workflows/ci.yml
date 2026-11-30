@@ -47,7 +47,7 @@ jobs:
           for pkg in offrigd offrig-protocol; do
             echo "Checking dependency tree for ${pkg}..."
             tree_out="$(cargo tree --locked -p "${pkg}" -e normal --prefix none)"
-            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap|ignore|tar|serde_json) '; then
+            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap|ignore|tar|serde_json|toml) '; then
               echo "::error::Forbidden dependency found in ${pkg}"
               exit 1
             fi

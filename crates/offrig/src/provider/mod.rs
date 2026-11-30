@@ -4,10 +4,12 @@ pub mod fake;
 pub mod sidecar;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -45,6 +47,9 @@ pub enum ProviderError {
         reason: String,
     },
 
+    #[error("invalid resource specification: {0}")]
+    InvalidResource(String),
+
     #[error("Base Snapshot build failed: {0}")]
     ImageBuild(String),
 
@@ -56,6 +61,9 @@ pub enum ProviderError {
 
     #[error("Snapshot `{0}` not found")]
     SnapshotNotFound(String),
+
+    #[error("Snapshot `{0}` is currently in use by a Sandbox")]
+    SnapshotInUse(String),
 
     #[error("Provider error: {0}")]
     Other(String),
@@ -69,17 +77,20 @@ impl ProviderError {
             Self::Transport(_) => "transport_error",
             Self::Timeout { .. } => "timeout",
             Self::InvalidEnv { .. } => "invalid_env",
+            Self::InvalidResource(_) => "invalid_resource",
             Self::ImageBuild(_) => "image_build_failed",
             Self::WorkerSidecar(_) => "worker_sidecar_error",
             Self::SandboxNotFound(_) => "sandbox_not_found",
             Self::SnapshotNotFound(_) => "snapshot_not_found",
+            Self::SnapshotInUse(_) => "snapshot_in_use",
             Self::Other(_) => "provider_error",
         }
     }
 }
 
 /// Target Linux CPU architecture reported by a **Rig**.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TargetArch {
     X86_64,
     Aarch64,
@@ -120,15 +131,19 @@ pub struct RigCapabilities {
     pub max_memory_mib: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct SnapshotId(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct SandboxId(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SnapshotKind {
     Base,
+    BaseIntermediate,
     Deps,
     Saved,
 }
@@ -137,6 +152,7 @@ impl SnapshotKind {
     pub fn as_label(self) -> &'static str {
         match self {
             Self::Base => "base",
+            Self::BaseIntermediate => "base_intermediate",
             Self::Deps => "deps",
             Self::Saved => "saved",
         }
@@ -145,6 +161,7 @@ impl SnapshotKind {
     pub fn from_label(s: &str) -> Option<Self> {
         match s {
             "base" => Some(Self::Base),
+            "base_intermediate" => Some(Self::BaseIntermediate),
             "deps" => Some(Self::Deps),
             "saved" => Some(Self::Saved),
             _ => None,
@@ -152,11 +169,47 @@ impl SnapshotKind {
     }
 }
 
+/// Strategy describing how a Layer-0 **Base Snapshot** should be built (`ADR-0010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseSnapshotBuild {
+    /// Zero-customization curated Ubuntu 24.04 glibc base image.
+    CuratedDefault { dockerfile: String },
+    /// Curated Ubuntu 24.04 base image + repo customizations layered `FROM` it.
+    CuratedDerived {
+        base_dockerfile: String,
+        base_env_hash: String,
+        packages: Vec<String>,
+        mise_files: Vec<(String, Vec<u8>)>,
+        setup: Option<String>,
+    },
+    /// Custom `env.image` wrapped with offrig paths, cache env, optional packages/mise/setup,
+    /// preserving the base image's declared `USER`.
+    CustomImage {
+        image: String,
+        packages: Vec<String>,
+        mise_files: Vec<(String, Vec<u8>)>,
+        setup: Option<String>,
+    },
+    /// Custom `env.dockerfile` built with the **Worktree** root as context (honoring
+    /// `.dockerignore`) into cached `offrig/base-raw:<arch>-<raw12>`, then wrapped
+    /// preserving the built image's declared `USER`.
+    CustomDockerfile {
+        worktree_root: PathBuf,
+        dockerfile_rel_path: String,
+        raw_hash: String,
+        packages: Vec<String>,
+        mise_files: Vec<(String, Vec<u8>)>,
+        setup: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseSnapshotSpec {
     pub arch: TargetArch,
     pub env_hash: String,
-    pub dockerfile: String,
+    pub build: BaseSnapshotBuild,
+    pub force_rebuild: bool,
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,49 +228,93 @@ pub struct SnapshotMeta {
     pub repo: Option<String>,
     pub lock_hash: Option<String>,
     pub arch: TargetArch,
+    pub source_sandbox: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotFilter {
     pub kind: Option<SnapshotKind>,
     pub env_hash: Option<String>,
+    pub repo: Option<String>,
+    pub lock_hash: Option<String>,
     pub arch: Option<TargetArch>,
+    pub include_intermediate: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SnapshotInfo {
     pub id: SnapshotId,
     pub tag: String,
     pub kind: SnapshotKind,
+    pub name: Option<String>,
     pub env_hash: String,
+    pub repo: Option<String>,
+    pub lock_hash: Option<String>,
     pub arch: Option<TargetArch>,
     pub created_at: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub source_sandbox: Option<String>,
+    pub labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ResourceSpec {
     pub cpu: Option<u32>,
     pub memory_mib: Option<u64>,
     pub disk_mib: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxKind {
+    #[default]
+    Sandbox,
+    Isolated,
+    Builder,
+}
+
+impl SandboxKind {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::Isolated => "isolated",
+            Self::Builder => "builder",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s {
+            "sandbox" => Some(Self::Sandbox),
+            "isolated" => Some(Self::Isolated),
+            "builder" => Some(Self::Builder),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSandboxReq {
+    pub kind: SandboxKind,
     pub snapshot: SnapshotRef,
     pub worktree_hash: String,
     pub worktree_path: String,
+    pub repo_id: String,
     pub repo_slug: String,
     pub lock_hash: String,
     pub resources: ResourceSpec,
+    pub quiet_warnings: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxFilter {
+    pub kind: Option<SandboxKind>,
     pub worktree_hash: Option<String>,
-    pub repo_slug: Option<String>,
+    pub repo_id: Option<String>,
+    pub include_ephemeral: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SandboxState {
     Created,
     Running,
@@ -225,15 +322,48 @@ pub enum SandboxState {
     Other(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl SandboxState {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Created => "created",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SandboxInfo {
     pub id: SandboxId,
     pub name: String,
+    pub kind: SandboxKind,
     pub state: SandboxState,
     pub env_hash: String,
+    pub lock_hash: String,
+    pub applied_lock_hash: Option<String>,
     pub worktree_hash: String,
+    pub worktree_path: Option<String>,
+    pub repo_id: Option<String>,
+    pub image: Option<String>,
+    pub image_id: Option<String>,
     pub arch: Option<TargetArch>,
+    pub created_at: Option<String>,
+    pub resources: ResourceSpec,
     pub labels: BTreeMap<String, String>,
+}
+
+impl SandboxInfo {
+    /// Returns the effective applied `lock_hash` (`applied-lock-hash` file if recorded,
+    /// otherwise the container's `dev.offrig.lock_hash` label if non-empty).
+    pub fn effective_lock_hash(&self) -> Option<&str> {
+        if let Some(ref applied) = self.applied_lock_hash
+            && !applied.is_empty()
+        {
+            return Some(applied.as_str());
+        }
+        (!self.lock_hash.is_empty()).then_some(self.lock_hash.as_str())
+    }
 }
 
 /// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`)
@@ -274,13 +404,13 @@ pub trait Provider: Send + Sync {
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError>;
 
     /// Optional provider-specific command hint shown when a persistent **Sandbox**
-    /// drifted from the current **Base Snapshot** (replaced by `offrig sandbox reset` in M2).
+    /// drifted from the current **Base Snapshot**.
     fn recreate_hint(&self, _sandbox: &SandboxInfo) -> Option<String> {
-        None
+        Some("offrig sandbox reset".to_string())
     }
 }
 
-/// Transport seam behind `DockerProvider` (`local` Unix/HTTP socket in M1;
+/// Transport seam behind `DockerProvider` (`local` Unix/HTTP socket in M1/M2;
 /// OpenSSH `-W` socket tunnel in M4a).
 #[async_trait]
 pub trait DockerTransport: Send + Sync {

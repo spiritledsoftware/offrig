@@ -16,7 +16,8 @@ use crate::wire::{
 };
 use crate::{
     ErrorCode, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
-    ServerHello, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest, SyncPlanResponse,
+    ServerHello, SnapshotPrepSummary, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest,
+    SyncPlanResponse,
 };
 
 /// Server-side handler trait implemented by `offrigd` (and test fakes) behind the
@@ -76,6 +77,30 @@ pub trait WorkerHandler: Send + Sync + 'static {
         _rows: u16,
     ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn handle_snapshot_prep(
+        &self,
+        _remote_only: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
+        Box::pin(async {
+            Err(ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                "SnapshotPrep is not supported by this Worker",
+            ))
+        })
+    }
+
+    fn handle_record_lock_hash(
+        &self,
+        _lock_hash: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
+        Box::pin(async {
+            Err(ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                "RecordLockHash is not supported by this Worker",
+            ))
+        })
     }
 
     fn handle_run(
@@ -319,6 +344,21 @@ async fn handle_control_substream<H: WorkerHandler>(
                 Err(err) => ControlResponse::Error(err),
             }
         }
+        Ok(ControlRequest::SnapshotPrep { remote_only }) => {
+            match handler.handle_snapshot_prep(remote_only).await {
+                Ok(summary) => ControlResponse::SnapshotPrep {
+                    files_removed: summary.files_removed,
+                    dirs_pruned: summary.dirs_pruned,
+                },
+                Err(err) => ControlResponse::Error(err),
+            }
+        }
+        Ok(ControlRequest::RecordLockHash { lock_hash }) => {
+            match handler.handle_record_lock_hash(lock_hash).await {
+                Ok(()) => ControlResponse::Ok,
+                Err(err) => ControlResponse::Error(err),
+            }
+        }
         Err(err) => ControlResponse::Error(err.to_error_frame()),
     };
     let _ = write_msgpack_frame(&mut stream, &response, limits).await;
@@ -393,6 +433,7 @@ mod tests {
                 pid: 1,
                 manifest_digest: None,
                 started_marker_ns: 0,
+                applied_lock_hash: None,
             }
         }
 

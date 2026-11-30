@@ -14,7 +14,8 @@ Configuration resolves strictly across three layers (later layers override earli
 
 - **Scalars** (`image`, `dockerfile`, `cpu`, `memory`, `idle_minutes`, `docker`, `rig`): explicit override replaces whole.
 - **Lists** (`remote_only`, `packages`, `ports`, `sync.include`): append over global defaults with last-match-wins `!` negation (`!dist`) to opt out of a global rule.
-- **Maps** (`env`): merged key by key; setting a key to `false` drops an inherited global passthrough.
+- **Maps** (`run.env`): merged key by key (`KEY = true` passes through from the laptop env if set, `KEY = "literal"` injects a static non-secret value, and `KEY = false` drops an inherited entry from an earlier layer).
+- **User-global `[defaults]`:** `~/.config/offrig/config.toml` mirrors the repository sections under `[defaults.env]`, `[defaults.deps]`, `[defaults.sync]`, `[defaults.resources]`, and `[defaults.run]`.
 
 ### Example Configuration
 
@@ -58,7 +59,9 @@ packages = ["libpq-dev", "chromium"]
 setup = "playwright install-deps chromium"
 
 [deps]
-# Optional: auto-detected from lockfiles when omitted
+# Optional: auto-detected from lockfiles when omitted; set `enabled = false` to opt out
+# enabled = true
+# auto_update = false
 lockfiles = ["pnpm-lock.yaml"]
 command = "CI=1 pnpm install --frozen-lockfile"
 
@@ -75,9 +78,12 @@ disk_mib = 20480
 
 [run]
 docker = "off" # "off" | "dind" | "host"
-env = ["RUST_LOG", "CI"]
 secrets = ["NPM_TOKEN"] # references name only; resolved from user-local config
 ports = [3000]
+
+[run.env]
+RUST_LOG = true # passthrough from laptop env if set
+CI = "1"        # static non-secret literal; use `false` to drop an inherited key
 ```
 
 ## Curated Base Image and Off-Repo Cache Stores
@@ -97,7 +103,7 @@ When a repo specifies no custom `image` or `dockerfile`, **Base Snapshots** star
 ### Zero-Config Auto-Detection
 
 Without an `offrig.toml`, `offrig` inspects the **Worktree** and constructs an **Environment** automatically:
-- **Toolchains:** `mise.toml`, `.mise.toml`, `.config/mise.toml`, or `.tool-versions` → runs `mise install --yes` in Layer 0/1.
+- **Toolchains:** `mise.toml`, `.mise.toml`, `.config/mise.toml`, or `.tool-versions` → runs `mise trust && mise install --yes` strictly in Layer 0 (**Base Snapshot**).
 - **Dependencies:**
   - `pnpm-lock.yaml` → `CI=1 pnpm install --frozen-lockfile`
   - `package-lock.json` → `npm ci`
