@@ -2,7 +2,7 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -119,15 +119,30 @@ impl AsyncWrite for Substream {
     }
 }
 
+struct ClosedGuard {
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for ClosedGuard {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct YamuxHandle {
     open_tx: mpsc::Sender<oneshot::Sender<Result<YamuxStream, ProtocolError>>>,
     close_tx: mpsc::Sender<oneshot::Sender<Result<(), ProtocolError>>>,
     active_outbound: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
     limits: ProtocolLimits,
 }
 
 impl YamuxHandle {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.open_tx.is_closed()
+    }
+
     pub(crate) async fn open_stream(&self) -> Result<Substream, ProtocolError> {
         let permit = StreamPermit::try_acquire(&self.active_outbound, &self.limits)?;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -171,9 +186,14 @@ where
         mpsc::channel::<oneshot::Sender<Result<YamuxStream, ProtocolError>>>(64);
     let (close_tx, mut close_rx) = mpsc::channel::<oneshot::Sender<Result<(), ProtocolError>>>(4);
     let active_outbound = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicBool::new(false));
 
     let driver_limits = limits.clone();
+    let driver_closed = Arc::clone(&closed);
     let join = tokio::spawn(async move {
+        let _closed_guard = ClosedGuard {
+            closed: driver_closed,
+        };
         let mut pending_open: Option<oneshot::Sender<Result<YamuxStream, ProtocolError>>> = None;
         let mut close_waiter: Option<oneshot::Sender<Result<(), ProtocolError>>> = None;
         let mut closing = false;
@@ -290,6 +310,7 @@ where
             open_tx,
             close_tx,
             active_outbound,
+            closed,
             limits,
         },
         join,

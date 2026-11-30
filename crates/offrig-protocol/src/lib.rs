@@ -15,19 +15,25 @@ pub use driver::Substream;
 pub use error::{ErrorCode, ErrorFrame, ProtocolError};
 pub use limits::{
     DEFAULT_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PREAMBLE_BYTES,
-    ENV_MAX_FRAME_BYTES, ENV_MAX_PREAMBLE_BYTES, ENV_MAX_STREAMS, ProtocolLimits,
+    DEFAULT_MAX_WRITEBACK_ENTRIES, ENV_MAX_FRAME_BYTES, ENV_MAX_PREAMBLE_BYTES, ENV_MAX_STREAMS,
+    ENV_MAX_WRITEBACK_ENTRIES, ProtocolLimits,
 };
-pub use remote_only::RemoteOnlyRules;
+pub use remote_only::{GlobRuleSet, RemoteOnlyMatch, RemoteOnlyRules};
 pub use server::{
     RunResponder, RunStdinReader, SyncBlobReader, SyncBlobResponder, WorkerHandler, WorkerServer,
 };
 pub use session::{
-    RunEvent, RunHandle, RunOutput, RunOutputSummary, RunStdin, SyncBlobWriter, WorkerSession,
+    RunEvent, RunHandle, RunOutput, RunOutputSummary, RunStdin, SyncBlobPullEvent,
+    SyncBlobPullReader, SyncBlobWriter, WorkerSession,
 };
 pub use sync::{
-    BlobFileHeader, SnapshotPrepSummary, SyncBlobAck, SyncBlobStart, SyncCompression, SyncEntry,
-    SyncEntryKind, SyncPlanRequest, SyncPlanResponse, compute_manifest_digest, normalize_file_mode,
+    BlobFileHeader, SnapshotPrepSummary, SyncBlobAck, SyncBlobDirection, SyncBlobStart,
+    SyncCompression, SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse, SyncScope,
+    WritebackChange, WritebackChangeKind, WritebackCommitEntry, WritebackCommitRequest,
+    WritebackCommitResponse, WritebackHashEntry, WritebackPlanRequest, WritebackPlanResponse,
+    compute_manifest_digest, normalize_file_mode, validate_git_relative_path,
     validate_relative_cwd, validate_relative_path, validate_relative_symlink_target,
+    validate_safe_relative_path, validate_safe_symlink_target,
 };
 pub use wire::{
     ClientHello, ControlRequest, ControlResponse, MAGIC_BANNER, MAX_STDIO_CHUNK_BYTES,

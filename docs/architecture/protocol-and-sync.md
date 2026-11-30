@@ -1,6 +1,6 @@
 # Protocol, Local Daemon, Sync, and Port Forwarding
 
-This document details how `offrig` delivers and talks to the **Worker** (`offrigd`), coordinates connections via the **Local daemon**, pushes deltas, applies guarded **Write-back**, tunnels TCP ports, and exposes **Shims**. See [`ADR-0002`](../adr/0002-universal-in-sandbox-worker-over-multiplexed-stream.md) and [`ADR-0004`](../adr/0004-smart-source-writeback-with-atomic-conflict-guard-and-readonly-git-view.md).
+This document details how `offrig` delivers and talks to the **Worker** (`offrigd`), coordinates connections via the **Local daemon**, pushes deltas, applies guarded **Write-back**, tunnels TCP ports, and exposes **Shims**. See [`ADR-0002`](../adr/0002-universal-in-sandbox-worker-over-multiplexed-stream.md), [`ADR-0004`](../adr/0004-smart-source-writeback-with-atomic-conflict-guard-and-readonly-git-view.md), and [`ADR-0011`](../adr/0011-local-daemon-run-proxy-and-direct-management-invalidation.md).
 
 ## Worker Sidecar Delivery (`offrigd`)
 
@@ -21,8 +21,8 @@ Every **Provider** adapter returns one raw `AsyncRead + AsyncWrite` byte stream 
 1. **Magic banner:** Upon starting, `offrigd worker` writes an 8-byte sentinel (`OFFRIG\x00\x01`) plus a length-prefixed `ServerHello` (`protocol_version`, `arch`, `pid`, `manifest_digest`, `started_marker_ns`). `offrig` scans and discards any leading bytes (such as SSH gateway banners or shell profile noise) until the sentinel appears, then replies with `ClientHello`.
 2. **Multiplexing:** Both sides upgrade the stream to `yamux` (`yamux::Connection`). Each logical operation opens its own `yamux` substream with independent window-based flow control, preventing bulk file transfers from head-of-line blocking Ctrl-C signals, interactive PTY traffic, or TCP tunnels (see [`ADR-0007`](../adr/0007-yamux-stream-per-rpc-and-self-contained-run-substreams.md)).
 3. **Substream kinds:** Every new `yamux` substream begins with a 1-byte stream tag:
-   - `0x01` **Control RPC (stream-per-RPC):** short-lived substream carrying one length-prefixed MessagePack (`rmp-serde`) request/response exchange (`Ping`, `SyncPlan`, `RunSignal`, `RunResizePty`, `WritebackPlan`, `SecretScan`, `SnapshotPrep`, `ShutdownIdle`).
-   - `0x02` **Sync Blob Stream:** `zstd`-compressed raw file payloads streamed in manifest order with per-file headers (`path`, `mode`, `kind`, `uncompressed_len`, `blake3`).
+   - `0x01` **Control RPC (stream-per-RPC):** short-lived substream carrying one length-prefixed MessagePack (`rmp-serde`) request/response exchange (`Ping`, `SyncPlan`, `RunSignal`, `RunResizePty`, `WritebackPlan`, `WritebackHashPaths`, `WritebackCommit`, `SecretScan`, `SnapshotPrep`, `RecordLockHash`, `ShutdownIdle`).
+   - `0x02` **Sync Blob Stream:** `zstd`-compressed raw file payloads streamed in manifest order with per-file headers (`path`, `mode`, `kind`, `uncompressed_len`, `blake3`), supporting both `Push` (Client → Worker) and `Pull` (Worker → Client) directions and `Workspace` / `Git` scopes.
    - `0x03` **Run Stream:** self-contained bidirectional substream for a single **Run** or `offrig shell`, starting with a `RunStart` frame (carrying a client-assigned `run_id` and optional `PtySpec`), followed by 5-byte binary-framed stdin/stdout/stderr chunks (or framed PTY input/output chunks in TTY mode), and ending with a `RunComplete` exit/telemetry frame.
    - `0x04` **Git Credential Callback (Worker → Client):** opened by `offrigd` when `offrigd git-credential` runs inside a command; asks the local client for an ephemeral credential for `(host, path)` without ever persisting credentials on remote disk.
    - `0x05` **TCP Forward (`-p`, Client → Worker):** carries raw TCP bytes for one accepted connection on `127.0.0.1:<local_port>` dialed to `127.0.0.1:<remote_port>` inside the **Sandbox**.
@@ -31,7 +31,7 @@ Every **Provider** adapter returns one raw `AsyncRead + AsyncWrite` byte stream 
 ## Local Daemon (`offrig daemon`)
 
 - **Lazy auto-start:** Every `offrig` command (unless `--no-daemon`) connects to `$XDG_RUNTIME_DIR/offrig/daemon.sock` (Linux) or `~/.cache/offrig/daemon.sock` (macOS, directory mode `0700`). If absent, it acquires an atomic `daemon.lock` file and spawns `offrig daemon run` in the background so concurrent coding agents starting simultaneously share one daemon cleanly.
-- **Version self-heal:** On connect, the CLI sends its build digest; if the running **Local daemon** is from an older binary (for example after `brew upgrade offrig`) and has no active **Runs**, the daemon exits cleanly and the CLI spawns the new version automatically.
+- **Version self-heal:** On connect, the CLI sends its build digest; if the running **Local daemon** is from an older binary (for example after `brew upgrade offrig`) and has no active **Runs**, the daemon exits cleanly and the CLI spawns the new version automatically. If the older daemon has active **Runs**, the CLI leaves it undisturbed, prints a warning, and falls back in-process (`--no-daemon`).
 - **Responsibilities:**
   - Keeps warm `yamux` connections to active **Sandboxes** (avoiding repeated SSH handshakes and Daytona token minting across consecutive **Runs**).
   - Watches active **Worktrees** using `notify` (`FSEvents` on macOS, `inotify` on Linux) and maintains an in-memory + persisted BLAKE3 file index (`~/.cache/offrig/index/`), turning repeated **Run** delta computation into a sub-5 ms diff.
@@ -58,22 +58,22 @@ Every **Provider** adapter returns one raw `AsyncRead + AsyncWrite` byte stream 
 
 - Tools like `git rev-parse`, `git diff`, `vitest --changed`, and `turbo --affected` expect a working `.git` inside `/workspace`.
 - For linked git **Worktrees** (where local `.git` is a file pointing to an absolute macOS path such as `/Users/.../repo/.git/worktrees/feat-a`), `offrig` synthesizes a self-contained `.git/` directory inside the **Sandbox** combining the worktree's `HEAD` and `index` with the common repo's `refs/`, `packed-refs`, sanitized `config` (all embedded credentials/URL tokens stripped!), and `objects/`.
-- **Pack-size cap:** If `.git/objects` exceeds `sync.git_max_bytes` (default **100 MiB**), `offrig` prints a clear warning naming `sync.git_max_bytes` and falls back to lightweight metadata-only sync (or disables `.git` sync per `sync.git = "auto" | "full" | "off"`).
-- `.git/` is **never written back** to the laptop unless explicitly requested with `--pull .git/...`.
+- **Pack-size cap:** Under `sync.git = "auto"` (default), if `.git/objects` exceeds `sync.git_max_bytes` (default **100 MiB**), `offrig` prints a clear warning naming `sync.git_max_bytes` and falls back to lightweight metadata-only sync (`HEAD`, `index`, `refs/`, `packed-refs`, sanitized `config`, `info/exclude`, `shallow`). `sync.git = "full"` syncs `objects/` unconditionally past the cap (still stripping credentials), while `sync.git = "off"` skips `.git/` synthesis and cleans up any stale synthesized `.git/` in the **Sandbox**.
+- Synthesized `.git/` transfers travel in an isolated `SyncScope::Git` lane (tracked separately from workspace `sync-state.bin`), are stripped by `SnapshotPrep` before committing **Deps Snapshots**, and are **never written back** to the laptop unless explicitly requested with `--pull .git/...`.
 
 ## Write-back and Conflict Guard
 
-1. **Baseline capture:** Immediately after delta push and before launching the remote command, `offrigd` records the synced-tree baseline (`path -> (size, mtime, blake3, mode)`), excluding **Remote-only paths** and `.git/`.
+1. **Three-phase diff & commit:** On normal completion, `offrig` sends `WritebackPlan` (`0x01`), which diffs `/workspace` against the **Sandbox**'s persisted `sync-state.bin` (`S`) under `sync.lock` (excluding **Remote-only paths** and `.git/`, plus any `--pull <glob>` matches). Only after the client's local conflict guard clears do file payloads stream over `0x02` `SyncBlob` (`Direction::Pull`) and apply atomically locally, followed by `WritebackCommit` (`0x01`) advancing `sync-state.bin` strictly for applied/converged synced-scope paths (so exit-`124` aborts leave `sync-state.bin` untouched for `offrig sync pull --force`).
 2. **Trigger rules:**
-   - **Normal command completion** (exit status `0..=255`, including non-zero exits so formatters, snapshot tests, and codegen match local parity): **Write-back** runs unless `--ro` was passed.
+   - **Normal command completion** (exit status `0..=255`, including non-zero exits so formatters, snapshot tests, and codegen match local parity): **Write-back** runs unless `--ro` was passed (and `offrig shell` writes back on clean exit unless `--ro`).
    - **Abnormal termination** (SIGINT, SIGKILL, OOM kill, or transport disconnect): **Write-back** is skipped automatically so partial/corrupted files never touch local disk (the **Sandbox** remains intact for `offrig sync pull` if desired).
-   - **Explicit pulls (`--pull <glob>`):** Pulls matching files even if they reside under **Remote-only paths** (for example `--pull 'dist/**'` or `--pull 'target/release/app'`).
+   - **Explicit pulls (`--pull <glob>`):** Pulls matching files even if they reside under **Remote-only paths** (for example `--pull 'dist/**'` or `--pull 'target/release/app'`). May be combined with `--ro` (`--ro --pull 'dist/**'`), overwriting non-synced targets directly while still conflict-checking any matched path that was in the synced baseline.
 3. **Atomic conflict guard:**
-   - Before writing any remotely modified or deleted path back to the laptop, `offrig` hashes the current local file and compares it against the pre-**Run** baseline hash it pushed.
+   - Before downloading blobs or writing any remotely modified or deleted path back to the laptop, `offrig` checks for content-identical convergence (`local == remote`) and verifies each synced-scope local file matches both its pre-**Run** local hash (`B`) and the **Sandbox**'s synced baseline (`S`).
    - If **any** target file changed locally while the remote command ran:
-     - `conflict = "fail"` (default): abort **Write-back** atomically without writing partial changes, print every conflicted path, leave the remote **Sandbox** untouched so the user can inspect or run `offrig sync pull --force`, and exit with code **`124`**.
-     - `conflict = "overwrite"` / `"keep-local"`: opt-in per-**Run** or config policies.
-4. **Concurrent Runs in one Sandbox:** Multiple commands running simultaneously inside the same **Worktree** **Sandbox** execute in parallel, while `offrigd` serializes the short push and **Write-back** manifest phases with a lightweight per-**Sandbox** sync mutex so concurrent **Runs** never interleave partial sync states.
+     - `[sync].conflict = "fail"` / `--conflict=fail` (default): abort **Write-back** atomically without writing partial changes, print every conflicted path, leave the remote **Sandbox** untouched so the user can inspect or run `offrig sync pull --force`, and exit with code **`124`** (taking precedence over non-zero remote exit codes while recording `remote_exit_code` in telemetry).
+     - `[sync].conflict = "overwrite"` / `"keep-local"`: opt-in per-**Run** or config policies.
+4. **Concurrent Runs in one Sandbox:** Multiple commands running simultaneously inside the same **Worktree** **Sandbox** execute in parallel, while `offrigd` serializes the short push and **Write-back** manifest phases with a lightweight per-**Sandbox** sync lock (and the **Local daemon** serializes push/Write-back per pooled session with `sync_gate`) so concurrent **Runs** never interleave partial sync states.
 
 ## Port Forwarding (`-p` / `-R`)
 

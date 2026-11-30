@@ -1,0 +1,557 @@
+//! **Local daemon** Unix-socket server (`offrig daemon run`) with warm `yamux` pool,
+//! live `notify` watcher index, binary-digest self-heal, and two-tier idle self-exit (`ADR-0011`).
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use offrig_protocol::{PROTOCOL_VERSION, ProtocolLimits};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Mutex, Notify, mpsc};
+
+use crate::daemon::ipc::{
+    DAEMON_IPC_VERSION, DaemonClientControl, DaemonEvent, DaemonHello, DaemonRequest,
+    DaemonStatusReport, DaemonWelcome, IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN,
+    IPC_KIND_STDOUT, read_ipc_control, read_ipc_envelope, write_ipc_chunked, write_ipc_control,
+};
+use crate::daemon::pool::{DaemonPool, ProviderFactory};
+use crate::daemon::{DaemonConfig, PidLockGuard, unlink_socket_if_same_inode};
+use crate::error::OffrigError;
+use crate::runner::{ExecutionSink, RunInputControl, execute_run_core, execute_sync_pull_core};
+use crate::sync::SyncStats;
+use crate::telemetry::{TELEMETRY_SCHEMA_VERSION, WritebackStats};
+
+const IDLE_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Handle returned by [`DaemonServer::bind`] allowing tests or `daemon run` to await
+/// server completion or request graceful shutdown.
+pub struct BoundDaemonServer {
+    config: DaemonConfig,
+    listener: UnixListener,
+    socket_dev_ino: (u64, u64),
+    _pid_lock: PidLockGuard,
+    factory: Arc<dyn ProviderFactory>,
+    pool: Arc<DaemonPool>,
+    draining: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+}
+
+impl BoundDaemonServer {
+    /// Bind the daemon's Unix socket after acquiring the non-blocking `daemon.pid` lock.
+    ///
+    /// Returns `Ok(None)` if another live daemon already owns `daemon.pid`.
+    pub fn bind(
+        config: DaemonConfig,
+        factory: Arc<dyn ProviderFactory>,
+    ) -> Result<Option<Self>, OffrigError> {
+        let Some(mut pid_lock) = PidLockGuard::try_acquire(&config.paths)? else {
+            return Ok(None);
+        };
+        pid_lock.write_pid(std::process::id())?;
+
+        // Safe to remove any stale socket file because we exclusively own `daemon.pid`.
+        let _ = fs::remove_file(&config.paths.socket_path);
+        let listener = UnixListener::bind(&config.paths.socket_path).map_err(|err| {
+            OffrigError::Sync(format!(
+                "failed binding Local daemon socket `{}`: {err}",
+                config.paths.socket_path.display()
+            ))
+        })?;
+        fs::set_permissions(&config.paths.socket_path, fs::Permissions::from_mode(0o600))?;
+        let sock_meta = fs::symlink_metadata(&config.paths.socket_path)?;
+        let socket_dev_ino = (sock_meta.dev(), sock_meta.ino());
+        let pool = Arc::new(DaemonPool::new(config.max_watches));
+
+        Ok(Some(Self {
+            config,
+            listener,
+            socket_dev_ino,
+            _pid_lock: pid_lock,
+            factory,
+            pool,
+            draining: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+        }))
+    }
+
+    pub fn pool(&self) -> Arc<DaemonPool> {
+        Arc::clone(&self.pool)
+    }
+
+    pub fn shutdown_trigger(&self) -> Arc<Notify> {
+        Arc::clone(&self.shutdown_notify)
+    }
+
+    /// Run the daemon accept + maintenance loop until `Stop`, idle self-exit,
+    /// version-mismatch drain, or `SIGINT`/`SIGTERM`.
+    pub async fn serve(self) -> Result<(), OffrigError> {
+        let Self {
+            config,
+            listener,
+            socket_dev_ino,
+            _pid_lock,
+            factory,
+            pool,
+            draining,
+            shutdown_notify,
+        } = self;
+
+        // Ignore SIGHUP safely so terminal hangup never kills a detached daemon.
+        let mut sighup = signal(SignalKind::hangup())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+
+        let watch_ttl = config.watch_ttl();
+        let tick_period = (watch_ttl / 2)
+            .min(Duration::from_secs(1))
+            .max(IDLE_COALESCE_INTERVAL);
+        let mut maintenance_tick = tokio::time::interval(tick_period);
+        maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut conn_tasks = tokio::task::JoinSet::new();
+
+        loop {
+            tokio::select! {
+                accept_res = listener.accept() => {
+                    while conn_tasks.try_join_next().is_some() {}
+                    match accept_res {
+                        Ok((stream, _addr)) => {
+                            let cfg = config.clone();
+                            let factory = Arc::clone(&factory);
+                            let pool = Arc::clone(&pool);
+                            let draining = Arc::clone(&draining);
+                            let shutdown = Arc::clone(&shutdown_notify);
+                            conn_tasks.spawn(async move {
+                                handle_connection(
+                                    stream,
+                                    cfg,
+                                    factory,
+                                    pool,
+                                    draining,
+                                    shutdown,
+                                )
+                                .await;
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = maintenance_tick.tick() => {
+                    pool.coalesce_all_watches().await;
+                    pool.evict_idle(watch_ttl).await;
+                    if pool.active_runs() == 0
+                        && pool.active_tunnels() == 0
+                        && pool.idle_elapsed() >= config.idle_timeout
+                    {
+                        draining.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                _ = shutdown_notify.notified() => {
+                    draining.store(true, Ordering::Release);
+                    break;
+                }
+                _ = sighup.recv() => {
+                    // Intentionally ignored so detached daemon survives parent terminal close.
+                }
+                _ = sigint.recv() => {
+                    draining.store(true, Ordering::Release);
+                    break;
+                }
+                _ = sigterm.recv() => {
+                    draining.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+
+        // Unlink socket (only if inode matches!) immediately so new CLI callers can
+        // spawn a replacement daemon right away while in-flight connections drain cleanly.
+        unlink_socket_if_same_inode(&config.paths.socket_path, socket_dev_ino);
+
+        let drain_deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(drain_deadline);
+        loop {
+            tokio::select! {
+                res = conn_tasks.join_next() => {
+                    if res.is_none() {
+                        break;
+                    }
+                }
+                _ = &mut drain_deadline => {
+                    conn_tasks.abort_all();
+                    break;
+                }
+            }
+        }
+
+        pool.shutdown_all().await;
+        // Dropping `_pid_lock` releases `daemon.pid` flock cleanly.
+        drop(_pid_lock);
+        Ok(())
+    }
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    config: DaemonConfig,
+    factory: Arc<dyn ProviderFactory>,
+    pool: Arc<DaemonPool>,
+    draining: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) {
+    let limits = ProtocolLimits::from_env().unwrap_or_default();
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+
+    let hello: DaemonHello = match read_ipc_control(&mut reader, &limits).await {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+
+    if hello.ipc_version != DAEMON_IPC_VERSION {
+        let mut w = writer.lock().await;
+        let _ = write_ipc_control(
+            &mut *w,
+            &DaemonWelcome::Error {
+                code: "protocol_mismatch".to_string(),
+                message: format!(
+                    "Local daemon IPC version mismatch: client v{}, daemon v{DAEMON_IPC_VERSION}",
+                    hello.ipc_version
+                ),
+            },
+            &limits,
+        )
+        .await;
+        return;
+    }
+
+    if !hello.allow_version_mismatch && hello.build_digest != config.build_digest {
+        let active = pool.active_runs();
+        if active == 0 {
+            draining.store(true, Ordering::Release);
+            {
+                let mut w = writer.lock().await;
+                let _ = write_ipc_control(&mut *w, &DaemonWelcome::VersionMismatchExiting, &limits)
+                    .await;
+            }
+            shutdown_notify.notify_one();
+            return;
+        }
+        let mut w = writer.lock().await;
+        let _ = write_ipc_control(
+            &mut *w,
+            &DaemonWelcome::VersionMismatchBusy {
+                active_runs: active,
+            },
+            &limits,
+        )
+        .await;
+        return;
+    }
+
+    if draining.load(Ordering::Acquire) && !hello.allow_version_mismatch {
+        let mut w = writer.lock().await;
+        let _ = write_ipc_control(&mut *w, &DaemonWelcome::VersionMismatchExiting, &limits).await;
+        return;
+    }
+
+    {
+        let mut w = writer.lock().await;
+        if write_ipc_control(
+            &mut *w,
+            &DaemonWelcome::Ready {
+                pid: std::process::id(),
+                build_digest: config.build_digest.clone(),
+                protocol_version: PROTOCOL_VERSION,
+            },
+            &limits,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+    }
+
+    let req: DaemonRequest = match read_ipc_control(&mut reader, &limits).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    match req {
+        DaemonRequest::Status => {
+            // `daemon status` intentionally does NOT touch `pool.touch_activity()`!
+            let (pooled_sessions, watched_worktrees) = pool.snapshot_status().await;
+            let report = DaemonStatusReport {
+                schema_version: TELEMETRY_SCHEMA_VERSION,
+                running: true,
+                pid: Some(std::process::id()),
+                socket_path: config.paths.socket_path.to_string_lossy().into_owned(),
+                build_digest: Some(config.build_digest.clone()),
+                uptime_secs: Some(pool.uptime_secs()),
+                idle_secs: Some(pool.idle_elapsed().as_secs()),
+                idle_timeout_secs: config.idle_timeout.as_secs(),
+                active_runs: pool.active_runs(),
+                active_tunnels: pool.active_tunnels(),
+                pooled_sessions,
+                watched_worktrees,
+            };
+            let mut w = writer.lock().await;
+            let _ =
+                write_ipc_control(&mut *w, &DaemonEvent::Status(Box::new(report)), &limits).await;
+        }
+        DaemonRequest::Stop => {
+            draining.store(true, Ordering::Release);
+            {
+                let mut w = writer.lock().await;
+                let _ = write_ipc_control(&mut *w, &DaemonEvent::Ack, &limits).await;
+                let _ = w.shutdown().await;
+            }
+            shutdown_notify.notify_one();
+        }
+        DaemonRequest::InvalidateSandbox {
+            rig,
+            sandbox_id,
+            worktree_hash,
+        } => {
+            pool.invalidate_sandbox(&rig, sandbox_id.as_deref(), worktree_hash.as_deref())
+                .await;
+            let mut w = writer.lock().await;
+            let _ = write_ipc_control(&mut *w, &DaemonEvent::Ack, &limits).await;
+        }
+        DaemonRequest::SyncPull(pull_req) => {
+            pool.touch_activity();
+            let provider = match factory.provider_for_rig(&pull_req.rig).await {
+                Ok(p) => p,
+                Err(err) => {
+                    send_error_event(&writer, &limits, &err, None, None, None, None).await;
+                    return;
+                }
+            };
+            let mut sink = DaemonIpcSink {
+                writer: Arc::clone(&writer),
+                limits: limits.clone(),
+            };
+            match execute_sync_pull_core(
+                provider.as_ref(),
+                Some(Arc::clone(&pool)),
+                *pull_req,
+                &mut sink,
+            )
+            .await
+            {
+                Ok((sandbox, writeback)) => {
+                    let mut w = writer.lock().await;
+                    let _ = write_ipc_control(
+                        &mut *w,
+                        &DaemonEvent::SyncPullFinished { sandbox, writeback },
+                        &limits,
+                    )
+                    .await;
+                }
+                Err(pull_err) => {
+                    send_error_event(
+                        &writer,
+                        &limits,
+                        &pull_err.error,
+                        pull_err.sandbox,
+                        None,
+                        pull_err.writeback,
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+        DaemonRequest::Run(run_req) => {
+            pool.touch_activity();
+            let provider = match factory.provider_for_rig(&run_req.rig).await {
+                Ok(p) => p,
+                Err(err) => {
+                    send_error_event(&writer, &limits, &err, None, None, None, None).await;
+                    return;
+                }
+            };
+
+            let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+            let reader_limits = limits.clone();
+            let input_task = tokio::spawn(async move {
+                loop {
+                    match read_ipc_envelope(&mut reader, &reader_limits).await {
+                        Ok(Some((IPC_KIND_STDIN, bytes))) => {
+                            if input_tx.send(RunInputControl::Stdin(bytes)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Some((IPC_KIND_CONTROL, payload))) => {
+                            if let Ok(ctl) = rmp_serde::from_slice::<DaemonClientControl>(&payload)
+                            {
+                                let mapped = match ctl {
+                                    DaemonClientControl::StdinEof => RunInputControl::StdinEof,
+                                    DaemonClientControl::Signal {
+                                        signal,
+                                        forced_abort,
+                                    } => RunInputControl::Signal {
+                                        signal,
+                                        forced_abort,
+                                    },
+                                    DaemonClientControl::ResizePty { cols, rows } => {
+                                        RunInputControl::ResizePty { cols, rows }
+                                    }
+                                };
+                                if input_tx.send(mapped).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => {
+                            let _ = input_tx.send(RunInputControl::ClientDisconnected).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut sink = DaemonIpcSink {
+                writer: Arc::clone(&writer),
+                limits: limits.clone(),
+            };
+            let result = execute_run_core(
+                provider.as_ref(),
+                Some(Arc::clone(&pool)),
+                *run_req,
+                input_rx,
+                &mut sink,
+            )
+            .await;
+            input_task.abort();
+
+            match result {
+                Ok(exec_res) => {
+                    let mut w = writer.lock().await;
+                    let _ = write_ipc_control(
+                        &mut *w,
+                        &DaemonEvent::RunFinished {
+                            exit_code: exec_res.exit_code,
+                            report: Box::new(exec_res.report),
+                        },
+                        &limits,
+                    )
+                    .await;
+                }
+                Err(run_err) => {
+                    send_error_event(
+                        &writer,
+                        &limits,
+                        &run_err.error,
+                        run_err.sandbox,
+                        run_err.sync,
+                        run_err.writeback,
+                        run_err.remote_exit_code,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn send_error_event(
+    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    limits: &ProtocolLimits,
+    err: &OffrigError,
+    sandbox: Option<String>,
+    sync: Option<SyncStats>,
+    writeback: Option<WritebackStats>,
+    remote_exit_code: Option<i32>,
+) {
+    let mut w = writer.lock().await;
+    let _ = write_ipc_control(
+        &mut *w,
+        &DaemonEvent::Error {
+            kind: crate::daemon::ipc::DaemonErrorKind::from_error(err),
+            exit_code: err.exit_code(),
+            code: err.error_code().to_string(),
+            message: err.to_string(),
+            sandbox,
+            sync,
+            writeback,
+            remote_exit_code,
+        },
+        limits,
+    )
+    .await;
+}
+
+struct DaemonIpcSink {
+    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    limits: ProtocolLimits,
+}
+
+#[async_trait]
+impl ExecutionSink for DaemonIpcSink {
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonEvent::Warning { message }, &self.limits).await
+    }
+
+    async fn sync_complete(&mut self, sandbox: &str, stats: &SyncStats) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(
+            &mut *w,
+            &DaemonEvent::SyncComplete {
+                sandbox: sandbox.to_string(),
+                sync: stats.clone(),
+            },
+            &self.limits,
+        )
+        .await
+    }
+
+    async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(
+            &mut *w,
+            &DaemonEvent::RunStarted {
+                run_id,
+                sandbox: sandbox.to_string(),
+            },
+            &self.limits,
+        )
+        .await
+    }
+
+    async fn stdout(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_chunked(&mut *w, IPC_KIND_STDOUT, bytes, &self.limits).await
+    }
+
+    async fn stderr(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_chunked(&mut *w, IPC_KIND_STDERR, bytes, &self.limits).await
+    }
+
+    async fn writeback_complete(
+        &mut self,
+        sandbox: &str,
+        stats: &WritebackStats,
+    ) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(
+            &mut *w,
+            &DaemonEvent::WritebackComplete {
+                sandbox: sandbox.to_string(),
+                writeback: stats.clone(),
+            },
+            &self.limits,
+        )
+        .await
+    }
+}

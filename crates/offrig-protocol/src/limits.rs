@@ -3,10 +3,12 @@ use crate::ProtocolError;
 pub const DEFAULT_MAX_PREAMBLE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 256;
+pub const DEFAULT_MAX_WRITEBACK_ENTRIES: usize = 50_000;
 
 pub const ENV_MAX_PREAMBLE_BYTES: &str = "OFFRIG_MAX_PREAMBLE_BYTES";
 pub const ENV_MAX_FRAME_BYTES: &str = "OFFRIG_MAX_FRAME_BYTES";
 pub const ENV_MAX_STREAMS: &str = "OFFRIG_MAX_STREAMS";
+pub const ENV_MAX_WRITEBACK_ENTRIES: &str = "OFFRIG_MAX_WRITEBACK_ENTRIES";
 
 /// Configurable wire-protocol safety limits enforced by `WorkerSession` and `WorkerServer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,8 @@ pub struct ProtocolLimits {
     pub max_frame_bytes: usize,
     /// Maximum simultaneous `yamux` substreams allowed on one connection.
     pub max_concurrent_streams: usize,
+    /// Maximum Pass B newly-created entries returned by `WritebackPlan`.
+    pub max_writeback_entries: usize,
 }
 
 impl Default for ProtocolLimits {
@@ -25,6 +29,7 @@ impl Default for ProtocolLimits {
             max_preamble_bytes: DEFAULT_MAX_PREAMBLE_BYTES,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            max_writeback_entries: DEFAULT_MAX_WRITEBACK_ENTRIES,
         }
     }
 }
@@ -49,6 +54,9 @@ impl ProtocolLimits {
         }
         if let Some(v) = parse_env_usize(ENV_MAX_STREAMS, &mut lookup)? {
             limits.max_concurrent_streams = v;
+        }
+        if let Some(v) = parse_env_usize(ENV_MAX_WRITEBACK_ENTRIES, &mut lookup)? {
+            limits.max_writeback_entries = v;
         }
         Ok(limits)
     }

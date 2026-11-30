@@ -1,0 +1,1163 @@
+//! Synthesized read-only `.git/` view for normal repositories and linked worktrees (`ADR-0004`).
+//!
+//! Reads host `.git` metadata and objects, strips credentials and host-path hooks/filters
+//! from `.git/config` via a strict allowlist, downgrades `core.repositoryformatversion` per
+//! Git's `repository-version.adoc`, caches immutable object BLAKE3 digests, and pushes via
+//! isolated `SyncScope::Git`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use offrig_protocol::{
+    BlobFileHeader, SyncBlobDirection, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
+    SyncPlanRequest, SyncPlanResponse, SyncScope, WorkerSession, compute_manifest_digest,
+    validate_git_relative_path,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config::SyncGitMode;
+use crate::error::OffrigError;
+
+const GIT_CACHE_MAGIC: [u8; 8] = *b"OFFGIT\x00\x01";
+const HASH_BUF_BYTES: usize = 64 * 1024;
+const ZSTD_LEVEL: i32 = 3;
+
+/// Discovered host `.git` directories for a normal repo or linked git worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDirs {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub is_linked_worktree: bool,
+}
+
+/// Discover host `git_dir` and `common_dir` for `worktree_root` without spawning `git`.
+pub fn discover_git_dirs(worktree_root: &Path) -> Option<GitDirs> {
+    let dot_git = worktree_root.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    let (git_dir, is_linked_worktree) = if meta.is_dir() {
+        (fs::canonicalize(&dot_git).ok()?, false)
+    } else if meta.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let line = content.lines().next()?.trim();
+        let raw_dir = line.strip_prefix("gitdir:")?.trim();
+        if raw_dir.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw_dir);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            worktree_root.join(path)
+        };
+        (fs::canonicalize(&resolved).ok()?, true)
+    } else {
+        return None;
+    };
+
+    let commondir_file = git_dir.join("commondir");
+    let common_dir = if let Ok(raw) = fs::read_to_string(&commondir_file) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+            fs::canonicalize(&resolved).unwrap_or_else(|_| git_dir.clone())
+        } else {
+            git_dir.clone()
+        }
+    } else {
+        git_dir.clone()
+    };
+
+    Some(GitDirs {
+        git_dir,
+        common_dir,
+        is_linked_worktree,
+    })
+}
+
+/// Result of sanitizing a host `.git/config` through the strict allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitConfigSanitizeResult {
+    Sanitized(String),
+    Skip { reason: String },
+}
+
+/// Strict allowlist sanitizer for `.git/config`.
+///
+/// Emits only safe `[core]`, `[remote "<name>"]` (with credentials stripped and local/file
+/// remotes dropped), `[branch "<name>"]`, `[user]` (`name`/`email` only), and `[extensions]`
+/// (`objectFormat = sha256` only). Per Git's `repository-version.adoc`, sets
+/// `core.repositoryformatversion = 1` iff any `[extensions]` key remains, else downgrades to `0`;
+/// returns `Skip` on `version >= 2`, `extensions.refStorage = reftable`, or unknown v1 extensions.
+pub fn sanitize_git_config(raw: &str) -> GitConfigSanitizeResult {
+    let mut repo_format_version: u32 = 0;
+    let mut core_entries: Vec<(String, String)> = Vec::new();
+    let mut remotes: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut branches: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut user_entries: Vec<(String, String)> = Vec::new();
+    let mut kept_extensions: Vec<(String, String)> = Vec::new();
+    let mut unknown_extensions: Vec<String> = Vec::new();
+    let mut ref_storage: Option<String> = None;
+
+    #[derive(Clone)]
+    enum Section {
+        Ignored,
+        Core,
+        Extensions,
+        User,
+        Remote(String),
+        Branch(String),
+    }
+
+    let mut current = Section::Ignored;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[')
+            && let Some(end) = line.find(']')
+        {
+            let header = line[1..end].trim();
+            current = match parse_section_header(header) {
+                Some(("core", None)) => Section::Core,
+                Some(("extensions", None)) => Section::Extensions,
+                Some(("user", None)) => Section::User,
+                Some(("remote", Some(name))) => Section::Remote(name),
+                Some(("branch", Some(name))) => Section::Branch(name),
+                _ => Section::Ignored,
+            };
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key_lower = raw_key.trim().to_ascii_lowercase();
+        let val = parse_config_value(raw_val);
+
+        match &current {
+            Section::Ignored => {}
+            Section::Core => match key_lower.as_str() {
+                "repositoryformatversion" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        repo_format_version = v;
+                    }
+                }
+                "filemode" | "logallrefupdates" | "symlinks" | "ignorecase"
+                | "precomposeunicode" | "autocrlf" | "eol" | "safecrlf" | "quotepath"
+                | "sparsecheckout" | "sparsecheckoutcone" => {
+                    upsert_kv(&mut core_entries, key_lower, val);
+                }
+                // Always force `bare = false` in synthesized worktree `.git/config`.
+                // Drop host-path/exec keys (`hooksPath`, `fsmonitor`, `sshCommand`, `worktree`, etc.).
+                _ => {}
+            },
+            Section::Extensions => match key_lower.as_str() {
+                "worktreeconfig" | "relativeworktrees" => {
+                    // Stripped because synthesized `.git/` is a standalone self-contained tree.
+                }
+                "objectformat" => {
+                    let lower_val = val.to_ascii_lowercase();
+                    if lower_val == "sha256" {
+                        upsert_kv(&mut kept_extensions, "objectFormat".to_string(), lower_val);
+                    } else if lower_val != "sha1" {
+                        unknown_extensions.push(format!("objectFormat={val}"));
+                    }
+                }
+                "refstorage" => {
+                    ref_storage = Some(val.to_ascii_lowercase());
+                }
+                other => {
+                    unknown_extensions.push(other.to_string());
+                }
+            },
+            Section::User => match key_lower.as_str() {
+                "name" | "email" => {
+                    upsert_kv(&mut user_entries, key_lower, val);
+                }
+                _ => {}
+            },
+            Section::Remote(name) => match key_lower.as_str() {
+                "url" | "pushurl" => {
+                    if let Some(clean_url) = sanitize_remote_url(&val) {
+                        let list = remotes.entry(name.clone()).or_default();
+                        upsert_kv(list, key_lower, clean_url);
+                    }
+                }
+                "fetch" | "tagopt" => {
+                    let list = remotes.entry(name.clone()).or_default();
+                    list.push((key_lower, val));
+                }
+                _ => {}
+            },
+            Section::Branch(name) => match key_lower.as_str() {
+                "remote" | "merge" | "rebase" => {
+                    let list = branches.entry(name.clone()).or_default();
+                    upsert_kv(list, key_lower, val);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    if repo_format_version >= 2 {
+        return GitConfigSanitizeResult::Skip {
+            reason: format!(
+                "unsupported `core.repositoryformatversion = {repo_format_version}` (>= 2)"
+            ),
+        };
+    }
+
+    if let Some(storage) = &ref_storage
+        && storage != "files"
+    {
+        return GitConfigSanitizeResult::Skip {
+            reason: format!(
+                "unsupported git extension `extensions.refStorage = {storage}` \
+                 (only `files` ref storage is supported for read-only `.git/` synthesis)"
+            ),
+        };
+    }
+
+    if repo_format_version == 1 && !unknown_extensions.is_empty() {
+        return GitConfigSanitizeResult::Skip {
+            reason: format!(
+                "unsupported git v1 extension(s): {}",
+                unknown_extensions.join(", ")
+            ),
+        };
+    }
+
+    let emitted_version = if kept_extensions.is_empty() { 0 } else { 1 };
+    let mut out = String::new();
+    out.push_str("[core]\n");
+    out.push_str(&format!("\trepositoryformatversion = {emitted_version}\n"));
+    out.push_str("\tbare = false\n");
+    for (k, v) in &core_entries {
+        out.push_str(&format!("\t{k} = {v}\n"));
+    }
+
+    if !kept_extensions.is_empty() {
+        out.push_str("[extensions]\n");
+        for (k, v) in &kept_extensions {
+            out.push_str(&format!("\t{k} = {v}\n"));
+        }
+    }
+
+    if !user_entries.is_empty() {
+        out.push_str("[user]\n");
+        for (k, v) in &user_entries {
+            out.push_str(&format!("\t{k} = {v}\n"));
+        }
+    }
+
+    for (name, kvs) in &remotes {
+        if kvs.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("[remote \"{}\"]\n", escape_subsection(name)));
+        for (k, v) in kvs {
+            out.push_str(&format!("\t{k} = {v}\n"));
+        }
+    }
+
+    for (name, kvs) in &branches {
+        if kvs.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("[branch \"{}\"]\n", escape_subsection(name)));
+        for (k, v) in kvs {
+            out.push_str(&format!("\t{k} = {v}\n"));
+        }
+    }
+
+    GitConfigSanitizeResult::Sanitized(out)
+}
+
+fn upsert_kv(list: &mut Vec<(String, String)>, key: String, val: String) {
+    if let Some(existing) = list.iter_mut().find(|(k, _)| k == &key) {
+        existing.1 = val;
+    } else {
+        list.push((key, val));
+    }
+}
+
+fn escape_subsection(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn parse_section_header(header: &str) -> Option<(&str, Option<String>)> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut split = trimmed.splitn(2, char::is_whitespace);
+    let section = split.next()?.trim();
+    let subsection = split.next().map(|raw| {
+        let s = raw.trim();
+        let inner = s
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .unwrap_or(s);
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    });
+
+    // Return canonical lowercase static section name for allowlisted sections.
+    let canonical = if section.eq_ignore_ascii_case("core") {
+        "core"
+    } else if section.eq_ignore_ascii_case("extensions") {
+        "extensions"
+    } else if section.eq_ignore_ascii_case("user") {
+        "user"
+    } else if section.eq_ignore_ascii_case("remote") {
+        "remote"
+    } else if section.eq_ignore_ascii_case("branch") {
+        "branch"
+    } else {
+        return None;
+    };
+    Some((canonical, subsection))
+}
+
+pub(crate) fn parse_config_value(raw: &str) -> String {
+    let s = raw.trim();
+    let mut out = String::with_capacity(s.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Sanitize a git remote URL:
+/// - Drops `file://` and local filesystem paths.
+/// - Strips `userinfo@` completely on `http://`, `https://`, and `git://`.
+/// - Strips `:password` while keeping `username@` on `ssh://` and SCP-like `user:pass@host:path`.
+pub fn sanitize_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let scheme = trimmed[..scheme_pos].to_ascii_lowercase();
+        if scheme == "file" {
+            return None;
+        }
+        let rest = &trimmed[scheme_pos + 3..];
+        let (authority, path_suffix) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let sanitized_authority = match authority.rsplit_once('@') {
+            Some((userinfo, hostport)) => {
+                if scheme == "ssh" {
+                    let user_only = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
+                    if user_only.is_empty() {
+                        hostport.to_string()
+                    } else {
+                        format!("{user_only}@{hostport}")
+                    }
+                } else {
+                    // Strip all embedded `userinfo@` credentials for http/https/git/etc.
+                    hostport.to_string()
+                }
+            }
+            None => authority.to_string(),
+        };
+        if sanitized_authority.is_empty() {
+            return None;
+        }
+        return Some(format!("{scheme}://{sanitized_authority}{path_suffix}"));
+    }
+
+    // SCP-like syntax: `[user[:pass]@]host:path` (colon before any slash).
+    if let Some(colon_pos) = trimmed.find(':') {
+        let before_colon = &trimmed[..colon_pos];
+        if !before_colon.contains('/') && !before_colon.is_empty() {
+            let after_colon = &trimmed[colon_pos..];
+            let sanitized_prefix = match before_colon.rsplit_once('@') {
+                Some((userinfo, host)) => {
+                    let user_only = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
+                    if user_only.is_empty() {
+                        host.to_string()
+                    } else {
+                        format!("{user_only}@{host}")
+                    }
+                }
+                None => before_colon.to_string(),
+            };
+            return Some(format!("{sanitized_prefix}{after_colon}"));
+        }
+    }
+
+    // Local filesystem path remote: drop so host paths never leak into Sandbox.
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Immutable git-object BLAKE3 hash cache
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedGitObj {
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ino: u64,
+    blake3: [u8; 32],
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedGitCache {
+    entries: HashMap<String, CachedGitObj>,
+}
+
+/// In-memory + disk-persisted BLAKE3 cache for immutable `.git/` files/objects.
+#[derive(Debug, Default)]
+pub struct GitObjectHashCache {
+    entries: HashMap<String, CachedGitObj>,
+    dirty: bool,
+}
+
+impl GitObjectHashCache {
+    pub fn load(path: &Path) -> Self {
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        if bytes.len() < 40 || bytes[..8] != GIT_CACHE_MAGIC {
+            return Self::default();
+        }
+        let expected_hash = &bytes[8..40];
+        let body = &bytes[40..];
+        if blake3::hash(body).as_bytes() != expected_hash {
+            return Self::default();
+        }
+        match rmp_serde::from_slice::<PersistedGitCache>(body) {
+            Ok(parsed) => Self {
+                entries: parsed.entries,
+                dirty: false,
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save_if_dirty(&mut self, path: &Path) {
+        if !self.dirty {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        let persisted = PersistedGitCache {
+            entries: self.entries.clone(),
+        };
+        let Ok(body) = rmp_serde::to_vec_named(&persisted) else {
+            return;
+        };
+        let hash = blake3::hash(&body);
+        let mut raw = Vec::with_capacity(40 + body.len());
+        raw.extend_from_slice(&GIT_CACHE_MAGIC);
+        raw.extend_from_slice(hash.as_bytes());
+        raw.extend_from_slice(&body);
+
+        let tmp = parent.join(format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("git.bin"),
+            std::process::id()
+        ));
+        let write_ok = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(&raw)?;
+                f.flush()
+            })
+            .is_ok();
+        if write_ok && fs::rename(&tmp, path).is_ok() {
+            self.dirty = false;
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fn hash_cached(&mut self, rel_path: &str, full: &Path) -> Result<(u64, [u8; 32]), OffrigError> {
+        let meta = fs::metadata(full)?;
+        let size = meta.len();
+        let mtime_sec = meta.mtime();
+        let mtime_nsec = meta.mtime_nsec();
+        let ino = meta.ino();
+        if let Some(hit) = self.entries.get(rel_path)
+            && hit.size == size
+            && hit.mtime_sec == mtime_sec
+            && hit.mtime_nsec == mtime_nsec
+            && hit.ino == ino
+        {
+            return Ok((size, hit.blake3));
+        }
+
+        let mut file = File::open(full)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; HASH_BUF_BYTES];
+        let mut actual_size = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            actual_size += n as u64;
+        }
+        let digest = *hasher.finalize().as_bytes();
+        self.entries.insert(
+            rel_path.to_string(),
+            CachedGitObj {
+                size: actual_size,
+                mtime_sec,
+                mtime_nsec,
+                ino,
+                blake3: digest,
+            },
+        );
+        self.dirty = true;
+        Ok((actual_size, digest))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthesized `.git/` manifest builder & pusher
+// ---------------------------------------------------------------------------
+
+/// Planned `.git/` view action for a **Run**.
+#[derive(Debug)]
+pub enum GitViewPlan {
+    Off,
+    Skip {
+        warnings: Vec<String>,
+    },
+    Ready {
+        entries: Vec<SyncEntry>,
+        digest: [u8; 32],
+        in_memory_blobs: BTreeMap<String, Vec<u8>>,
+        file_sources: BTreeMap<String, PathBuf>,
+        clean_untracked_git_objects: bool,
+        warnings: Vec<String>,
+    },
+}
+
+/// Synthesize a self-contained read-only `.git/` manifest for `worktree_root`.
+pub fn synthesize_git_view(
+    worktree_root: &Path,
+    mode: SyncGitMode,
+    git_max_bytes: u64,
+    cache: &mut GitObjectHashCache,
+) -> Result<GitViewPlan, OffrigError> {
+    if mode == SyncGitMode::Off {
+        return Ok(GitViewPlan::Off);
+    }
+
+    let Some(dirs) = discover_git_dirs(worktree_root) else {
+        return Ok(GitViewPlan::Skip {
+            warnings: Vec::new(),
+        });
+    };
+
+    let mut warnings = Vec::new();
+    let mut entries = Vec::new();
+    let mut in_memory_blobs = BTreeMap::new();
+    let mut file_sources = BTreeMap::new();
+
+    // Sanitize `.git/config` first so unsupported repository format versions abort early.
+    let config_path = dirs.common_dir.join("config");
+    let raw_config = match fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(_) => {
+            return Ok(GitViewPlan::Skip { warnings });
+        }
+    };
+    let sanitized_config = match sanitize_git_config(&raw_config) {
+        GitConfigSanitizeResult::Sanitized(s) => s,
+        GitConfigSanitizeResult::Skip { reason } => {
+            warnings.push(format!("skipping read-only `.git/` synthesis: {reason}"));
+            return Ok(GitViewPlan::Skip { warnings });
+        }
+    };
+    let cfg_bytes = sanitized_config.into_bytes();
+    let cfg_hash = *blake3::hash(&cfg_bytes).as_bytes();
+    entries.push(SyncEntry {
+        path: ".git/config".to_string(),
+        kind: SyncEntryKind::File {
+            mode: 0o644,
+            size: cfg_bytes.len() as u64,
+            blake3: cfg_hash,
+        },
+    });
+    in_memory_blobs.insert(".git/config".to_string(), cfg_bytes);
+
+    // Worktree-specific metadata from `git_dir` (omitting `gitdir`, `commondir`, `config.worktree`).
+    for name in ["HEAD", "index", "MERGE_HEAD"] {
+        let abs = dirs.git_dir.join(name);
+        add_git_file(
+            &abs,
+            &format!(".git/{name}"),
+            &mut entries,
+            &mut file_sources,
+            cache,
+        )?;
+    }
+
+    // Shared repository metadata from `common_dir`.
+    for rel_sub in ["packed-refs", "shallow", "info/exclude"] {
+        let abs = dirs.common_dir.join(rel_sub);
+        add_git_file(
+            &abs,
+            &format!(".git/{rel_sub}"),
+            &mut entries,
+            &mut file_sources,
+            cache,
+        )?;
+    }
+
+    // Shared refs (`refs/heads/**`, `refs/tags/**`, `refs/remotes/**`).
+    for ref_ns in ["heads", "tags", "remotes"] {
+        let ref_root = dirs.common_dir.join("refs").join(ref_ns);
+        if ref_root.is_dir() {
+            walk_git_subdir(
+                &ref_root,
+                &format!(".git/refs/{ref_ns}"),
+                &mut entries,
+                &mut file_sources,
+                cache,
+            )?;
+        }
+    }
+
+    // Objects (`objects/[0-9a-f][0-9a-f]/*`, `objects/pack/*`, `objects/info/{packs,commit-graph*}`).
+    let objects_root = dirs.common_dir.join("objects");
+    let mut clean_untracked_git_objects = false;
+    if objects_root.is_dir() {
+        let object_files = collect_git_object_files(&objects_root);
+        let include_objects = match mode {
+            SyncGitMode::Full => true,
+            SyncGitMode::Auto => {
+                let mut total = 0u64;
+                let mut exceeded = false;
+                for (_, abs, len) in &object_files {
+                    total = total.saturating_add(*len);
+                    if total > git_max_bytes {
+                        let _ = abs;
+                        exceeded = true;
+                        break;
+                    }
+                }
+                if exceeded {
+                    warnings.push(format!(
+                        "`.git/objects` exceeds `sync.git_max_bytes` ({git_max_bytes} bytes); \
+                         syncing metadata-only `.git/` view (raise `sync.git_max_bytes` or set \
+                         `sync.git = \"full\"` in `offrig.toml`, `offrig.local.toml`, or \
+                         `[defaults.sync]` in `~/.config/offrig/config.toml`)"
+                    ));
+                    clean_untracked_git_objects = true;
+                    false
+                } else {
+                    true
+                }
+            }
+            SyncGitMode::Off => false,
+        };
+
+        if include_objects {
+            for (rel_path, abs, _) in object_files {
+                if validate_git_relative_path(&rel_path).is_err() {
+                    continue;
+                }
+                let (size, blake3) = cache.hash_cached(&rel_path, &abs)?;
+                entries.push(SyncEntry {
+                    path: rel_path.clone(),
+                    kind: SyncEntryKind::File {
+                        mode: 0o644,
+                        size,
+                        blake3,
+                    },
+                });
+                file_sources.insert(rel_path, abs);
+            }
+        }
+    }
+
+    entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    let digest = compute_manifest_digest(&entries);
+
+    Ok(GitViewPlan::Ready {
+        entries,
+        digest,
+        in_memory_blobs,
+        file_sources,
+        clean_untracked_git_objects,
+        warnings,
+    })
+}
+
+fn add_git_file(
+    abs: &Path,
+    rel_path: &str,
+    entries: &mut Vec<SyncEntry>,
+    file_sources: &mut BTreeMap<String, PathBuf>,
+    cache: &mut GitObjectHashCache,
+) -> Result<(), OffrigError> {
+    if validate_git_relative_path(rel_path).is_err() {
+        return Ok(());
+    }
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_file() {
+        return Ok(());
+    }
+    let (size, blake3) = cache.hash_cached(rel_path, abs)?;
+    entries.push(SyncEntry {
+        path: rel_path.to_string(),
+        kind: SyncEntryKind::File {
+            mode: 0o644,
+            size,
+            blake3,
+        },
+    });
+    file_sources.insert(rel_path.to_string(), abs.to_path_buf());
+    Ok(())
+}
+
+fn walk_git_subdir(
+    dir_abs: &Path,
+    rel_prefix: &str,
+    entries: &mut Vec<SyncEntry>,
+    file_sources: &mut BTreeMap<String, PathBuf>,
+    cache: &mut GitObjectHashCache,
+) -> Result<(), OffrigError> {
+    let mut stack = vec![(dir_abs.to_path_buf(), rel_prefix.to_string())];
+    while let Some((cur_abs, cur_rel)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur_abs) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let name_os = item.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let abs = item.path();
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            let rel = format!("{cur_rel}/{name}");
+            if meta.file_type().is_dir() {
+                stack.push((abs, rel));
+            } else if meta.file_type().is_file() {
+                add_git_file(&abs, &rel, entries, file_sources, cache)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_git_object_files(objects_root: &Path) -> Vec<(String, PathBuf, u64)> {
+    let mut files = Vec::new();
+    let Ok(rd) = fs::read_dir(objects_root) else {
+        return files;
+    };
+    for entry in rd.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            if let Ok(sub_rd) = fs::read_dir(&path) {
+                for obj in sub_rd.flatten() {
+                    let Some(obj_name) = obj.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let obj_path = obj.path();
+                    if let Ok(m) = fs::symlink_metadata(&obj_path)
+                        && m.file_type().is_file()
+                    {
+                        files.push((format!(".git/objects/{name}/{obj_name}"), obj_path, m.len()));
+                    }
+                }
+            }
+        } else if name == "pack" {
+            if let Ok(pack_rd) = fs::read_dir(&path) {
+                for item in pack_rd.flatten() {
+                    let Some(fname) = item.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let keep = fname == "multi-pack-index"
+                        || fname.ends_with(".pack")
+                        || fname.ends_with(".idx")
+                        || fname.ends_with(".rev")
+                        || fname.ends_with(".bitmap")
+                        || fname.ends_with(".midx");
+                    if !keep {
+                        continue;
+                    }
+                    let p = item.path();
+                    if let Ok(m) = fs::symlink_metadata(&p)
+                        && m.file_type().is_file()
+                    {
+                        files.push((format!(".git/objects/pack/{fname}"), p, m.len()));
+                    }
+                }
+            }
+        } else if name == "info"
+            && let Ok(info_rd) = fs::read_dir(&path)
+        {
+            for item in info_rd.flatten() {
+                let Some(fname) = item.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if fname == "packs" || fname.starts_with("commit-graph") {
+                    let p = item.path();
+                    if let Ok(m) = fs::symlink_metadata(&p)
+                        && m.file_type().is_file()
+                    {
+                        files.push((format!(".git/objects/info/{fname}"), p, m.len()));
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+/// Push a synthesized [`GitViewPlan`] onto `session` over isolated `SyncScope::Git`.
+pub async fn push_git_view(
+    session: &WorkerSession,
+    plan: GitViewPlan,
+    known_remote_git_digest: Option<[u8; 32]>,
+) -> Result<(Option<[u8; 32]>, Vec<String>), OffrigError> {
+    match plan {
+        GitViewPlan::Off => {
+            session.sync_plan(SyncPlanRequest::ClearGit).await?;
+            Ok((None, Vec::new()))
+        }
+        GitViewPlan::Skip { warnings } => Ok((known_remote_git_digest, warnings)),
+        GitViewPlan::Ready {
+            entries,
+            digest,
+            in_memory_blobs,
+            file_sources,
+            clean_untracked_git_objects,
+            warnings,
+        } => {
+            let remote_hint =
+                known_remote_git_digest.or(session.server_hello().git_manifest_digest);
+            if remote_hint == Some(digest) && !clean_untracked_git_objects {
+                match session
+                    .sync_plan(SyncPlanRequest::CheckDigest {
+                        manifest_digest: digest,
+                        remote_only: Vec::new(),
+                        sync_include: Vec::new(),
+                        scope: SyncScope::Git,
+                    })
+                    .await?
+                {
+                    SyncPlanResponse::UpToDate => return Ok((Some(digest), warnings)),
+                    SyncPlanResponse::NeedFullManifest => {}
+                    other => {
+                        return Err(OffrigError::Sync(format!(
+                            "unexpected SyncPlan response to Git CheckDigest: {other:?}"
+                        )));
+                    }
+                }
+            }
+
+            let resp = session
+                .sync_plan(SyncPlanRequest::FullManifest {
+                    manifest_digest: digest,
+                    entries: entries.clone(),
+                    remote_only: Vec::new(),
+                    sync_include: Vec::new(),
+                    scope: SyncScope::Git,
+                    clean_untracked_git_objects,
+                })
+                .await?;
+
+            match resp {
+                SyncPlanResponse::UpToDate | SyncPlanResponse::Applied { .. } => {
+                    Ok((Some(digest), warnings))
+                }
+                SyncPlanResponse::NeedBlobs { sync_id, paths } => {
+                    let entry_map: BTreeMap<String, SyncEntryKind> =
+                        entries.into_iter().map(|e| (e.path, e.kind)).collect();
+                    let mut writer = session
+                        .open_sync_blob(SyncBlobStart {
+                            sync_id,
+                            compression: SyncCompression::Zstd,
+                            scope: SyncScope::Git,
+                            direction: SyncBlobDirection::Push,
+                            pull_paths: Vec::new(),
+                        })
+                        .await?;
+
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
+                    let encode_task = tokio::task::spawn_blocking(move || {
+                        encode_git_blobs_zstd(
+                            &paths,
+                            &entry_map,
+                            &in_memory_blobs,
+                            &file_sources,
+                            tx,
+                        )
+                    });
+
+                    while let Some(chunk_res) = rx.recv().await {
+                        let chunk = chunk_res.map_err(OffrigError::Sync)?;
+                        writer.write_all(&chunk).await?;
+                    }
+                    encode_task
+                        .await
+                        .map_err(|err| OffrigError::Sync(format!("git zstd task failed: {err}")))?
+                        .map_err(OffrigError::Sync)?;
+
+                    let _ack = writer.finish().await?;
+                    Ok((Some(digest), warnings))
+                }
+                SyncPlanResponse::NeedFullManifest => Err(OffrigError::Sync(
+                    "Worker returned NeedFullManifest in reply to Git FullManifest".to_string(),
+                )),
+            }
+        }
+    }
+}
+
+fn encode_git_blobs_zstd(
+    paths: &[String],
+    entries: &BTreeMap<String, SyncEntryKind>,
+    in_memory_blobs: &BTreeMap<String, Vec<u8>>,
+    file_sources: &BTreeMap<String, PathBuf>,
+    tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+) -> Result<(), String> {
+    let sink = crate::sync::ChannelWriter::new(tx);
+    let mut encoder = zstd::stream::write::Encoder::new(sink, ZSTD_LEVEL)
+        .map_err(|err| format!("failed creating git zstd encoder: {err}"))?;
+
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    for path in paths {
+        let Some(SyncEntryKind::File { mode, size, blake3 }) = entries.get(path) else {
+            return Err(format!("planned git blob `{path}` missing from manifest"));
+        };
+        let header = BlobFileHeader {
+            path: path.clone(),
+            mode: *mode,
+            uncompressed_len: *size,
+            blake3: *blake3,
+        };
+        let header_bytes = rmp_serde::to_vec_named(&header)
+            .map_err(|err| format!("failed encoding git BlobFileHeader: {err}"))?;
+        let header_len = u32::try_from(header_bytes.len())
+            .map_err(|_| format!("git BlobFileHeader for `{path}` too large"))?;
+        encoder
+            .write_all(&header_len.to_be_bytes())
+            .and_then(|()| encoder.write_all(&header_bytes))
+            .map_err(|err| err.to_string())?;
+
+        if let Some(bytes) = in_memory_blobs.get(path) {
+            encoder.write_all(bytes).map_err(|err| err.to_string())?;
+        } else if let Some(abs) = file_sources.get(path) {
+            let mut file = File::open(abs)
+                .map_err(|err| format!("failed opening git file `{}`: {err}", abs.display()))?;
+            let mut remaining = *size;
+            while remaining > 0 {
+                let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+                let n = file
+                    .read(&mut buf[..to_read])
+                    .map_err(|err| format!("failed reading `{}`: {err}", abs.display()))?;
+                if n == 0 {
+                    return Err(format!("git file `{path}` shrank while streaming"));
+                }
+                encoder
+                    .write_all(&buf[..n])
+                    .map_err(|err| err.to_string())?;
+                remaining -= n as u64;
+            }
+        } else {
+            return Err(format!("git file source missing for `{path}`"));
+        }
+    }
+
+    encoder
+        .write_all(&0u32.to_be_bytes())
+        .map_err(|err| err.to_string())?;
+    let mut sink = encoder.finish().map_err(|err| err.to_string())?;
+    sink.flush().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_git_config_strips_credentials_hooks_and_downgrades_version() {
+        let raw = r#"
+[core]
+    repositoryformatversion = 1
+    filemode = true
+    bare = true
+    hooksPath = /evil/hooks
+    fsmonitor = /usr/local/bin/watchman
+    sshCommand = ssh -i /Users/me/.ssh/id_ed25519
+    worktree = /Users/me/src/repo
+[extensions]
+    worktreeConfig = true
+    relativeWorktrees = true
+[credential]
+    helper = osxkeychain
+[http "https://github.com"]
+    extraheader = AUTHORIZATION: basic secret
+[includeIf "gitdir:~/work/"]
+    path = ~/.gitconfig-work
+[filter "lfs"]
+    clean = git-lfs clean -- %f
+[user]
+    name = Jane Doe
+    email = jane@example.com
+    signingKey = ABCDEF1234
+[remote "origin"]
+    url = https://ghp_secret_token@github.com/org/repo.git
+    fetch = +refs/heads/*:refs/remotes/origin/*
+[remote "sshbox"]
+    url = ssh://git:supersecret@example.com:2222/team/repo.git
+[remote "localbackup"]
+    url = file:///Users/me/backups/repo.git
+[branch "main"]
+    remote = origin
+    merge = refs/heads/main
+"#;
+        let GitConfigSanitizeResult::Sanitized(out) = sanitize_git_config(raw) else {
+            panic!("expected sanitized config");
+        };
+        assert!(out.contains("repositoryformatversion = 0"), "out={out}");
+        assert!(out.contains("bare = false"), "out={out}");
+        assert!(out.contains("filemode = true"), "out={out}");
+        assert!(out.contains("https://github.com/org/repo.git"), "out={out}");
+        assert!(
+            out.contains("ssh://git@example.com:2222/team/repo.git"),
+            "out={out}"
+        );
+        assert!(out.contains("name = Jane Doe"), "out={out}");
+        assert!(out.contains("email = jane@example.com"), "out={out}");
+        assert!(out.contains("[branch \"main\"]"), "out={out}");
+        for forbidden in [
+            "ghp_secret_token",
+            "supersecret",
+            "hooksPath",
+            "fsmonitor",
+            "sshCommand",
+            "worktree",
+            "credential",
+            "extraheader",
+            "includeIf",
+            "filter",
+            "signingKey",
+            "file://",
+            "localbackup",
+            "[extensions]",
+        ] {
+            assert!(!out.contains(forbidden), "leaked `{forbidden}` in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn sanitize_git_config_keeps_sha256_v1_and_skips_reftable_or_unknown_extensions() {
+        let sha256_cfg = r#"
+[core]
+    repositoryformatversion = 1
+[extensions]
+    objectFormat = sha256
+    worktreeConfig = true
+"#;
+        let GitConfigSanitizeResult::Sanitized(out) = sanitize_git_config(sha256_cfg) else {
+            panic!("sha256 should sanitize");
+        };
+        assert!(out.contains("repositoryformatversion = 1"), "out={out}");
+        assert!(out.contains("objectFormat = sha256"), "out={out}");
+
+        let reftable_cfg = r#"
+[core]
+    repositoryformatversion = 1
+[extensions]
+    refStorage = reftable
+"#;
+        assert!(matches!(
+            sanitize_git_config(reftable_cfg),
+            GitConfigSanitizeResult::Skip { .. }
+        ));
+
+        let unknown_ext = r#"
+[core]
+    repositoryformatversion = 1
+[extensions]
+    preciousObjects = true
+"#;
+        assert!(matches!(
+            sanitize_git_config(unknown_ext),
+            GitConfigSanitizeResult::Skip { .. }
+        ));
+
+        let v2_cfg = "[core]\n\trepositoryformatversion = 2\n";
+        assert!(matches!(
+            sanitize_git_config(v2_cfg),
+            GitConfigSanitizeResult::Skip { .. }
+        ));
+    }
+}

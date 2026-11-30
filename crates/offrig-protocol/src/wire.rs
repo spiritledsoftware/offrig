@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::sync::{SyncPlanRequest, SyncPlanResponse};
+use crate::sync::{
+    SyncPlanRequest, SyncPlanResponse, WritebackCommitRequest, WritebackCommitResponse,
+    WritebackHashEntry, WritebackPlanRequest, WritebackPlanResponse,
+};
 use crate::{ErrorFrame, ProtocolError, ProtocolLimits};
 
 /// Wire protocol version negotiated during `ServerHello` / `ClientHello`.
@@ -54,6 +57,8 @@ pub struct ServerHello {
     pub started_marker_ns: u64,
     #[serde(default)]
     pub applied_lock_hash: Option<String>,
+    #[serde(default)]
+    pub git_manifest_digest: Option<[u8; 32]>,
 }
 
 /// Client handshake reply sent after validating `ServerHello`.
@@ -99,10 +104,17 @@ pub enum ControlRequest {
     SnapshotPrep {
         #[serde(default)]
         remote_only: Vec<String>,
+        #[serde(default)]
+        sync_include: Vec<String>,
     },
     RecordLockHash {
         lock_hash: String,
     },
+    WritebackPlan(WritebackPlanRequest),
+    WritebackHashPaths {
+        paths: Vec<String>,
+    },
+    WritebackCommit(WritebackCommitRequest),
 }
 
 /// Unary response returned on a `0x01` Control RPC substream.
@@ -116,6 +128,11 @@ pub enum ControlResponse {
         files_removed: u64,
         dirs_pruned: u64,
     },
+    WritebackPlan(WritebackPlanResponse),
+    WritebackHashPaths {
+        entries: Vec<WritebackHashEntry>,
+    },
+    WritebackCommit(WritebackCommitResponse),
     Error(ErrorFrame),
 }
 
@@ -142,8 +159,9 @@ pub struct RunComplete {
     pub cpu_ms: Option<u64>,
 }
 
-/// Worker → Client binary envelope kind for `0x02` `SyncBlob` completion ack.
+/// Worker → Client binary envelope kinds for `0x02` `SyncBlob` substreams.
 pub(crate) const SYNC_WORKER_ACK: u8 = 0x01;
+pub(crate) const SYNC_WORKER_PULL_DATA: u8 = 0x02;
 
 /// Client → Worker binary envelope kinds on a `0x03` Run substream after `RunStart`.
 pub(crate) const RUN_CLIENT_STDIN: u8 = 0x01;

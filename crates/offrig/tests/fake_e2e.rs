@@ -84,6 +84,9 @@ fn base_run_args() -> RunArgs {
         no_tty: true,
         isolated: false,
         recreate: false,
+        ro: false,
+        pull: Vec::new(),
+        conflict: None,
         no_daemon: true,
     }
 }
@@ -176,7 +179,8 @@ async fn fake_provider_e2e_sync_fastpath_cwd_env_json_report_and_exit_codes() {
     assert_eq!(report_json["exit_code"], 0);
     assert!(report_json.get("stdout").is_none());
     assert!(report_json.get("stderr").is_none());
-    assert!(report_json["writeback"].is_null());
+    assert_eq!(report_json["writeback"]["files_written"], 0);
+    assert_eq!(report_json["writeback"]["files_deleted"], 0);
 
     // Pre-populate a remote-only `node_modules` file inside the Sandbox workspace.
     let sandboxes = provider
@@ -908,6 +912,8 @@ disk_mib = 10240
             recreate: false,
             no_sync: false,
             ro: false,
+            pull: Vec::new(),
+            conflict: None,
             no_daemon: true,
         },
         &wt1,

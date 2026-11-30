@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use offrig_protocol::{
-    BlobFileHeader, ErrorCode, ErrorFrame, ProtocolLimits, RemoteOnlyRules, SnapshotPrepSummary,
-    SyncBlobAck, SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncCompression, SyncEntry,
-    SyncEntryKind, SyncPlanRequest, SyncPlanResponse, normalize_file_mode, validate_relative_path,
-    validate_relative_symlink_target,
+    BlobFileHeader, ENV_MAX_WRITEBACK_ENTRIES, ErrorCode, ErrorFrame, GlobRuleSet, ProtocolLimits,
+    RemoteOnlyMatch, RemoteOnlyRules, SnapshotPrepSummary, SyncBlobAck, SyncBlobDirection,
+    SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
+    SyncPlanRequest, SyncPlanResponse, SyncScope, WritebackChange, WritebackChangeKind,
+    WritebackCommitRequest, WritebackCommitResponse, WritebackHashEntry, WritebackPlanRequest,
+    WritebackPlanResponse, compute_manifest_digest, normalize_file_mode,
+    validate_git_relative_path, validate_relative_path, validate_relative_symlink_target,
+    validate_safe_relative_path, validate_safe_symlink_target,
 };
 use rustix::fs::{FlockOperation, OFlags, flock};
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,7 @@ use tokio::sync::mpsc;
 
 const SYNC_STATE_VERSION: u32 = 1;
 const SYNC_STATE_FILE: &str = "sync-state.bin";
+const GIT_STATE_FILE: &str = "git-state.bin";
 const SYNC_LOCK_FILE: &str = "sync.lock";
 const APPLIED_LOCK_HASH_FILE: &str = "applied-lock-hash";
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -29,6 +34,8 @@ struct SyncStateFile {
     manifest_digest: [u8; 32],
     #[serde(default)]
     remote_only: Vec<String>,
+    #[serde(default)]
+    sync_include: Vec<String>,
     entries: BTreeMap<String, RecordedEntry>,
 }
 
@@ -41,21 +48,58 @@ enum RecordedEntry {
         mtime_sec: i64,
         mtime_nsec: i64,
         blake3: [u8; 32],
+        #[serde(default)]
+        remote_only_override: bool,
     },
     Symlink {
         target: String,
+        #[serde(default)]
+        remote_only_override: bool,
     },
 }
 
+impl RecordedEntry {
+    fn remote_only_override(&self) -> bool {
+        match self {
+            Self::File {
+                remote_only_override,
+                ..
+            }
+            | Self::Symlink {
+                remote_only_override,
+                ..
+            } => *remote_only_override,
+        }
+    }
+
+    fn to_sync_entry_kind(&self) -> SyncEntryKind {
+        match self {
+            Self::File {
+                mode, size, blake3, ..
+            } => SyncEntryKind::File {
+                mode: *mode,
+                size: *size,
+                blake3: *blake3,
+            },
+            Self::Symlink { target, .. } => SyncEntryKind::Symlink {
+                target: target.clone(),
+            },
+        }
+    }
+}
+
 struct StagedSyncPlan {
+    scope: SyncScope,
     manifest_digest: [u8; 32],
     remote_only: Vec<String>,
+    sync_include: Vec<String>,
     rules: RemoteOnlyRules,
     expected_entries: BTreeMap<String, SyncEntryKind>,
     needed_blobs: Vec<String>,
     chmod_updates: Vec<(String, u32)>,
     symlink_updates: Vec<(String, String)>,
     deletions: Vec<String>,
+    clean_untracked_git_objects: bool,
 }
 
 struct SyncLockGuard {
@@ -86,7 +130,12 @@ impl SyncManager {
     }
 
     pub(crate) fn current_manifest_digest(&self) -> Option<[u8; 32]> {
-        self.load_state().map(|s| s.manifest_digest)
+        self.load_state(SyncScope::Workspace)
+            .map(|s| s.manifest_digest)
+    }
+
+    pub(crate) fn current_git_manifest_digest(&self) -> Option<[u8; 32]> {
+        self.load_state(SyncScope::Git).map(|s| s.manifest_digest)
     }
 
     pub(crate) fn current_applied_lock_hash(&self) -> Option<String> {
@@ -99,20 +148,28 @@ impl SyncManager {
     pub(crate) fn handle_snapshot_prep(
         &self,
         remote_only: Vec<String>,
+        sync_include: Vec<String>,
     ) -> Result<SnapshotPrepSummary, ErrorFrame> {
         let rules = RemoteOnlyRules::new(&remote_only)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let include_rules = GlobRuleSet::new(&sync_include)
             .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
         let _lock = self.acquire_lock()?;
 
         let mut files_removed = 0u64;
         let mut dirs_pruned = 0u64;
 
-        if let Some(state) = self.load_state() {
-            for path in state.entries.keys() {
-                if rules.is_remote_only(path) {
+        if let Some(state) = self.load_state(SyncScope::Workspace) {
+            for (path, recorded) in &state.entries {
+                let classification = rules.classify(path, false);
+                let should_strip = !classification.is_remote_only()
+                    || (recorded.remote_only_override()
+                        && classification != RemoteOnlyMatch::ExplicitRemoteOnly)
+                    || include_rules.matches_file(path);
+                if !should_strip {
                     continue;
                 }
-                let dest = match self.verify_no_symlink_ancestors(path) {
+                let dest = match self.verify_no_symlink_ancestors(path, SyncScope::Workspace) {
                     Ok(p) => p,
                     Err(_) => continue,
                 };
@@ -144,9 +201,12 @@ impl SyncManager {
             }
         }
 
-        // Remove sync-state.bin and applied-lock-hash so the committed Deps Snapshot
-        // starts clean and never carries stale sync bookkeeping from the builder.
-        for file_name in [SYNC_STATE_FILE, APPLIED_LOCK_HASH_FILE] {
+        // Strip any synthesized `.git/` view so Deps Snapshots never bake repository metadata.
+        files_removed += self.remove_workspace_git_dir()?;
+
+        // Remove sync-state.bin, git-state.bin, and applied-lock-hash so the committed Deps
+        // Snapshot starts clean and never carries stale sync bookkeeping from the builder.
+        for file_name in [SYNC_STATE_FILE, GIT_STATE_FILE, APPLIED_LOCK_HASH_FILE] {
             let p = self.state_dir.join(file_name);
             if let Err(err) = fs::remove_file(&p)
                 && err.kind() != io::ErrorKind::NotFound
@@ -162,6 +222,71 @@ impl SyncManager {
             files_removed,
             dirs_pruned,
         })
+    }
+
+    fn remove_workspace_git_dir(&self) -> Result<u64, ErrorFrame> {
+        let git_path = self.workspace_root.join(".git");
+        match fs::symlink_metadata(&git_path) {
+            Ok(meta) => {
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&git_path).map_err(|err| {
+                        ErrorFrame::new(
+                            ErrorCode::SyncFailed,
+                            format!("failed removing `/workspace/.git`: {err}"),
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&git_path).map_err(|err| {
+                        ErrorFrame::new(
+                            ErrorCode::SyncFailed,
+                            format!("failed removing `/workspace/.git`: {err}"),
+                        )
+                    })?;
+                }
+                Ok(1)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed inspecting `/workspace/.git`: {err}"),
+            )),
+        }
+    }
+
+    fn remove_workspace_git_objects_dir(&self) -> Result<(), ErrorFrame> {
+        let git_path = self.workspace_root.join(".git");
+        let Ok(git_meta) = fs::symlink_metadata(&git_path) else {
+            return Ok(());
+        };
+        if !git_meta.file_type().is_dir() {
+            return Ok(());
+        }
+        let objects_path = git_path.join("objects");
+        match fs::symlink_metadata(&objects_path) {
+            Ok(meta) => {
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&objects_path).map_err(|err| {
+                        ErrorFrame::new(
+                            ErrorCode::SyncFailed,
+                            format!("failed removing `/workspace/.git/objects`: {err}"),
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&objects_path).map_err(|err| {
+                        ErrorFrame::new(
+                            ErrorCode::SyncFailed,
+                            format!("failed removing `/workspace/.git/objects`: {err}"),
+                        )
+                    })?;
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed inspecting `/workspace/.git/objects`: {err}"),
+            )),
+        }
     }
 
     pub(crate) fn handle_record_lock_hash(&self, lock_hash: String) -> Result<(), ErrorFrame> {
@@ -209,16 +334,44 @@ impl SyncManager {
     ) -> Result<SyncPlanResponse, ErrorFrame> {
         let _lock = self.acquire_lock()?;
         match req {
+            SyncPlanRequest::ClearGit => {
+                let deleted = self.remove_workspace_git_dir()?;
+                let p = self.state_dir.join(GIT_STATE_FILE);
+                if let Err(err) = fs::remove_file(&p)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("failed removing `{}`: {err}", p.display()),
+                    ));
+                }
+                Ok(SyncPlanResponse::Applied {
+                    deleted,
+                    chmodded: 0,
+                    symlinks_updated: 0,
+                })
+            }
             SyncPlanRequest::CheckDigest {
                 manifest_digest,
                 remote_only,
+                sync_include,
+                scope,
             } => {
-                RemoteOnlyRules::new(&remote_only)
-                    .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
-                let Some(state) = self.load_state() else {
+                if scope == SyncScope::Workspace {
+                    RemoteOnlyRules::new(&remote_only)
+                        .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+                    GlobRuleSet::new(&sync_include)
+                        .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+                }
+                let Some(state) = self.load_state(scope) else {
                     return Ok(SyncPlanResponse::NeedFullManifest);
                 };
-                if state.manifest_digest != manifest_digest || state.remote_only != remote_only {
+                if state.manifest_digest != manifest_digest {
+                    return Ok(SyncPlanResponse::NeedFullManifest);
+                }
+                if scope == SyncScope::Workspace
+                    && (state.remote_only != remote_only || state.sync_include != sync_include)
+                {
                     return Ok(SyncPlanResponse::NeedFullManifest);
                 }
                 if self.verify_state_on_disk(&state) {
@@ -231,7 +384,17 @@ impl SyncManager {
                 manifest_digest,
                 entries,
                 remote_only,
-            } => self.plan_full_manifest(manifest_digest, entries, remote_only),
+                sync_include,
+                scope,
+                clean_untracked_git_objects,
+            } => self.plan_full_manifest(
+                scope,
+                manifest_digest,
+                entries,
+                remote_only,
+                sync_include,
+                clean_untracked_git_objects,
+            ),
         }
     }
 
@@ -248,6 +411,12 @@ impl SyncManager {
                     ErrorCode::SyncFailed,
                     format!("unsupported sync compression {:?}", start.compression),
                 ))
+                .await;
+            return;
+        }
+
+        if start.direction == SyncBlobDirection::Pull {
+            self.handle_sync_blob_pull(start.pull_paths, responder)
                 .await;
             return;
         }
@@ -308,19 +477,687 @@ impl SyncManager {
         }
     }
 
+    async fn handle_sync_blob_pull(
+        self: Arc<Self>,
+        pull_paths: Vec<String>,
+        mut responder: SyncBlobResponder,
+    ) {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(STREAM_CHANNEL_CAPACITY);
+        let mgr = Arc::clone(&self);
+        let encode_task =
+            tokio::task::spawn_blocking(move || mgr.stream_pull_blobs(&pull_paths, tx));
+
+        let mut stream_err = false;
+        while let Some(chunk) = rx.recv().await {
+            if responder.send_pull_data(&chunk).await.is_err() {
+                stream_err = true;
+                break;
+            }
+        }
+
+        if stream_err {
+            encode_task.abort();
+            return;
+        }
+
+        match encode_task.await {
+            Ok(Ok(files_written)) => {
+                let _ = responder
+                    .finish(SyncBlobAck {
+                        files_written,
+                        files_deleted: 0,
+                        chmodded: 0,
+                        symlinks_updated: 0,
+                        manifest_digest: [0u8; 32],
+                    })
+                    .await;
+            }
+            Ok(Err(err)) => {
+                let _ = responder.fail(err).await;
+            }
+            Err(join_err) => {
+                let _ = responder
+                    .fail(ErrorFrame::new(
+                        ErrorCode::Internal,
+                        format!("sync pull task failed: {join_err}"),
+                    ))
+                    .await;
+            }
+        }
+    }
+
+    fn stream_pull_blobs(
+        &self,
+        pull_paths: &[String],
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<u64, ErrorFrame> {
+        let _lock = self.acquire_lock()?;
+        let chan_writer = ChannelWriter::new(tx);
+        let mut encoder = zstd::stream::write::Encoder::new(chan_writer, 3).map_err(|err| {
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed initializing zstd encoder for pull: {err}"),
+            )
+        })?;
+
+        let mut files_written = 0u64;
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        for rel_path in pull_paths {
+            let full = self.verify_no_symlink_ancestors_safe(rel_path)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+                .open(&full)
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("failed opening `{rel_path}` for pull: {err}"),
+                    )
+                })?;
+            let meta = file.metadata().map_err(|err| {
+                ErrorFrame::new(
+                    ErrorCode::SyncFailed,
+                    format!("failed stating `{rel_path}` for pull: {err}"),
+                )
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(ErrorFrame::new(
+                    ErrorCode::SyncFailed,
+                    format!("pull target `{rel_path}` is not a regular file"),
+                ));
+            }
+
+            // Pass 1: hash open fd to get exact byte length + BLAKE3 without TOCTOU swaps.
+            let mut hasher = blake3::Hasher::new();
+            let mut total_len = 0u64;
+            loop {
+                let n = file.read(&mut buf).map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("failed reading `{rel_path}` for pull hash: {err}"),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                total_len += n as u64;
+            }
+            let hash = *hasher.finalize().as_bytes();
+            file.seek(SeekFrom::Start(0)).map_err(|err| {
+                ErrorFrame::new(
+                    ErrorCode::SyncFailed,
+                    format!("failed rewinding `{rel_path}` for pull: {err}"),
+                )
+            })?;
+
+            let header = BlobFileHeader {
+                path: rel_path.clone(),
+                mode: normalize_file_mode(meta.mode()),
+                uncompressed_len: total_len,
+                blake3: hash,
+            };
+            let header_bytes = rmp_serde::to_vec_named(&header).map_err(|err| {
+                ErrorFrame::new(
+                    ErrorCode::Internal,
+                    format!("failed encoding pull BlobFileHeader: {err}"),
+                )
+            })?;
+            let header_len = u32::try_from(header_bytes.len()).map_err(|_| {
+                ErrorFrame::new(ErrorCode::SyncFailed, "pull BlobFileHeader exceeds u32")
+            })?;
+            encoder
+                .write_all(&header_len.to_be_bytes())
+                .and_then(|()| encoder.write_all(&header_bytes))
+                .map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("failed writing pull header for `{rel_path}`: {err}"),
+                    )
+                })?;
+
+            // Pass 2: stream exact `total_len` bytes from the same open fd.
+            let mut remaining = total_len;
+            while remaining > 0 {
+                let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+                let n = file.read(&mut buf[..to_read]).map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("failed streaming `{rel_path}` for pull: {err}"),
+                    )
+                })?;
+                if n == 0 {
+                    return Err(ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("file `{rel_path}` shrank while streaming pull"),
+                    ));
+                }
+                encoder.write_all(&buf[..n]).map_err(|err| {
+                    ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("failed encoding pull payload for `{rel_path}`: {err}"),
+                    )
+                })?;
+                remaining -= n as u64;
+            }
+            files_written += 1;
+        }
+
+        encoder.write_all(&0u32.to_be_bytes()).map_err(|err| {
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed writing pull terminator: {err}"),
+            )
+        })?;
+        let mut inner = encoder.finish().map_err(|err| {
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed finishing zstd pull stream: {err}"),
+            )
+        })?;
+        inner.flush().map_err(|err| {
+            ErrorFrame::new(
+                ErrorCode::SyncFailed,
+                format!("failed flushing pull channel: {err}"),
+            )
+        })?;
+        Ok(files_written)
+    }
+
+    pub(crate) fn handle_writeback_plan(
+        &self,
+        req: WritebackPlanRequest,
+        limits: &ProtocolLimits,
+    ) -> Result<WritebackPlanResponse, ErrorFrame> {
+        let remote_only = RemoteOnlyRules::new(&req.remote_only)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let sync_include = GlobRuleSet::new(&req.sync_include)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let pull_globs = GlobRuleSet::new(&req.pull_globs)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let extra_prune = GlobRuleSet::new(&req.extra_prune_rules)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+
+        if !req.include_synced_scope && pull_globs.is_empty() {
+            return Ok(WritebackPlanResponse {
+                changes: Vec::new(),
+            });
+        }
+
+        let _lock = self.acquire_lock()?;
+        let state = self.load_state(SyncScope::Workspace);
+        let synced_entries = state
+            .as_ref()
+            .map(|s| &s.entries)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut changes = Vec::new();
+
+        // Pass A: iterate latest committed `sync-state.bin` (`S`).
+        // Skipping `D(p) == S(p)` guarantees edits committed by concurrent Runs are never
+        // falsely attributed to this Run.
+        for (path, rec) in &synced_entries {
+            let eligible = req.include_synced_scope || pull_globs.matches_file(path);
+            if !eligible {
+                continue;
+            }
+            let full = self.workspace_root.join(path);
+            let synced_base = Some(rec.to_sync_entry_kind());
+            match fs::symlink_metadata(&full) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    changes.push(WritebackChange {
+                        path: path.clone(),
+                        in_synced_scope: true,
+                        kind: WritebackChangeKind::Delete,
+                        synced_base,
+                    });
+                }
+                Err(err) => {
+                    return Err(ErrorFrame::new(
+                        ErrorCode::SyncFailed,
+                        format!("WritebackPlan failed stating `{path}`: {err}"),
+                    ));
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_file() {
+                        let actual_mode = normalize_file_mode(meta.mode());
+                        let actual_size = meta.len();
+                        match rec {
+                            RecordedEntry::File {
+                                mode,
+                                size,
+                                mtime_sec,
+                                mtime_nsec,
+                                blake3,
+                                ..
+                            } => {
+                                if actual_size == *size
+                                    && *mtime_sec != 0
+                                    && meta.mtime() == *mtime_sec
+                                    && meta.mtime_nsec() == *mtime_nsec
+                                {
+                                    if actual_mode != *mode {
+                                        changes.push(WritebackChange {
+                                            path: path.clone(),
+                                            in_synced_scope: true,
+                                            kind: WritebackChangeKind::Chmod { mode: actual_mode },
+                                            synced_base,
+                                        });
+                                    }
+                                } else {
+                                    let actual_hash = hash_file_blake3(&full).map_err(|err| {
+                                        ErrorFrame::new(
+                                            ErrorCode::SyncFailed,
+                                            format!("WritebackPlan failed hashing `{path}`: {err}"),
+                                        )
+                                    })?;
+                                    if &actual_hash == blake3 {
+                                        if actual_mode != *mode {
+                                            changes.push(WritebackChange {
+                                                path: path.clone(),
+                                                in_synced_scope: true,
+                                                kind: WritebackChangeKind::Chmod {
+                                                    mode: actual_mode,
+                                                },
+                                                synced_base,
+                                            });
+                                        }
+                                    } else {
+                                        changes.push(WritebackChange {
+                                            path: path.clone(),
+                                            in_synced_scope: true,
+                                            kind: WritebackChangeKind::UpsertFile {
+                                                mode: actual_mode,
+                                                size: actual_size,
+                                                blake3: Some(actual_hash),
+                                            },
+                                            synced_base,
+                                        });
+                                    }
+                                }
+                            }
+                            RecordedEntry::Symlink { .. } => {
+                                let actual_hash = hash_file_blake3(&full).map_err(|err| {
+                                    ErrorFrame::new(
+                                        ErrorCode::SyncFailed,
+                                        format!("WritebackPlan failed hashing `{path}`: {err}"),
+                                    )
+                                })?;
+                                changes.push(WritebackChange {
+                                    path: path.clone(),
+                                    in_synced_scope: true,
+                                    kind: WritebackChangeKind::UpsertFile {
+                                        mode: actual_mode,
+                                        size: actual_size,
+                                        blake3: Some(actual_hash),
+                                    },
+                                    synced_base,
+                                });
+                            }
+                        }
+                    } else if meta.file_type().is_symlink() {
+                        let Ok(target_os) = fs::read_link(&full) else {
+                            continue;
+                        };
+                        let Some(target) = target_os.to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        if let RecordedEntry::Symlink { target: prev, .. } = rec
+                            && prev == &target
+                        {
+                            continue;
+                        }
+                        if validate_relative_symlink_target(path, &target).is_ok() {
+                            changes.push(WritebackChange {
+                                path: path.clone(),
+                                in_synced_scope: true,
+                                kind: WritebackChangeKind::UpsertSymlink { target },
+                                synced_base,
+                            });
+                        }
+                    } else if meta.file_type().is_dir() {
+                        // A previously synced file/symlink was replaced by a directory;
+                        // delete the old file entry (Pass B will pick up children inside it).
+                        changes.push(WritebackChange {
+                            path: path.clone(),
+                            in_synced_scope: true,
+                            kind: WritebackChangeKind::Delete,
+                            synced_base,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Pass B: walk `/workspace` for newly-created files/symlinks not in `S`, using lazy
+        // `blake3: None` hashing and enforcing `limits.max_writeback_entries`.
+        let mut pass_b_count = 0usize;
+        let mut dir_counts: HashMap<String, usize> = HashMap::new();
+        let mut stack: Vec<(PathBuf, String)> = vec![(self.workspace_root.clone(), String::new())];
+
+        while let Some((dir_abs, dir_rel)) = stack.pop() {
+            let Ok(read_dir) = fs::read_dir(&dir_abs) else {
+                continue;
+            };
+            let mut entries: Vec<(String, PathBuf)> = Vec::new();
+            for entry in read_dir.flatten() {
+                let name_os = entry.file_name();
+                let Some(name) = name_os.to_str() else {
+                    continue;
+                };
+                if name.starts_with(".offrig-sync-tmp.") {
+                    continue;
+                }
+                let rel = if dir_rel.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir_rel}/{name}")
+                };
+                entries.push((rel, entry.path()));
+            }
+            // Sort descending before pushing onto LIFO stack so traversal is ascending.
+            entries.sort_by(|a, b| b.0.cmp(&a.0));
+
+            for (rel, abs) in entries {
+                let Ok(meta) = fs::symlink_metadata(&abs) else {
+                    continue;
+                };
+                if meta.file_type().is_dir() {
+                    let has_git_seg = rel.split('/').any(|s| s == ".git");
+                    if has_git_seg {
+                        if pull_globs.can_match_descendant_of(&rel) {
+                            stack.push((abs, rel));
+                        }
+                        continue;
+                    }
+                    if !req.include_synced_scope {
+                        if pull_globs.can_match_descendant_of(&rel) {
+                            stack.push((abs, rel));
+                        }
+                        continue;
+                    }
+                    let wanted_by_override = sync_include.can_match_descendant_of(&rel)
+                        || pull_globs.can_match_descendant_of(&rel);
+                    if !wanted_by_override
+                        && (remote_only.should_prune_dir(&rel)
+                            || extra_prune.should_prune_dir(&rel))
+                    {
+                        continue;
+                    }
+                    stack.push((abs, rel));
+                } else if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    if synced_entries.contains_key(&rel) {
+                        continue;
+                    }
+                    let has_git_seg = rel.split('/').any(|s| s == ".git");
+                    let in_synced_scope = req.include_synced_scope
+                        && !has_git_seg
+                        && (sync_include.matches_file(&rel)
+                            || (!remote_only.is_remote_only(&rel)
+                                && !extra_prune.matches_file(&rel)));
+                    let in_pull_globs = pull_globs.matches_file(&rel);
+                    if !in_synced_scope && !in_pull_globs {
+                        continue;
+                    }
+
+                    let kind = if meta.file_type().is_file() {
+                        WritebackChangeKind::UpsertFile {
+                            mode: normalize_file_mode(meta.mode()),
+                            size: meta.len(),
+                            blake3: None,
+                        }
+                    } else {
+                        let Ok(target_os) = fs::read_link(&abs) else {
+                            continue;
+                        };
+                        let Some(target) = target_os.to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        let valid = if in_synced_scope {
+                            validate_relative_symlink_target(&rel, &target).is_ok()
+                        } else {
+                            validate_safe_symlink_target(&rel, &target).is_ok()
+                        };
+                        if !valid {
+                            continue;
+                        }
+                        WritebackChangeKind::UpsertSymlink { target }
+                    };
+
+                    pass_b_count += 1;
+                    let top_dir = rel
+                        .split_once('/')
+                        .map(|(head, _)| head.to_string())
+                        .unwrap_or_else(|| ".".to_string());
+                    *dir_counts.entry(top_dir).or_insert(0) += 1;
+
+                    if pass_b_count > limits.max_writeback_entries {
+                        let (largest_dir, largest_count) = dir_counts
+                            .iter()
+                            .max_by_key(|(_, count)| *count)
+                            .map(|(d, c)| (d.as_str(), *c))
+                            .unwrap_or((".", pass_b_count));
+                        return Err(ErrorFrame::new(
+                            ErrorCode::LimitExceeded,
+                            format!(
+                                "max_writeback_entries limit exceeded ({pass_b_count} > {}); \
+                                 raise it via {ENV_MAX_WRITEBACK_ENTRIES} (largest directory: \
+                                 `{largest_dir}` with {largest_count} entries; add generated \
+                                 trees to `sync.remote_only` or `.gitignore`)",
+                                limits.max_writeback_entries
+                            ),
+                        ));
+                    }
+
+                    changes.push(WritebackChange {
+                        path: rel,
+                        in_synced_scope,
+                        kind,
+                        synced_base: None,
+                    });
+                }
+            }
+        }
+
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(WritebackPlanResponse { changes })
+    }
+
+    pub(crate) fn handle_writeback_hash_paths(
+        &self,
+        paths: Vec<String>,
+    ) -> Result<Vec<WritebackHashEntry>, ErrorFrame> {
+        let _lock = self.acquire_lock()?;
+        let mut entries = Vec::with_capacity(paths.len());
+        for rel_path in paths {
+            let full = self.verify_no_symlink_ancestors_safe(&rel_path)?;
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let blake3 = hash_file_blake3(&full).map_err(|err| {
+                ErrorFrame::new(
+                    ErrorCode::SyncFailed,
+                    format!("WritebackHashPaths failed hashing `{rel_path}`: {err}"),
+                )
+            })?;
+            entries.push(WritebackHashEntry {
+                path: rel_path,
+                mode: normalize_file_mode(meta.mode()),
+                size: meta.len(),
+                blake3,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn handle_writeback_commit(
+        &self,
+        req: WritebackCommitRequest,
+    ) -> Result<WritebackCommitResponse, ErrorFrame> {
+        let _lock = self.acquire_lock()?;
+        if req.applied.is_empty() {
+            return Ok(WritebackCommitResponse {
+                manifest_digest: self
+                    .load_state(SyncScope::Workspace)
+                    .map(|s| s.manifest_digest),
+            });
+        }
+
+        let rules = RemoteOnlyRules::new(&req.remote_only)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let mut state = self
+            .load_state(SyncScope::Workspace)
+            .unwrap_or_else(|| SyncStateFile {
+                version: SYNC_STATE_VERSION,
+                manifest_digest: [0u8; 32],
+                remote_only: req.remote_only.clone(),
+                sync_include: req.sync_include.clone(),
+                entries: BTreeMap::new(),
+            });
+
+        for entry in req.applied {
+            validate_relative_path(&entry.path)
+                .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
+            let remote_only_override = rules.is_remote_only(&entry.path);
+            let full = self.workspace_root.join(&entry.path);
+            match entry.kind {
+                WritebackChangeKind::Delete => {
+                    state.entries.remove(&entry.path);
+                }
+                WritebackChangeKind::UpsertFile {
+                    mode,
+                    size,
+                    blake3: Some(hash),
+                } => {
+                    let norm_mode = normalize_file_mode(mode);
+                    let (mtime_sec, mtime_nsec) = match fs::symlink_metadata(&full) {
+                        Ok(meta)
+                            if meta.file_type().is_file()
+                                && meta.len() == size
+                                && normalize_file_mode(meta.mode()) == norm_mode
+                                && hash_file_blake3(&full).ok() == Some(hash) =>
+                        {
+                            (meta.mtime(), meta.mtime_nsec())
+                        }
+                        // Disk mutated concurrently between Plan and Commit: record zeroed
+                        // mtime so the next Plan/CheckDigest re-hashes and never swallows
+                        // the newer concurrent edit.
+                        _ => (0, 0),
+                    };
+                    state.entries.insert(
+                        entry.path,
+                        RecordedEntry::File {
+                            mode: norm_mode,
+                            size,
+                            mtime_sec,
+                            mtime_nsec,
+                            blake3: hash,
+                            remote_only_override,
+                        },
+                    );
+                }
+                WritebackChangeKind::UpsertFile { blake3: None, .. } => {
+                    return Err(ErrorFrame::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "WritebackCommit for `{}` requires verified blake3 digest",
+                            entry.path
+                        ),
+                    ));
+                }
+                WritebackChangeKind::Chmod { mode } => {
+                    let norm_mode = normalize_file_mode(mode);
+                    if let Some(RecordedEntry::File {
+                        mode: rec_mode,
+                        size,
+                        mtime_sec,
+                        mtime_nsec,
+                        blake3,
+                        ..
+                    }) = state.entries.get_mut(&entry.path)
+                    {
+                        *rec_mode = norm_mode;
+                        let matches_disk = fs::symlink_metadata(&full).ok().is_some_and(|meta| {
+                            meta.file_type().is_file()
+                                && meta.len() == *size
+                                && normalize_file_mode(meta.mode()) == norm_mode
+                                && hash_file_blake3(&full).ok() == Some(*blake3)
+                        });
+                        if matches_disk {
+                            if let Ok(meta) = fs::symlink_metadata(&full) {
+                                *mtime_sec = meta.mtime();
+                                *mtime_nsec = meta.mtime_nsec();
+                            }
+                        } else {
+                            *mtime_sec = 0;
+                            *mtime_nsec = 0;
+                        }
+                    }
+                }
+                WritebackChangeKind::UpsertSymlink { target } => {
+                    validate_relative_symlink_target(&entry.path, &target)
+                        .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
+                    state.entries.insert(
+                        entry.path,
+                        RecordedEntry::Symlink {
+                            target,
+                            remote_only_override,
+                        },
+                    );
+                }
+            }
+        }
+
+        let manifest_entries: Vec<SyncEntry> = state
+            .entries
+            .iter()
+            .map(|(path, rec)| SyncEntry {
+                path: path.clone(),
+                kind: rec.to_sync_entry_kind(),
+            })
+            .collect();
+        state.manifest_digest = compute_manifest_digest(&manifest_entries);
+        self.save_state(SyncScope::Workspace, &state)?;
+
+        Ok(WritebackCommitResponse {
+            manifest_digest: Some(state.manifest_digest),
+        })
+    }
+
     fn plan_full_manifest(
         &self,
+        scope: SyncScope,
         manifest_digest: [u8; 32],
         entries: Vec<SyncEntry>,
         remote_only: Vec<String>,
+        sync_include: Vec<String>,
+        clean_untracked_git_objects: bool,
     ) -> Result<SyncPlanResponse, ErrorFrame> {
-        let rules = RemoteOnlyRules::new(&remote_only)
-            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        let rules = if scope == SyncScope::Workspace {
+            RemoteOnlyRules::new(&remote_only)
+                .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?
+        } else {
+            RemoteOnlyRules::builtin()
+        };
+        if scope == SyncScope::Workspace {
+            GlobRuleSet::new(&sync_include)
+                .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidRequest, msg))?;
+        }
         let mut incoming = BTreeMap::new();
         for entry in entries {
-            validate_relative_path(&entry.path)
+            validate_scoped_path(&entry.path, scope)
                 .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
             if let SyncEntryKind::Symlink { ref target } = entry.kind {
+                if scope == SyncScope::Git {
+                    return Err(ErrorFrame::new(
+                        ErrorCode::InvalidPath,
+                        format!("git scope entry `{}` must be a regular file", entry.path),
+                    ));
+                }
                 validate_relative_symlink_target(&entry.path, target)
                     .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
             }
@@ -332,7 +1169,7 @@ impl SyncManager {
             }
         }
 
-        let prev_state = self.load_state();
+        let prev_state = self.load_state(scope);
         let prev_entries = prev_state
             .as_ref()
             .map(|s| &s.entries)
@@ -371,24 +1208,48 @@ impl SyncManager {
             }
         }
 
-        // Only delete paths that were previously synced from the local Worktree,
-        // and never delete built-in or configured Remote-only paths.
+        // Only delete paths that were previously synced in this scope.
+        // In Workspace scope, allow deleting previously-synced override files inside built-in
+        // Remote-only paths (e.g. `git rm` of a tracked file), while never deleting explicit
+        // `sync.remote_only` user exclusions.
         let mut deletions = Vec::new();
-        for prev_path in prev_entries.keys() {
-            if !incoming.contains_key(prev_path) && !rules.is_remote_only(prev_path) {
+        for (prev_path, prev_entry) in &prev_entries {
+            if incoming.contains_key(prev_path) {
+                continue;
+            }
+            if scope == SyncScope::Git {
                 deletions.push(prev_path.clone());
+            } else {
+                let cls = rules.classify(prev_path, false);
+                let allow_delete = !cls.is_remote_only()
+                    || (prev_entry.remote_only_override()
+                        && cls != RemoteOnlyMatch::ExplicitRemoteOnly);
+                if allow_delete {
+                    deletions.push(prev_path.clone());
+                }
             }
         }
 
         if needed_blobs.is_empty() {
+            if scope == SyncScope::Git && clean_untracked_git_objects {
+                self.remove_workspace_git_objects_dir()?;
+            }
             let (deleted, chmodded, symlinks_updated) = self.apply_metadata_and_deletions(
+                scope,
                 &chmod_updates,
                 &symlink_updates,
                 &deletions,
                 &rules,
             )?;
-            let new_state = self.build_recorded_state(manifest_digest, remote_only, &incoming)?;
-            self.save_state(&new_state)?;
+            let new_state = self.build_recorded_state(
+                scope,
+                manifest_digest,
+                remote_only,
+                sync_include,
+                &rules,
+                &incoming,
+            )?;
+            self.save_state(scope, &new_state)?;
             return Ok(SyncPlanResponse::Applied {
                 deleted,
                 chmodded,
@@ -398,14 +1259,17 @@ impl SyncManager {
 
         let sync_id = self.next_sync_id.fetch_add(1, Ordering::Relaxed);
         let plan = StagedSyncPlan {
+            scope,
             manifest_digest,
             remote_only,
+            sync_include,
             rules,
             expected_entries: incoming,
             needed_blobs: needed_blobs.clone(),
             chmod_updates,
             symlink_updates,
             deletions,
+            clean_untracked_git_objects,
         };
         self.staged
             .lock()
@@ -474,7 +1338,7 @@ impl SyncManager {
                 )
             })?;
 
-            validate_relative_path(&header.path)
+            validate_scoped_path(&header.path, staged.scope)
                 .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
 
             let Some(expected_path) = expected_iter.next() else {
@@ -520,6 +1384,7 @@ impl SyncManager {
 
             let norm_mode = normalize_file_mode(*expected_mode);
             self.write_blob_file_atomically(
+                staged.scope,
                 &mut decoder,
                 &header.path,
                 norm_mode,
@@ -536,18 +1401,26 @@ impl SyncManager {
             ));
         }
 
+        if staged.scope == SyncScope::Git && staged.clean_untracked_git_objects {
+            self.remove_workspace_git_objects_dir()?;
+        }
+
         let (files_deleted, chmodded, symlinks_updated) = self.apply_metadata_and_deletions(
+            staged.scope,
             &staged.chmod_updates,
             &staged.symlink_updates,
             &staged.deletions,
             &staged.rules,
         )?;
         let new_state = self.build_recorded_state(
+            staged.scope,
             staged.manifest_digest,
             staged.remote_only,
+            staged.sync_include,
+            &staged.rules,
             &staged.expected_entries,
         )?;
-        self.save_state(&new_state)?;
+        self.save_state(staged.scope, &new_state)?;
 
         Ok(SyncBlobAck {
             files_written,
@@ -560,13 +1433,14 @@ impl SyncManager {
 
     fn write_blob_file_atomically<R: Read>(
         &self,
+        scope: SyncScope,
         reader: &mut R,
         rel_path: &str,
         mode: u32,
         expected_len: u64,
         expected_hash: &[u8; 32],
     ) -> Result<(), ErrorFrame> {
-        let dest = self.ensure_safe_parent_dirs(rel_path)?;
+        let dest = self.ensure_safe_parent_dirs(rel_path, scope)?;
         let parent = dest.parent().expect("relative path has parent");
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(".offrig-sync-tmp.{}.{nonce}", std::process::id());
@@ -673,6 +1547,7 @@ impl SyncManager {
 
     fn apply_metadata_and_deletions(
         &self,
+        scope: SyncScope,
         chmod_updates: &[(String, u32)],
         symlink_updates: &[(String, String)],
         deletions: &[String],
@@ -680,7 +1555,7 @@ impl SyncManager {
     ) -> Result<(u64, u64, u64), ErrorFrame> {
         let mut chmodded = 0u64;
         for (path, mode) in chmod_updates {
-            let dest = self.verify_no_symlink_ancestors(path)?;
+            let dest = self.verify_no_symlink_ancestors(path, scope)?;
             if let Ok(meta) = fs::symlink_metadata(&dest)
                 && meta.file_type().is_file()
             {
@@ -696,9 +1571,15 @@ impl SyncManager {
 
         let mut symlinks_updated = 0u64;
         for (path, target) in symlink_updates {
+            if scope == SyncScope::Git {
+                return Err(ErrorFrame::new(
+                    ErrorCode::InvalidPath,
+                    format!("git scope entry `{path}` must not be a symlink"),
+                ));
+            }
             validate_relative_symlink_target(path, target)
                 .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
-            let dest = self.ensure_safe_parent_dirs(path)?;
+            let dest = self.ensure_safe_parent_dirs(path, scope)?;
             if let Ok(meta) = fs::symlink_metadata(&dest) {
                 if meta.file_type().is_dir() {
                     fs::remove_dir_all(&dest).map_err(|err| {
@@ -727,10 +1608,12 @@ impl SyncManager {
 
         let mut deleted = 0u64;
         for path in deletions {
-            if rules.is_remote_only(path) {
+            if scope == SyncScope::Workspace
+                && rules.classify(path, false) == RemoteOnlyMatch::ExplicitRemoteOnly
+            {
                 continue;
             }
-            let dest = match self.verify_no_symlink_ancestors(path) {
+            let dest = match self.verify_no_symlink_ancestors(path, scope) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
@@ -762,17 +1645,37 @@ impl SyncManager {
         Ok((deleted, chmodded, symlinks_updated))
     }
 
-    fn verify_no_symlink_ancestors(&self, rel_path: &str) -> Result<PathBuf, ErrorFrame> {
-        self.walk_ancestors(rel_path, false)
-    }
-
-    fn ensure_safe_parent_dirs(&self, rel_path: &str) -> Result<PathBuf, ErrorFrame> {
-        self.walk_ancestors(rel_path, true)
-    }
-
-    fn walk_ancestors(&self, rel_path: &str, create_missing: bool) -> Result<PathBuf, ErrorFrame> {
-        validate_relative_path(rel_path)
+    fn verify_no_symlink_ancestors(
+        &self,
+        rel_path: &str,
+        scope: SyncScope,
+    ) -> Result<PathBuf, ErrorFrame> {
+        validate_scoped_path(rel_path, scope)
             .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
+        self.walk_ancestors_validated(rel_path, false)
+    }
+
+    fn verify_no_symlink_ancestors_safe(&self, rel_path: &str) -> Result<PathBuf, ErrorFrame> {
+        validate_safe_relative_path(rel_path)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
+        self.walk_ancestors_validated(rel_path, false)
+    }
+
+    fn ensure_safe_parent_dirs(
+        &self,
+        rel_path: &str,
+        scope: SyncScope,
+    ) -> Result<PathBuf, ErrorFrame> {
+        validate_scoped_path(rel_path, scope)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;
+        self.walk_ancestors_validated(rel_path, true)
+    }
+
+    fn walk_ancestors_validated(
+        &self,
+        rel_path: &str,
+        create_missing: bool,
+    ) -> Result<PathBuf, ErrorFrame> {
         if create_missing {
             fs::create_dir_all(&self.workspace_root).map_err(|err| {
                 ErrorFrame::new(
@@ -883,7 +1786,7 @@ impl SyncManager {
                         return false;
                     }
                 }
-                RecordedEntry::Symlink { target } => {
+                RecordedEntry::Symlink { target, .. } => {
                     if !meta.file_type().is_symlink() {
                         return false;
                     }
@@ -963,12 +1866,16 @@ impl SyncManager {
 
     fn build_recorded_state(
         &self,
+        scope: SyncScope,
         manifest_digest: [u8; 32],
         remote_only: Vec<String>,
+        sync_include: Vec<String>,
+        rules: &RemoteOnlyRules,
         incoming: &BTreeMap<String, SyncEntryKind>,
     ) -> Result<SyncStateFile, ErrorFrame> {
         let mut entries = BTreeMap::new();
         for (path, kind) in incoming {
+            let remote_only_override = scope == SyncScope::Workspace && rules.is_remote_only(path);
             match kind {
                 SyncEntryKind::File { mode, size, blake3 } => {
                     let full = self.workspace_root.join(path);
@@ -986,6 +1893,7 @@ impl SyncManager {
                             mtime_sec: meta.mtime(),
                             mtime_nsec: meta.mtime_nsec(),
                             blake3: *blake3,
+                            remote_only_override,
                         },
                     );
                 }
@@ -994,6 +1902,7 @@ impl SyncManager {
                         path.clone(),
                         RecordedEntry::Symlink {
                             target: target.clone(),
+                            remote_only_override,
                         },
                     );
                 }
@@ -1003,18 +1912,26 @@ impl SyncManager {
             version: SYNC_STATE_VERSION,
             manifest_digest,
             remote_only,
+            sync_include,
             entries,
         })
     }
 
-    fn load_state(&self) -> Option<SyncStateFile> {
-        let path = self.state_dir.join(SYNC_STATE_FILE);
+    fn state_file_name(scope: SyncScope) -> &'static str {
+        match scope {
+            SyncScope::Workspace => SYNC_STATE_FILE,
+            SyncScope::Git => GIT_STATE_FILE,
+        }
+    }
+
+    fn load_state(&self, scope: SyncScope) -> Option<SyncStateFile> {
+        let path = self.state_dir.join(Self::state_file_name(scope));
         let bytes = fs::read(path).ok()?;
         let state: SyncStateFile = rmp_serde::from_slice(&bytes).ok()?;
         (state.version == SYNC_STATE_VERSION).then_some(state)
     }
 
-    fn save_state(&self, state: &SyncStateFile) -> Result<(), ErrorFrame> {
+    fn save_state(&self, scope: SyncScope, state: &SyncStateFile) -> Result<(), ErrorFrame> {
         fs::create_dir_all(&self.state_dir).map_err(|err| {
             ErrorFrame::new(
                 ErrorCode::SyncFailed,
@@ -1031,10 +1948,11 @@ impl SyncManager {
             )
         })?;
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
+        let file_name = Self::state_file_name(scope);
         let tmp = self
             .state_dir
-            .join(format!(".sync-state.tmp.{}.{nonce}", std::process::id()));
-        let dest = self.state_dir.join(SYNC_STATE_FILE);
+            .join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+        let dest = self.state_dir.join(file_name);
         fs::write(&tmp, &bytes).map_err(|err| {
             ErrorFrame::new(
                 ErrorCode::SyncFailed,
@@ -1088,6 +2006,51 @@ enum DiskFileState {
     MatchesExact,
     MatchesContentDifferentMode,
     NeedsUpload,
+}
+
+fn validate_scoped_path(path: &str, scope: SyncScope) -> Result<(), String> {
+    match scope {
+        SyncScope::Workspace => validate_relative_path(path),
+        SyncScope::Git => validate_git_relative_path(path),
+    }
+}
+
+/// Blocking `Write` adapter pushing compressed pull chunks into a bounded Tokio channel.
+struct ChannelWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(STREAM_CHUNK_BYTES),
+        }
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while self.buf.len() >= STREAM_CHUNK_BYTES {
+            let chunk: Vec<u8> = self.buf.drain(..STREAM_CHUNK_BYTES).collect();
+            self.tx
+                .blocking_send(chunk)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pull receiver dropped"))?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.tx
+                .blocking_send(chunk)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pull receiver dropped"))?;
+        }
+        Ok(())
+    }
 }
 
 fn is_valid_sha256_or_blake3_hex(s: &str) -> bool {

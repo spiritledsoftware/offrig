@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::provider::ProviderError;
 
 /// Unified error type across the `offrig` CLI, `Provider` seam, `SyncEngine`,
-/// and `WorkerSession`, mapped cleanly onto the exit-code contract (`125`–`127`).
+/// and `WorkerSession`, mapped cleanly onto the exit-code contract (`124`–`127`).
 #[derive(Debug, Error)]
 pub enum OffrigError {
     #[error("{0}")]
@@ -24,6 +24,18 @@ pub enum OffrigError {
     #[error("sync failed: {0}")]
     Sync(String),
 
+    #[error(
+        "Write-back aborted due to local edits on {} conflicting path(s): {} \
+         (re-run `offrig sync pull --force` to overwrite local files or \
+         `offrig sync pull --conflict=keep-local` to apply non-conflicting changes)",
+        paths.len(),
+        paths.join(", ")
+    )]
+    WritebackConflict {
+        paths: Vec<String>,
+        remote_exit_code: Option<i32>,
+    },
+
     #[error("report file error: {0}")]
     ReportFile(String),
 
@@ -33,11 +45,13 @@ pub enum OffrigError {
 
 impl OffrigError {
     /// Exit code per `docs/architecture/overview.md`:
+    /// - `124`: **Write-back** conflict aborted atomically (`--conflict=fail`)
     /// - `126`: remote command found but not executable
     /// - `127`: remote command not found
     /// - `125`: all other `offrig`, config, **Provider**, sync, or transport errors
     pub fn exit_code(&self) -> u8 {
         match self {
+            Self::WritebackConflict { .. } => 124,
             Self::Protocol(ProtocolError::Remote {
                 code: ErrorCode::CommandNotFound,
                 ..
@@ -71,6 +85,7 @@ impl OffrigError {
             },
             Self::Protocol(_) => "protocol_error",
             Self::Sync(_) => "sync_error",
+            Self::WritebackConflict { .. } => "writeback_conflict",
             Self::ReportFile(_) => "report_file_error",
             Self::Io(_) => "io_error",
         }

@@ -7,13 +7,15 @@ use crate::driver::{Substream, YamuxHandle, spawn_yamux_driver};
 use crate::handshake::client_handshake;
 use crate::wire::{
     ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK, read_envelope,
-    read_msgpack_frame, write_chunked_envelope, write_envelope, write_msgpack_frame,
+    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK,
+    SYNC_WORKER_PULL_DATA, read_envelope, read_msgpack_frame, write_chunked_envelope,
+    write_envelope, write_msgpack_frame,
 };
 use crate::{
     ClientHello, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
     ServerHello, SnapshotPrepSummary, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest,
-    SyncPlanResponse,
+    SyncPlanResponse, WritebackCommitRequest, WritebackCommitResponse, WritebackHashEntry,
+    WritebackPlanRequest, WritebackPlanResponse,
 };
 
 /// Client-side multiplexed session to an `offrigd` **Worker** over any byte stream.
@@ -53,6 +55,18 @@ impl WorkerSession {
 
     pub fn limits(&self) -> &ProtocolLimits {
         &self.limits
+    }
+
+    /// Lock-free liveness check reporting whether the underlying `yamux` driver
+    /// has exited or been shut down.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// Gracefully shut down the underlying `yamux` connection through `&self`
+    /// (allowing pooled `Arc<WorkerSession>` owners to close cleanly).
+    pub async fn shutdown(&self) -> Result<(), ProtocolError> {
+        self.handle.close().await
     }
 
     /// Open a tagged substream (used by higher-level operations and future milestones).
@@ -123,8 +137,22 @@ impl WorkerSession {
         &self,
         remote_only: Vec<String>,
     ) -> Result<SnapshotPrepSummary, ProtocolError> {
+        self.snapshot_prep_with_include(remote_only, Vec::new())
+            .await
+    }
+
+    /// Variant of [`Self::snapshot_prep`] that also supplies configured `sync.include`
+    /// patterns so synced override files inside **Remote-only paths** are stripped too.
+    pub async fn snapshot_prep_with_include(
+        &self,
+        remote_only: Vec<String>,
+        sync_include: Vec<String>,
+    ) -> Result<SnapshotPrepSummary, ProtocolError> {
         match self
-            .control_rpc(&ControlRequest::SnapshotPrep { remote_only })
+            .control_rpc(&ControlRequest::SnapshotPrep {
+                remote_only,
+                sync_include,
+            })
             .await?
         {
             ControlResponse::SnapshotPrep {
@@ -137,6 +165,57 @@ impl WorkerSession {
             ControlResponse::Error(err) => Err(err.into()),
             other => Err(ProtocolError::InvalidFrame(format!(
                 "unexpected ControlResponse for SnapshotPrep: {other:?}"
+            ))),
+        }
+    }
+
+    /// Plan smart **Write-back** changes on a fresh `0x01` Control RPC substream (Phase 1).
+    pub async fn writeback_plan(
+        &self,
+        req: WritebackPlanRequest,
+    ) -> Result<WritebackPlanResponse, ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::WritebackPlan(req))
+            .await?
+        {
+            ControlResponse::WritebackPlan(resp) => Ok(resp),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for WritebackPlan: {other:?}"
+            ))),
+        }
+    }
+
+    /// Compute targeted BLAKE3 digests for specific remote paths colliding on `(size, mode)`.
+    pub async fn writeback_hash_paths(
+        &self,
+        paths: Vec<String>,
+    ) -> Result<Vec<WritebackHashEntry>, ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::WritebackHashPaths { paths })
+            .await?
+        {
+            ControlResponse::WritebackHashPaths { entries } => Ok(entries),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for WritebackHashPaths: {other:?}"
+            ))),
+        }
+    }
+
+    /// Commit applied synced-scope **Write-back** paths into `sync-state.bin` (Phase 3).
+    pub async fn writeback_commit(
+        &self,
+        req: WritebackCommitRequest,
+    ) -> Result<WritebackCommitResponse, ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::WritebackCommit(req))
+            .await?
+        {
+            ControlResponse::WritebackCommit(resp) => Ok(resp),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for WritebackCommit: {other:?}"
             ))),
         }
     }
@@ -156,7 +235,7 @@ impl WorkerSession {
         }
     }
 
-    /// Open a `0x02` `SyncBlob` substream and write its initial `SyncBlobStart` header.
+    /// Open a `0x02` `SyncBlob` substream for pushing compressed blobs to the **Worker**.
     pub async fn open_sync_blob(
         &self,
         start: SyncBlobStart,
@@ -168,6 +247,22 @@ impl WorkerSession {
             reader,
             writer,
             limits: self.limits.clone(),
+        })
+    }
+
+    /// Open a `0x02` `SyncBlob` (`Direction::Pull`) substream for pulling compressed blobs
+    /// from the **Worker** during **Write-back**.
+    pub async fn open_sync_blob_pull(
+        &self,
+        start: SyncBlobStart,
+    ) -> Result<SyncBlobPullReader, ProtocolError> {
+        let mut stream = self.open_substream(StreamTag::SyncBlob).await?;
+        write_msgpack_frame(&mut stream, &start, &self.limits).await?;
+        let _ = stream.shutdown().await;
+        Ok(SyncBlobPullReader {
+            stream,
+            limits: self.limits.clone(),
+            finished: false,
         })
     }
 
@@ -369,6 +464,51 @@ impl SyncBlobWriter {
             }
             other => Err(ProtocolError::InvalidFrame(format!(
                 "unknown 0x02 Worker frame kind 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Events yielded by a `0x02` `SyncBlob(Direction::Pull)` substream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncBlobPullEvent {
+    Data(Vec<u8>),
+    Ack(SyncBlobAck),
+}
+
+/// Client-side handle for reading compressed `0x02` `SyncBlob(Direction::Pull)` chunks
+/// and awaiting the terminal `SyncBlobAck`.
+pub struct SyncBlobPullReader {
+    stream: Substream,
+    limits: ProtocolLimits,
+    finished: bool,
+}
+
+impl SyncBlobPullReader {
+    pub async fn next_event(&mut self) -> Result<Option<SyncBlobPullEvent>, ProtocolError> {
+        if self.finished {
+            return Ok(None);
+        }
+        let Some((kind, payload)) = read_envelope(&mut self.stream, &self.limits).await? else {
+            return Err(ProtocolError::InvalidFrame(
+                "SyncBlob pull substream closed before SyncBlobAck was received".to_string(),
+            ));
+        };
+        match kind {
+            SYNC_WORKER_PULL_DATA => Ok(Some(SyncBlobPullEvent::Data(payload))),
+            SYNC_WORKER_ACK => {
+                self.finished = true;
+                Ok(Some(SyncBlobPullEvent::Ack(rmp_serde::from_slice(
+                    &payload,
+                )?)))
+            }
+            SUBSTREAM_ERROR_KIND => {
+                self.finished = true;
+                let err: ErrorFrame = rmp_serde::from_slice(&payload)?;
+                Err(err.into())
+            }
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unknown 0x02 Worker pull frame kind 0x{other:02x}"
             ))),
         }
     }

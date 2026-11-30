@@ -1,7 +1,9 @@
-//! Compiled zero-dependency **Remote-only path** matcher shared by `offrig` and `offrigd`.
+//! Compiled zero-dependency glob and **Remote-only path** matchers shared by
+//! `offrig` and `offrigd`.
 //!
-//! Evaluates the 24 built-in **Remote-only paths** first, followed by configured
-//! `sync.remote_only` glob patterns in layer order with last-match-wins `!` negation.
+//! [`GlobRuleSet`] evaluates ordered POSIX glob rules with last-match-wins `!`
+//! negation. [`RemoteOnlyRules`] layers configured `sync.remote_only` rules on
+//! top of the 24 built-in **Remote-only paths**.
 
 /// Path segments that mark a path as a built-in **Remote-only path** at any depth.
 const ANY_DEPTH_SEGMENTS: &[&str] = &[
@@ -43,6 +45,166 @@ struct CompiledRule {
     segments: Vec<PatternSegment>,
 }
 
+/// Zero-dependency ordered POSIX glob matcher with last-match-wins `!` negation.
+///
+/// Shared by `RemoteOnlyRules`, `sync.include`, `--pull`, and `WritebackPlan`
+/// `extra_prune_rules` across `offrig` and `offrigd`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GlobRuleSet {
+    rules: Vec<CompiledRule>,
+}
+
+impl GlobRuleSet {
+    /// Compile an ordered slice of glob patterns (last-match-wins with `!` negation).
+    pub fn new<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
+        let mut rules = Vec::with_capacity(patterns.len());
+        for raw in patterns {
+            rules.push(compile_rule(raw.as_ref())?);
+        }
+        Ok(Self { rules })
+    }
+
+    /// Validate a single glob pattern without storing the compiled set.
+    pub fn validate_pattern(raw: &str) -> Result<(), String> {
+        compile_rule(raw).map(|_| ())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Returns `true` if a file or non-directory path matches this rule set.
+    pub fn matches_file(&self, rel_path: &str) -> bool {
+        self.evaluate(rel_path, false).0
+    }
+
+    /// Returns `true` if a directory path matches this rule set.
+    pub fn matches_dir(&self, dir_rel_path: &str) -> bool {
+        self.evaluate(dir_rel_path, true).0
+    }
+
+    /// Returns `true` if a walker pruning matched directories may safely prune
+    /// `dir_rel_path` in O(1) without descending into it.
+    pub fn should_prune_dir(&self, dir_rel_path: &str) -> bool {
+        let trimmed = dir_rel_path.trim_matches('/');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        let (matched, last_idx) = self.evaluate_segments(&segs, true);
+        if !matched {
+            return false;
+        }
+        let start = last_idx.map_or(0, |i| i + 1);
+        for rule in &self.rules[start..] {
+            if rule.negated && rule.can_match_descendant_of(&segs) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if any positive rule in this set could match `dir_rel_path`
+    /// or any descendant inside it (used to prevent premature directory pruning
+    /// when `sync.include` or `--pull` globs reach inside a normally-pruned tree).
+    pub fn can_match_descendant_of(&self, dir_rel_path: &str) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let trimmed = dir_rel_path.trim_matches('/');
+        if trimmed.is_empty() {
+            return self.rules.iter().any(|r| !r.negated);
+        }
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        self.rules
+            .iter()
+            .any(|rule| !rule.negated && rule.can_match_descendant_of(&segs))
+    }
+
+    /// Compute deduplicated, prefix-collapsed literal directory/file prefixes
+    /// needed to walk all positive rules in this set.
+    ///
+    /// An empty string `""` in the result indicates that the whole Worktree root
+    /// must be walked (e.g., an unanchored rule or leading wildcard like `*.env`).
+    pub fn positive_prefix_roots(&self) -> Vec<String> {
+        let mut prefixes = Vec::new();
+        for rule in &self.rules {
+            if rule.negated {
+                continue;
+            }
+            if !rule.anchored {
+                return vec![String::new()];
+            }
+            let mut literal = Vec::new();
+            for seg in &rule.segments {
+                match seg {
+                    PatternSegment::Glob(s) if !s.contains('*') && !s.contains('?') => {
+                        literal.push(s.as_str());
+                    }
+                    _ => break,
+                }
+            }
+            if literal.is_empty() {
+                return vec![String::new()];
+            }
+            prefixes.push(literal.join("/"));
+        }
+        prefixes.sort();
+        prefixes.dedup();
+
+        let mut collapsed: Vec<String> = Vec::with_capacity(prefixes.len());
+        for p in prefixes {
+            let covered = collapsed
+                .iter()
+                .any(|existing| p == *existing || p.starts_with(&format!("{existing}/")));
+            if !covered {
+                collapsed.push(p);
+            }
+        }
+        collapsed
+    }
+
+    fn evaluate(&self, rel_path: &str, is_dir: bool) -> (bool, Option<usize>) {
+        let trimmed = rel_path.trim_matches('/');
+        if trimmed.is_empty() {
+            return (false, None);
+        }
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        self.evaluate_segments(&segs, is_dir)
+    }
+
+    fn evaluate_segments(&self, segs: &[&str], is_dir: bool) -> (bool, Option<usize>) {
+        let mut matched = false;
+        let mut last_idx = None;
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if rule.matches(segs, is_dir) {
+                matched = !rule.negated;
+                last_idx = Some(idx);
+            }
+        }
+        (matched, last_idx)
+    }
+}
+
+/// 4-state classification returned by [`RemoteOnlyRules::classify`].
+///
+/// Distinguishes built-in **Remote-only paths** (which git-tracked files override)
+/// from explicit user `sync.remote_only` exclusions (which win even over git-tracked
+/// files) and explicit `!` negations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteOnlyMatch {
+    Synced,
+    BuiltinRemoteOnly,
+    ExplicitRemoteOnly,
+    ExplicitNegated,
+}
+
+impl RemoteOnlyMatch {
+    pub fn is_remote_only(self) -> bool {
+        matches!(self, Self::BuiltinRemoteOnly | Self::ExplicitRemoteOnly)
+    }
+}
+
 /// Zero-dependency matcher for built-in and configured **Remote-only paths**.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RemoteOnlyRules {
@@ -57,16 +219,15 @@ impl RemoteOnlyRules {
 
     /// Compile configured `sync.remote_only` patterns layered after the 24 built-ins.
     pub fn new<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
-        let mut rules = Vec::with_capacity(patterns.len());
-        for raw in patterns {
-            rules.push(compile_rule(raw.as_ref())?);
-        }
-        Ok(Self { rules })
+        let compiled = GlobRuleSet::new(patterns)?;
+        Ok(Self {
+            rules: compiled.rules,
+        })
     }
 
     /// Validate a single `sync.remote_only` pattern without storing the compiled set.
     pub fn validate_pattern(raw: &str) -> Result<(), String> {
-        compile_rule(raw).map(|_| ())
+        GlobRuleSet::validate_pattern(raw)
     }
 
     /// Returns `true` if `rel_path` matches one of the 24 built-in **Remote-only paths**.
@@ -95,14 +256,24 @@ impl RemoteOnlyRules {
         false
     }
 
+    /// Classify `rel_path` into one of the four [`RemoteOnlyMatch`] states.
+    pub fn classify(&self, rel_path: &str, is_dir: bool) -> RemoteOnlyMatch {
+        let trimmed = rel_path.trim_matches('/');
+        if trimmed.is_empty() {
+            return RemoteOnlyMatch::Synced;
+        }
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        self.classify_segments(&segs, is_dir).0
+    }
+
     /// Returns `true` if a file or non-directory path is a **Remote-only path**.
     pub fn is_remote_only(&self, rel_path: &str) -> bool {
-        self.evaluate(rel_path, false).0
+        self.classify(rel_path, false).is_remote_only()
     }
 
     /// Returns `true` if a directory path is a **Remote-only path**.
     pub fn is_remote_only_dir(&self, dir_rel_path: &str) -> bool {
-        self.evaluate(dir_rel_path, true).0
+        self.classify(dir_rel_path, true).is_remote_only()
     }
 
     /// Returns `true` if a directory walker may safely prune `dir_rel_path` in O(1)
@@ -116,8 +287,8 @@ impl RemoteOnlyRules {
             return false;
         }
         let segs: Vec<&str> = trimmed.split('/').collect();
-        let (matched, last_idx) = self.evaluate_segments(&segs, true);
-        if !matched {
+        let (state, last_idx) = self.classify_segments(&segs, true);
+        if !state.is_remote_only() {
             return false;
         }
         let start = last_idx.map_or(0, |i| i + 1);
@@ -129,26 +300,25 @@ impl RemoteOnlyRules {
         true
     }
 
-    fn evaluate(&self, rel_path: &str, is_dir: bool) -> (bool, Option<usize>) {
-        let trimmed = rel_path.trim_matches('/');
-        if trimmed.is_empty() {
-            return (false, None);
-        }
-        let segs: Vec<&str> = trimmed.split('/').collect();
-        self.evaluate_segments(&segs, is_dir)
-    }
-
-    fn evaluate_segments(&self, segs: &[&str], is_dir: bool) -> (bool, Option<usize>) {
-        let mut is_remote = is_builtin_segments(segs);
+    fn classify_segments(&self, segs: &[&str], is_dir: bool) -> (RemoteOnlyMatch, Option<usize>) {
+        let mut state = if is_builtin_segments(segs) {
+            RemoteOnlyMatch::BuiltinRemoteOnly
+        } else {
+            RemoteOnlyMatch::Synced
+        };
         let mut last_idx: Option<usize> = None;
 
         for (idx, rule) in self.rules.iter().enumerate() {
             if rule.matches(segs, is_dir) {
-                is_remote = !rule.negated;
+                state = if rule.negated {
+                    RemoteOnlyMatch::ExplicitNegated
+                } else {
+                    RemoteOnlyMatch::ExplicitRemoteOnly
+                };
                 last_idx = Some(idx);
             }
         }
-        (is_remote, last_idx)
+        (state, last_idx)
     }
 }
 
@@ -174,16 +344,14 @@ fn is_builtin_segments(segs: &[&str]) -> bool {
 
 fn compile_rule(raw: &str) -> Result<CompiledRule, String> {
     if raw.is_empty() || raw.trim().is_empty() {
-        return Err("remote_only pattern must not be empty".to_string());
+        return Err("glob pattern must not be empty".to_string());
     }
     if raw.contains('\0') {
-        return Err(format!(
-            "remote_only pattern `{raw}` must not contain NUL bytes"
-        ));
+        return Err(format!("glob pattern `{raw}` must not contain NUL bytes"));
     }
     if raw.contains('\\') {
         return Err(format!(
-            "remote_only pattern `{raw}` must use POSIX `/` separators"
+            "glob pattern `{raw}` must use POSIX `/` separators"
         ));
     }
 
@@ -192,9 +360,7 @@ fn compile_rule(raw: &str) -> Result<CompiledRule, String> {
         None => (false, raw),
     };
     if rest.is_empty() {
-        return Err(format!(
-            "remote_only pattern `{raw}` must not be a bare `!`"
-        ));
+        return Err(format!("glob pattern `{raw}` must not be a bare `!`"));
     }
 
     let (explicit_root, rest) = match rest.strip_prefix('/') {
@@ -207,16 +373,14 @@ fn compile_rule(raw: &str) -> Result<CompiledRule, String> {
     };
 
     if rest.is_empty() {
-        return Err(format!(
-            "remote_only pattern `{raw}` has an empty path body"
-        ));
+        return Err(format!("glob pattern `{raw}` has an empty path body"));
     }
 
     let mut segments = Vec::new();
     for seg in rest.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(format!(
-                "remote_only pattern `{raw}` contains invalid segment `{seg}`"
+                "glob pattern `{raw}` contains invalid segment `{seg}`"
             ));
         }
         if seg == "**" {

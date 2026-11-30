@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 
 use crate::cli::{InitArgs, SandboxCommand, SnapBuildTarget, SnapCommand, SnapKindArg, StatusArgs};
 use crate::config::{BaseImageSource, LoadedConfigLayers, ResolvedConfig};
+use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
 use crate::provider::{
     CreateSandboxReq, Provider, ProviderError, ResourceSpec, SandboxFilter, SandboxInfo,
@@ -725,6 +726,8 @@ pub async fn run_snap_with_config(
                 })
                 .await?;
             for old in existing {
+                best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash))
+                    .await;
                 provider.delete_sandbox(&old.id).await?;
             }
 
@@ -984,12 +987,14 @@ pub async fn run_sandbox_with_config(
                     .await?;
                 let mut count = 0usize;
                 for sb in sandboxes {
+                    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
                     provider.stop_sandbox(&sb.id).await?;
                     count += 1;
                 }
                 return Ok(format!("Stopped {count} Sandbox(es).\n"));
             }
             let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
+            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
             provider.stop_sandbox(&sb.id).await?;
             Ok(format!("Stopped Sandbox `{}`\n", sb.name))
         }
@@ -1004,12 +1009,14 @@ pub async fn run_sandbox_with_config(
                     .await?;
                 let mut count = 0usize;
                 for sb in sandboxes {
+                    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
                     provider.delete_sandbox(&sb.id).await?;
                     count += 1;
                 }
                 return Ok(format!("Removed {count} Sandbox(es).\n"));
             }
             let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
+            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
             provider.delete_sandbox(&sb.id).await?;
             Ok(format!("Removed Sandbox `{}`\n", sb.name))
         }
@@ -1040,6 +1047,8 @@ pub async fn run_sandbox_with_config(
                 })
                 .await?;
             for old in existing {
+                best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash))
+                    .await;
                 provider.delete_sandbox(&old.id).await?;
             }
 

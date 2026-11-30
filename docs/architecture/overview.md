@@ -13,6 +13,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`../research/daytona.md`](../research/daytona.md) | Verified Daytona REST API, live sandbox snapshots, SSH gateway, lifecycle, and M4 verification checklist |
 | [`../research/host-runtime-and-transport.md`](../research/host-runtime-and-transport.md) | Docker/Podman socket tunneling, `bollard`, `openssh` vs. `russh`, `yamux`, and `overlay2` vs. `btrfs` CoW trade-offs |
 | [`../research/m2-runtime-and-crates.md`](../research/m2-runtime-and-crates.md) | `toml` 1.x span diagnostics, `mise` trust/shims in `/workspace`, BuildKit `.dockerignore`, Docker `/commit` merge & `/update` swap invariants |
+| [`../research/m3-daemon-and-sync-crates.md`](../research/m3-daemon-and-sync-crates.md) | `rustix` `flock` portability, `notify` 8.2.x MSRV/APIs, `ignore::gitignore` top-down matching gotchas, Git `repositoryformatversion` / `[extensions]` rules |
 
 ## Scope
 
@@ -85,7 +86,7 @@ Each major seam hides substantial machinery behind a narrow interface and has at
 
 - **Direct offload:** `offrig [flags] <cmd...>` offloads `<cmd...>` directly whenever `<cmd>` is not a reserved subcommand.
 - **Unambiguous offload (recommended for agents and scripts):** `offrig [flags] -- <cmd...>` or `offrig run [flags] <cmd...>`.
-- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `version`.
+- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `version`.
 
 Key **Run** flags:
 - `--rig <name>` — target **Rig** (defaults to `default_rig` or repo override)
@@ -102,6 +103,7 @@ Management subcommands:
 - `offrig shell` — interactive PTY shell in the **Worktree**'s **Sandbox** (with `--ro` or optional **Write-back** on exit)
 - `offrig snap <ls | build | save | inspect | rollback | prune>` — inspect, build Layer 0/1, capture **Saved Snapshots**, rollback a **Sandbox**, or prune old **Snapshots**
 - `offrig sandbox <ls | status | stop | reset | rm | resize>` — manage persistent per-**Worktree** **Sandboxes**
+- `offrig sync pull [--force | --conflict <fail|overwrite|keep-local>] [--pull <glob>]` — pull remote **Sandbox** changes back to the local **Worktree** (for recovery after exit `124` or abnormal termination)
 - `offrig rig <ls | add | rm | default | status | doctor>` — configure and verify **Rigs**
 - `offrig daemon <start | stop | status>` — control the **Local daemon**
 - `offrig shim <install | remove | ls | env>` — manage opt-in PATH **Shims**

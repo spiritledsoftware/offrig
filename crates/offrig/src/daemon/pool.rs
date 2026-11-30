@@ -1,0 +1,537 @@
+//! Warm `yamux` `WorkerSession` pool, per-**Worktree** watched index LRU, and
+//! injectable `ProviderFactory` seam for the **Local daemon** (`ADR-0011`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, WorkerSession};
+use tokio::sync::Mutex;
+
+use crate::daemon::ipc::PooledSessionStatus;
+use crate::error::OffrigError;
+use crate::provider::docker::{DockerProvider, LocalDockerTransport};
+use crate::provider::{Provider, SandboxId};
+use crate::sync::WorktreeLayout;
+use crate::sync::git_view::GitObjectHashCache;
+use crate::sync::index::{
+    WatchedWorktreeIndex, WatchedWorktreeStatus, git_cache_path, index_cache_path,
+};
+
+/// Injectable `Provider` factory seam allowing `DaemonServer` to serve either real
+/// `DockerProvider` instances or `FakeProvider` instances in Unix-socket E2E tests.
+#[async_trait]
+pub trait ProviderFactory: Send + Sync + 'static {
+    async fn provider_for_rig(&self, rig: &str) -> Result<Arc<dyn Provider>, OffrigError>;
+}
+
+/// Default production `ProviderFactory` serving the `local` Docker **Rig**.
+pub struct DefaultProviderFactory;
+
+#[async_trait]
+impl ProviderFactory for DefaultProviderFactory {
+    async fn provider_for_rig(&self, rig: &str) -> Result<Arc<dyn Provider>, OffrigError> {
+        if rig != "local" {
+            return Err(OffrigError::Config(format!(
+                "Rig `{rig}` is not supported yet (only `--rig local` is implemented; \
+                 ssh and daytona Rigs land in M4)"
+            )));
+        }
+        let transport = Arc::new(LocalDockerTransport::discover().await?);
+        let provider = DockerProvider::new(transport)?;
+        Ok(Arc::new(provider))
+    }
+}
+
+/// Fixed-provider factory wrapping an existing `Arc<dyn Provider>` (used in tests).
+pub struct StaticProviderFactory {
+    provider: Arc<dyn Provider>,
+}
+
+impl StaticProviderFactory {
+    pub fn new(provider: Arc<dyn Provider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl ProviderFactory for StaticProviderFactory {
+    async fn provider_for_rig(&self, rig: &str) -> Result<Arc<dyn Provider>, OffrigError> {
+        if rig != "local" {
+            return Err(OffrigError::Config(format!(
+                "Rig `{rig}` is not supported yet (only `--rig local` is implemented)"
+            )));
+        }
+        Ok(Arc::clone(&self.provider))
+    }
+}
+
+struct SlotInner {
+    session: Option<Arc<WorkerSession>>,
+    remote_manifest_digest: Option<[u8; 32]>,
+    remote_git_digest: Option<[u8; 32]>,
+    last_used_at: Instant,
+}
+
+/// One warm pooled `WorkerSession` slot keyed by `(rig, sandbox_id)`.
+pub struct PooledSlot {
+    pub rig: String,
+    pub sandbox_id: String,
+    pub worktree_hash: String,
+    /// Serializes establishing/reconnecting the underlying `WorkerSession`.
+    connect_lock: Mutex<()>,
+    /// Held ONLY across delta push and **Write-back** — NEVER during command execution.
+    sync_gate: Mutex<()>,
+    active_runs: AtomicUsize,
+    inner: Mutex<SlotInner>,
+}
+
+impl PooledSlot {
+    fn new(rig: String, sandbox_id: String, worktree_hash: String) -> Self {
+        Self {
+            rig,
+            sandbox_id,
+            worktree_hash,
+            connect_lock: Mutex::new(()),
+            sync_gate: Mutex::new(()),
+            active_runs: AtomicUsize::new(0),
+            inner: Mutex::new(SlotInner {
+                session: None,
+                remote_manifest_digest: None,
+                remote_git_digest: None,
+                last_used_at: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn active_runs(&self) -> usize {
+        self.active_runs.load(Ordering::Acquire)
+    }
+
+    /// Acquire the per-Sandbox `sync_gate` guard (held only across push and Write-back).
+    pub async fn lock_sync_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sync_gate.lock().await
+    }
+
+    /// Return an existing live `WorkerSession` without an extra `Ping` RTT, or establish
+    /// a fresh one under `connect_lock`. Returns `(session, was_reused)`.
+    pub async fn get_or_connect(
+        &self,
+        provider: &dyn Provider,
+        sandbox_id: &SandboxId,
+    ) -> Result<(Arc<WorkerSession>, bool), OffrigError> {
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
+                guard.last_used_at = Instant::now();
+                return Ok((session, true));
+            }
+        }
+
+        let _conn_guard = self.connect_lock.lock().await;
+        // Double-check after acquiring connect_lock in case a peer just connected.
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
+                guard.last_used_at = Instant::now();
+                return Ok((session, true));
+            }
+        }
+
+        let session = connect_worker_session(provider, sandbox_id).await?;
+        let manifest_digest = session.server_hello().manifest_digest;
+        let git_digest = session.server_hello().git_manifest_digest;
+        let mut guard = self.inner.lock().await;
+        guard.session = Some(Arc::clone(&session));
+        guard.remote_manifest_digest = manifest_digest;
+        guard.remote_git_digest = git_digest;
+        guard.last_used_at = Instant::now();
+        Ok((session, false))
+    }
+
+    /// Evict a broken reused session, ensure the **Sandbox** is started, and reconnect once.
+    pub async fn reconnect_after_transport_error(
+        &self,
+        provider: &dyn Provider,
+        sandbox_id: &SandboxId,
+        failed_session: &Arc<WorkerSession>,
+    ) -> Result<Arc<WorkerSession>, OffrigError> {
+        let _conn_guard = self.connect_lock.lock().await;
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(cur) = guard
+                .session
+                .as_ref()
+                .filter(|c| !Arc::ptr_eq(c, failed_session) && !c.is_closed())
+                .cloned()
+            {
+                guard.last_used_at = Instant::now();
+                return Ok(cur);
+            }
+            if let Some(old) = guard.session.take() {
+                let _ = old.shutdown().await;
+            }
+            guard.remote_manifest_digest = None;
+            guard.remote_git_digest = None;
+        }
+
+        let _ = provider.start_sandbox(sandbox_id).await;
+        let session = connect_worker_session(provider, sandbox_id).await?;
+        let manifest_digest = session.server_hello().manifest_digest;
+        let git_digest = session.server_hello().git_manifest_digest;
+        let mut guard = self.inner.lock().await;
+        guard.session = Some(Arc::clone(&session));
+        guard.remote_manifest_digest = manifest_digest;
+        guard.remote_git_digest = git_digest;
+        guard.last_used_at = Instant::now();
+        Ok(session)
+    }
+
+    pub async fn known_remote_digests(&self) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
+        let guard = self.inner.lock().await;
+        (guard.remote_manifest_digest, guard.remote_git_digest)
+    }
+
+    pub async fn set_remote_manifest_digest(&self, digest: Option<[u8; 32]>) {
+        let mut guard = self.inner.lock().await;
+        guard.remote_manifest_digest = digest;
+        guard.last_used_at = Instant::now();
+    }
+
+    pub async fn set_remote_git_digest(&self, digest: Option<[u8; 32]>) {
+        let mut guard = self.inner.lock().await;
+        guard.remote_git_digest = digest;
+        guard.last_used_at = Instant::now();
+    }
+
+    pub async fn shutdown(&self) {
+        let old = {
+            let mut guard = self.inner.lock().await;
+            guard.remote_manifest_digest = None;
+            guard.remote_git_digest = None;
+            guard.session.take()
+        };
+        if let Some(session) = old {
+            let _ = session.shutdown().await;
+        }
+    }
+
+    async fn status(&self) -> PooledSessionStatus {
+        let guard = self.inner.lock().await;
+        PooledSessionStatus {
+            rig: self.rig.clone(),
+            sandbox_id: self.sandbox_id.clone(),
+            worktree_hash: self.worktree_hash.clone(),
+            connected: guard.session.as_ref().is_some_and(|s| !s.is_closed()),
+            active_runs: self.active_runs(),
+            idle_secs: guard.last_used_at.elapsed().as_secs(),
+        }
+    }
+
+    async fn is_idle_past(&self, ttl: Duration) -> bool {
+        if self.active_runs() > 0 {
+            return false;
+        }
+        let guard = self.inner.lock().await;
+        guard.last_used_at.elapsed() >= ttl
+    }
+}
+
+/// RAII guard tracking an active **Run** on both global daemon count and optional pooled slot.
+pub struct ActiveRunGuard {
+    global_active: Arc<AtomicUsize>,
+    slot: Option<Arc<PooledSlot>>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        if let Some(ref slot) = self.slot {
+            slot.active_runs.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.global_active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Shared daemon state holding warm `WorkerSession` slots, watched `WorktreeIndex` LRU,
+/// git object hash caches, and activity counters.
+pub struct DaemonPool {
+    max_watches: usize,
+    slots: Mutex<HashMap<(String, String), Arc<PooledSlot>>>,
+    watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
+    git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
+    active_runs: Arc<AtomicUsize>,
+    active_tunnels: Arc<AtomicUsize>,
+    last_activity_at: StdMutex<Instant>,
+    started_at: Instant,
+}
+
+impl DaemonPool {
+    pub fn new(max_watches: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            max_watches: max_watches.max(1),
+            slots: Mutex::new(HashMap::new()),
+            watches: Mutex::new(HashMap::new()),
+            git_caches: Mutex::new(HashMap::new()),
+            active_runs: Arc::new(AtomicUsize::new(0)),
+            active_tunnels: Arc::new(AtomicUsize::new(0)),
+            last_activity_at: StdMutex::new(now),
+            started_at: now,
+        }
+    }
+
+    /// Record real client activity (`Run`, `SyncPull`, or tunnel).
+    /// Never called by `notify` watcher events or `daemon status`.
+    pub fn touch_activity(&self) {
+        *self.last_activity_at.lock().expect("activity mutex") = Instant::now();
+    }
+
+    pub fn idle_elapsed(&self) -> Duration {
+        self.last_activity_at
+            .lock()
+            .expect("activity mutex")
+            .elapsed()
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn active_runs(&self) -> usize {
+        self.active_runs.load(Ordering::Acquire)
+    }
+
+    pub fn active_tunnels(&self) -> usize {
+        self.active_tunnels.load(Ordering::Acquire)
+    }
+
+    pub fn begin_run(&self, slot: Option<Arc<PooledSlot>>) -> ActiveRunGuard {
+        self.touch_activity();
+        self.active_runs.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref s) = slot {
+            s.active_runs.fetch_add(1, Ordering::AcqRel);
+        }
+        ActiveRunGuard {
+            global_active: Arc::clone(&self.active_runs),
+            slot,
+        }
+    }
+
+    /// Count active **Runs** currently in flight on a specific **Sandbox** (`rig`, `sandbox_id`).
+    pub async fn active_runs_for_sandbox(&self, rig: &str, sandbox_id: &str) -> usize {
+        let guard = self.slots.lock().await;
+        guard
+            .get(&(rig.to_string(), sandbox_id.to_string()))
+            .map(|s| s.active_runs())
+            .unwrap_or(0)
+    }
+
+    pub async fn get_or_create_slot(
+        &self,
+        rig: &str,
+        sandbox_id: &str,
+        worktree_hash: &str,
+    ) -> Arc<PooledSlot> {
+        let key = (rig.to_string(), sandbox_id.to_string());
+        let mut guard = self.slots.lock().await;
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let slot = Arc::new(PooledSlot::new(
+            rig.to_string(),
+            sandbox_id.to_string(),
+            worktree_hash.to_string(),
+        ));
+        guard.insert(key, Arc::clone(&slot));
+        slot
+    }
+
+    /// Return the live watched index for `layout`, LRU-evicting the oldest **idle**
+    /// **Worktree** if `max_watches` would be exceeded.
+    pub async fn get_or_create_watch(&self, layout: &WorktreeLayout) -> Arc<WatchedWorktreeIndex> {
+        // Snapshot active Worktrees before locking `watches` (consistent lock ordering:
+        // `slots` -> drop -> `watches`, never nested).
+        let active_worktrees: std::collections::HashSet<String> = {
+            let slots = self.slots.lock().await;
+            slots
+                .values()
+                .filter(|s| s.active_runs() > 0)
+                .map(|s| s.worktree_hash.clone())
+                .collect()
+        };
+
+        let mut guard = self.watches.lock().await;
+        if let Some(existing) = guard.get(&layout.worktree_hash) {
+            existing.touch();
+            return Arc::clone(existing);
+        }
+
+        while guard.len() >= self.max_watches {
+            let victim = guard
+                .iter()
+                .filter(|(k, _)| !active_worktrees.contains(*k))
+                .min_by_key(|(_, idx)| idx.last_used_at())
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                guard.remove(&k);
+            } else {
+                break;
+            }
+        }
+
+        let cache_file = index_cache_path(&layout.worktree_hash);
+        let idx = Arc::new(WatchedWorktreeIndex::new(
+            layout.root.clone(),
+            layout.worktree_hash.clone(),
+            cache_file,
+        ));
+        guard.insert(layout.worktree_hash.clone(), Arc::clone(&idx));
+        idx
+    }
+
+    pub async fn get_or_create_git_cache(
+        &self,
+        worktree_hash: &str,
+    ) -> Arc<StdMutex<GitObjectHashCache>> {
+        let mut guard = self.git_caches.lock().await;
+        if let Some(existing) = guard.get(worktree_hash) {
+            return Arc::clone(existing);
+        }
+        let cache = git_cache_path(worktree_hash)
+            .as_deref()
+            .map(GitObjectHashCache::load)
+            .unwrap_or_default();
+        let arc = Arc::new(StdMutex::new(cache));
+        guard.insert(worktree_hash.to_string(), Arc::clone(&arc));
+        arc
+    }
+
+    pub async fn invalidate_sandbox(
+        &self,
+        rig: &str,
+        sandbox_id: Option<&str>,
+        worktree_hash: Option<&str>,
+    ) {
+        let removed: Vec<Arc<PooledSlot>> = {
+            let mut guard = self.slots.lock().await;
+            let keys: Vec<(String, String)> = guard
+                .iter()
+                .filter(|((slot_rig, slot_id), slot)| {
+                    if slot_rig != rig {
+                        return false;
+                    }
+                    if let Some(target_id) = sandbox_id {
+                        slot_id == target_id
+                    } else if let Some(target_wt) = worktree_hash {
+                        slot.worktree_hash == target_wt
+                    } else {
+                        true
+                    }
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+
+        for slot in removed {
+            slot.shutdown().await;
+        }
+    }
+
+    /// Coalesce idle filesystem watcher events without touching activity timestamps.
+    pub async fn coalesce_all_watches(&self) {
+        let list: Vec<Arc<WatchedWorktreeIndex>> = {
+            let guard = self.watches.lock().await;
+            guard.values().cloned().collect()
+        };
+        for idx in list {
+            idx.coalesce_idle_events();
+        }
+    }
+
+    /// Evict idle watches and idle pooled sessions past `watch_ttl` (Tier 1 idle cleanup).
+    pub async fn evict_idle(&self, watch_ttl: Duration) {
+        let expired_slots: Vec<Arc<PooledSlot>> = {
+            let mut guard = self.slots.lock().await;
+            let mut to_remove = Vec::new();
+            for (k, slot) in guard.iter() {
+                if slot.is_idle_past(watch_ttl).await {
+                    to_remove.push(k.clone());
+                }
+            }
+            to_remove
+                .into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect()
+        };
+        for slot in expired_slots {
+            slot.shutdown().await;
+        }
+
+        let active_hashes: std::collections::HashSet<String> = {
+            let slots = self.slots.lock().await;
+            slots
+                .values()
+                .filter(|s| s.active_runs() > 0)
+                .map(|s| s.worktree_hash.clone())
+                .collect()
+        };
+        let mut watches = self.watches.lock().await;
+        watches.retain(|hash, idx| {
+            active_hashes.contains(hash) || idx.last_used_at().elapsed() < watch_ttl
+        });
+    }
+
+    pub async fn shutdown_all(&self) {
+        let slots: Vec<Arc<PooledSlot>> = {
+            let mut guard = self.slots.lock().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for slot in slots {
+            slot.shutdown().await;
+        }
+        self.watches.lock().await.clear();
+    }
+
+    pub async fn snapshot_status(&self) -> (Vec<PooledSessionStatus>, Vec<WatchedWorktreeStatus>) {
+        let slot_list: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard.values().cloned().collect()
+        };
+        let mut sessions = Vec::with_capacity(slot_list.len());
+        for s in slot_list {
+            sessions.push(s.status().await);
+        }
+        sessions.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+
+        let watch_list: Vec<Arc<WatchedWorktreeIndex>> = {
+            let guard = self.watches.lock().await;
+            guard.values().cloned().collect()
+        };
+        let mut watches: Vec<WatchedWorktreeStatus> =
+            watch_list.iter().map(|w| w.status()).collect();
+        watches.sort_by(|a, b| a.worktree_root.cmp(&b.worktree_root));
+
+        (sessions, watches)
+    }
+}
+
+pub async fn connect_worker_session(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+) -> Result<Arc<WorkerSession>, OffrigError> {
+    let stream = provider.open_worker_stream(sandbox_id).await?;
+    let limits = ProtocolLimits::from_env()?;
+    let session = WorkerSession::connect(
+        stream,
+        ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        limits,
+    )
+    .await?;
+    Ok(Arc::new(session))
+}

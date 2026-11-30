@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::OffrigError;
 use crate::sync::SyncStats;
@@ -13,7 +13,7 @@ pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 static REPORT_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Structured error section inside `--json`, `--json=stream`, and `--report-file`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportError {
     pub code: String,
     pub message: String,
@@ -21,7 +21,7 @@ pub struct ReportError {
 
 /// Resource & OOM telemetry block (`oom_events` populated in M5; `estimated_cost_usd`
 /// populated by priced cloud Providers).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunTelemetry {
     pub peak_memory_bytes: Option<u64>,
     pub cpu_ms: Option<u64>,
@@ -30,7 +30,7 @@ pub struct RunTelemetry {
 }
 
 /// Structured OOM intervention record (empty in M1; populated by M5 memory guard).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OomEvent {
     pub pid: u32,
     pub comm: String,
@@ -40,16 +40,28 @@ pub struct OomEvent {
     pub timestamp: String,
 }
 
-/// Placeholder for M3 **Write-back** telemetry (always `null` in M1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Smart **Write-back** telemetry block (`schema_version: 1`, additive in M3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WritebackStats {
     pub files_written: u64,
     pub files_deleted: u64,
+    #[serde(default)]
+    pub bytes_transferred: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_exit_code: Option<i32>,
 }
 
 /// Versioned JSON summary envelope (`schema_version: 1`) emitted by `--json`
 /// and written by `--report-file <path>`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunReport {
     pub schema_version: u32,
     pub exit_code: i32,
@@ -73,6 +85,7 @@ pub struct ErrorEnvelopeContext {
     pub rig: String,
     pub sandbox: Option<String>,
     pub sync: Option<SyncStats>,
+    pub writeback: Option<WritebackStats>,
     pub duration_ms: u64,
     pub include_streams: bool,
     pub stdout: String,
@@ -85,6 +98,7 @@ impl ErrorEnvelopeContext {
             rig: rig.into(),
             sandbox: None,
             sync: None,
+            writeback: None,
             duration_ms: 0,
             include_streams,
             stdout: String::new(),
@@ -103,7 +117,7 @@ impl RunReport {
             rig: ctx.rig,
             sandbox: ctx.sandbox,
             sync: ctx.sync,
-            writeback: None,
+            writeback: ctx.writeback,
             stdout: ctx.include_streams.then_some(ctx.stdout),
             stderr: ctx.include_streams.then_some(ctx.stderr),
             telemetry: RunTelemetry::default(),
@@ -125,7 +139,7 @@ impl RunReport {
 }
 
 /// NDJSON event variants emitted under `--json=stream`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     SyncComplete {
@@ -146,6 +160,12 @@ pub enum StreamEvent {
     },
     Stderr {
         data: String,
+    },
+    WritebackComplete {
+        schema_version: u32,
+        rig: String,
+        sandbox: String,
+        writeback: WritebackStats,
     },
     RunComplete {
         #[serde(flatten)]

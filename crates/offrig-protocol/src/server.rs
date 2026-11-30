@@ -11,13 +11,15 @@ use crate::driver::{StreamPermit, YamuxStream, spawn_yamux_driver};
 use crate::handshake::server_handshake;
 use crate::wire::{
     ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SYNC_WORKER_ACK, read_envelope, read_msgpack_frame,
-    write_chunked_envelope, write_envelope, write_msgpack_frame, write_substream_error,
+    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SYNC_WORKER_ACK, SYNC_WORKER_PULL_DATA, read_envelope,
+    read_msgpack_frame, write_chunked_envelope, write_envelope, write_msgpack_frame,
+    write_substream_error,
 };
 use crate::{
     ErrorCode, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
     ServerHello, SnapshotPrepSummary, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest,
-    SyncPlanResponse,
+    SyncPlanResponse, WritebackCommitRequest, WritebackCommitResponse, WritebackHashEntry,
+    WritebackPlanRequest, WritebackPlanResponse,
 };
 
 /// Server-side handler trait implemented by `offrigd` (and test fakes) behind the
@@ -82,6 +84,7 @@ pub trait WorkerHandler: Send + Sync + 'static {
     fn handle_snapshot_prep(
         &self,
         _remote_only: Vec<String>,
+        _sync_include: Vec<String>,
     ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
         Box::pin(async {
             Err(ErrorFrame::new(
@@ -99,6 +102,44 @@ pub trait WorkerHandler: Send + Sync + 'static {
             Err(ErrorFrame::new(
                 ErrorCode::UnsupportedSubstream,
                 "RecordLockHash is not supported by this Worker",
+            ))
+        })
+    }
+
+    fn handle_writeback_plan(
+        &self,
+        _req: WritebackPlanRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WritebackPlanResponse, ErrorFrame>> + Send + '_>> {
+        Box::pin(async {
+            Err(ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                "WritebackPlan is not supported by this Worker",
+            ))
+        })
+    }
+
+    fn handle_writeback_hash_paths(
+        &self,
+        _paths: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<WritebackHashEntry>, ErrorFrame>> + Send + '_>>
+    {
+        Box::pin(async {
+            Err(ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                "WritebackHashPaths is not supported by this Worker",
+            ))
+        })
+    }
+
+    fn handle_writeback_commit(
+        &self,
+        _req: WritebackCommitRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WritebackCommitResponse, ErrorFrame>> + Send + '_>>
+    {
+        Box::pin(async {
+            Err(ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                "WritebackCommit is not supported by this Worker",
             ))
         })
     }
@@ -130,6 +171,10 @@ pub struct SyncBlobResponder {
 }
 
 impl SyncBlobResponder {
+    pub async fn send_pull_data(&mut self, data: &[u8]) -> Result<(), ProtocolError> {
+        write_chunked_envelope(&mut self.writer, SYNC_WORKER_PULL_DATA, data, &self.limits).await
+    }
+
     pub async fn finish(mut self, ack: SyncBlobAck) -> Result<(), ProtocolError> {
         let payload = rmp_serde::to_vec_named(&ack)?;
         write_envelope(&mut self.writer, SYNC_WORKER_ACK, &payload, &self.limits).await?;
@@ -344,18 +389,38 @@ async fn handle_control_substream<H: WorkerHandler>(
                 Err(err) => ControlResponse::Error(err),
             }
         }
-        Ok(ControlRequest::SnapshotPrep { remote_only }) => {
-            match handler.handle_snapshot_prep(remote_only).await {
-                Ok(summary) => ControlResponse::SnapshotPrep {
-                    files_removed: summary.files_removed,
-                    dirs_pruned: summary.dirs_pruned,
-                },
-                Err(err) => ControlResponse::Error(err),
-            }
-        }
+        Ok(ControlRequest::SnapshotPrep {
+            remote_only,
+            sync_include,
+        }) => match handler
+            .handle_snapshot_prep(remote_only, sync_include)
+            .await
+        {
+            Ok(summary) => ControlResponse::SnapshotPrep {
+                files_removed: summary.files_removed,
+                dirs_pruned: summary.dirs_pruned,
+            },
+            Err(err) => ControlResponse::Error(err),
+        },
         Ok(ControlRequest::RecordLockHash { lock_hash }) => {
             match handler.handle_record_lock_hash(lock_hash).await {
                 Ok(()) => ControlResponse::Ok,
+                Err(err) => ControlResponse::Error(err),
+            }
+        }
+        Ok(ControlRequest::WritebackPlan(req)) => match handler.handle_writeback_plan(req).await {
+            Ok(resp) => ControlResponse::WritebackPlan(resp),
+            Err(err) => ControlResponse::Error(err),
+        },
+        Ok(ControlRequest::WritebackHashPaths { paths }) => {
+            match handler.handle_writeback_hash_paths(paths).await {
+                Ok(entries) => ControlResponse::WritebackHashPaths { entries },
+                Err(err) => ControlResponse::Error(err),
+            }
+        }
+        Ok(ControlRequest::WritebackCommit(req)) => {
+            match handler.handle_writeback_commit(req).await {
+                Ok(resp) => ControlResponse::WritebackCommit(resp),
                 Err(err) => ControlResponse::Error(err),
             }
         }
@@ -434,6 +499,7 @@ mod tests {
                 manifest_digest: None,
                 started_marker_ns: 0,
                 applied_lock_hash: None,
+                git_manifest_digest: None,
             }
         }
 

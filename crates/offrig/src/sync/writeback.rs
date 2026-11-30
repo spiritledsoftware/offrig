@@ -1,0 +1,1052 @@
+//! Client-side smart **Write-back** engine with atomic exit-`124` conflict protection,
+//! same-filesystem staged apply, pre-commit TOCTOU re-stat, `--ro`, `--pull <glob>`,
+//! `--conflict`, and `offrig sync pull` (`ADR-0004`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use offrig_protocol::{
+    BlobFileHeader, GlobRuleSet, SyncBlobDirection, SyncBlobPullEvent, SyncBlobStart,
+    SyncCompression, SyncEntryKind, SyncScope, WorkerSession, WritebackChange, WritebackChangeKind,
+    WritebackCommitEntry, WritebackCommitRequest, WritebackPlanRequest, normalize_file_mode,
+    validate_relative_path, validate_relative_symlink_target, validate_safe_relative_path,
+    validate_safe_symlink_target,
+};
+
+use crate::config::SyncConflictPolicy;
+use crate::error::OffrigError;
+use crate::sync::ignore_matcher::{WorktreeIgnoreMatcher, collect_extra_prune_rules};
+use crate::sync::index::{FileStatTuple, WatchedWorktreeIndex, WritebackIndexHook};
+use crate::telemetry::WritebackStats;
+
+const STAGE_NONCE_START: u64 = 1;
+const HASH_BUF_BYTES: usize = 64 * 1024;
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(STAGE_NONCE_START);
+
+/// Options controlling one **Write-back** pass (for `Run`, `shell`, or `sync pull`).
+#[derive(Debug, Clone)]
+pub struct WritebackOptions {
+    pub ro: bool,
+    pub pull_globs: Vec<String>,
+    pub conflict_policy: SyncConflictPolicy,
+    pub remote_only: Vec<String>,
+    pub sync_include: Vec<String>,
+    pub remote_exit_code: Option<i32>,
+}
+
+/// Outcome of executing smart **Write-back**.
+#[derive(Debug)]
+pub enum WritebackOutcome {
+    /// Completed cleanly (or skipped / `KeepLocal` partial apply).
+    Completed {
+        stats: WritebackStats,
+        new_remote_digest: Option<[u8; 32]>,
+    },
+    /// Aborted atomically under `--conflict=fail` with zero live local mutations (exit `124`).
+    Conflict {
+        stats: WritebackStats,
+        error: OffrigError,
+    },
+}
+
+/// Build a skipped `WritebackStats` record when **Write-back** is intentionally bypassed
+/// (e.g. `--ro`, remote signal kill, OOM, transport disconnect).
+pub fn skipped_writeback_stats(
+    policy: SyncConflictPolicy,
+    reason: impl Into<String>,
+    remote_exit_code: Option<i32>,
+) -> WritebackStats {
+    WritebackStats {
+        files_written: 0,
+        files_deleted: 0,
+        bytes_transferred: 0,
+        duration_ms: 0,
+        policy: policy.as_str().to_string(),
+        skipped_reason: Some(reason.into()),
+        conflicts: Vec::new(),
+        remote_exit_code,
+    }
+}
+
+/// Execute the 3-phase smart **Write-back** flow against `session`.
+///
+/// - `pre_run_manifest`: `Some(B)` for normal synced **Runs**; `None` for `offrig sync pull`
+///   and `offrig shell --no-sync` (which treat `B := S`).
+/// - `watched_index`: when running inside the **Local daemon**, acquires the index lock
+///   around TOCTOU re-stat + local atomic commit and records 2 s stat-matched self-event
+///   suppressions.
+pub async fn run_writeback(
+    session: &WorkerSession,
+    worktree_root: &Path,
+    opts: &WritebackOptions,
+    pre_run_manifest: Option<&BTreeMap<String, SyncEntryKind>>,
+    watched_index: Option<&WatchedWorktreeIndex>,
+) -> Result<WritebackOutcome, OffrigError> {
+    let started = Instant::now();
+    let policy_str = opts.conflict_policy.as_str().to_string();
+
+    if opts.ro && opts.pull_globs.is_empty() {
+        return Ok(WritebackOutcome::Completed {
+            stats: skipped_writeback_stats(
+                opts.conflict_policy,
+                "read_only",
+                opts.remote_exit_code,
+            ),
+            new_remote_digest: None,
+        });
+    }
+
+    let include_synced_scope = !opts.ro;
+    let extra_prune_rules = if include_synced_scope {
+        collect_extra_prune_rules(worktree_root)
+    } else {
+        Vec::new()
+    };
+
+    // Phase 1: stateless WritebackPlan on offrigd.
+    let plan = session
+        .writeback_plan(WritebackPlanRequest {
+            remote_only: opts.remote_only.clone(),
+            sync_include: opts.sync_include.clone(),
+            pull_globs: opts.pull_globs.clone(),
+            include_synced_scope,
+            extra_prune_rules,
+        })
+        .await?;
+
+    if plan.changes.is_empty() {
+        return Ok(WritebackOutcome::Completed {
+            stats: WritebackStats {
+                files_written: 0,
+                files_deleted: 0,
+                bytes_transferred: 0,
+                duration_ms: elapsed_ms(started),
+                policy: policy_str,
+                skipped_reason: None,
+                conflicts: Vec::new(),
+                remote_exit_code: None,
+            },
+            new_remote_digest: None,
+        });
+    }
+
+    // Filter newly-created Pass B entries through sound top-down WorktreeIgnoreMatcher
+    // and validate every path/symlink client-side before touching disk or downloading blobs.
+    let include_rules = GlobRuleSet::new(&opts.sync_include)
+        .map_err(|msg| OffrigError::Config(format!("invalid sync.include rule: {msg}")))?;
+    let pull_rules = GlobRuleSet::new(&opts.pull_globs)
+        .map_err(|msg| OffrigError::Cli(format!("invalid --pull glob: {msg}")))?;
+    let mut ign_matcher = WorktreeIgnoreMatcher::new(worktree_root);
+
+    let mut filtered: Vec<WritebackChange> = Vec::with_capacity(plan.changes.len());
+    for mut change in plan.changes {
+        // Newly-created Pass B files (`synced_base.is_none()`) in synced scope must pass
+        // top-down `.gitignore`/`.offrigignore` unless matched by `sync.include`.
+        if change.in_synced_scope
+            && change.synced_base.is_none()
+            && !include_rules.matches_file(&change.path)
+            && ign_matcher.is_ignored(&change.path, false)
+        {
+            if pull_rules.matches_file(&change.path) {
+                change.in_synced_scope = false;
+            } else {
+                continue;
+            }
+        }
+
+        // Strict client-side path & symlink jailing.
+        if change.in_synced_scope {
+            validate_relative_path(&change.path).map_err(|msg| {
+                OffrigError::Sync(format!("Worker returned invalid Write-back path: {msg}"))
+            })?;
+            if let WritebackChangeKind::UpsertSymlink { ref target } = change.kind {
+                validate_relative_symlink_target(&change.path, target).map_err(|msg| {
+                    OffrigError::Sync(format!("Worker returned invalid Write-back symlink: {msg}"))
+                })?;
+            }
+        } else {
+            validate_safe_relative_path(&change.path).map_err(|msg| {
+                OffrigError::Sync(format!("Worker returned invalid --pull path: {msg}"))
+            })?;
+            if let WritebackChangeKind::UpsertSymlink { ref target } = change.kind {
+                validate_safe_symlink_target(&change.path, target).map_err(|msg| {
+                    OffrigError::Sync(format!("Worker returned invalid --pull symlink: {msg}"))
+                })?;
+            }
+        }
+        verify_no_local_symlink_ancestors(worktree_root, &change.path)?;
+        filtered.push(change);
+    }
+
+    if filtered.is_empty() {
+        return Ok(WritebackOutcome::Completed {
+            stats: WritebackStats {
+                files_written: 0,
+                files_deleted: 0,
+                bytes_transferred: 0,
+                duration_ms: elapsed_ms(started),
+                policy: policy_str,
+                skipped_reason: None,
+                conflicts: Vec::new(),
+                remote_exit_code: None,
+            },
+            new_remote_digest: None,
+        });
+    }
+
+    // Snapshot local state for every candidate path, and find rare Pass B same-(size, mode)
+    // collisions requiring targeted `WritebackHashPaths`.
+    let mut local_snapshots: HashMap<String, LocalState> = HashMap::with_capacity(filtered.len());
+    let mut hash_needed_paths: Vec<String> = Vec::new();
+    for change in &filtered {
+        let state = inspect_local_state(worktree_root, &change.path)?;
+        if change.in_synced_scope
+            && let WritebackChangeKind::UpsertFile {
+                mode,
+                size,
+                blake3: None,
+            } = change.kind
+            && let LocalState::File { stat, .. } = &state
+            && stat.size == size
+            && stat.normalized_mode == normalize_file_mode(mode)
+        {
+            hash_needed_paths.push(change.path.clone());
+        }
+        local_snapshots.insert(change.path.clone(), state);
+    }
+
+    if !hash_needed_paths.is_empty() {
+        let hashed = session.writeback_hash_paths(hash_needed_paths).await?;
+        let hash_map: HashMap<String, [u8; 32]> =
+            hashed.into_iter().map(|e| (e.path, e.blake3)).collect();
+        for change in &mut filtered {
+            if let WritebackChangeKind::UpsertFile { ref mut blake3, .. } = change.kind
+                && blake3.is_none()
+                && let Some(h) = hash_map.get(&change.path)
+            {
+                *blake3 = Some(*h);
+            }
+        }
+    }
+
+    // Track paths scheduled for deletion so a file->dir replacement in the same plan
+    // isn't falsely treated as a file-ancestor conflict.
+    let planned_deletes: std::collections::HashSet<String> = filtered
+        .iter()
+        .filter(|c| matches!(c.kind, WritebackChangeKind::Delete))
+        .map(|c| c.path.clone())
+        .collect();
+
+    // Evaluate conflict guard & AlreadyConverged for each change.
+    let mut to_apply: Vec<WritebackChange> = Vec::new();
+    let mut converged_commits: Vec<WritebackCommitEntry> = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
+
+    for change in filtered {
+        let local = local_snapshots
+            .get(&change.path)
+            .expect("local state inspected");
+
+        // 1. Check AlreadyConverged first (zero local mutation, no conflict).
+        if is_already_converged(worktree_root, &change, local)? {
+            if change.in_synced_scope {
+                converged_commits.push(WritebackCommitEntry {
+                    path: change.path,
+                    kind: change.kind,
+                });
+            }
+            continue;
+        }
+
+        // 2. Non-synced `--pull` paths overwrite directly without conflict gating.
+        if !change.in_synced_scope {
+            to_apply.push(change);
+            continue;
+        }
+
+        // 3. Synced-scope conflict check: require `local == B && local == S` and no file<->dir collision.
+        let baseline_b = match pre_run_manifest {
+            Some(m) => m.get(&change.path),
+            None => change.synced_base.as_ref(),
+        };
+        let synced_s = change.synced_base.as_ref();
+
+        let has_dir_collision =
+            has_local_file_dir_collision(worktree_root, &change, local, &planned_deletes);
+        let clean_against_b =
+            local_matches_expected(worktree_root, &change.path, local, baseline_b)?;
+        let clean_against_s = local_matches_expected(worktree_root, &change.path, local, synced_s)?;
+
+        if !has_dir_collision && clean_against_b && clean_against_s {
+            to_apply.push(change);
+        } else {
+            match opts.conflict_policy {
+                SyncConflictPolicy::Fail => conflicts.push(change.path),
+                SyncConflictPolicy::KeepLocal => conflicts.push(change.path),
+                SyncConflictPolicy::Overwrite => to_apply.push(change),
+            }
+        }
+    }
+
+    if opts.conflict_policy == SyncConflictPolicy::Fail && !conflicts.is_empty() {
+        conflicts.sort();
+        let _ = session
+            .writeback_commit(WritebackCommitRequest::default())
+            .await;
+        let stats = WritebackStats {
+            files_written: 0,
+            files_deleted: 0,
+            bytes_transferred: 0,
+            duration_ms: elapsed_ms(started),
+            policy: policy_str,
+            skipped_reason: None,
+            conflicts: conflicts.clone(),
+            remote_exit_code: opts.remote_exit_code,
+        };
+        return Ok(WritebackOutcome::Conflict {
+            stats,
+            error: OffrigError::WritebackConflict {
+                paths: conflicts,
+                remote_exit_code: opts.remote_exit_code,
+            },
+        });
+    }
+
+    // Phase 2: Pull required file blobs into a same-filesystem RAII staging directory.
+    let pull_paths: Vec<String> = to_apply
+        .iter()
+        .filter(|c| matches!(c.kind, WritebackChangeKind::UpsertFile { .. }))
+        .map(|c| c.path.clone())
+        .collect();
+
+    let staging = StagingDirGuard::create(worktree_root)?;
+    let mut staged_files: HashMap<String, StagedFile> = HashMap::new();
+    let mut bytes_transferred = 0u64;
+
+    if !pull_paths.is_empty() {
+        let mut pull_reader = session
+            .open_sync_blob_pull(SyncBlobStart {
+                sync_id: 0,
+                compression: SyncCompression::Zstd,
+                scope: SyncScope::Workspace,
+                direction: SyncBlobDirection::Pull,
+                pull_paths: pull_paths.clone(),
+            })
+            .await?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
+        let stage_dir_owned = staging.path().to_path_buf();
+        let expected_paths = pull_paths.clone();
+        let decode_task = tokio::task::spawn_blocking(move || {
+            decode_and_stage_pull_stream(&stage_dir_owned, &expected_paths, rx)
+        });
+
+        let mut received_ack = false;
+        while let Some(ev) = pull_reader.next_event().await? {
+            match ev {
+                SyncBlobPullEvent::Data(chunk) => {
+                    bytes_transferred += chunk.len() as u64;
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                SyncBlobPullEvent::Ack(_ack) => {
+                    received_ack = true;
+                    break;
+                }
+            }
+        }
+        drop(tx);
+
+        staged_files = decode_task
+            .await
+            .map_err(|err| OffrigError::Sync(format!("writeback decode task failed: {err}")))?
+            .map_err(OffrigError::Sync)?;
+
+        if !received_ack {
+            return Err(OffrigError::Sync(
+                "Write-back pull stream terminated without SyncBlobAck".to_string(),
+            ));
+        }
+    }
+
+    // Pre-commit TOCTOU re-stat + Atomic local commit (holding index_lock when in daemon).
+    let commit_res = apply_staged_changes_atomically(
+        worktree_root,
+        opts.conflict_policy,
+        &to_apply,
+        &local_snapshots,
+        &staged_files,
+        watched_index,
+    )?;
+
+    match commit_res {
+        LocalCommitResult::ToctouConflict(mut toctou_conflicts) => {
+            toctou_conflicts.sort();
+            let _ = session
+                .writeback_commit(WritebackCommitRequest::default())
+                .await;
+            let stats = WritebackStats {
+                files_written: 0,
+                files_deleted: 0,
+                bytes_transferred,
+                duration_ms: elapsed_ms(started),
+                policy: policy_str,
+                skipped_reason: None,
+                conflicts: toctou_conflicts.clone(),
+                remote_exit_code: opts.remote_exit_code,
+            };
+            Ok(WritebackOutcome::Conflict {
+                stats,
+                error: OffrigError::WritebackConflict {
+                    paths: toctou_conflicts,
+                    remote_exit_code: opts.remote_exit_code,
+                },
+            })
+        }
+        LocalCommitResult::Committed {
+            files_written,
+            files_deleted,
+            mut applied_commits,
+            skipped_toctou_conflicts,
+        } => {
+            conflicts.extend(skipped_toctou_conflicts);
+            conflicts.sort();
+            applied_commits.extend(converged_commits);
+
+            // Phase 3: Commit applied + AlreadyConverged synced-scope paths to offrigd.
+            let commit_resp = session
+                .writeback_commit(WritebackCommitRequest {
+                    applied: applied_commits,
+                    remote_only: opts.remote_only.clone(),
+                    sync_include: opts.sync_include.clone(),
+                })
+                .await?;
+
+            Ok(WritebackOutcome::Completed {
+                stats: WritebackStats {
+                    files_written,
+                    files_deleted,
+                    bytes_transferred,
+                    duration_ms: elapsed_ms(started),
+                    policy: policy_str,
+                    skipped_reason: None,
+                    conflicts,
+                    remote_exit_code: None,
+                },
+                new_remote_digest: commit_resp.manifest_digest,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LocalState {
+    Missing,
+    Directory,
+    File { stat: FileStatTuple },
+    Symlink { target: String },
+}
+
+fn inspect_local_state(worktree_root: &Path, rel_path: &str) -> Result<LocalState, OffrigError> {
+    let full = worktree_root.join(rel_path);
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LocalState::Missing),
+        Err(err) => Err(OffrigError::Io(err)),
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                Ok(LocalState::Directory)
+            } else if ft.is_symlink() {
+                let target = fs::read_link(&full)?
+                    .to_str()
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                Ok(LocalState::Symlink { target })
+            } else if ft.is_file() {
+                Ok(LocalState::File {
+                    stat: FileStatTuple::from_metadata(&meta),
+                })
+            } else {
+                Ok(LocalState::Missing)
+            }
+        }
+    }
+}
+
+fn is_already_converged(
+    worktree_root: &Path,
+    change: &WritebackChange,
+    local: &LocalState,
+) -> Result<bool, OffrigError> {
+    match (&change.kind, local) {
+        (WritebackChangeKind::Delete, LocalState::Missing) => Ok(true),
+        (
+            WritebackChangeKind::UpsertSymlink { target },
+            LocalState::Symlink { target: local_t },
+        ) => Ok(target == local_t),
+        (WritebackChangeKind::Chmod { mode }, LocalState::File { stat }) => {
+            if stat.normalized_mode != normalize_file_mode(*mode) {
+                return Ok(false);
+            }
+            // Only converged if content also matches the synced_base file!
+            if let Some(SyncEntryKind::File { size, blake3, .. }) = &change.synced_base {
+                if stat.size != *size {
+                    return Ok(false);
+                }
+                let actual = hash_file(&worktree_root.join(&change.path))?;
+                Ok(&actual == blake3)
+            } else {
+                Ok(false)
+            }
+        }
+        (
+            WritebackChangeKind::UpsertFile {
+                mode,
+                size,
+                blake3: Some(remote_hash),
+            },
+            LocalState::File { stat },
+        ) => {
+            if stat.size != *size || stat.normalized_mode != normalize_file_mode(*mode) {
+                return Ok(false);
+            }
+            let actual = hash_file(&worktree_root.join(&change.path))?;
+            Ok(&actual == remote_hash)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn local_matches_expected(
+    worktree_root: &Path,
+    rel_path: &str,
+    local: &LocalState,
+    expected: Option<&SyncEntryKind>,
+) -> Result<bool, OffrigError> {
+    match (local, expected) {
+        (LocalState::Missing, None) => Ok(true),
+        (LocalState::File { stat }, Some(SyncEntryKind::File { mode, size, blake3 })) => {
+            if stat.size != *size || stat.normalized_mode != normalize_file_mode(*mode) {
+                return Ok(false);
+            }
+            let actual = hash_file(&worktree_root.join(rel_path))?;
+            Ok(&actual == blake3)
+        }
+        (
+            LocalState::Symlink { target: local_t },
+            Some(SyncEntryKind::Symlink { target: exp_t }),
+        ) => Ok(local_t == exp_t),
+        _ => Ok(false),
+    }
+}
+
+fn has_local_file_dir_collision(
+    worktree_root: &Path,
+    change: &WritebackChange,
+    local: &LocalState,
+    planned_deletes: &std::collections::HashSet<String>,
+) -> bool {
+    // Target itself is a local directory when writing a file or symlink.
+    if matches!(
+        change.kind,
+        WritebackChangeKind::UpsertFile { .. } | WritebackChangeKind::UpsertSymlink { .. }
+    ) && matches!(local, LocalState::Directory)
+    {
+        return true;
+    }
+
+    // Any ancestor component of the target is a local regular file not being deleted in this plan.
+    if matches!(
+        change.kind,
+        WritebackChangeKind::UpsertFile { .. } | WritebackChangeKind::UpsertSymlink { .. }
+    ) {
+        let parts: Vec<&str> = change.path.split('/').collect();
+        let mut cur_rel = String::new();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !cur_rel.is_empty() {
+                cur_rel.push('/');
+            }
+            cur_rel.push_str(seg);
+            if planned_deletes.contains(cur_rel.as_str()) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(worktree_root.join(&cur_rel))
+                && !meta.file_type().is_dir()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn verify_no_local_symlink_ancestors(
+    worktree_root: &Path,
+    rel_path: &str,
+) -> Result<(), OffrigError> {
+    let mut cur = worktree_root.to_path_buf();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(OffrigError::Sync(format!(
+                    "refusing to traverse local symlink ancestor in `{rel_path}`"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Same-FS staging directory & pull decoder
+// ---------------------------------------------------------------------------
+
+struct StagingDirGuard {
+    dir: PathBuf,
+}
+
+impl StagingDirGuard {
+    fn create(worktree_root: &Path) -> Result<Self, OffrigError> {
+        let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = worktree_root.join(format!(
+            ".offrig-writeback-stage.{}.{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct StagedFile {
+    temp_path: PathBuf,
+    mode: u32,
+    size: u64,
+    blake3: [u8; 32],
+}
+
+struct PullChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    current: Vec<u8>,
+    offset: usize,
+    eof: bool,
+}
+
+impl Read for PullChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        while self.offset >= self.current.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.offset = 0;
+                }
+                Some(Err(msg)) => {
+                    self.eof = true;
+                    return Err(io::Error::other(msg));
+                }
+                None => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+            }
+        }
+        let avail = &self.current[self.offset..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
+fn decode_and_stage_pull_stream(
+    stage_dir: &Path,
+    expected_paths: &[String],
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+) -> Result<HashMap<String, StagedFile>, String> {
+    let reader = PullChannelReader {
+        rx,
+        current: Vec::new(),
+        offset: 0,
+        eof: false,
+    };
+    let mut decoder = zstd::stream::read::Decoder::new(reader)
+        .map_err(|err| format!("failed initializing pull zstd decoder: {err}"))?;
+
+    let mut staged = HashMap::with_capacity(expected_paths.len());
+    let mut expected_iter = expected_paths.iter();
+    let mut buf = [0u8; HASH_BUF_BYTES];
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        decoder
+            .read_exact(&mut len_buf)
+            .map_err(|err| format!("failed reading pull header length: {err}"))?;
+        let header_len = u32::from_be_bytes(len_buf) as usize;
+        if header_len == 0 {
+            break;
+        }
+        let mut header_bytes = vec![0u8; header_len];
+        decoder
+            .read_exact(&mut header_bytes)
+            .map_err(|err| format!("failed reading pull BlobFileHeader: {err}"))?;
+        let header: BlobFileHeader = rmp_serde::from_slice(&header_bytes)
+            .map_err(|err| format!("malformed pull BlobFileHeader: {err}"))?;
+
+        let Some(expected_path) = expected_iter.next() else {
+            return Err(format!(
+                "Worker sent unexpected extra pull blob `{}`",
+                header.path
+            ));
+        };
+        if expected_path != &header.path {
+            return Err(format!(
+                "pull blob order mismatch: expected `{expected_path}`, got `{}`",
+                header.path
+            ));
+        }
+
+        let idx = staged.len();
+        let temp_path = stage_dir.join(format!("blob-{idx}.tmp"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+            .map_err(|err| format!("failed creating staged file for `{}`: {err}", header.path))?;
+
+        let mut hasher = blake3::Hasher::new();
+        let mut remaining = header.uncompressed_len;
+        while remaining > 0 {
+            let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = decoder
+                .read(&mut buf[..to_read])
+                .map_err(|err| format!("failed reading pull data for `{}`: {err}", header.path))?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF in pull stream for `{}`",
+                    header.path
+                ));
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|err| format!("failed writing staged `{}`: {err}", header.path))?;
+            remaining -= n as u64;
+        }
+        file.flush()
+            .map_err(|err| format!("failed flushing staged `{}`: {err}", header.path))?;
+
+        let actual_hash = *hasher.finalize().as_bytes();
+        if actual_hash != header.blake3 {
+            return Err(format!(
+                "BLAKE3 digest mismatch on pulled blob `{}`",
+                header.path
+            ));
+        }
+        let norm_mode = normalize_file_mode(header.mode);
+        file.set_permissions(fs::Permissions::from_mode(norm_mode))
+            .map_err(|err| format!("failed chmod staged `{}`: {err}", header.path))?;
+        drop(file);
+
+        staged.insert(
+            header.path,
+            StagedFile {
+                temp_path,
+                mode: norm_mode,
+                size: header.uncompressed_len,
+                blake3: actual_hash,
+            },
+        );
+    }
+
+    if let Some(missing) = expected_iter.next() {
+        return Err(format!(
+            "pull stream ended before receiving planned file `{missing}`"
+        ));
+    }
+    Ok(staged)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-commit TOCTOU re-stat + atomic local commit
+// ---------------------------------------------------------------------------
+
+enum LocalCommitResult {
+    ToctouConflict(Vec<String>),
+    Committed {
+        files_written: u64,
+        files_deleted: u64,
+        applied_commits: Vec<WritebackCommitEntry>,
+        skipped_toctou_conflicts: Vec<String>,
+    },
+}
+
+fn apply_staged_changes_atomically(
+    worktree_root: &Path,
+    policy: SyncConflictPolicy,
+    changes: &[WritebackChange],
+    precheck: &HashMap<String, LocalState>,
+    staged_files: &HashMap<String, StagedFile>,
+    watched_index: Option<&WatchedWorktreeIndex>,
+) -> Result<LocalCommitResult, OffrigError> {
+    let run_inner =
+        |mut hook: Option<&mut WritebackIndexHook<'_>>| -> Result<LocalCommitResult, OffrigError> {
+            // 1. Pre-commit TOCTOU re-stat check before mutating any live file!
+            let mut toctou_conflicts = Vec::new();
+            let mut active_changes: Vec<&WritebackChange> = Vec::with_capacity(changes.len());
+            for change in changes {
+                if change.in_synced_scope && policy != SyncConflictPolicy::Overwrite {
+                    let now_state = inspect_local_state(worktree_root, &change.path)?;
+                    let prev = precheck.get(&change.path).expect("precheck entry exists");
+                    if !local_state_unchanged(prev, &now_state) {
+                        toctou_conflicts.push(change.path.clone());
+                        continue;
+                    }
+                }
+                active_changes.push(change);
+            }
+
+            if policy == SyncConflictPolicy::Fail && !toctou_conflicts.is_empty() {
+                return Ok(LocalCommitResult::ToctouConflict(toctou_conflicts));
+            }
+
+            let mut files_written = 0u64;
+            let mut files_deleted = 0u64;
+            let mut applied_commits = Vec::new();
+
+            // Phase A: Deletes first (so file->dir replacements succeed cleanly).
+            for change in &active_changes {
+                if !matches!(change.kind, WritebackChangeKind::Delete) {
+                    continue;
+                }
+                verify_no_local_symlink_ancestors(worktree_root, &change.path)?;
+                let dest = worktree_root.join(&change.path);
+                match fs::symlink_metadata(&dest) {
+                    Ok(meta) if !meta.file_type().is_dir() => {
+                        fs::remove_file(&dest)?;
+                        files_deleted += 1;
+                        prune_empty_local_ancestors(worktree_root, &dest);
+                    }
+                    _ => {}
+                }
+                if let Some(h) = hook.as_deref_mut() {
+                    h.record_deleted(&change.path, change.in_synced_scope);
+                }
+                if change.in_synced_scope {
+                    applied_commits.push(WritebackCommitEntry {
+                        path: change.path.clone(),
+                        kind: WritebackChangeKind::Delete,
+                    });
+                }
+            }
+
+            // Phase B: File renames from same-FS staging dir.
+            for change in &active_changes {
+                let WritebackChangeKind::UpsertFile { .. } = change.kind else {
+                    continue;
+                };
+                let staged = staged_files.get(&change.path).ok_or_else(|| {
+                    OffrigError::Sync(format!("missing staged blob `{}`", change.path))
+                })?;
+                let dest = ensure_local_parent_dirs(worktree_root, &change.path)?;
+                if let Ok(meta) = fs::symlink_metadata(&dest)
+                    && meta.file_type().is_dir()
+                {
+                    fs::remove_dir_all(&dest)?;
+                }
+                fs::rename(&staged.temp_path, &dest)?;
+                files_written += 1;
+                if let Ok(meta) = fs::symlink_metadata(&dest) {
+                    let stat = FileStatTuple::from_metadata(&meta);
+                    if let Some(h) = hook.as_deref_mut() {
+                        h.record_file_written(
+                            &change.path,
+                            stat,
+                            staged.blake3,
+                            change.in_synced_scope,
+                        );
+                    }
+                }
+                if change.in_synced_scope {
+                    applied_commits.push(WritebackCommitEntry {
+                        path: change.path.clone(),
+                        kind: WritebackChangeKind::UpsertFile {
+                            mode: staged.mode,
+                            size: staged.size,
+                            blake3: Some(staged.blake3),
+                        },
+                    });
+                }
+            }
+
+            // Phase C: Atomic symlink updates (temp symlink in parent + rename).
+            for change in &active_changes {
+                let WritebackChangeKind::UpsertSymlink { ref target } = change.kind else {
+                    continue;
+                };
+                let dest = ensure_local_parent_dirs(worktree_root, &change.path)?;
+                if let Ok(meta) = fs::symlink_metadata(&dest)
+                    && meta.file_type().is_dir()
+                {
+                    fs::remove_dir_all(&dest)?;
+                }
+                let parent = dest.parent().unwrap_or(worktree_root);
+                let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+                let tmp_link =
+                    parent.join(format!(".offrig-link-tmp.{}.{nonce}", std::process::id()));
+                symlink(target, &tmp_link)?;
+                if let Err(err) = fs::rename(&tmp_link, &dest) {
+                    let _ = fs::remove_file(&tmp_link);
+                    return Err(OffrigError::Io(err));
+                }
+                files_written += 1;
+                if let Some(h) = hook.as_deref_mut() {
+                    h.record_symlink_written(&change.path, target, change.in_synced_scope);
+                }
+                if change.in_synced_scope {
+                    applied_commits.push(WritebackCommitEntry {
+                        path: change.path.clone(),
+                        kind: WritebackChangeKind::UpsertSymlink {
+                            target: target.clone(),
+                        },
+                    });
+                }
+            }
+
+            // Phase D: Mode-only chmod updates.
+            for change in &active_changes {
+                let WritebackChangeKind::Chmod { mode } = change.kind else {
+                    continue;
+                };
+                verify_no_local_symlink_ancestors(worktree_root, &change.path)?;
+                let dest = worktree_root.join(&change.path);
+                let norm_mode = normalize_file_mode(mode);
+                if let Ok(meta) = fs::symlink_metadata(&dest)
+                    && meta.file_type().is_file()
+                {
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(norm_mode))?;
+                    files_written += 1;
+                    if let Ok(updated_meta) = fs::symlink_metadata(&dest)
+                        && let Ok(hash) = hash_file(&dest)
+                        && let Some(h) = hook.as_deref_mut()
+                    {
+                        h.record_file_written(
+                            &change.path,
+                            FileStatTuple::from_metadata(&updated_meta),
+                            hash,
+                            change.in_synced_scope,
+                        );
+                    }
+                }
+                if change.in_synced_scope {
+                    applied_commits.push(WritebackCommitEntry {
+                        path: change.path.clone(),
+                        kind: WritebackChangeKind::Chmod { mode: norm_mode },
+                    });
+                }
+            }
+
+            Ok(LocalCommitResult::Committed {
+                files_written,
+                files_deleted,
+                applied_commits,
+                skipped_toctou_conflicts: toctou_conflicts,
+            })
+        };
+
+    if let Some(idx) = watched_index {
+        idx.with_writeback_lock(|hook| run_inner(Some(hook)))
+    } else {
+        run_inner(None)
+    }
+}
+
+fn local_state_unchanged(prev: &LocalState, now: &LocalState) -> bool {
+    match (prev, now) {
+        (LocalState::Missing, LocalState::Missing) => true,
+        (LocalState::Directory, LocalState::Directory) => true,
+        (LocalState::File { stat: a }, LocalState::File { stat: b }) => a == b,
+        (LocalState::Symlink { target: a }, LocalState::Symlink { target: b }) => a == b,
+        _ => false,
+    }
+}
+
+fn ensure_local_parent_dirs(worktree_root: &Path, rel_path: &str) -> Result<PathBuf, OffrigError> {
+    let mut cur = worktree_root.to_path_buf();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(OffrigError::Sync(format!(
+                        "refusing to traverse symlink ancestor in `{rel_path}`"
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    fs::remove_file(&cur)?;
+                    fs::create_dir(&cur)?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(OffrigError::Io(err)),
+        }
+    }
+    if let Some(last) = parts.last() {
+        cur.push(last);
+    }
+    Ok(cur)
+}
+
+fn prune_empty_local_ancestors(worktree_root: &Path, deleted_path: &Path) {
+    let mut cur = deleted_path.parent();
+    while let Some(dir) = cur {
+        if dir == worktree_root || !dir.starts_with(worktree_root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+fn hash_file(path: &Path) -> Result<[u8; 32], OffrigError> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; HASH_BUF_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
