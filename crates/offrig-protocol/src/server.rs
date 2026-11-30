@@ -96,11 +96,6 @@ impl SyncBlobReader {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ProtocolError> {
         Ok(self.reader.read(buf).await?)
     }
-
-    /// Consume the reader and return the underlying `AsyncRead` half.
-    pub fn into_inner(self) -> tokio::io::ReadHalf<YamuxStream> {
-        self.reader
-    }
 }
 
 /// Worker-side responder for finishing a `0x02` `SyncBlob` substream.
