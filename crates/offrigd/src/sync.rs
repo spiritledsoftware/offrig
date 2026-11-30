@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -290,6 +290,9 @@ impl SyncManager {
         rx: mpsc::Receiver<Result<Vec<u8>, String>>,
         limits: &ProtocolLimits,
     ) -> Result<SyncBlobAck, ErrorFrame> {
+        // Hold the Sandbox sync lock across blob writes, metadata/deletions, and state
+        // persistence so concurrent Runs never interleave partial sync states (ADR-0004).
+        let _lock = self.acquire_lock()?;
         let chan_reader = ChannelReader::new(rx);
         let mut decoder = zstd::stream::read::Decoder::new(chan_reader).map_err(|err| {
             ErrorFrame::new(
@@ -299,7 +302,6 @@ impl SyncManager {
         })?;
 
         let mut expected_iter = staged.needed_blobs.iter();
-        let mut written_paths = HashSet::new();
         let mut files_written = 0u64;
 
         loop {
@@ -390,7 +392,6 @@ impl SyncManager {
                 header.uncompressed_len,
                 &header.blake3,
             )?;
-            written_paths.insert(header.path);
             files_written += 1;
         }
 
@@ -401,7 +402,6 @@ impl SyncManager {
             ));
         }
 
-        let _lock = self.acquire_lock()?;
         let (files_deleted, chmodded, symlinks_updated) = self.apply_metadata_and_deletions(
             &staged.chmod_updates,
             &staged.symlink_updates,

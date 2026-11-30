@@ -390,7 +390,7 @@ impl DockerProvider {
                 },
             )
             .await
-            .map_err(|err| self.map_control_err("failed creating helper exec", err))?;
+            .map_err(|err| self.map_control_err("failed creating Worker control command", err))?;
 
         let started = control
             .start_exec(
@@ -402,7 +402,7 @@ impl DockerProvider {
                 }),
             )
             .await
-            .map_err(|err| self.map_control_err("failed starting helper exec", err))?;
+            .map_err(|err| self.map_control_err("failed starting Worker control command", err))?;
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -423,7 +423,7 @@ impl DockerProvider {
         let inspected = control
             .inspect_exec(&exec.id)
             .await
-            .map_err(|err| self.map_control_err("failed inspecting helper exec", err))?;
+            .map_err(|err| self.map_control_err("failed inspecting Worker control command", err))?;
         Ok((
             inspected.exit_code.unwrap_or(1),
             String::from_utf8_lossy(&stdout).into_owned(),
@@ -491,14 +491,22 @@ impl Provider for DockerProvider {
         let control = self.control().await?;
         let tag = base_snapshot_tag(spec.arch, &spec.env_hash);
 
-        if let Ok(existing) = control.inspect_image(&tag).await {
-            let id = existing.id.unwrap_or_else(|| tag.clone());
-            return Ok(SnapshotRef {
-                id: SnapshotId(id),
-                tag,
-                env_hash: spec.env_hash.clone(),
-                arch: spec.arch,
-            });
+        match control.inspect_image(&tag).await {
+            Ok(existing) => {
+                let id = existing.id.unwrap_or_else(|| tag.clone());
+                return Ok(SnapshotRef {
+                    id: SnapshotId(id),
+                    tag,
+                    env_hash: spec.env_hash.clone(),
+                    arch: spec.arch,
+                });
+            }
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {}
+            Err(err) => {
+                return Err(self.map_control_err("failed inspecting Base Snapshot", err));
+            }
         }
 
         let tar_bytes = build_dockerfile_tar_context(&spec.dockerfile)?;
@@ -536,7 +544,7 @@ impl Provider for DockerProvider {
         tokio::time::timeout(self.build_timeout, build_fut)
             .await
             .map_err(|_| ProviderError::Timeout {
-                limit: "image_build_timeout",
+                limit: "base_snapshot_build_timeout",
                 timeout_secs: self.build_timeout.as_secs(),
                 env_var: ENV_BUILD_TIMEOUT_SECS,
             })??;
@@ -544,7 +552,7 @@ impl Provider for DockerProvider {
         let inspected = control
             .inspect_image(&tag)
             .await
-            .map_err(|err| ProviderError::ImageBuild(format!("built image missing: {err}")))?;
+            .map_err(|err| self.map_control_err("failed inspecting built Base Snapshot", err))?;
 
         Ok(SnapshotRef {
             id: SnapshotId(inspected.id.unwrap_or_else(|| tag.clone())),
@@ -588,7 +596,7 @@ impl Provider for DockerProvider {
         let images = control
             .list_images(Some(opts))
             .await
-            .map_err(|err| self.map_control_err("failed listing images", err))?;
+            .map_err(|err| self.map_control_err("failed listing Snapshots", err))?;
 
         let mut out = Vec::new();
         for img in images {
@@ -627,7 +635,7 @@ impl Provider for DockerProvider {
         control
             .remove_image(&id.0, Some(opts), None)
             .await
-            .map_err(|err| self.map_control_err("failed deleting image", err))?;
+            .map_err(|err| self.map_control_err("failed deleting Snapshot", err))?;
         Ok(())
     }
 

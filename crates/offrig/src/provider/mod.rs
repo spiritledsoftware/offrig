@@ -25,10 +25,10 @@ pub enum ProviderError {
         operation: &'static str,
     },
 
-    #[error("Docker daemon unreachable: {0}")]
+    #[error("Provider daemon unreachable: {0}")]
     DaemonUnreachable(String),
 
-    #[error("Docker/Provider transport error: {0}")]
+    #[error("Provider transport error: {0}")]
     Transport(String),
 
     #[error("{limit} timeout exceeded after {timeout_secs}s; raise it via {env_var}")]

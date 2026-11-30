@@ -14,7 +14,7 @@ const ELF_DATA_LSB: u8 = 1;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
-/// Validated static Linux `offrigd` **Worker** binary ready for container upload.
+/// Validated static Linux `offrigd` **Worker** binary ready for **Sandbox** upload.
 #[derive(Debug, Clone)]
 pub struct WorkerSidecar {
     pub path: PathBuf,
