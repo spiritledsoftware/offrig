@@ -303,8 +303,10 @@ fn synthesize_git_view_handles_linked_worktrees_credentials_and_git_max_bytes() 
     };
     assert!(clean_untracked_git_objects);
     assert!(
-        warnings.iter().any(|w| w.contains("sync.git_max_bytes")),
-        "warning must name sync.git_max_bytes: {warnings:?}"
+        warnings
+            .iter()
+            .any(|w| w.contains("sync.git_max_bytes") && w.contains("[defaults.sync]")),
+        "warning must name sync.git_max_bytes and [defaults.sync]: {warnings:?}"
     );
     assert!(
         !meta_entries
@@ -335,4 +337,56 @@ fn synthesize_git_view_handles_linked_worktrees_credentials_and_git_max_bytes() 
         synthesize_git_view(&linked_wt, SyncGitMode::Off, 1, &mut cache).unwrap(),
         GitViewPlan::Off
     ));
+}
+
+#[test]
+fn writeback_temp_artifacts_and_watched_symlink_escapes_are_excluded() {
+    use offrig::sync::index::WatchedWorktreeIndex;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("wb-temp-and-jail");
+    let wt = tmp.path().join("wt");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(wt.join("src.rs"), b"fn main() {}\n").unwrap();
+    // Simulate active Write-back staging dir + temp symlink inside Worktree.
+    let stage_dir = wt.join(".offrig-writeback-stage.1234.0");
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::write(stage_dir.join("blob-0.tmp"), b"staging-secret").unwrap();
+    fs::write(wt.join(".offrig-link-tmp.1234.1"), b"tmp-link").unwrap();
+
+    // Even aggressive `sync.include` patterns must never pick up Write-back staging artifacts.
+    let engine = SyncEngine::from_sync_config(
+        Vec::new(),
+        vec![".offrig-*".to_string(), "**/*".to_string()],
+    )
+    .unwrap();
+    let manifest = engine.scan(&wt).unwrap();
+    let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["src.rs"], "paths={paths:?}");
+
+    // Watched index must enforce symlink-ancestor jailing on incremental watch events too.
+    fs::write(outside.join("secret.env"), b"SECRET=1").unwrap();
+    symlink(&outside, wt.join("escape_dir")).unwrap();
+
+    let watched = WatchedWorktreeIndex::new(wt.clone(), "wt-hash".to_string(), None);
+    let include = vec!["escape_dir/**".to_string()];
+    let (m1, _) = watched.flush_and_manifest(&[], &include).unwrap();
+    assert!(
+        !m1.entries.iter().any(|e| e.path.starts_with("escape_dir/")),
+        "initial scan must not traverse symlinked parent: {:?}",
+        m1.entries
+    );
+
+    // Mutate file through the escaping symlinked directory and flush again.
+    fs::write(outside.join("secret.env"), b"SECRET=2").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let (m2, _) = watched.flush_and_manifest(&[], &include).unwrap();
+    assert!(
+        !m2.entries.iter().any(|e| e.path.starts_with("escape_dir/")),
+        "watched incremental update must not traverse symlinked parent: {:?}",
+        m2.entries
+    );
 }

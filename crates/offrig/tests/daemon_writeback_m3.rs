@@ -955,3 +955,62 @@ async fn linked_worktree_git_commands_and_credential_stripping_work_end_to_end()
         "credential token MUST NOT appear in /workspace/.git/config: {out}"
     );
 }
+
+#[tokio::test]
+async fn daemon_pool_watch_lru_never_evicts_active_worktrees_and_digest_hook_works() {
+    use offrig::daemon::compute_current_exe_build_digest_with_override;
+    use offrig::daemon::pool::DaemonPool;
+
+    // 1. Build-digest override hook works without touching ambient env.
+    assert_eq!(
+        compute_current_exe_build_digest_with_override(Some("test-digest-override")).unwrap(),
+        "test-digest-override"
+    );
+    let tmp = TempDir::new("lru-active");
+    let wt1 = tmp.path().join("wt1");
+    let wt2 = tmp.path().join("wt2");
+    let wt3 = tmp.path().join("wt3");
+    fs::create_dir_all(&wt1).unwrap();
+    fs::create_dir_all(&wt2).unwrap();
+    fs::create_dir_all(&wt3).unwrap();
+    let dcfg = make_daemon_config(&wt1, "initial", 30).with_build_digest("overridden-digest");
+    assert_eq!(dcfg.build_digest, "overridden-digest");
+
+    // 2. Watch LRU eviction skips active Worktrees (evicts oldest idle instead).
+    let l1 = WorktreeLayout::discover(&wt1).unwrap();
+    let l2 = WorktreeLayout::discover(&wt2).unwrap();
+    let l3 = WorktreeLayout::discover(&wt3).unwrap();
+
+    let pool = DaemonPool::new(2);
+    let _w1 = pool.get_or_create_watch(&l1).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let _w2 = pool.get_or_create_watch(&l2).await;
+
+    // Mark `wt1` (the OLDEST watch) as actively running a command on a pooled slot.
+    let slot1 = pool
+        .get_or_create_slot("local", "sb-wt1", &l1.worktree_hash)
+        .await;
+    let _active_guard = pool.begin_run(Some(slot1));
+
+    // Adding a 3rd watch must evict `wt2` (idle), NOT `wt1` (active)!
+    let _w3 = pool.get_or_create_watch(&l3).await;
+    let watched_hashes: Vec<String> = pool
+        .snapshot_status()
+        .await
+        .1
+        .into_iter()
+        .map(|s| s.worktree_hash)
+        .collect();
+    assert!(
+        watched_hashes.contains(&l1.worktree_hash),
+        "active Worktree wt1 must not be evicted: {watched_hashes:?}"
+    );
+    assert!(
+        !watched_hashes.contains(&l2.worktree_hash),
+        "idle Worktree wt2 should be LRU-evicted: {watched_hashes:?}"
+    );
+    assert!(
+        watched_hashes.contains(&l3.worktree_hash),
+        "new Worktree wt3 must be registered: {watched_hashes:?}"
+    );
+}

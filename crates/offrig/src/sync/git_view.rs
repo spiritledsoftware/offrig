@@ -336,7 +336,7 @@ fn parse_section_header(header: &str) -> Option<(&str, Option<String>)> {
     Some((canonical, subsection))
 }
 
-fn parse_config_value(raw: &str) -> String {
+pub(crate) fn parse_config_value(raw: &str) -> String {
     let s = raw.trim();
     let mut out = String::with_capacity(s.len());
     let mut in_quotes = false;
@@ -697,7 +697,8 @@ pub fn synthesize_git_view(
                     warnings.push(format!(
                         "`.git/objects` exceeds `sync.git_max_bytes` ({git_max_bytes} bytes); \
                          syncing metadata-only `.git/` view (raise `sync.git_max_bytes` or set \
-                         `sync.git = \"full\"` in `offrig.toml` / `offrig.local.toml`)"
+                         `sync.git = \"full\"` in `offrig.toml`, `offrig.local.toml`, or \
+                         `[defaults.sync]` in `~/.config/offrig/config.toml`)"
                     ));
                     clean_untracked_git_objects = true;
                     false
@@ -985,36 +986,7 @@ fn encode_git_blobs_zstd(
     file_sources: &BTreeMap<String, PathBuf>,
     tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
 ) -> Result<(), String> {
-    struct ChanW {
-        tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-        buf: Vec<u8>,
-    }
-    impl Write for ChanW {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.buf.extend_from_slice(data);
-            while self.buf.len() >= HASH_BUF_BYTES {
-                let chunk: Vec<u8> = self.buf.drain(..HASH_BUF_BYTES).collect();
-                self.tx
-                    .blocking_send(Ok(chunk))
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))?;
-            }
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            if !self.buf.is_empty() {
-                let chunk = std::mem::take(&mut self.buf);
-                self.tx
-                    .blocking_send(Ok(chunk))
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))?;
-            }
-            Ok(())
-        }
-    }
-
-    let sink = ChanW {
-        tx,
-        buf: Vec::with_capacity(HASH_BUF_BYTES),
-    };
+    let sink = crate::sync::ChannelWriter::new(tx);
     let mut encoder = zstd::stream::write::Encoder::new(sink, ZSTD_LEVEL)
         .map_err(|err| format!("failed creating git zstd encoder: {err}"))?;
 

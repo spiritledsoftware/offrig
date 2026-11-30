@@ -319,13 +319,13 @@ impl DaemonPool {
         }
     }
 
-    pub async fn active_runs_for_worktree(&self, rig: &str, worktree_hash: &str) -> usize {
+    /// Count active **Runs** currently in flight on a specific **Sandbox** (`rig`, `sandbox_id`).
+    pub async fn active_runs_for_sandbox(&self, rig: &str, sandbox_id: &str) -> usize {
         let guard = self.slots.lock().await;
         guard
-            .values()
-            .filter(|s| s.rig == rig && s.worktree_hash == worktree_hash)
+            .get(&(rig.to_string(), sandbox_id.to_string()))
             .map(|s| s.active_runs())
-            .sum()
+            .unwrap_or(0)
     }
 
     pub async fn get_or_create_slot(
@@ -348,9 +348,20 @@ impl DaemonPool {
         slot
     }
 
-    /// Return the live watched index for `layout`, LRU-evicting the oldest idle
+    /// Return the live watched index for `layout`, LRU-evicting the oldest **idle**
     /// **Worktree** if `max_watches` would be exceeded.
     pub async fn get_or_create_watch(&self, layout: &WorktreeLayout) -> Arc<WatchedWorktreeIndex> {
+        // Snapshot active Worktrees before locking `watches` (consistent lock ordering:
+        // `slots` -> drop -> `watches`, never nested).
+        let active_worktrees: std::collections::HashSet<String> = {
+            let slots = self.slots.lock().await;
+            slots
+                .values()
+                .filter(|s| s.active_runs() > 0)
+                .map(|s| s.worktree_hash.clone())
+                .collect()
+        };
+
         let mut guard = self.watches.lock().await;
         if let Some(existing) = guard.get(&layout.worktree_hash) {
             existing.touch();
@@ -360,6 +371,7 @@ impl DaemonPool {
         while guard.len() >= self.max_watches {
             let victim = guard
                 .iter()
+                .filter(|(k, _)| !active_worktrees.contains(*k))
                 .min_by_key(|(_, idx)| idx.last_used_at())
                 .map(|(k, _)| k.clone());
             if let Some(k) = victim {
@@ -458,7 +470,6 @@ impl DaemonPool {
             slot.shutdown().await;
         }
 
-        let mut watches = self.watches.lock().await;
         let active_hashes: std::collections::HashSet<String> = {
             let slots = self.slots.lock().await;
             slots
@@ -467,6 +478,7 @@ impl DaemonPool {
                 .map(|s| s.worktree_hash.clone())
                 .collect()
         };
+        let mut watches = self.watches.lock().await;
         watches.retain(|hash, idx| {
             active_hashes.contains(hash) || idx.last_used_at().elapsed() < watch_ttl
         });

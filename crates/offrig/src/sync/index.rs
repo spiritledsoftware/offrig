@@ -449,7 +449,7 @@ pub fn scan_worktree_with_cache(
             return false;
         };
         let rel_posix = path_to_posix(rel);
-        if has_git_segment(&rel_posix) {
+        if has_git_segment(&rel_posix) || is_writeback_temp_path(&rel_posix) {
             return false;
         }
         let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -470,7 +470,10 @@ pub fn scan_worktree_with_cache(
             .strip_prefix(&canonical_root)
             .map_err(|err| OffrigError::Sync(err.to_string()))?;
         let rel_posix = path_to_posix(rel);
-        if remote_only.is_remote_only(&rel_posix) || validate_relative_path(&rel_posix).is_err() {
+        if is_writeback_temp_path(&rel_posix)
+            || remote_only.is_remote_only(&rel_posix)
+            || validate_relative_path(&rel_posix).is_err()
+        {
             continue;
         }
         collect_entry(
@@ -491,7 +494,7 @@ pub fn scan_worktree_with_cache(
         if entries_map.contains_key(rel_posix) {
             continue;
         }
-        if validate_relative_path(rel_posix).is_err() {
+        if is_writeback_temp_path(rel_posix) || validate_relative_path(rel_posix).is_err() {
             continue;
         }
         if remote_only.classify(rel_posix, false) == RemoteOnlyMatch::ExplicitRemoteOnly {
@@ -569,7 +572,7 @@ pub fn scan_worktree_with_cache(
                     return true;
                 }
                 let rel_posix = path_to_posix(rel);
-                if has_git_segment(&rel_posix) {
+                if has_git_segment(&rel_posix) || is_writeback_temp_path(&rel_posix) {
                     return false;
                 }
                 let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -592,7 +595,8 @@ pub fn scan_worktree_with_cache(
                     continue;
                 }
                 let rel_posix = path_to_posix(rel);
-                if validate_relative_path(&rel_posix).is_err()
+                if is_writeback_temp_path(&rel_posix)
+                    || validate_relative_path(&rel_posix).is_err()
                     || !include_rules.matches_file(&rel_posix)
                 {
                     continue;
@@ -713,6 +717,17 @@ fn has_git_segment(rel_posix: &str) -> bool {
     rel_posix.split('/').any(|s| s == ".git")
 }
 
+/// Returns `true` if `rel_posix` is or lives inside an internal **Write-back** same-FS
+/// staging directory (`.offrig-writeback-stage.*`) or atomic symlink temp file
+/// (`.offrig-link-tmp.*`). These transient artifacts are always invisible to scans and
+/// filesystem watches so concurrent **Runs** never push them and their create/delete
+/// events never defeat echo suppression.
+pub(crate) fn is_writeback_temp_path(rel_posix: &str) -> bool {
+    rel_posix.split('/').any(|seg| {
+        seg.starts_with(".offrig-writeback-stage.") || seg.starts_with(".offrig-link-tmp.")
+    })
+}
+
 fn hash_file_blake3(path: &Path) -> Result<(u64, [u8; 32]), OffrigError> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -746,6 +761,13 @@ struct SyncConfigKey {
     sync_include: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SuppressedWritebackEntry {
+    File(FileStatTuple),
+    Symlink(String),
+    Deleted,
+}
+
 struct WatchedState {
     worktree_root: PathBuf,
     worktree_hash: String,
@@ -764,7 +786,7 @@ struct WatchedState {
     degraded_warning_pending: Option<String>,
     #[cfg(not(target_os = "macos"))]
     watched_dirs: BTreeSet<PathBuf>,
-    writeback_suppressions: HashMap<String, (FileStatTuple, Instant)>,
+    writeback_suppressions: HashMap<String, (SuppressedWritebackEntry, Instant)>,
     last_used_at: Instant,
 }
 
@@ -929,7 +951,10 @@ impl<'a> WritebackIndexHook<'a> {
     ) {
         self.state.writeback_suppressions.insert(
             rel_path.to_string(),
-            (stat, Instant::now() + WRITEBACK_SUPPRESSION_TTL),
+            (
+                SuppressedWritebackEntry::File(stat),
+                Instant::now() + WRITEBACK_SUPPRESSION_TTL,
+            ),
         );
         if in_synced_scope {
             self.state
@@ -948,6 +973,13 @@ impl<'a> WritebackIndexHook<'a> {
     }
 
     pub fn record_symlink_written(&mut self, rel_path: &str, target: &str, in_synced_scope: bool) {
+        self.state.writeback_suppressions.insert(
+            rel_path.to_string(),
+            (
+                SuppressedWritebackEntry::Symlink(target.to_string()),
+                Instant::now() + WRITEBACK_SUPPRESSION_TTL,
+            ),
+        );
         if in_synced_scope {
             self.state
                 .hash_cache
@@ -963,7 +995,13 @@ impl<'a> WritebackIndexHook<'a> {
     }
 
     pub fn record_deleted(&mut self, rel_path: &str, in_synced_scope: bool) {
-        self.state.writeback_suppressions.remove(rel_path);
+        self.state.writeback_suppressions.insert(
+            rel_path.to_string(),
+            (
+                SuppressedWritebackEntry::Deleted,
+                Instant::now() + WRITEBACK_SUPPRESSION_TTL,
+            ),
+        );
         if in_synced_scope {
             self.state.hash_cache.remove(rel_path);
             self.state.entries.remove(rel_path);
@@ -1021,7 +1059,7 @@ impl WatchedState {
             let _ = watcher.watch(&dirs.common_dir, RecursiveMode::NonRecursive);
             let refs_dir = dirs.common_dir.join("refs");
             if refs_dir.is_dir() {
-                let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+                let _ = watcher.watch(&refs_dir, RecursiveMode::NonRecursive);
             }
         }
         Ok(())
@@ -1057,6 +1095,9 @@ impl WatchedState {
                 } else {
                     format!("{dir_rel}/{name}")
                 };
+                if is_writeback_temp_path(&rel) {
+                    continue;
+                }
                 if rel == ".git/objects" || rel.starts_with(".git/objects/") {
                     continue;
                 }
@@ -1192,7 +1233,7 @@ impl WatchedState {
                     continue;
                 }
                 let rel_posix = path_to_posix(rel);
-                if has_git_segment(&rel_posix) {
+                if has_git_segment(&rel_posix) || is_writeback_temp_path(&rel_posix) {
                     continue;
                 }
                 // Directory creation/deletion/rename can affect nested entries; rescan cleanly.
@@ -1205,7 +1246,7 @@ impl WatchedState {
                     }
                     Ok(meta) if meta.file_type().is_file() => {
                         let stat = FileStatTuple::from_metadata(&meta);
-                        if let Some((suppressed_stat, exp)) =
+                        if let Some((SuppressedWritebackEntry::File(suppressed_stat), exp)) =
                             self.writeback_suppressions.get(&rel_posix)
                             && *exp > now
                             && *suppressed_stat == stat
@@ -1214,9 +1255,33 @@ impl WatchedState {
                         }
                         dirty_paths.insert(rel_posix);
                     }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if let Ok(target) = fs::read_link(&abs_path)
+                            && let Some(target_str) = target.to_str()
+                            && let Some((SuppressedWritebackEntry::Symlink(suppressed_target), exp)) =
+                                self.writeback_suppressions.get(&rel_posix)
+                            && *exp > now
+                            && suppressed_target == target_str
+                        {
+                            continue;
+                        }
+                        dirty_paths.insert(rel_posix);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let prefix = format!("{rel_posix}/");
+                        if self.entries.keys().any(|k| k.starts_with(&prefix)) {
+                            self.needs_full_rescan = true;
+                            return Ok(());
+                        }
+                        if let Some((SuppressedWritebackEntry::Deleted, exp)) =
+                            self.writeback_suppressions.get(&rel_posix)
+                            && *exp > now
+                        {
+                            continue;
+                        }
+                        dirty_paths.insert(rel_posix);
+                    }
                     _ => {
-                        // File or directory deleted (or symlink): if any tracked children exist
-                        // under `rel_posix/`, trigger a full rescan; otherwise handle single path.
                         let prefix = format!("{rel_posix}/");
                         if self.entries.keys().any(|k| k.starts_with(&prefix)) {
                             self.needs_full_rescan = true;
@@ -1243,9 +1308,19 @@ impl WatchedState {
         let mut skipped = Vec::new();
 
         for rel_posix in dirty_paths {
-            let abs = self.worktree_root.join(&rel_posix);
-            let exists = fs::symlink_metadata(&abs).is_ok();
-            if !exists || validate_relative_path(&rel_posix).is_err() {
+            if is_writeback_temp_path(&rel_posix) || validate_relative_path(&rel_posix).is_err() {
+                self.entries.remove(&rel_posix);
+                self.hash_cache.remove(&rel_posix);
+                continue;
+            }
+            // Enforce strict Worktree symlink-ancestor jailing on the incremental watch path
+            // identically to full scans (ADR-0005).
+            let Ok(abs) = resolve_jailed_path(&canonical_root, &rel_posix) else {
+                self.entries.remove(&rel_posix);
+                self.hash_cache.remove(&rel_posix);
+                continue;
+            };
+            if fs::symlink_metadata(&abs).is_err() {
                 self.entries.remove(&rel_posix);
                 self.hash_cache.remove(&rel_posix);
                 continue;
@@ -1305,7 +1380,7 @@ impl WatchedState {
 
     #[cfg(not(target_os = "macos"))]
     fn maybe_watch_new_dir(&mut self, abs_path: &Path, rel_posix: &str, remote_only: &[String]) {
-        if self.watched_dirs.contains(abs_path) {
+        if self.watched_dirs.contains(abs_path) || is_writeback_temp_path(rel_posix) {
             return;
         }
         let rules =

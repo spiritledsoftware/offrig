@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use offrig_protocol::{
@@ -16,10 +16,16 @@ use offrig_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::config::SyncGitMode;
 use crate::error::OffrigError;
-use crate::sync::index::{
-    GitTrackedCache, WorktreeHashCache, index_cache_path, scan_worktree_with_cache,
+use crate::sync::git_view::{
+    GitObjectHashCache, discover_git_dirs, parse_config_value, push_git_view, synthesize_git_view,
 };
+use crate::sync::index::{
+    GitTrackedCache, WatchedWorktreeIndex, WorktreeHashCache, git_cache_path, index_cache_path,
+    scan_worktree_with_cache,
+};
+use crate::sync::writeback::{WritebackOptions, WritebackOutcome, run_writeback};
 
 const HASH_BUF_BYTES: usize = 64 * 1024;
 const ZSTD_LEVEL: i32 = 3;
@@ -119,40 +125,7 @@ fn resolve_repo_id(worktree_root: &Path, fallback_slug: &str, worktree_hash: &st
 }
 
 fn resolve_git_common_dir(worktree_root: &Path) -> Option<PathBuf> {
-    let dot_git = worktree_root.join(".git");
-    let meta = fs::metadata(&dot_git).ok()?;
-    let git_dir = if meta.is_dir() {
-        fs::canonicalize(&dot_git).ok()?
-    } else if meta.is_file() {
-        let content = fs::read_to_string(&dot_git).ok()?;
-        let line = content.lines().next()?.trim();
-        let raw_dir = line.strip_prefix("gitdir:")?.trim();
-        if raw_dir.is_empty() {
-            return None;
-        }
-        let path = PathBuf::from(raw_dir);
-        let resolved = if path.is_absolute() {
-            path
-        } else {
-            worktree_root.join(path)
-        };
-        fs::canonicalize(&resolved).ok()?
-    } else {
-        return None;
-    };
-
-    let commondir_file = git_dir.join("commondir");
-    if let Ok(raw) = fs::read_to_string(&commondir_file) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
-            if let Ok(canon) = fs::canonicalize(&resolved) {
-                return Some(canon);
-            }
-        }
-    }
-    Some(git_dir)
+    discover_git_dirs(worktree_root).map(|dirs| dirs.common_dir)
 }
 
 fn read_git_origin_url(common_dir: &Path) -> Option<String> {
@@ -184,7 +157,7 @@ pub fn parse_git_config_origin_url(content: &str) -> Option<String> {
         if let Some((key, val)) = line.split_once('=')
             && key.trim().eq_ignore_ascii_case("url")
         {
-            let cleaned = parse_git_config_value(val);
+            let cleaned = parse_config_value(val);
             if !cleaned.is_empty() {
                 found = Some(cleaned);
             }
@@ -206,33 +179,6 @@ fn is_origin_remote_header(header: &str) -> bool {
     };
     let trimmed = rest.trim();
     trimmed == "\"origin\""
-}
-
-fn parse_git_config_value(raw: &str) -> String {
-    let s = raw.trim();
-    let mut out = String::with_capacity(s.len());
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for ch in s.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if !in_quotes && (ch == '#' || ch == ';') {
-            break;
-        }
-        out.push(ch);
-    }
-    out.trim().to_string()
 }
 
 /// Normalize a git remote URL for cross-worktree / cross-clone repository identity (`ADR-0009`).
@@ -396,15 +342,9 @@ pub fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-/// Filter seam controlling which paths are excluded during local **Worktree** walks
-/// and which configured `sync.remote_only` / `sync.include` rules are propagated to `offrigd`.
+/// Filter seam providing the configured `sync.remote_only` and `sync.include`
+/// patterns for `SyncEngine` and propagation to `offrigd`.
 pub trait SyncFilter: Send + Sync {
-    fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool;
-
-    fn should_prune_dir(&self, rel_path: &str) -> bool {
-        self.is_excluded(rel_path, true)
-    }
-
     fn remote_only_patterns(&self) -> &[String] {
         &[]
     }
@@ -417,22 +357,14 @@ pub trait SyncFilter: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultM1SyncFilter;
 
-impl SyncFilter for DefaultM1SyncFilter {
-    fn is_excluded(&self, rel_path: &str, _is_dir: bool) -> bool {
-        if rel_path.split('/').any(|s| s == ".git") {
-            return true;
-        }
-        RemoteOnlyRules::is_builtin_remote_only(rel_path)
-    }
-}
+impl SyncFilter for DefaultM1SyncFilter {}
 
-/// Configured **Worktree** sync filter combining `.git` exclusion, built-in
-/// **Remote-only paths**, layered `sync.remote_only` patterns, and jailed `sync.include` patterns.
+/// Configured **Worktree** sync filter carrying validated layered `sync.remote_only`
+/// and jailed `sync.include` patterns.
 #[derive(Debug, Clone)]
 pub struct ConfiguredSyncFilter {
     patterns: Vec<String>,
     include_patterns: Vec<String>,
-    rules: RemoteOnlyRules,
 }
 
 impl ConfiguredSyncFilter {
@@ -444,35 +376,16 @@ impl ConfiguredSyncFilter {
         patterns: Vec<String>,
         include_patterns: Vec<String>,
     ) -> Result<Self, OffrigError> {
-        let rules = RemoteOnlyRules::new(&patterns)
+        let _ = RemoteOnlyRules::new(&patterns)
             .map_err(|msg| OffrigError::Config(format!("invalid sync.remote_only rule: {msg}")))?;
         Ok(Self {
             patterns,
             include_patterns,
-            rules,
         })
     }
 }
 
 impl SyncFilter for ConfiguredSyncFilter {
-    fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool {
-        if rel_path.split('/').any(|s| s == ".git") {
-            return true;
-        }
-        if is_dir {
-            self.rules.is_remote_only_dir(rel_path)
-        } else {
-            self.rules.is_remote_only(rel_path)
-        }
-    }
-
-    fn should_prune_dir(&self, rel_path: &str) -> bool {
-        if rel_path.split('/').any(|s| s == ".git") {
-            return true;
-        }
-        self.rules.should_prune_dir(rel_path)
-    }
-
     fn remote_only_patterns(&self) -> &[String] {
         &self.patterns
     }
@@ -510,22 +423,32 @@ impl LocalManifest {
     }
 }
 
-/// Delta push engine (`ignore` + persisted BLAKE3 cache + `zstd`).
+/// Deep sync seam (`docs/architecture/overview.md`) owning local **Worktree** scanning
+/// (watched **Local daemon** index or `--no-daemon` parallel walk), delta push,
+/// read-only `.git/` view synthesis/push, and guarded **Write-back**.
 pub struct SyncEngine {
     filter: Arc<dyn SyncFilter>,
+    watched_index: Option<Arc<WatchedWorktreeIndex>>,
+    git_cache: Option<Arc<StdMutex<GitObjectHashCache>>>,
 }
 
 impl Default for SyncEngine {
     fn default() -> Self {
         Self {
             filter: Arc::new(DefaultM1SyncFilter),
+            watched_index: None,
+            git_cache: None,
         }
     }
 }
 
 impl SyncEngine {
     pub fn with_filter(filter: Arc<dyn SyncFilter>) -> Self {
-        Self { filter }
+        Self {
+            filter,
+            watched_index: None,
+            git_cache: None,
+        }
     }
 
     pub fn from_remote_only(patterns: Vec<String>) -> Result<Self, OffrigError> {
@@ -541,6 +464,105 @@ impl SyncEngine {
         Ok(Self::with_filter(Arc::new(
             ConfiguredSyncFilter::with_include(remote_only, sync_include)?,
         )))
+    }
+
+    /// Attach a **Local daemon** live watched index so `scan_worktree` uses the `< 5 ms`
+    /// flushed-watch fast path and `apply_writeback` updates/suppresses echoes atomically.
+    pub fn with_watched_index(mut self, watched_index: Option<Arc<WatchedWorktreeIndex>>) -> Self {
+        self.watched_index = watched_index;
+        self
+    }
+
+    /// Attach a **Local daemon** shared `.git/objects` BLAKE3 cache.
+    pub fn with_git_cache(mut self, git_cache: Option<Arc<StdMutex<GitObjectHashCache>>>) -> Self {
+        self.git_cache = git_cache;
+        self
+    }
+
+    /// Scan `worktree_root` via the attached live watched index (when running in the
+    /// **Local daemon**) or a blocking parallel walk with persisted BLAKE3 stat cache
+    /// (`--no-daemon`).
+    pub async fn scan_worktree(
+        &self,
+        worktree_root: &Path,
+    ) -> Result<(Arc<LocalManifest>, Vec<String>), OffrigError> {
+        if let Some(ref idx) = self.watched_index {
+            return idx.flush_and_manifest(
+                self.filter.remote_only_patterns(),
+                self.filter.sync_include_patterns(),
+            );
+        }
+        let root = worktree_root.to_path_buf();
+        let filter = Arc::clone(&self.filter);
+        let manifest =
+            tokio::task::spawn_blocking(move || SyncEngine::with_filter(filter).scan(&root))
+                .await
+                .map_err(|err| OffrigError::Sync(format!("local scan task failed: {err}")))??;
+        Ok((Arc::new(manifest), Vec::new()))
+    }
+
+    /// Synthesize and push the isolated read-only `.git/` view onto `session`, reusing the
+    /// attached daemon `GitObjectHashCache` or loading/saving the on-disk cache.
+    pub async fn sync_git_view(
+        &self,
+        session: &WorkerSession,
+        worktree_root: &Path,
+        worktree_hash: &str,
+        mode: SyncGitMode,
+        max_bytes: u64,
+        known_git_digest: Option<[u8; 32]>,
+    ) -> Result<(Option<[u8; 32]>, Vec<String>), OffrigError> {
+        let root = worktree_root.to_path_buf();
+        let wt_hash = worktree_hash.to_string();
+        let git_plan = if let Some(ref cache_arc) = self.git_cache {
+            let cache_arc = Arc::clone(cache_arc);
+            tokio::task::spawn_blocking(move || {
+                let mut guard = cache_arc.lock().expect("git cache mutex");
+                let plan = synthesize_git_view(&root, mode, max_bytes, &mut guard);
+                if let Some(cache_file) = git_cache_path(&wt_hash) {
+                    guard.save_if_dirty(&cache_file);
+                }
+                plan
+            })
+            .await
+            .map_err(|err| OffrigError::Sync(format!("git view task failed: {err}")))??
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let cache_file = git_cache_path(&wt_hash);
+                let mut cache = cache_file
+                    .as_deref()
+                    .map(GitObjectHashCache::load)
+                    .unwrap_or_default();
+                let plan = synthesize_git_view(&root, mode, max_bytes, &mut cache);
+                if let Some(p) = cache_file {
+                    cache.save_if_dirty(&p);
+                }
+                plan
+            })
+            .await
+            .map_err(|err| OffrigError::Sync(format!("git view task failed: {err}")))??
+        };
+        push_git_view(session, git_plan, known_git_digest).await
+    }
+
+    /// Run the 3-phase conflict-guarded **Write-back** protocol against `session`,
+    /// coordinating with the attached watched index (when present) for TOCTOU re-stat
+    /// and 2 s self-event echo suppression.
+    pub async fn apply_writeback(
+        &self,
+        session: &WorkerSession,
+        worktree_root: &Path,
+        options: &WritebackOptions,
+        pre_run_manifest: Option<&BTreeMap<String, SyncEntryKind>>,
+    ) -> Result<WritebackOutcome, OffrigError> {
+        run_writeback(
+            session,
+            worktree_root,
+            options,
+            pre_run_manifest,
+            self.watched_index.as_deref(),
+        )
+        .await
     }
 
     /// Walk `worktree_root` honoring `.gitignore`, `.offrigignore`, `.git/info/exclude`,
@@ -789,13 +811,13 @@ fn encode_blobs_zstd(
     Ok(())
 }
 
-struct ChannelWriter {
+pub(crate) struct ChannelWriter {
     tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
     buf: Vec<u8>,
 }
 
 impl ChannelWriter {
-    fn new(tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>) -> Self {
+    pub(crate) fn new(tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>) -> Self {
         Self {
             tx,
             buf: Vec::with_capacity(HASH_BUF_BYTES),

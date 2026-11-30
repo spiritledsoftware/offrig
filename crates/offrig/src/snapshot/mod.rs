@@ -508,6 +508,21 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<NewSandboxParent, OffrigError> {
+        self.resolve_parent_for_new_sandbox_with_env(layout, cfg, base_ref, deps_plan, None, quiet)
+            .await
+    }
+
+    /// Like [`Self::resolve_parent_for_new_sandbox`], using pre-resolved `deps_env`
+    /// evaluated in the CLI process so the **Local daemon** never reads ambient env vars.
+    pub async fn resolve_parent_for_new_sandbox_with_env(
+        &self,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        deps_plan: &DepsPlan,
+        deps_env: Option<&[(String, String)]>,
+        quiet: bool,
+    ) -> Result<NewSandboxParent, OffrigError> {
         let DepsPlan::Active { lock_hash, .. } = deps_plan else {
             return Ok(NewSandboxParent {
                 snapshot: base_ref.clone(),
@@ -546,7 +561,7 @@ impl<'a> SnapshotStore<'a> {
             }
             DepsSnapshotLookup::Missing => {
                 let built = self
-                    .build_deps_snapshot(layout, cfg, base_ref, deps_plan, quiet)
+                    .build_deps_snapshot_with_env(layout, cfg, base_ref, deps_plan, deps_env, quiet)
                     .await?;
                 Ok(NewSandboxParent {
                     snapshot: built,
@@ -566,6 +581,19 @@ impl<'a> SnapshotStore<'a> {
         cfg: &ResolvedConfig,
         base_ref: &SnapshotRef,
         deps_plan: &DepsPlan,
+        quiet: bool,
+    ) -> Result<SnapshotRef, OffrigError> {
+        self.build_deps_snapshot_with_env(layout, cfg, base_ref, deps_plan, None, quiet)
+            .await
+    }
+
+    async fn build_deps_snapshot_with_env(
+        &self,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        deps_plan: &DepsPlan,
+        deps_env: Option<&[(String, String)]>,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
         let DepsPlan::Active {
@@ -610,6 +638,7 @@ impl<'a> SnapshotStore<'a> {
                 base_ref,
                 command,
                 lock_hash,
+                deps_env,
                 quiet,
             )
             .await;
@@ -630,6 +659,7 @@ impl<'a> SnapshotStore<'a> {
         base_ref: &SnapshotRef,
         command: &str,
         lock_hash: &str,
+        deps_env: Option<&[(String, String)]>,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
         let mut sigint = signal(SignalKind::interrupt())?;
@@ -655,7 +685,10 @@ impl<'a> SnapshotStore<'a> {
             )?;
             let _ = sync_engine.push(&session, &layout.root).await?;
 
-            let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+            let env = match deps_env {
+                Some(resolved) => resolved.to_vec(),
+                None => cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?,
+            };
             run_deps_command_on_session(&session, command, env, quiet).await?;
 
             let _prep = session
@@ -1081,7 +1114,8 @@ pub async fn apply_incremental_deps_on_sandbox(
         ProtocolLimits::from_env()?,
     )
     .await?;
-    let sync_engine = SyncEngine::from_remote_only(cfg.sync.remote_only.clone())?;
+    let sync_engine =
+        SyncEngine::from_sync_config(cfg.sync.remote_only.clone(), cfg.sync.include.clone())?;
     let _ = sync_engine.push(&session, &layout.root).await?;
     let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
     run_deps_command_on_session(&session, command, env, quiet).await?;

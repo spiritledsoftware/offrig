@@ -344,16 +344,14 @@ fn is_builtin_segments(segs: &[&str]) -> bool {
 
 fn compile_rule(raw: &str) -> Result<CompiledRule, String> {
     if raw.is_empty() || raw.trim().is_empty() {
-        return Err("remote_only pattern must not be empty".to_string());
+        return Err("glob pattern must not be empty".to_string());
     }
     if raw.contains('\0') {
-        return Err(format!(
-            "remote_only pattern `{raw}` must not contain NUL bytes"
-        ));
+        return Err(format!("glob pattern `{raw}` must not contain NUL bytes"));
     }
     if raw.contains('\\') {
         return Err(format!(
-            "remote_only pattern `{raw}` must use POSIX `/` separators"
+            "glob pattern `{raw}` must use POSIX `/` separators"
         ));
     }
 
@@ -362,9 +360,7 @@ fn compile_rule(raw: &str) -> Result<CompiledRule, String> {
         None => (false, raw),
     };
     if rest.is_empty() {
-        return Err(format!(
-            "remote_only pattern `{raw}` must not be a bare `!`"
-        ));
+        return Err(format!("glob pattern `{raw}` must not be a bare `!`"));
     }
 
     let (explicit_root, rest) = match rest.strip_prefix('/') {
@@ -377,16 +373,14 @@ fn compile_rule(raw: &str) -> Result<CompiledRule, String> {
     };
 
     if rest.is_empty() {
-        return Err(format!(
-            "remote_only pattern `{raw}` has an empty path body"
-        ));
+        return Err(format!("glob pattern `{raw}` has an empty path body"));
     }
 
     let mut segments = Vec::new();
     for seg in rest.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(format!(
-                "remote_only pattern `{raw}` contains invalid segment `{seg}`"
+                "glob pattern `{raw}` contains invalid segment `{seg}`"
             ));
         }
         if seg == "**" {

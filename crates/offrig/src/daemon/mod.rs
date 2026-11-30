@@ -160,6 +160,12 @@ impl DaemonConfig {
         })
     }
 
+    /// Override the computed binary build digest (test hook for self-heal verification).
+    pub fn with_build_digest(mut self, digest: impl Into<String>) -> Self {
+        self.build_digest = digest.into();
+        self
+    }
+
     /// Watch & idle-session TTL: `min(idle_timeout / 2, 900s).max(1s)`.
     pub fn watch_ttl(&self) -> Duration {
         let half = self.idle_timeout / 2;
@@ -193,6 +199,16 @@ where
 /// Compute `BLAKE3("offrig-daemon-bin-v1\0" || DAEMON_IPC_VERSION || current_exe_bytes)` once
 /// per process for automatic binary-version self-heal.
 pub fn compute_current_exe_build_digest() -> Result<String, OffrigError> {
+    compute_current_exe_build_digest_with_override(None)
+}
+
+/// Compute the binary build digest or return `override_digest` when supplied by a test hook.
+pub fn compute_current_exe_build_digest_with_override(
+    override_digest: Option<&str>,
+) -> Result<String, OffrigError> {
+    if let Some(explicit) = override_digest {
+        return Ok(explicit.to_string());
+    }
     if let Some(cached) = CACHED_BUILD_DIGEST.get() {
         return Ok(cached.clone());
     }
@@ -212,6 +228,11 @@ pub fn compute_current_exe_build_digest() -> Result<String, OffrigError> {
     let hex = hasher.finalize().to_hex().to_string();
     let _ = CACHED_BUILD_DIGEST.set(hex.clone());
     Ok(hex)
+}
+
+#[inline]
+fn is_would_block(err: Errno) -> bool {
+    err == Errno::WOULDBLOCK || err == Errno::AGAIN
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +271,7 @@ impl PidLockGuard {
         let file = open_private_lock_file(&paths.pid_path)?;
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(Some(Self { file })),
-            Err(Errno::WOULDBLOCK) => Ok(None),
+            Err(err) if is_would_block(err) => Ok(None),
             Err(err) => Err(OffrigError::Sync(format!(
                 "failed acquiring daemon pid lock `{}`: {err}",
                 paths.pid_path.display()
@@ -268,24 +289,34 @@ impl PidLockGuard {
 }
 
 /// Check without blocking whether a live daemon currently holds `daemon.pid`.
-pub(crate) fn is_pid_lock_held(paths: &DaemonPaths) -> bool {
-    if !paths.pid_path.exists() {
-        return false;
-    }
-    let Ok(file) = OpenOptions::new()
+///
+/// Propagates unexpected filesystem/lock errors instead of treating them as "not held",
+/// preventing a transient error from unlinking a live daemon's socket.
+pub(crate) fn is_pid_lock_held(paths: &DaemonPaths) -> Result<bool, OffrigError> {
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .open(&paths.pid_path)
-    else {
-        return false;
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(OffrigError::Sync(format!(
+                "failed inspecting daemon pid lock `{}`: {err}",
+                paths.pid_path.display()
+            )));
+        }
     };
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {
             let _ = flock(&file, FlockOperation::Unlock);
-            false
+            Ok(false)
         }
-        Err(Errno::WOULDBLOCK) => true,
-        Err(_) => false,
+        Err(err) if is_would_block(err) => Ok(true),
+        Err(err) => Err(OffrigError::Sync(format!(
+            "failed probing daemon pid lock `{}`: {err}",
+            paths.pid_path.display()
+        ))),
     }
 }
 

@@ -146,8 +146,10 @@ where
             Ok(Some(HelloStep::VersionMismatchExiting)) => {
                 if Instant::now() >= deadline {
                     return Err(OffrigError::Sync(format!(
-                        "timed out after {} ms waiting for older Local daemon to exit",
-                        cfg.start_timeout.as_millis()
+                        "exceeded `start_timeout` ({} ms) waiting for older Local daemon to exit \
+                         (raise `{}` or pass `--no-daemon`)",
+                        cfg.start_timeout.as_millis(),
+                        crate::daemon::ENV_DAEMON_START_TIMEOUT_MS
                     )));
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -156,12 +158,14 @@ where
             Ok(None) => {
                 // Socket missing or connection refused. If `daemon.pid` lock is NOT held,
                 // any leftover socket is stale and safe to remove before spawning.
-                if is_pid_lock_held(&cfg.paths) {
+                if is_pid_lock_held(&cfg.paths)? {
                     if Instant::now() >= deadline {
                         return Err(OffrigError::Sync(format!(
-                            "timed out after {} ms waiting for Local daemon socket `{}`",
+                            "exceeded `start_timeout` ({} ms) waiting for Local daemon socket `{}` \
+                             (raise `{}` or pass `--no-daemon`)",
                             cfg.start_timeout.as_millis(),
-                            cfg.paths.socket_path.display()
+                            cfg.paths.socket_path.display(),
+                            crate::daemon::ENV_DAEMON_START_TIMEOUT_MS
                         )));
                     }
                     tokio::time::sleep(POLL_INTERVAL).await;
@@ -371,7 +375,7 @@ pub async fn stop_daemon(cfg: &DaemonConfig) -> Result<bool, OffrigError> {
     drop(stream);
 
     let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
-    while is_pid_lock_held(&cfg.paths) && Instant::now() < deadline {
+    while is_pid_lock_held(&cfg.paths)? && Instant::now() < deadline {
         tokio::time::sleep(POLL_INTERVAL).await;
     }
     Ok(true)

@@ -61,6 +61,11 @@ pub struct DaemonRunRequest {
     pub rig: String,
     pub cmd: Vec<String>,
     pub remote_env: Vec<(String, String)>,
+    /// Pre-resolved `[run.env]` (without per-invocation `-e` overrides) evaluated in the
+    /// CLI process so the **Local daemon** never reads its own ambient environment for
+    /// Layer-1/Layer-2 `[deps]` commands (`ADR-0011`).
+    #[serde(default)]
+    pub deps_env: Vec<(String, String)>,
     pub pty: Option<PtySpec>,
     pub stdin_closed: bool,
     pub isolated: bool,
@@ -145,6 +150,42 @@ pub struct DaemonStatusReport {
     pub watched_worktrees: Vec<WatchedWorktreeStatus>,
 }
 
+/// Typed error classification sent across the **Local daemon** IPC channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonErrorKind {
+    WritebackConflict,
+    CommandNotFound,
+    CommandNotExecutable,
+    Cli,
+    Config,
+    SandboxNotFound,
+    #[default]
+    Other,
+}
+
+impl DaemonErrorKind {
+    pub fn from_error(err: &OffrigError) -> Self {
+        match err {
+            OffrigError::WritebackConflict { .. } => Self::WritebackConflict,
+            OffrigError::Protocol(offrig_protocol::ProtocolError::Remote {
+                code: offrig_protocol::ErrorCode::CommandNotFound,
+                ..
+            }) => Self::CommandNotFound,
+            OffrigError::Protocol(offrig_protocol::ProtocolError::Remote {
+                code: offrig_protocol::ErrorCode::CommandNotExecutable,
+                ..
+            }) => Self::CommandNotExecutable,
+            OffrigError::Cli(_) => Self::Cli,
+            OffrigError::Config(_) => Self::Config,
+            OffrigError::Provider(crate::provider::ProviderError::SandboxNotFound(_)) => {
+                Self::SandboxNotFound
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Control events streamed from the **Local daemon** to the CLI on `0x01`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -175,6 +216,8 @@ pub enum DaemonEvent {
     Status(Box<DaemonStatusReport>),
     Ack,
     Error {
+        #[serde(default)]
+        kind: DaemonErrorKind,
         exit_code: u8,
         code: String,
         message: String,

@@ -476,6 +476,7 @@ async fn send_error_event(
     let _ = write_ipc_control(
         &mut *w,
         &DaemonEvent::Error {
+            kind: crate::daemon::ipc::DaemonErrorKind::from_error(err),
             exit_code: err.exit_code(),
             code: err.error_code().to_string(),
             message: err.to_string(),

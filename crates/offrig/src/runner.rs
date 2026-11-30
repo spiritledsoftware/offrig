@@ -20,9 +20,9 @@ use tokio::sync::{Mutex, mpsc};
 use crate::cli::{JsonMode, RunArgs, ShellArgs};
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
 use crate::daemon::ipc::{
-    DaemonClientControl, DaemonEvent, DaemonRequest, DaemonRunRequest, DaemonSyncPullRequest,
-    IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN, IPC_KIND_STDOUT, read_ipc_envelope,
-    write_ipc_chunked, write_ipc_control,
+    DaemonClientControl, DaemonErrorKind, DaemonEvent, DaemonRequest, DaemonRunRequest,
+    DaemonSyncPullRequest, IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN, IPC_KIND_STDOUT,
+    read_ipc_envelope, write_ipc_chunked, write_ipc_control,
 };
 use crate::daemon::pool::{DaemonPool, PooledSlot, connect_worker_session};
 use crate::error::OffrigError;
@@ -33,11 +33,7 @@ use crate::provider::{
 use crate::snapshot::{
     DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan, run_deps_command_on_session,
 };
-use crate::sync::git_view::{GitObjectHashCache, push_git_view, synthesize_git_view};
-use crate::sync::index::{WatchedWorktreeIndex, git_cache_path};
-use crate::sync::writeback::{
-    WritebackOptions, WritebackOutcome, run_writeback, skipped_writeback_stats,
-};
+use crate::sync::writeback::{WritebackOptions, WritebackOutcome, skipped_writeback_stats};
 use crate::sync::{LocalManifest, SyncEngine, SyncStats, WorktreeLayout};
 use crate::telemetry::{
     ErrorEnvelopeContext, ReportError, RunReport, RunTelemetry, StreamEvent,
@@ -195,6 +191,7 @@ pub fn build_daemon_run_request(
     }
 
     let mut remote_env = cfg.resolve_run_env(&args.env, |k| std::env::var(k).ok())?;
+    let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
     let use_pty = should_allocate_pty(args, io_cfg);
     if use_pty {
         apply_pty_term_defaults(&mut remote_env);
@@ -213,6 +210,7 @@ pub fn build_daemon_run_request(
         rig: effective_rig,
         cmd: cmd.to_vec(),
         remote_env,
+        deps_env,
         pty,
         stdin_closed,
         isolated: args.isolated,
@@ -463,17 +461,16 @@ pub async fn run_via_daemon_stream(
                         break;
                     }
                     DaemonEvent::Error {
-                        exit_code,
-                        code,
+                        kind,
                         message,
                         sandbox,
                         sync,
                         writeback,
                         remote_exit_code,
+                        ..
                     } => {
                         let err = reconstruct_ipc_error(
-                            exit_code,
-                            &code,
+                            kind,
                             message,
                             writeback
                                 .as_ref()
@@ -556,16 +553,14 @@ pub async fn sync_pull_via_daemon_stream(
                 return Ok((sandbox, writeback));
             }
             DaemonEvent::Error {
-                exit_code,
-                code,
+                kind,
                 message,
                 writeback,
                 remote_exit_code,
                 ..
             } => {
                 return Err(reconstruct_ipc_error(
-                    exit_code,
-                    &code,
+                    kind,
                     message,
                     writeback.map(|w| w.conflicts).unwrap_or_default(),
                     remote_exit_code,
@@ -581,35 +576,30 @@ pub async fn sync_pull_via_daemon_stream(
 }
 
 fn reconstruct_ipc_error(
-    exit_code: u8,
-    code: &str,
+    kind: DaemonErrorKind,
     message: String,
     conflicts: Vec<String>,
     remote_exit_code: Option<i32>,
 ) -> OffrigError {
-    if exit_code == 124 || code == "writeback_conflict" {
-        return OffrigError::WritebackConflict {
+    match kind {
+        DaemonErrorKind::WritebackConflict => OffrigError::WritebackConflict {
             paths: conflicts,
             remote_exit_code,
-        };
-    }
-    if exit_code == 127 || code == "command_not_found" {
-        return OffrigError::Protocol(ProtocolError::Remote {
+        },
+        DaemonErrorKind::CommandNotFound => OffrigError::Protocol(ProtocolError::Remote {
             code: offrig_protocol::ErrorCode::CommandNotFound,
             message,
-        });
-    }
-    if exit_code == 126 || code == "command_not_executable" {
-        return OffrigError::Protocol(ProtocolError::Remote {
+        }),
+        DaemonErrorKind::CommandNotExecutable => OffrigError::Protocol(ProtocolError::Remote {
             code: offrig_protocol::ErrorCode::CommandNotExecutable,
             message,
-        });
-    }
-    match code {
-        "cli_error" => OffrigError::Cli(message),
-        "config_error" => OffrigError::Config(message),
-        "sandbox_not_found" => OffrigError::Provider(ProviderError::SandboxNotFound(message)),
-        _ => OffrigError::Sync(message),
+        }),
+        DaemonErrorKind::Cli => OffrigError::Cli(message),
+        DaemonErrorKind::Config => OffrigError::Config(message),
+        DaemonErrorKind::SandboxNotFound => {
+            OffrigError::Provider(ProviderError::SandboxNotFound(message))
+        }
+        DaemonErrorKind::Other => OffrigError::Sync(message),
     }
 }
 
@@ -687,23 +677,6 @@ pub async fn execute_run_core(
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
-    // Guard `--recreate` against active concurrent Runs on the same Worktree Sandbox.
-    if req.recreate
-        && !req.isolated
-        && let Some(ref p) = pool
-    {
-        let active = p
-            .active_runs_for_worktree(&req.rig, &req.layout.worktree_hash)
-            .await;
-        if active > 0 {
-            return Err(early_err(OffrigError::Cli(format!(
-                "cannot `--recreate` Sandbox while {active} active Run(s) are in flight on this Worktree"
-            ))));
-        }
-        p.invalidate_sandbox(&req.rig, None, Some(&req.layout.worktree_hash))
-            .await;
-    }
-
     let caps = provider
         .probe()
         .await
@@ -727,9 +700,12 @@ pub async fn execute_run_core(
 
     let acquired = acquire_sandbox_for_run(
         provider,
+        pool.as_ref(),
         &store,
+        &req.rig,
         &req.layout,
         &req.config,
+        &req.deps_env,
         &base_ref,
         &deps_plan,
         req.isolated,
@@ -811,10 +787,14 @@ pub async fn execute_sync_pull_core(
     }
 
     let sandbox_name = sandbox.name.clone();
-    let watched_index: Option<Arc<WatchedWorktreeIndex>> = match &pool {
-        Some(p) => Some(p.get_or_create_watch(&req.layout).await),
-        None => None,
-    };
+    let sync_engine = build_sync_engine(
+        &req.config.sync.remote_only,
+        &req.config.sync.include,
+        pool.as_ref(),
+        &req.layout,
+    )
+    .await
+    .map_err(early_err)?;
 
     let wb_opts = WritebackOptions {
         ro: false,
@@ -843,14 +823,9 @@ pub async fn execute_sync_pull_core(
                     })
                 })?;
 
-        let first = run_writeback(
-            &session,
-            &req.layout.root,
-            &wb_opts,
-            None,
-            watched_index.as_deref(),
-        )
-        .await;
+        let first = sync_engine
+            .apply_writeback(&session, &req.layout.root, &wb_opts, None)
+            .await;
 
         let outcome = match first {
             Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
@@ -864,14 +839,9 @@ pub async fn execute_sync_pull_core(
                             writeback: None,
                         })
                     })?;
-                run_writeback(
-                    &session,
-                    &req.layout.root,
-                    &wb_opts,
-                    None,
-                    watched_index.as_deref(),
-                )
-                .await
+                sync_engine
+                    .apply_writeback(&session, &req.layout.root, &wb_opts, None)
+                    .await
             }
             other => other,
         }
@@ -901,7 +871,9 @@ pub async fn execute_sync_pull_core(
                     writeback: None,
                 })
             })?;
-        let res = run_writeback(&session, &req.layout.root, &wb_opts, None, None).await;
+        let res = sync_engine
+            .apply_writeback(&session, &req.layout.root, &wb_opts, None)
+            .await;
         let _ = session.shutdown().await;
         res.map_err(|error| {
             Box::new(CoreSyncPullError {
@@ -935,9 +907,12 @@ struct AcquiredSandbox {
 #[allow(clippy::too_many_arguments)]
 async fn acquire_sandbox_for_run(
     provider: &dyn Provider,
+    pool: Option<&Arc<DaemonPool>>,
     store: &SnapshotStore<'_>,
+    rig: &str,
     layout: &WorktreeLayout,
     cfg: &ResolvedConfig,
+    deps_env: &[(String, String)],
     base_ref: &SnapshotRef,
     deps_plan: &DepsPlan,
     isolated: bool,
@@ -947,7 +922,14 @@ async fn acquire_sandbox_for_run(
 ) -> Result<AcquiredSandbox, OffrigError> {
     if isolated {
         let parent = store
-            .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
+            .resolve_parent_for_new_sandbox_with_env(
+                layout,
+                cfg,
+                base_ref,
+                deps_plan,
+                Some(deps_env),
+                quiet,
+            )
             .await?;
         let created = provider
             .create_sandbox(&CreateSandboxReq {
@@ -987,10 +969,33 @@ async fn acquire_sandbox_for_run(
         .await?;
 
     if recreate {
+        // Guard `--recreate` against active Runs on the specific persistent Sandbox(es)
+        // being replaced (never blocking on concurrent `--isolated` Sandboxes).
+        if let Some(p) = pool {
+            for old in &existing {
+                let active = p.active_runs_for_sandbox(rig, &old.id.0).await;
+                if active > 0 {
+                    return Err(OffrigError::Cli(format!(
+                        "cannot `--recreate` Sandbox `{}` while {active} active Run(s) are in flight on it",
+                        old.name
+                    )));
+                }
+            }
+        }
         let parent = store
-            .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
+            .resolve_parent_for_new_sandbox_with_env(
+                layout,
+                cfg,
+                base_ref,
+                deps_plan,
+                Some(deps_env),
+                quiet,
+            )
             .await?;
         for old in existing {
+            if let Some(p) = pool {
+                p.invalidate_sandbox(rig, Some(&old.id.0), None).await;
+            }
             provider.delete_sandbox(&old.id).await?;
         }
         let created = provider
@@ -1043,7 +1048,14 @@ async fn acquire_sandbox_for_run(
     }
 
     let parent = store
-        .resolve_parent_for_new_sandbox(layout, cfg, base_ref, deps_plan, quiet)
+        .resolve_parent_for_new_sandbox_with_env(
+            layout,
+            cfg,
+            base_ref,
+            deps_plan,
+            Some(deps_env),
+            quiet,
+        )
         .await?;
     let created = provider
         .create_sandbox(&CreateSandboxReq {
@@ -1074,6 +1086,23 @@ struct PreRunSetup {
     pre_run_manifest: Option<BTreeMap<String, SyncEntryKind>>,
 }
 
+async fn build_sync_engine(
+    remote_only: &[String],
+    sync_include: &[String],
+    pool: Option<&Arc<DaemonPool>>,
+    layout: &WorktreeLayout,
+) -> Result<SyncEngine, OffrigError> {
+    let mut engine = SyncEngine::from_sync_config(remote_only.to_vec(), sync_include.to_vec())?;
+    if let Some(p) = pool {
+        let watched = p.get_or_create_watch(layout).await;
+        let git_cache = p.get_or_create_git_cache(&layout.worktree_hash).await;
+        engine = engine
+            .with_watched_index(Some(watched))
+            .with_git_cache(Some(git_cache));
+    }
+    Ok(engine)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_on_acquired_sandbox_core(
     provider: &dyn Provider,
@@ -1088,10 +1117,25 @@ async fn execute_on_acquired_sandbox_core(
     let sandbox = acquired.sandbox.clone();
     let sandbox_name = sandbox.name.clone();
 
-    let watched_index: Option<Arc<WatchedWorktreeIndex>> = match &pool {
-        Some(p) => Some(p.get_or_create_watch(&req.layout).await),
-        None => None,
-    };
+    let sync_engine = build_sync_engine(
+        &req.config.sync.remote_only,
+        &req.config.sync.include,
+        pool.as_ref(),
+        &req.layout,
+    )
+    .await
+    .map_err(|error| {
+        Box::new(CoreRunError {
+            error,
+            sandbox: Some(sandbox_name.clone()),
+            sync: None,
+            writeback: None,
+            duration_ms: elapsed_ms(started),
+            stdout: String::new(),
+            stderr: String::new(),
+            remote_exit_code: None,
+        })
+    })?;
 
     let slot: Option<Arc<PooledSlot>> = match (&pool, req.isolated) {
         (Some(p), false) => Some(
@@ -1104,9 +1148,8 @@ async fn execute_on_acquired_sandbox_core(
 
     let setup = perform_pre_run_setup(
         provider,
-        pool.as_ref(),
         slot.clone(),
-        watched_index.as_deref(),
+        &sync_engine,
         req,
         deps_plan,
         &acquired,
@@ -1353,14 +1396,14 @@ async fn execute_on_acquired_sandbox_core(
             Some(s) => Some(s.lock_sync_gate().await),
             None => None,
         };
-        let wb_res = run_writeback(
-            &session,
-            &req.layout.root,
-            &wb_opts,
-            pre_run_manifest.as_ref(),
-            watched_index.as_deref(),
-        )
-        .await;
+        let wb_res = sync_engine
+            .apply_writeback(
+                &session,
+                &req.layout.root,
+                &wb_opts,
+                pre_run_manifest.as_ref(),
+            )
+            .await;
         match wb_res {
             Ok(WritebackOutcome::Completed {
                 stats,
@@ -1449,9 +1492,8 @@ async fn execute_on_acquired_sandbox_core(
 #[allow(clippy::too_many_arguments)]
 async fn perform_pre_run_setup(
     provider: &dyn Provider,
-    pool: Option<&Arc<DaemonPool>>,
     slot: Option<Arc<PooledSlot>>,
-    watched_index: Option<&WatchedWorktreeIndex>,
+    sync_engine: &SyncEngine,
     req: &DaemonRunRequest,
     deps_plan: &DepsPlan,
     acquired: &AcquiredSandbox,
@@ -1462,23 +1504,13 @@ async fn perform_pre_run_setup(
         None => None,
     };
 
-    // Build local manifest once (using watched index for <5ms fast path when in daemon).
+    // Build local manifest once via `SyncEngine` (watched index fast path when in daemon,
+    // or parallel walk in `--no-daemon` mode).
     let (local_manifest, watch_warnings) = if req.skip_sync {
         (None, Vec::new())
-    } else if let Some(idx) = watched_index {
-        let (m, w) =
-            idx.flush_and_manifest(&req.config.sync.remote_only, &req.config.sync.include)?;
-        (Some(m), w)
     } else {
-        let engine = SyncEngine::from_sync_config(
-            req.config.sync.remote_only.clone(),
-            req.config.sync.include.clone(),
-        )?;
-        let root = req.layout.root.clone();
-        let m = tokio::task::spawn_blocking(move || engine.scan(&root))
-            .await
-            .map_err(|err| OffrigError::Sync(format!("local scan task failed: {err}")))??;
-        (Some(Arc::new(m)), Vec::new())
+        let (m, w) = sync_engine.scan_worktree(&req.layout.root).await?;
+        (Some(m), w)
     };
 
     for w in watch_warnings {
@@ -1497,8 +1529,8 @@ async fn perform_pre_run_setup(
 
     let first_attempt = run_pre_command_sync_and_deps(
         &session,
-        pool,
         slot.as_deref(),
+        sync_engine,
         req,
         deps_plan,
         acquired,
@@ -1516,8 +1548,8 @@ async fn perform_pre_run_setup(
                     .await?;
                 run_pre_command_sync_and_deps(
                     &session,
-                    pool,
                     Some(s.as_ref()),
+                    sync_engine,
                     req,
                     deps_plan,
                     acquired,
@@ -1545,8 +1577,8 @@ async fn perform_pre_run_setup(
 #[allow(clippy::too_many_arguments)]
 async fn run_pre_command_sync_and_deps(
     session: &WorkerSession,
-    pool: Option<&Arc<DaemonPool>>,
     slot: Option<&PooledSlot>,
+    sync_engine: &SyncEngine,
     req: &DaemonRunRequest,
     deps_plan: &DepsPlan,
     acquired: &AcquiredSandbox,
@@ -1561,10 +1593,6 @@ async fn run_pre_command_sync_and_deps(
 
     let sync_stats = if let Some(manifest) = local_manifest {
         let sync_started = Instant::now();
-        let sync_engine = SyncEngine::from_sync_config(
-            req.config.sync.remote_only.clone(),
-            req.config.sync.include.clone(),
-        )?;
         let (stats, skipped_symlinks, committed_digest) = sync_engine
             .push_manifest(
                 session,
@@ -1586,44 +1614,17 @@ async fn run_pre_command_sync_and_deps(
             .await?;
         }
 
-        // Synthesize and push isolated read-only `.git/` view.
-        let git_plan = {
-            let root = req.layout.root.clone();
-            let mode = req.config.sync.git;
-            let max_bytes = req.config.sync.git_max_bytes;
-            let wt_hash = req.layout.worktree_hash.clone();
-            if let Some(p) = pool {
-                let cache_arc = p.get_or_create_git_cache(&wt_hash).await;
-                tokio::task::spawn_blocking(move || {
-                    let mut guard = cache_arc.lock().expect("git cache mutex");
-                    let plan = synthesize_git_view(&root, mode, max_bytes, &mut guard);
-                    if let Some(cache_file) = git_cache_path(&wt_hash) {
-                        guard.save_if_dirty(&cache_file);
-                    }
-                    plan
-                })
-                .await
-                .map_err(|err| OffrigError::Sync(format!("git view task failed: {err}")))??
-            } else {
-                tokio::task::spawn_blocking(move || {
-                    let cache_file = git_cache_path(&wt_hash);
-                    let mut cache = cache_file
-                        .as_deref()
-                        .map(GitObjectHashCache::load)
-                        .unwrap_or_default();
-                    let plan = synthesize_git_view(&root, mode, max_bytes, &mut cache);
-                    if let Some(p) = cache_file {
-                        cache.save_if_dirty(&p);
-                    }
-                    plan
-                })
-                .await
-                .map_err(|err| OffrigError::Sync(format!("git view task failed: {err}")))??
-            }
-        };
-
-        let (new_git_digest, git_warnings) =
-            push_git_view(session, git_plan, known_git_digest).await?;
+        // Synthesize and push isolated read-only `.git/` view via `SyncEngine`.
+        let (new_git_digest, git_warnings) = sync_engine
+            .sync_git_view(
+                session,
+                &req.layout.root,
+                &req.layout.worktree_hash,
+                req.config.sync.git,
+                req.config.sync.git_max_bytes,
+                known_git_digest,
+            )
+            .await?;
         if let Some(s) = slot {
             s.set_remote_git_digest(new_git_digest).await;
         }
@@ -1637,7 +1638,7 @@ async fn run_pre_command_sync_and_deps(
         None
     };
 
-    // Handle Layer-2 incremental dependency update.
+    // Handle Layer-2 incremental dependency update using CLI-resolved `req.deps_env`.
     if let DepsPlan::Active {
         command: deps_cmd,
         lock_hash: target_lock_hash,
@@ -1651,8 +1652,7 @@ async fn run_pre_command_sync_and_deps(
                 ))
                 .await?;
             }
-            let deps_env = req.config.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-            run_deps_command_on_session(session, deps_cmd, deps_env, req.quiet).await?;
+            run_deps_command_on_session(session, deps_cmd, req.deps_env.clone(), req.quiet).await?;
             session.record_lock_hash(target_lock_hash.clone()).await?;
         } else if !acquired.is_newly_created {
             let effective_applied = session
@@ -1668,8 +1668,8 @@ async fn run_pre_command_sync_and_deps(
                         ))
                         .await?;
                     }
-                    let deps_env = req.config.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-                    run_deps_command_on_session(session, deps_cmd, deps_env, req.quiet).await?;
+                    run_deps_command_on_session(session, deps_cmd, req.deps_env.clone(), req.quiet)
+                        .await?;
                     session.record_lock_hash(target_lock_hash.clone()).await?;
                 } else {
                     sink.warning(format!(
