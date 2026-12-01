@@ -222,6 +222,8 @@ mode = "auto"
 
 [shim.routing]
 max_local_concurrent = 1
+max_load_ratio = 100.0
+min_free_memory_percent = 0
 "#,
     )
     .unwrap();
