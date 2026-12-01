@@ -435,7 +435,7 @@ impl SandboxInfo {
     }
 }
 
-/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`)
+/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`/`boat`)
 /// implementations (`docs/architecture/providers-and-snapshots.md`).
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -554,6 +554,47 @@ where
         return fut.await;
     };
     let mut fut = Box::pin(fut);
+    drive_lease_refresh_loop(provider, sandbox_id, interval, quiet, &mut fut).await
+}
+
+/// Like [`run_with_lease_refresh`], but waits for `sandbox_id_rx` to deliver the target
+/// [`SandboxId`] before reading [`Provider::lease_refresh_interval`] and starting one
+/// continuous refresh ticker for the remainder of `fut` (used when `fut` creates an
+/// ephemeral builder Sandbox across multiple progress phases).
+pub async fn run_with_deferred_lease_refresh<F, T>(
+    provider: &dyn Provider,
+    sandbox_id_rx: tokio::sync::oneshot::Receiver<SandboxId>,
+    quiet: bool,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut fut = Box::pin(fut);
+    let sandbox_id = tokio::select! {
+        biased;
+        res = &mut fut => return res,
+        id_res = sandbox_id_rx => match id_res {
+            Ok(id) => id,
+            Err(_) => return fut.await,
+        },
+    };
+    let Some(interval) = provider.lease_refresh_interval() else {
+        return fut.await;
+    };
+    drive_lease_refresh_loop(provider, &sandbox_id, interval, quiet, &mut fut).await
+}
+
+async fn drive_lease_refresh_loop<F, T>(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+    interval: Duration,
+    quiet: bool,
+    fut: &mut Pin<Box<F>>,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     type LeaseRefreshFut<'a> =
@@ -565,7 +606,7 @@ where
         if let Some(ref mut refresh_fut) = in_flight {
             tokio::select! {
                 biased;
-                res = &mut fut => return res,
+                res = fut.as_mut() => return res,
                 refresh_res = refresh_fut.as_mut() => {
                     in_flight = None;
                     if let Err(err) = refresh_res
@@ -583,7 +624,7 @@ where
         } else {
             tokio::select! {
                 biased;
-                res = &mut fut => return res,
+                res = fut.as_mut() => return res,
                 _ = ticker.tick() => {
                     in_flight = Some(provider.refresh_lease(sandbox_id));
                 }

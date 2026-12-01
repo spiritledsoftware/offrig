@@ -2024,6 +2024,47 @@ impl BoatProvider {
         }
         Ok(())
     }
+    fn validate_base_snapshot_spec(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<(BoatMachineType, String), ProviderError> {
+        if spec.arch != TargetArch::X86_64 {
+            return Err(ProviderError::Unsupported {
+                provider: "boat",
+                operation: "non-x86_64 Base Snapshots (boat.dev VMs are x86_64 only)",
+            });
+        }
+
+        match &spec.build {
+            BaseSnapshotBuild::CustomImage { .. } => {
+                return Err(ProviderError::Unsupported {
+                    provider: "boat",
+                    operation: "custom `env.image` Base Snapshots (boat.dev provisions full KVM VMs without OCI image builds; use `env.packages`, `mise`, and `env.setup`)",
+                });
+            }
+            BaseSnapshotBuild::CustomDockerfile { .. } => {
+                return Err(ProviderError::Unsupported {
+                    provider: "boat",
+                    operation: "custom `env.dockerfile` Base Snapshots (boat.dev provisions full KVM VMs without Dockerfile builds; use `env.packages`, `mise`, and `env.setup`)",
+                });
+            }
+            BaseSnapshotBuild::CuratedDerived {
+                docker_mode: DockerMode::Host,
+                ..
+            } => {
+                return Err(ProviderError::InvalidResource(
+                    "`run.docker = \"host\"` is not supported on BoatProvider (hosted KVM VMs have no host Docker socket; use `docker = \"dind\"`)"
+                        .to_string(),
+                ));
+            }
+            BaseSnapshotBuild::CuratedDefault { .. } | BaseSnapshotBuild::CuratedDerived { .. } => {
+            }
+        }
+
+        let builder_tier = select_boat_machine_type(&spec.resources, self.cfg.machine_type)?;
+        let target_name = format_boat_base_snapshot_name(spec.arch, &spec.env_hash)?;
+        Ok((builder_tier, target_name))
+    }
 }
 
 enum BoatBootstrapAttempt {
@@ -2046,35 +2087,32 @@ impl Provider for BoatProvider {
         Ok(caps)
     }
 
+    async fn lookup_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        let (_builder_tier, target_name) = self.validate_base_snapshot_spec(spec)?;
+        if spec.force_rebuild {
+            return Ok(None);
+        }
+        if let Some(existing) = self.get_saved_snapshot(&target_name).await?
+            && existing.status.eq_ignore_ascii_case("ready")
+        {
+            return Ok(Some(SnapshotRef {
+                id: SnapshotId(existing.name.clone()),
+                tag: existing.name,
+                env_hash: spec.env_hash.clone(),
+                arch: spec.arch,
+            }));
+        }
+        Ok(None)
+    }
+
     async fn ensure_base_snapshot(
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
-        if spec.arch != TargetArch::X86_64 {
-            return Err(ProviderError::Unsupported {
-                provider: "boat",
-                operation: "non-x86_64 Base Snapshots (boat.dev VMs are x86_64 only)",
-            });
-        }
-
-        match &spec.build {
-            BaseSnapshotBuild::CustomImage { .. } => {
-                return Err(ProviderError::Unsupported {
-                    provider: "boat",
-                    operation: "custom `env.image` Base Snapshots (boat.dev provisions full KVM VMs without OCI image builds; use `env.packages`, `mise`, and `env.setup`)",
-                });
-            }
-            BaseSnapshotBuild::CustomDockerfile { .. } => {
-                return Err(ProviderError::Unsupported {
-                    provider: "boat",
-                    operation: "custom `env.dockerfile` Base Snapshots (boat.dev provisions full KVM VMs without Dockerfile builds; use `env.packages`, `mise`, and `env.setup`)",
-                });
-            }
-            BaseSnapshotBuild::CuratedDefault { .. } | BaseSnapshotBuild::CuratedDerived { .. } => {
-            }
-        }
-
-        let target_name = format_boat_base_snapshot_name(spec.arch, &spec.env_hash)?;
+        let (builder_tier, target_name) = self.validate_base_snapshot_spec(spec)?;
 
         if !spec.force_rebuild
             && let Some(existing) = self.get_saved_snapshot(&target_name).await?
@@ -2111,7 +2149,6 @@ impl Provider for BoatProvider {
             }
         }
 
-        let builder_tier = select_boat_machine_type(&spec.resources, self.cfg.machine_type)?;
         self.check_can_start_and_tier(Some(builder_tier), "ensure_base_snapshot")
             .await?;
 
@@ -2853,35 +2890,48 @@ impl Provider for BoatProvider {
                         .await?;
                 }
                 if need_supervisor || (enable_dind && need_docker) {
+                    let wait_for_docker = enable_dind && need_docker;
                     let sup_docker_cmd = build_boat_ensure_supervisor_and_docker_cmd(
-                        enable_dind && need_docker,
+                        wait_for_docker,
                         self.timeouts.ssh.as_secs(),
                         self.timeouts.dind.as_secs(),
                     );
-                    let budget = if enable_dind && need_docker {
-                        TimeoutBudget {
-                            duration: self.timeouts.dind.saturating_add(Duration::from_secs(10)),
-                            limit_name: "boat_dind_timeout",
-                            env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
-                        }
+                    let (budget, inner_timeout_secs) = if wait_for_docker {
+                        (
+                            TimeoutBudget {
+                                duration: self
+                                    .timeouts
+                                    .dind
+                                    .saturating_add(Duration::from_secs(10)),
+                                limit_name: "boat_dind_timeout",
+                                env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
+                            },
+                            self.timeouts.dind.as_secs(),
+                        )
                     } else {
-                        TimeoutBudget {
-                            duration: self.timeouts.ssh.max(Duration::from_secs(30)),
-                            limit_name: "boat_ssh_timeout",
-                            env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
-                        }
+                        (
+                            TimeoutBudget {
+                                duration: self.timeouts.ssh.max(Duration::from_secs(30)),
+                                limit_name: "boat_ssh_timeout",
+                                env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
+                            },
+                            self.timeouts.ssh.as_secs(),
+                        )
                     };
                     self.run_ssh_setup_step(
                         &cfg_guard.config_path,
                         &sup_docker_cmd,
                         budget,
-                        if enable_dind && need_docker {
+                        if wait_for_docker {
                             "supervisor + VM-native Docker startup"
                         } else {
                             "supervisor bootstrap"
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        map_boat_readiness_error(err, wait_for_docker, inner_timeout_secs)
+                    })?;
                 }
                 let exec_cmd = build_boat_exec_worker_cmd();
                 match self
@@ -3617,7 +3667,7 @@ fn build_boat_ensure_supervisor_and_docker_cmd(
                    i=$((i+1)); sleep 0.5; \
                  done; \
                  if [ \"$ready\" != 1 ]; then \
-                   echo 'Boat VM-native Docker daemon did not become ready in time' >&2; return 1; \
+                   echo 'docker_ready_timeout: Boat VM-native Docker daemon did not become ready within {dind_timeout_secs}s (boat_dind_timeout; configure via OFFRIG_BOAT_DIND_TIMEOUT_SECS)' >&2; return 1; \
                  fi; \
                  start_sup_only \"$1\" \"$2\"; \
                else \
@@ -3783,6 +3833,40 @@ fn map_boat_sandbox_state(state_lower: &str, data_expired: bool) -> SandboxState
         "archived" | "archiving" => SandboxState::Archived,
         "init" | "provisioning" | "provisioned" | "cloning" => SandboxState::Created,
         other => SandboxState::Other(other.to_string()),
+    }
+}
+
+fn map_boat_readiness_error(
+    err: ProviderError,
+    wait_for_docker: bool,
+    timeout_secs: u64,
+) -> ProviderError {
+    let (limit, env_var) = if wait_for_docker {
+        ("boat_dind_timeout", ENV_BOAT_DIND_TIMEOUT_SECS)
+    } else {
+        ("boat_ssh_timeout", ENV_BOAT_SSH_TIMEOUT_SECS)
+    };
+    match err {
+        ProviderError::Timeout { .. } => ProviderError::Timeout {
+            limit,
+            timeout_secs,
+            env_var,
+        },
+        ProviderError::Transport(msg)
+            if msg.contains("docker_ready_timeout")
+                || msg.contains("did not become ready in time")
+                || msg.contains("timed out waiting for") =>
+        {
+            ProviderError::Timeout {
+                limit,
+                timeout_secs,
+                env_var,
+            }
+        }
+        ProviderError::Transport(msg) if msg.contains("OFFRIG_DOCKER_TIMEOUT_SECS") => {
+            ProviderError::Transport(msg.replace("OFFRIG_DOCKER_TIMEOUT_SECS", env_var))
+        }
+        other => other,
     }
 }
 
@@ -4409,5 +4493,61 @@ mod tests {
             None,
             None
         ));
+    }
+
+    #[test]
+    fn boat_readiness_errors_map_to_named_boat_timeout_limits() {
+        let dind_err = map_boat_readiness_error(
+            ProviderError::Transport(
+                "Boat supervisor + VM-native Docker startup failed: docker_ready_timeout"
+                    .to_string(),
+            ),
+            true,
+            120,
+        );
+        assert!(
+            matches!(
+                dind_err,
+                ProviderError::Timeout {
+                    limit: "boat_dind_timeout",
+                    timeout_secs: 120,
+                    env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
+                }
+            ),
+            "{dind_err}"
+        );
+
+        let sup_err = map_boat_readiness_error(
+            ProviderError::Transport(
+                "offrigd wait-ready timed out waiting for supervisor (OFFRIG_DOCKER_TIMEOUT_SECS)"
+                    .to_string(),
+            ),
+            false,
+            30,
+        );
+        assert!(
+            matches!(
+                sup_err,
+                ProviderError::Timeout {
+                    limit: "boat_ssh_timeout",
+                    timeout_secs: 30,
+                    env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
+                }
+            ),
+            "{sup_err}"
+        );
+
+        let rewritten = map_boat_readiness_error(
+            ProviderError::Transport(
+                "supervisor failed; increase OFFRIG_DOCKER_TIMEOUT_SECS".to_string(),
+            ),
+            true,
+            120,
+        );
+        assert!(
+            rewritten.to_string().contains(ENV_BOAT_DIND_TIMEOUT_SECS)
+                && !rewritten.to_string().contains("OFFRIG_DOCKER_TIMEOUT_SECS"),
+            "{rewritten}"
+        );
     }
 }

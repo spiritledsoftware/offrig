@@ -1173,6 +1173,83 @@ async fn boat_curated_base_snapshot_build_cleanup_and_custom_oci_rejection() {
         assert!(st.command_stdins[1].contains("mise install"));
     }
 
+    // `lookup_base_snapshot` hits ready cached snapshots without building, misses on
+    // `force_rebuild` or non-ready, and validates unsupported specs upfront.
+    let cached_hit = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_hit.as_ref().map(|r| r.tag.as_str()),
+        Some("offrig-base-amd64-111122223333")
+    );
+    let force_miss = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: true,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert!(force_miss.is_none());
+    let host_docker_err = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDerived {
+                base_dockerfile: "FROM ubuntu:24.04".to_string(),
+                base_env_hash: base_hash.to_string(),
+                docker_mode: DockerMode::Host,
+                packages: vec![],
+                mise_files: vec![],
+                setup: None,
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(host_docker_err, ProviderError::InvalidResource(_)),
+        "{host_docker_err}"
+    );
+    let oversized_err = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec {
+                cpu: Some(32),
+                memory_mib: None,
+                disk_mib: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(oversized_err, ProviderError::InvalidResource(_)),
+        "{oversized_err}"
+    );
+
     // Failure during setup STILL unconditionally deletes the builder VM and redacts secrets.
     state.lock().unwrap().fail_next_command_exit = Some(1);
     let fail_err = provider
