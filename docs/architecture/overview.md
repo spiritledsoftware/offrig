@@ -86,7 +86,7 @@ Each major seam hides substantial machinery behind a narrow interface and has at
 
 ### Command Grammar
 
-- **Direct offload:** `offrig [flags] <cmd...>` offloads `<cmd...>` directly whenever `<cmd>` is not a reserved subcommand.
+- **Direct offload:** `offrig [flags] <cmd...>` offloads `<cmd...>` directly whenever `<cmd>` is not a reserved subcommand. Near-miss built-in subcommand typos fail fast with exit `125` unless `--` or `run` is used.
 - **Unambiguous offload (recommended for agents and scripts):** `offrig [flags] -- <cmd...>` or `offrig run [flags] <cmd...>`.
 - **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `version`.
 
