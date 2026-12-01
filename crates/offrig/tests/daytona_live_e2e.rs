@@ -318,8 +318,21 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
             "expected Saved Snapshot `{saved_name}` in list"
         );
 
-        // 4. Archive -> verify `SandboxState::Archived` -> transparent unarchive via `start_sandbox`
+        // 4. Stop -> verify immediate `SandboxState::Stopped` -> Archive -> verify `SandboxState::Archived` -> transparent unarchive via `start_sandbox`
         p.stop_sandbox(&sb.id).await.expect("stop_sandbox");
+        let stopped = p
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(format!("livewt{suffix}")),
+                ..Default::default()
+            })
+            .await
+            .expect("list_sandboxes immediately after stop_sandbox");
+        assert!(
+            stopped
+                .iter()
+                .any(|s| s.id == sb.id && s.state == SandboxState::Stopped),
+            "Sandbox should report Stopped immediately after stop_sandbox without sleep"
+        );
         let http = reqwest::Client::new();
         let archive_url = format!(
             "{}/sandbox/{}/archive",
