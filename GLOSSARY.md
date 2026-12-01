@@ -69,5 +69,5 @@ Applying remote additions, edits, and deletions on synced paths back to the loca
 _Avoid_: reverse sync, pull-back, download
 
 **Shim**:
-An opt-in wrapper executable installed by `offrig shim` that transparently forwards matching commands to `offrig` inside configured **Worktrees** and falls through to the local binary elsewhere.
+An opt-in wrapper executable installed by `offrig shim` that transparently routes matching commands inside configured **Worktrees** either locally or to a remote **Rig** (automatically spilling over under host load or always offloading per user policy) and falls through to the local binary elsewhere.
 _Avoid_: alias, proxy command, interceptor

@@ -1,6 +1,7 @@
-//! Management subcommands (`snap`, `sandbox`, `rig`, `init`, `status`) and their
+//! Management subcommands (`snap`, `sandbox`, `rig`, `doctor`, `init`, `status`) and their
 //! `schema_version: 1` JSON envelopes.
 
+pub mod doctor;
 pub mod rig;
 
 use std::fs;

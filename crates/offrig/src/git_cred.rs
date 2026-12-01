@@ -98,6 +98,7 @@ impl GitCredentialProvider for LocalGitCredentialProvider {
         let mut cmd = Command::new(&self.git_bin);
         cmd.args(["credential", "fill"])
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("OFFRIG_SHIM", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -5,7 +5,7 @@ This document details how `offrig` delivers and talks to the **Worker** (`offrig
 ## Worker Sidecar Delivery (`offrigd`)
 
 - `offrigd` is compiled as a static `linux-musl` binary for both `x86_64` and `aarch64` (<5 MiB stripped).
-- Release artifacts and the Homebrew formula ship `offrigd` sidecars alongside `offrig` (cached under `~/.cache/offrig/workers/<version>/offrigd-<arch>`, verified by SHA-256; local dev builds resolve directly from `target/`).
+- Release archives and the Homebrew formula bundle both `libexec/offrigd-linux-aarch64` and `libexec/offrigd-linux-x86_64` alongside `libexec/offrigd.sha256` ([`ADR-0015`](../adr/0015-load-aware-shim-spillover-and-libexec-sidecar-packaging.md)). `WorkerSidecarLocator` checks `OFFRIG_WORKER_BIN`, canonical/raw `../libexec/`, sibling binaries, versioned cache (`$OFFRIG_CACHE_DIR` → `$XDG_CACHE_HOME/offrig` → `$HOME/.cache/offrig`, under `workers/<version>/`), and Cargo `target/` dev builds. Whenever `offrigd.sha256` sits beside a candidate (or lists a missing `../libexec/` binary), SHA-256 verification fails closed without falling back to unverified caches.
 - `offrigd` is **not** baked into Layer-0 **Base Snapshot** hashes. On `local` and `ssh` (`DockerProvider`), `offrig` injects the matching static binary for the **Rig**'s target architecture into `/usr/local/lib/offrig/offrigd` (`root:root`, `0755`) before `start_sandbox` so PID 1 can launch `offrigd supervisor`. On every `open_worker_stream` (across `local`, `ssh`, and `daytona`), `offrig` checks the installed **Worker** version/fingerprint and atomically replaces `/usr/local/lib/offrig/offrigd` (upload temp file + rename, avoiding `ETXTBSY` while PID 1 runs) if missing or mismatched ([ADR-0008](../adr/0008-non-root-sandbox-user-and-prestart-worker-injection.md)).
 - Upgrading `offrig` therefore never invalidates existing **Base Snapshots** or **Deps Snapshots**, and arbitrary user `image = "..."` or `Dockerfile` configs work unchanged.
 
@@ -81,10 +81,10 @@ Every **Provider** adapter returns one raw `AsyncRead + AsyncWrite` byte stream 
 - Reverse (`-R 5432`, `-R 5432:localhost:5432`): `offrigd` binds `127.0.0.1:<remote_port>` inside the **Sandbox** and opens `yamux` stream `0x06` back to the **Local daemon**, which dials `127.0.0.1:<local_port>`.
 - Because all tunnels ride inside the single `offrigd` `yamux` session, `-p` and `-R` behave identically across `local`, `ssh`, and `daytona` without opening host ports or depending on Daytona create-time port declarations.
 
-## Opt-in Command Shims (`offrig shim`)
+## Opt-in Load-Aware Command Shims (`offrig shim`)
 
-- `offrig shim install pnpm cargo pytest` places lightweight wrapper executables in `~/.local/share/offrig/shims/` (enabled via `eval "$(offrig shim env)"` or adding the directory to `PATH`).
-- Each **Shim** checks:
-  1. `OFFRIG_IN_SANDBOX=1` is **not** set (prevents recursion inside remote **Sandboxes**).
-  2. Current directory (or an ancestor) contains `offrig.toml` OR `OFFRIG_SHIM=1` is set.
-  3. If both hold, `exec offrig -- <cmd> "$@"`; otherwise resolve and `exec` the next real `<cmd>` on `PATH`.
+- `offrig shim install pnpm cargo pytest` writes `# offrig-shim v1` POSIX `/bin/sh` wrappers to `$XDG_DATA_HOME/offrig/shims/` (or `~/.local/share/offrig/shims/`, overridable via `OFFRIG_SHIM_DIR`, enabled via `eval "$(offrig shim env)"`) and forbids infrastructure commands (`offrig`, `offrigd`, `sh`, `ssh`, `git`).
+- Each **Shim** fast-paths `OFFRIG_IN_SANDBOX=1` and `OFFRIG_SHIM=off|0` directly in `/bin/sh` (stripping the shim directory from `PATH` and `exec`ing the next real binary) and otherwise resolves `offrig` dynamically so `brew upgrade offrig` never breaks installed shims, invoking hidden pre-scanned `offrig shim exec <cmd> -- "$@"` ([`ADR-0015`](../adr/0015-load-aware-shim-spillover-and-libexec-sidecar-packaging.md)).
+- Inside an activated **Worktree** (`offrig.toml` / `offrig.local.toml` present, or explicit `OFFRIG_SHIM`), user-local `[shim]` policy (`mode = "auto" | "always" | "off"`, default `"auto"`) routes commands:
+  1. `auto` stays local whenever the effective **Rig** uses the `local` **Provider**, and spills to a remote **Rig** (`ssh` / `daytona`) when normalized 1-minute CPU load (`max_load_ratio`, default `0.75`), available RAM (`min_free_memory_percent`, default `20%`), or kernel-released `flock` local concurrency slots (`max_local_concurrent`, default `2`, with `O_CLOEXEC` preserved via `spawn` + wait) trigger.
+  2. If a remote **Rig** fails *before* `RunStarted` in `auto` mode due to Rig/Provider/transport/sidecar/Local-daemon unavailability, the **Shim** warns on `stderr` and falls back locally bypassing the slot cap (never on config, ADR-0005, secret, exit-`124`/`126`/`127`, or post-start failures).

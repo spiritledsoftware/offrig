@@ -91,6 +91,25 @@ impl OffrigError {
         }
     }
 
+    /// Return `true` when this error reflects Rig, Provider, transport, sidecar, or I/O
+    /// unavailability rather than config/CLI/remote-command/Write-back failure (`ADR-0015`).
+    pub fn is_provider_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider(
+                ProviderError::DaemonUnreachable(_)
+                    | ProviderError::Transport(_)
+                    | ProviderError::Timeout { .. }
+                    | ProviderError::WorkerSidecar(_)
+            ) | Self::Protocol(
+                ProtocolError::Io(_)
+                    | ProtocolError::SessionClosed
+                    | ProtocolError::Transport(_)
+                    | ProtocolError::ProtocolMismatch { .. }
+            ) | Self::Io(_)
+        )
+    }
+
     /// Redact any resolved secret values from this error's message while preserving its
     /// exit code and classification (`ADR-0005`, `ADR-0014`).
     pub fn redact_with(self, secret_values: &[&str]) -> Self {

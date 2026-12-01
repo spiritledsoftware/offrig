@@ -119,7 +119,7 @@ Without an `offrig.toml`, `offrig` inspects the **Worktree** and constructs an *
 ### Local Trust Boundary
 
 - `offrig` **never** dumps the laptop's full `env` into a **Sandbox**. Only explicitly allowlisted variable names (`run.env`, CLI `-e`) and declared secrets (`run.secrets`, CLI `--secret`) cross the wire.
-- **Checked-in `offrig.toml` cannot execute local commands:** `[secrets.<NAME>]` resolver definitions (`env`, `file`, `cmd`) and `allow_host_docker = true` are read strictly from `~/.config/offrig/config.toml` and gitignored `offrig.local.toml` ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)).
+- **Checked-in `offrig.toml` cannot execute local commands or hijack host routing:** `[secrets.<NAME>]` resolver definitions (`env`, `file`, `cmd`), `[git].credential_hosts`, `[shim]` routing policy, and `allow_host_docker = true` are read strictly from `~/.config/offrig/config.toml` and gitignored `offrig.local.toml` ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md), [ADR-0015](../adr/0015-load-aware-shim-spillover-and-libexec-sidecar-packaging.md)).
 - Missing secret definitions fail before the **Run** starts with a clear message naming the missing secret and where to define it.
 
 ### Ephemeral Git Credentials

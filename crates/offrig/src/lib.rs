@@ -8,6 +8,7 @@ pub mod loopback;
 pub mod provider;
 pub mod runner;
 pub mod secrets;
+pub mod shim;
 pub mod snapshot;
 pub mod sync;
 pub mod telemetry;
@@ -19,9 +20,10 @@ use std::sync::Arc;
 use offrig_protocol::PROTOCOL_VERSION;
 
 use crate::cli::{
-    DaemonCommand, JsonMode, ParsedCommand, RigCommand, SandboxCommand, SnapCommand, SyncCommand,
-    parse_argv,
+    DaemonCommand, JsonMode, ParsedCommand, RigCommand, SandboxCommand, ShimCommand, SnapCommand,
+    SyncCommand, parse_argv,
 };
+use crate::commands::doctor::run_doctor;
 use crate::commands::rig::run_rig;
 use crate::commands::{emit_management_error, run_init, run_sandbox, run_snap, run_status};
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
@@ -99,6 +101,31 @@ pub async fn run_cli() -> ExitCode {
                 Ok(outcome) => {
                     print!("{}", outcome.output);
                     ExitCode::from(outcome.exit_code)
+                }
+                Err(err) => {
+                    emit_management_error(wants_json, &err);
+                    ExitCode::from(err.exit_code())
+                }
+            }
+        }
+        ParsedCommand::Doctor(args) => match run_doctor(&args).await {
+            Ok(outcome) => {
+                print!("{}", outcome.output);
+                ExitCode::from(outcome.exit_code)
+            }
+            Err(err) => {
+                emit_management_error(args.json, &err);
+                ExitCode::from(err.exit_code())
+            }
+        },
+        ParsedCommand::Shim(cmd) => {
+            let wants_json = matches!(cmd, ShimCommand::Ls { json: true });
+            match shim::run_shim(&cmd).await {
+                Ok((out, code)) => {
+                    if !out.is_empty() {
+                        print!("{out}");
+                    }
+                    ExitCode::from(code)
                 }
                 Err(err) => {
                     emit_management_error(wants_json, &err);

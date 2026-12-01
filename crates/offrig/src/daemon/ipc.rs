@@ -207,6 +207,7 @@ pub enum DaemonErrorKind {
     Cli,
     Config,
     SandboxNotFound,
+    ProviderUnavailable,
     #[default]
     Other,
 }
@@ -228,6 +229,7 @@ impl DaemonErrorKind {
             OffrigError::Provider(crate::provider::ProviderError::SandboxNotFound(_)) => {
                 Self::SandboxNotFound
             }
+            other if other.is_provider_unavailable() => Self::ProviderUnavailable,
             _ => Self::Other,
         }
     }

@@ -43,7 +43,7 @@ pub enum JsonMode {
     name = "offrig",
     version,
     about = "Offload local commands onto snapshotted remote containers and VMs",
-    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|init|status|version> [ARGS]..."
+    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|version> [ARGS]..."
 )]
 pub struct RunArgs {
     /// Target Rig name (overrides `offrig.local.toml`, `offrig.toml`, and `config.toml`).
@@ -636,6 +636,88 @@ pub enum RigCommand {
     },
 }
 
+/// Shell dialect accepted by `offrig shim env --shell <sh|bash|zsh|fish>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShimShellArg {
+    Sh,
+    Bash,
+    Zsh,
+    Fish,
+}
+
+/// Arguments for `offrig shim`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig shim",
+    about = "Manage opt-in load-aware PATH Shims for developer and agent commands"
+)]
+pub struct ShimCli {
+    #[command(subcommand)]
+    pub command: ShimCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ShimCommand {
+    /// Install or refresh managed `# offrig-shim` wrapper scripts in `<shim_dir>`.
+    Install {
+        /// Overwrite existing non-offrig regular files or symlinks (never overwrites directories).
+        #[arg(long)]
+        force: bool,
+        /// Command names to shim (e.g. `pnpm cargo`).
+        #[arg(required = true, value_name = "CMD")]
+        commands: Vec<String>,
+    },
+    /// Remove managed `# offrig-shim` wrapper scripts from `<shim_dir>`.
+    Remove {
+        /// Remove all managed `# offrig-shim` wrappers from `<shim_dir>`.
+        #[arg(long, conflicts_with = "commands")]
+        all: bool,
+        /// Explicit command names to remove.
+        #[arg(
+            value_name = "CMD",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        commands: Vec<String>,
+    },
+    /// List installed Shims, PATH activation status, routing thresholds, and local fallback binaries.
+    Ls {
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print an idempotent shell snippet prepending `<shim_dir>` onto PATH.
+    Env {
+        /// Target shell (`sh`, `bash`, `zsh`, or `fish`; auto-detected from `$SHELL` if omitted).
+        #[arg(long, value_enum)]
+        shell: Option<ShimShellArg>,
+    },
+    /// Internal shim execution trampoline invoked by generated wrappers (pre-scanned before clap).
+    #[command(hide = true)]
+    Exec { command: String, args: Vec<String> },
+}
+
+/// Arguments for top-level `offrig doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig doctor",
+    about = "Run read-only end-to-end workstation and Rig diagnostics"
+)]
+pub struct DoctorArgs {
+    /// Probe only the named Rig.
+    #[arg(long, value_name = "NAME", conflicts_with = "all")]
+    pub rig: Option<String>,
+    /// Probe implicit `local` plus all explicitly configured Rigs.
+    #[arg(long, conflicts_with = "rig")]
+    pub all: bool,
+    /// Skip all live Rig probes (suitable for sandboxed checks such as Homebrew `test do`).
+    #[arg(long)]
+    pub offline: bool,
+    /// Emit schema_version 1 JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
@@ -653,6 +735,8 @@ pub enum ParsedCommand {
     Daemon(DaemonCommand),
     Init(InitArgs),
     Status(StatusArgs),
+    Doctor(DoctorArgs),
+    Shim(ShimCommand),
     Loopback {
         worker: Option<PathBuf>,
         cmd: Vec<String>,
@@ -804,17 +888,43 @@ fn parse_tokens(
                     Err(help) => Ok(ParsedCommand::Help(help)),
                 };
             }
-            other if RESERVED_SUBCOMMANDS.contains(&other) => {
-                return Err(Box::new(CliParseError {
-                    error: OffrigError::Cli(format!(
-                        "`offrig {other}` is a reserved subcommand and is not implemented yet. \
-                         Use `offrig -- {other} ...` to run a remote command named `{other}`."
-                    )),
-                    json_mode: None,
-                    report_file: None,
-                    rig: "local".to_string(),
-                    management_json: false,
-                }));
+            "doctor" => {
+                return match parse_subcommand_clap::<DoctorArgs>("offrig doctor", &tokens[1..])? {
+                    Ok(args) => Ok(ParsedCommand::Doctor(args)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "shim" => {
+                // Pre-scan `offrig shim exec <CMD> [--] [ARGS...]` before clap so wrapped
+                // flags like `--help` or `--json` pass verbatim to `<CMD>`.
+                if tokens.get(1).map(String::as_str) == Some("exec") {
+                    let Some(cmd_name) = tokens.get(2) else {
+                        return Err(Box::new(CliParseError {
+                            error: OffrigError::Cli(
+                                "`offrig shim exec` requires a command name (`offrig shim exec <CMD> -- [ARGS...]`)"
+                                    .to_string(),
+                            ),
+                            json_mode: None,
+                            report_file: None,
+                            rig: "local".to_string(),
+                            management_json: false,
+                        }));
+                    };
+                    let tail = &tokens[3..];
+                    let args = if tail.first().map(String::as_str) == Some("--") {
+                        tail[1..].to_vec()
+                    } else {
+                        tail.to_vec()
+                    };
+                    return Ok(ParsedCommand::Shim(ShimCommand::Exec {
+                        command: cmd_name.clone(),
+                        args,
+                    }));
+                }
+                return match parse_subcommand_clap::<ShimCli>("offrig shim", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Shim(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
             }
             _ => {}
         }
@@ -1035,8 +1145,9 @@ fn render_top_level_help() -> String {
     text.push_str(
         "  status    Show active Rig, Worktree, Environment, Deps Snapshot, and Sandbox status\n",
     );
+    text.push_str("  doctor    Run read-only end-to-end workstation and Rig diagnostics\n");
+    text.push_str("  shim      Manage opt-in load-aware PATH Shims (install/remove/ls/env)\n");
     text.push_str("  version   Print CLI and wire protocol version information\n");
-    text.push_str("  doctor, shim  (reserved, planned M6)\n");
     text
 }
 
@@ -1202,9 +1313,9 @@ mod tests {
 
     #[test]
     fn guards_reserved_subcommands_conflicts_and_preserves_json_error_context() {
-        let err = parse_argv(["offrig", "doctor"]).unwrap_err();
+        let err = parse_argv(["offrig", "--json", "doctor"]).unwrap_err();
         assert_eq!(err.error.exit_code(), 125);
-        assert!(err.error.to_string().contains("offrig -- doctor"));
+        assert!(err.error.to_string().contains("offrig [OPTIONS] -- doctor"));
 
         let err2 = parse_argv(["offrig", "--json", "shell"]).unwrap_err();
         assert_eq!(err2.json_mode, Some(JsonMode::Summary));
@@ -1216,6 +1327,77 @@ mod tests {
         let err4 = parse_argv(["offrig", "--json", "--unknown-flag", "echo"]).unwrap_err();
         assert_eq!(err4.json_mode, Some(JsonMode::Summary));
         assert_eq!(err4.error.exit_code(), 125);
+    }
+
+    #[test]
+    fn parses_m6_shim_and_doctor_subcommands_and_preserves_shim_exec_flags() {
+        assert!(matches!(
+            parse_argv(["offrig", "doctor", "--offline", "--json"]).unwrap(),
+            ParsedCommand::Doctor(DoctorArgs {
+                rig: None,
+                all: false,
+                offline: true,
+                json: true,
+            })
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "doctor", "--rig", "box"]).unwrap(),
+            ParsedCommand::Doctor(DoctorArgs {
+                rig: Some(r),
+                all: false,
+                ..
+            }) if r == "box"
+        ));
+        assert!(parse_argv(["offrig", "doctor", "--rig", "box", "--all"]).is_err());
+
+        assert!(matches!(
+            parse_argv(["offrig", "shim", "install", "--force", "pnpm", "cargo"]).unwrap(),
+            ParsedCommand::Shim(ShimCommand::Install { force: true, commands })
+                if commands == vec!["pnpm", "cargo"]
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "shim", "remove", "--all"]).unwrap(),
+            ParsedCommand::Shim(ShimCommand::Remove { all: true, commands }) if commands.is_empty()
+        ));
+        assert!(parse_argv(["offrig", "shim", "remove"]).is_err());
+        assert!(parse_argv(["offrig", "shim", "remove", "--all", "pnpm"]).is_err());
+        assert!(matches!(
+            parse_argv(["offrig", "shim", "ls", "--json"]).unwrap(),
+            ParsedCommand::Shim(ShimCommand::Ls { json: true })
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "shim", "env", "--shell", "fish"]).unwrap(),
+            ParsedCommand::Shim(ShimCommand::Env {
+                shell: Some(ShimShellArg::Fish)
+            })
+        ));
+
+        // Hidden `shim exec` pre-scans before clap so `--help` and `--json` pass verbatim.
+        assert_eq!(
+            parse_argv([
+                "offrig", "shim", "exec", "pnpm", "--", "--help", "--json", "-V"
+            ])
+            .unwrap(),
+            ParsedCommand::Shim(ShimCommand::Exec {
+                command: "pnpm".to_string(),
+                args: vec!["--help".to_string(), "--json".to_string(), "-V".to_string()],
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "shim", "exec", "cargo", "--help"]).unwrap(),
+            ParsedCommand::Shim(ShimCommand::Exec {
+                command: "cargo".to_string(),
+                args: vec!["--help".to_string()],
+            })
+        );
+        assert!(parse_argv(["offrig", "shim", "exec"]).is_err());
+
+        // `shim` and `doctor` remain guarded when preceded by Run flags without `--`.
+        assert!(parse_argv(["offrig", "--json", "shim"]).is_err());
+        assert!(matches!(
+            parse_argv(["offrig", "--", "shim", "foo"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["shim", "foo"]
+        ));
     }
 
     #[test]

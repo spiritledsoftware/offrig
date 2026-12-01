@@ -50,6 +50,19 @@ impl WorktreeLayout {
     pub fn discover(cwd: &Path) -> Result<Self, OffrigError> {
         let canonical_cwd = fs::canonicalize(cwd)?;
         let root = find_git_worktree_root(&canonical_cwd).unwrap_or_else(|| canonical_cwd.clone());
+        Self::from_canonical_paths(canonical_cwd, root)
+    }
+
+    /// Construct a [`WorktreeLayout`] anchored at an explicit enclosing **Worktree** `root`
+    /// (for non-git directories with an ancestor `offrig.toml` / `offrig.local.toml`),
+    /// computing `worktree_hash`, `repo_slug`, `repo_id`, and `relative_cwd` from `root`.
+    pub fn discover_with_root(cwd: &Path, root: &Path) -> Result<Self, OffrigError> {
+        let canonical_cwd = fs::canonicalize(cwd)?;
+        let canonical_root = fs::canonicalize(root)?;
+        Self::from_canonical_paths(canonical_cwd, canonical_root)
+    }
+
+    fn from_canonical_paths(canonical_cwd: PathBuf, root: PathBuf) -> Result<Self, OffrigError> {
         let rel = canonical_cwd.strip_prefix(&root).ok().and_then(|p| {
             if p.as_os_str().is_empty() {
                 None
