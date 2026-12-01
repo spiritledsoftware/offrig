@@ -25,6 +25,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use crate::config::{DockerMode, validate_ssh_host};
 use crate::provider::base_image::{
     DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile, render_runtime_user_drop_snippet,
+    shell_single_quote,
 };
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
@@ -74,7 +75,7 @@ const SSH_STDERR_RING_LIMIT: usize = 8 * 1024;
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
 const STREAM_GO_SENTINEL: &str = "OFFRIG_STREAM_GO";
 const NEED_SETUP_PREFIX: &str = "OFFRIG_NEED_SETUP:";
-const DIND_READY_CHECK_EXPR: &str = "[ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && kill -0 \"$(cat /var/run/docker.pid)\" 2>/dev/null";
+const DIND_READY_CHECK_EXPR: &str = "[ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && _dpid=$(cat /var/run/docker.pid 2>/dev/null) && [ -n \"$_dpid\" ] && [ -d \"/proc/$_dpid\" ]";
 
 const LBL_MANAGED: &str = "dev.offrig.managed";
 const LBL_KIND: &str = "dev.offrig.kind";
@@ -109,7 +110,7 @@ pub struct DaytonaProviderConfig {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DaytonaTimeouts {
+struct DaytonaRuntimeLimits {
     http: Duration,
     build: Duration,
     snapshot: Duration,
@@ -121,7 +122,7 @@ struct DaytonaTimeouts {
     max_pages: usize,
 }
 
-impl DaytonaTimeouts {
+impl DaytonaRuntimeLimits {
     fn from_env() -> Result<Self, ProviderError> {
         let http_secs = parse_optional_timeout_env(ENV_DAYTONA_HTTP_TIMEOUT_SECS)?
             .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS);
@@ -591,7 +592,7 @@ struct SshAccessDto {
 
 pub struct DaytonaProvider {
     cfg: DaytonaProviderConfig,
-    timeouts: DaytonaTimeouts,
+    timeouts: DaytonaRuntimeLimits,
     client: Client,
     ssh_bin: String,
     cached_region_ssh_gateway: Mutex<Option<String>>,
@@ -600,7 +601,7 @@ pub struct DaytonaProvider {
 
 impl DaytonaProvider {
     pub fn new(cfg: DaytonaProviderConfig) -> Result<Self, ProviderError> {
-        let timeouts = DaytonaTimeouts::from_env()?;
+        let timeouts = DaytonaRuntimeLimits::from_env()?;
         let connect_timeout = timeouts.http.min(Duration::from_secs(10));
         let client = Client::builder()
             .connect_timeout(connect_timeout)
@@ -624,54 +625,76 @@ impl DaytonaProvider {
         })
     }
 
-    /// Resolve a configured `--target` (which may be a Daytona region `id` or `name`)
-    /// to its canonical region `id`, caching the lookup for subsequent list/create calls.
-    async fn resolve_effective_target_id(&self) -> Result<Option<String>, ProviderError> {
-        let Some(ref target) = self.cfg.target else {
-            return Ok(None);
+    /// Fetch `GET /regions`, validate and resolve `self.cfg.target` (matching region `id`
+    /// or display `name`), and cache both the canonical region `id` and SSH gateway URL.
+    /// Returns `(api_version_header, resolved_target_id)`.
+    async fn fetch_and_resolve_regions(
+        &self,
+        op: &str,
+    ) -> Result<(Option<String>, Option<String>), ProviderError> {
+        let (reg_status, reg_ver, reg_body) = self
+            .send_request(Method::GET, "/regions", None, true)
+            .await?;
+        if !reg_status.is_success() {
+            return Err(self.map_http_error(reg_status, &reg_body, op, NotFoundKind::Generic));
+        }
+        let regions: Vec<RegionDto> = serde_json::from_str(&reg_body).map_err(|err| {
+            ProviderError::DaemonUnreachable(format!(
+                "invalid Daytona `/regions` JSON response: {err}"
+            ))
+        })?;
+
+        let resolved_id = if let Some(ref target) = self.cfg.target {
+            if let Some(found) = regions
+                .iter()
+                .find(|r| r.id == *target || r.name == *target)
+            {
+                if let Ok(mut guard) = self.resolved_target_region_id.lock() {
+                    *guard = Some(found.id.clone());
+                }
+                if let Some(ref gw) = found.ssh_gateway_url
+                    && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
+                {
+                    *guard = Some(gw.clone());
+                }
+                Some(found.id.clone())
+            } else {
+                let names: Vec<&str> = regions.iter().map(|r| r.id.as_str()).collect();
+                return Err(ProviderError::DaemonUnreachable(format!(
+                    "configured Daytona target `{target}` not found at {}; available regions: {}",
+                    self.cfg.api_url,
+                    if names.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                )));
+            }
+        } else {
+            if let Some(first_gw) = regions.iter().find_map(|r| r.ssh_gateway_url.clone())
+                && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
+            {
+                *guard = Some(first_gw);
+            }
+            None
         };
+
+        Ok((reg_ver, resolved_id))
+    }
+
+    /// Resolve a configured `--target` (which may be a Daytona region `id` or `name`)
+    /// to its canonical region `id`, using the cached lookup when available.
+    async fn resolve_effective_target_id(&self) -> Result<Option<String>, ProviderError> {
+        if self.cfg.target.is_none() {
+            return Ok(None);
+        }
         if let Ok(guard) = self.resolved_target_region_id.lock()
             && let Some(ref cached) = *guard
         {
             return Ok(Some(cached.clone()));
         }
-        let (reg_status, _, reg_body) = self
-            .send_request(Method::GET, "/regions", None, true)
-            .await?;
-        if !reg_status.is_success() {
-            return Err(self.map_http_error(
-                reg_status,
-                &reg_body,
-                "regions",
-                NotFoundKind::Generic,
-            ));
-        }
-        let regions: Vec<RegionDto> = serde_json::from_str(&reg_body)
-            .map_err(|err| ProviderError::Other(format!("invalid Daytona /regions JSON: {err}")))?;
-        let Some(found) = regions
-            .iter()
-            .find(|r| r.id == *target || r.name == *target)
-        else {
-            let names: Vec<&str> = regions.iter().map(|r| r.id.as_str()).collect();
-            return Err(ProviderError::DaemonUnreachable(format!(
-                "configured Daytona target `{target}` not found at {}; available regions: {}",
-                self.cfg.api_url,
-                if names.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    names.join(", ")
-                }
-            )));
-        };
-        if let Some(ref gw) = found.ssh_gateway_url
-            && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
-        {
-            *guard = Some(gw.clone());
-        }
-        if let Ok(mut guard) = self.resolved_target_region_id.lock() {
-            *guard = Some(found.id.clone());
-        }
-        Ok(Some(found.id.clone()))
+        let (_, resolved) = self.fetch_and_resolve_regions("regions").await?;
+        Ok(resolved)
     }
 
     fn redact(&self, text: &str, extra_secrets: &[&str]) -> String {
@@ -1347,15 +1370,7 @@ impl DaytonaProvider {
         ssh_token: &str,
     ) -> Result<(), ProviderError> {
         let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let remote_cmd = format!(
-            "sh -eu -c 'SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
-             TMP=\"/usr/local/lib/offrig/.offrigd.tmp.{nonce}.$$\"; \
-             $SUDO mkdir -p /usr/local/lib/offrig; \
-             if ! $SUDO sh -eu -c \"cat > \\\"$TMP\\\" && chown 0:0 \\\"$TMP\\\" && chmod 0755 \\\"$TMP\\\" && mv -f \\\"$TMP\\\" {WORKER_REMOTE_PATH}\"; then \
-               $SUDO rm -f \"$TMP\" 2>/dev/null || true; exit 1; \
-             fi; \
-             {WORKER_REMOTE_PATH} --fingerprint'"
-        );
+        let remote_cmd = build_upload_worker_shell_cmd(nonce);
         let out = self
             .run_ssh_command_with_input(
                 cfg_path,
@@ -1385,37 +1400,7 @@ impl DaytonaProvider {
         ssh_token: &str,
     ) -> Result<(), ProviderError> {
         let timeout_secs = self.timeouts.dind.as_secs();
-        let dind_ready_escaped = DIND_READY_CHECK_EXPR
-            .replace('"', "\\\"")
-            .replace("$(", "\\$(");
-        let remote_cmd = format!(
-            "sh -eu -c '\
-             SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
-             if [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
-               IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
-               SOCKET_USER=\"${{_uid:-0}}:${{_gid:-0}}\"; \
-             else \
-               SOCKET_USER=\"$(id -u):$(id -g)\"; \
-             fi; \
-             $SUDO sh -eu -c \"\
-               mkdir -p /run/offrig /var/log; \
-               start_dind() {{ \
-                 if {dind_ready_escaped}; then \
-                   return 0; \
-                 fi; \
-                 rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
-                 nohup {WORKER_REMOTE_PATH} supervisor --dind --socket-user \\\"$SOCKET_USER\\\" </dev/null >/var/log/offrig-dind-supervisor.log 2>&1 & \
-               }}; \
-               if command -v flock >/dev/null 2>&1; then \
-                 exec 9>/run/offrig/dind-start.lock; flock -x 9; start_dind; \
-               else \
-                 i=0; while ! mkdir /run/offrig/dind-start.lockdir 2>/dev/null; do \
-                   i=\\$((i+1)); [ \\$i -gt 200 ] && break; sleep 0.1; \
-                 done; \
-                 start_dind; rmdir /run/offrig/dind-start.lockdir 2>/dev/null || true; \
-               fi\"; \
-             {WORKER_REMOTE_PATH} wait-ready --ready /run/offrig/dind.ready --failed /run/offrig/dind.failed --timeout-secs {timeout_secs}'"
-        );
+        let remote_cmd = build_ensure_dind_shell_cmd(timeout_secs);
         self.run_ssh_command_with_input(
             cfg_path,
             &remote_cmd,
@@ -1577,10 +1562,12 @@ impl DaytonaProvider {
 
         let _ = child.wait().await;
         let _ = tokio::time::timeout(Duration::from_millis(250), stderr_task).await;
-        let err_tail = stderr_ring
+        let raw_err_tail = stderr_ring
             .lock()
             .map(|g| String::from_utf8_lossy(&g).trim().to_string())
             .unwrap_or_default();
+        // Re-redact assembled ring to close any cross-chunk split boundary leak.
+        let err_tail = self.redact(&raw_err_tail, &[ssh_token]);
         let clean_line = self.redact(&line, &[ssh_token]);
         Err(ProviderError::Transport(format!(
             "unexpected Daytona SSH bootstrap output `{clean_line}` (stderr: {err_tail})"
@@ -1613,48 +1600,7 @@ enum NotFoundKind<'a> {
 #[async_trait]
 impl Provider for DaytonaProvider {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
-        let (reg_status, reg_ver, reg_body) = self
-            .send_request(Method::GET, "/regions", None, true)
-            .await?;
-        if !reg_status.is_success() {
-            return Err(self.map_http_error(reg_status, &reg_body, "probe", NotFoundKind::Generic));
-        }
-        let regions: Vec<RegionDto> = serde_json::from_str(&reg_body).map_err(|err| {
-            ProviderError::DaemonUnreachable(format!(
-                "invalid Daytona `/regions` JSON response: {err}"
-            ))
-        })?;
-
-        if let Some(ref target) = self.cfg.target {
-            if let Some(found) = regions
-                .iter()
-                .find(|r| r.id == *target || r.name == *target)
-            {
-                if let Ok(mut guard) = self.resolved_target_region_id.lock() {
-                    *guard = Some(found.id.clone());
-                }
-                if let Some(ref gw) = found.ssh_gateway_url
-                    && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
-                {
-                    *guard = Some(gw.clone());
-                }
-            } else {
-                let names: Vec<&str> = regions.iter().map(|r| r.id.as_str()).collect();
-                return Err(ProviderError::DaemonUnreachable(format!(
-                    "configured Daytona target `{target}` not found at {}; available regions: {}",
-                    self.cfg.api_url,
-                    if names.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        names.join(", ")
-                    }
-                )));
-            }
-        } else if let Some(first_gw) = regions.iter().find_map(|r| r.ssh_gateway_url.clone())
-            && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
-        {
-            *guard = Some(first_gw);
-        }
+        let (reg_ver, _) = self.fetch_and_resolve_regions("probe").await?;
 
         // Verify Sandbox API scope with API key (avoiding JWT-only `/organizations`).
         let (sb_status, sb_ver, sb_body) = self
@@ -1977,7 +1923,7 @@ impl Provider for DaytonaProvider {
         Err(ProviderError::Other(format!(
             "daytona_pagination_limit exceeded after {max_pages} pages while listing \
              Snapshots (raise via {ENV_DAYTONA_MAX_PAGES}, narrow the filter, or prune unused \
-             Snapshots with `offrig snapshot prune`)"
+             Snapshots with `offrig snap prune`)"
         )))
     }
 
@@ -2245,7 +2191,7 @@ impl Provider for DaytonaProvider {
         Err(ProviderError::Other(format!(
             "daytona_pagination_limit exceeded after {max_pages} pages while listing \
              Sandboxes (raise via {ENV_DAYTONA_MAX_PAGES} or remove unused Sandboxes with \
-             `offrig stop` / `offrig sandbox reset`)"
+             `offrig sandbox rm` / `offrig sandbox stop`)"
         )))
     }
 
@@ -2330,6 +2276,53 @@ impl Provider for DaytonaProvider {
 // Remote SSH bootstrap helpers & guarded stream
 // ---------------------------------------------------------------------------
 
+fn build_upload_worker_shell_cmd(nonce: u64) -> String {
+    let body = format!(
+        "SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
+         TMP=\"/usr/local/lib/offrig/.offrigd.tmp.{nonce}.$$\"; \
+         $SUDO mkdir -p /usr/local/lib/offrig; \
+         if ! $SUDO sh -eu -c \"cat > \\\"$TMP\\\" && chown 0:0 \\\"$TMP\\\" && chmod 0755 \\\"$TMP\\\" && mv -f \\\"$TMP\\\" {WORKER_REMOTE_PATH}\"; then \
+           $SUDO rm -f \"$TMP\" 2>/dev/null || true; exit 1; \
+         fi; \
+         {WORKER_REMOTE_PATH} --fingerprint"
+    );
+    format!("sh -eu -c {}", shell_single_quote(&body))
+}
+
+fn build_ensure_dind_shell_cmd(timeout_secs: u64) -> String {
+    let inner_root = format!(
+        "mkdir -p /run/offrig /var/log; \
+         start_dind() {{ \
+           if {DIND_READY_CHECK_EXPR}; then \
+             return 0; \
+           fi; \
+           rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
+           nohup {WORKER_REMOTE_PATH} supervisor --dind --socket-user \"$1\" </dev/null >/var/log/offrig-dind-supervisor.log 2>&1 9>&- & \
+         }}; \
+         if command -v flock >/dev/null 2>&1; then \
+           exec 9>/run/offrig/dind-start.lock; flock -x 9; start_dind \"$1\"; \
+         else \
+           i=0; while ! mkdir /run/offrig/dind-start.lockdir 2>/dev/null; do \
+             i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.1; \
+           done; \
+           start_dind \"$1\"; rmdir /run/offrig/dind-start.lockdir 2>/dev/null || true; \
+         fi"
+    );
+    let inner_root_q = shell_single_quote(&inner_root);
+    let outer_body = format!(
+        "SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
+         if [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+           IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+           SOCKET_USER=\"${{_uid:-0}}:${{_gid:-0}}\"; \
+         else \
+           SOCKET_USER=\"$(id -u):$(id -g)\"; \
+         fi; \
+         $SUDO sh -eu -c {inner_root_q} _ \"$SOCKET_USER\"; \
+         {WORKER_REMOTE_PATH} wait-ready --ready /run/offrig/dind.ready --failed /run/offrig/dind.failed --timeout-secs {timeout_secs}"
+    );
+    format!("sh -eu -c {}", shell_single_quote(&outer_body))
+}
+
 fn exec_worker_snippet() -> String {
     let direct = format!("{WORKER_REMOTE_PATH} worker");
     let su_arg = format!("'exec {WORKER_REMOTE_PATH} worker'");
@@ -2344,21 +2337,21 @@ fn build_bootstrap_shell_cmd(expected_fingerprint: &str, check_dind: bool) -> St
         "need_dind=0;".to_string()
     };
     let exec_part = exec_worker_snippet();
-    format!(
-        "sh -eu -c '\
-         if [ -x {WORKER_REMOTE_PATH} ] && [ \"$({WORKER_REMOTE_PATH} --fingerprint 2>/dev/null || true)\" = \"{expected_fingerprint}\" ]; then need_upload=0; else need_upload=1; fi; \
+    let body = format!(
+        "if [ -x {WORKER_REMOTE_PATH} ] && [ \"$({WORKER_REMOTE_PATH} --fingerprint 2>/dev/null || true)\" = \"{expected_fingerprint}\" ]; then need_upload=0; else need_upload=1; fi; \
          {dind_check} \
          if [ \"$need_upload\" = 0 ] && [ \"$need_dind\" = 0 ]; then \
            {exec_part}; \
          else \
            printf \"{NEED_SETUP_PREFIX}%s:%s\\n\" \"$need_upload\" \"$need_dind\"; \
-         fi'"
-    )
+         fi"
+    );
+    format!("sh -eu -c {}", shell_single_quote(&body))
 }
 
 fn build_exec_worker_shell_cmd() -> String {
     let exec_part = exec_worker_snippet();
-    format!("sh -eu -c '{exec_part}'")
+    format!("sh -eu -c {}", shell_single_quote(&exec_part))
 }
 
 struct TempSshConfigGuard {
@@ -2761,5 +2754,55 @@ mod tests {
             parse_ssh_command_host_port("ssh -p 2222 'tok123@proxy.daytona.local'"),
             Some(("proxy.daytona.local".to_string(), 2222))
         );
+    }
+
+    #[test]
+    fn generated_ssh_commands_pass_posix_sh_syntax_check() {
+        let cmds = [
+            (
+                "bootstrap_no_dind",
+                build_bootstrap_shell_cmd("deadbeef1234", false),
+            ),
+            (
+                "bootstrap_dind",
+                build_bootstrap_shell_cmd("deadbeef1234", true),
+            ),
+            ("exec_worker", build_exec_worker_shell_cmd()),
+            ("upload_worker", build_upload_worker_shell_cmd(42)),
+            ("ensure_dind", build_ensure_dind_shell_cmd(60)),
+        ];
+        for (label, cmd) in cmds {
+            // 1. Validate outer command syntax with `/bin/sh -n`.
+            let outer = std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", &cmd])
+                .output()
+                .expect("run /bin/sh -n on outer command");
+            assert!(
+                outer.status.success(),
+                "{label} failed outer POSIX sh -n: {}\ncmd={cmd}",
+                String::from_utf8_lossy(&outer.stderr)
+            );
+
+            // 2. Unquote the `sh -eu -c <arg>` payload and validate the inner script too!
+            let inner = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "eval \"set -- $1\"; shift 3; /bin/sh -n -c \"$1\"",
+                    "_",
+                    &cmd,
+                ])
+                .output()
+                .expect("run /bin/sh -n on inner script");
+            assert!(
+                inner.status.success(),
+                "{label} failed inner POSIX sh -n: {}\ncmd={cmd}",
+                String::from_utf8_lossy(&inner.stderr)
+            );
+        }
+        // Verify DinD warm check uses world-readable `/proc` (no `kill -0` EPERM) and closes FD 9.
+        let dind_cmd = build_ensure_dind_shell_cmd(60);
+        assert!(dind_cmd.contains("/proc/$_dpid"), "dind_cmd={dind_cmd}");
+        assert!(!dind_cmd.contains("kill -0"), "dind_cmd={dind_cmd}");
+        assert!(dind_cmd.contains("9>&-"), "dind_cmd={dind_cmd}");
     }
 }

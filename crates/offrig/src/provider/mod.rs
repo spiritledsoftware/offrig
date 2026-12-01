@@ -520,7 +520,7 @@ pub(crate) fn parse_optional_timeout_env(var: &'static str) -> Result<Option<u64
                 return Err(ProviderError::InvalidEnv {
                     env_var: var,
                     value: raw,
-                    reason: "timeout must be greater than zero".to_string(),
+                    reason: "must be greater than zero".to_string(),
                 });
             }
             Ok(Some(parsed))

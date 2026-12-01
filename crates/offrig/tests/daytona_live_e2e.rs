@@ -31,6 +31,7 @@ use offrig::provider::{
 };
 use offrig::runner::{RunIoConfig, run_with_provider_and_config};
 use offrig::secrets::SecretValue;
+use offrig::snapshot::plan_base_snapshot;
 use offrig::sync::WorktreeLayout;
 
 static LIVE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -39,6 +40,8 @@ static LIVE_NONCE: AtomicU64 = AtomicU64::new(1);
 struct LiveResourceTracker {
     sandboxes: Vec<SandboxId>,
     snapshots: Vec<SnapshotId>,
+    worktree_hashes: Vec<String>,
+    env_hashes: Vec<String>,
 }
 
 impl LiveResourceTracker {
@@ -51,6 +54,18 @@ impl LiveResourceTracker {
     fn track_snapshot(&mut self, id: SnapshotId) {
         if !self.snapshots.contains(&id) {
             self.snapshots.push(id);
+        }
+    }
+
+    fn track_worktree_hash(&mut self, wt_hash: String) {
+        if !self.worktree_hashes.contains(&wt_hash) {
+            self.worktree_hashes.push(wt_hash);
+        }
+    }
+
+    fn track_env_hash(&mut self, env_hash: String) {
+        if !self.env_hashes.contains(&env_hash) {
+            self.env_hashes.push(env_hash);
         }
     }
 }
@@ -105,10 +120,46 @@ fn attach_live_rig(cfg: &mut ResolvedConfig, api_url: String, target: Option<Str
 }
 
 async fn cleanup_tracked(provider: &DaytonaProvider, tracker: &Arc<Mutex<LiveResourceTracker>>) {
-    let (sandboxes, snapshots) = {
+    let (mut sandboxes, mut snapshots, worktree_hashes, env_hashes) = {
         let guard = tracker.lock().unwrap();
-        (guard.sandboxes.clone(), guard.snapshots.clone())
+        (
+            guard.sandboxes.clone(),
+            guard.snapshots.clone(),
+            guard.worktree_hashes.clone(),
+            guard.env_hashes.clone(),
+        )
     };
+    for wt_hash in &worktree_hashes {
+        if let Ok(found) = provider
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(wt_hash.clone()),
+                include_ephemeral: true,
+                ..Default::default()
+            })
+            .await
+        {
+            for sb in found {
+                if !sandboxes.contains(&sb.id) {
+                    sandboxes.push(sb.id);
+                }
+            }
+        }
+    }
+    for env_hash in &env_hashes {
+        if let Ok(found) = provider
+            .list_snapshots(&SnapshotFilter {
+                env_hash: Some(env_hash.clone()),
+                ..Default::default()
+            })
+            .await
+        {
+            for snap in found {
+                if !snapshots.contains(&snap.id) {
+                    snapshots.push(snap.id);
+                }
+            }
+        }
+    }
     for sb in sandboxes {
         let _ = provider.delete_sandbox(&sb).await;
     }
@@ -322,6 +373,13 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
         let layout = WorktreeLayout::discover(&work_dir).unwrap();
         let mut cfg = ResolvedConfig::load(&layout.root).unwrap();
         attach_live_rig(&mut cfg, api_url.clone(), target.clone());
+        // Track worktree and Base Snapshot env_hash BEFORE running so even a panic/error cleans up.
+        t.lock()
+            .unwrap()
+            .track_worktree_hash(layout.worktree_hash.clone());
+        if let Ok(plan) = plan_base_snapshot(&layout.root, &cfg, TargetArch::X86_64, false, false) {
+            t.lock().unwrap().track_env_hash(plan.env_hash);
+        }
         let args = RunArgs {
             rig: Some("daytona-live".to_string()),
             env: Vec::new(),
@@ -408,6 +466,13 @@ async fn live_daytona_dind_smoke() {
         let layout = WorktreeLayout::discover(&work_dir).unwrap();
         let mut cfg = ResolvedConfig::load(&layout.root).unwrap();
         attach_live_rig(&mut cfg, api_url, target);
+        // Track worktree and DinD Base Snapshot env_hash BEFORE running so even a panic/error cleans up.
+        t.lock()
+            .unwrap()
+            .track_worktree_hash(layout.worktree_hash.clone());
+        if let Ok(plan) = plan_base_snapshot(&layout.root, &cfg, TargetArch::X86_64, false, false) {
+            t.lock().unwrap().track_env_hash(plan.env_hash);
+        }
         let args = RunArgs {
             rig: Some("daytona-live".to_string()),
             env: Vec::new(),

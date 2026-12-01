@@ -1095,7 +1095,7 @@ fn append_mise_layer(out: &mut String, mise_files: &[(String, Vec<u8>)], chown_u
     ));
 }
 
-fn shell_single_quote(raw: &str) -> String {
+pub(crate) fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 

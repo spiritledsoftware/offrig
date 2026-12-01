@@ -74,14 +74,22 @@ pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-/// Validate a Daytona region/target identifier (non-empty, no whitespace/control chars).
+/// Validate a Daytona region/target identifier or display name (non-empty, printable,
+/// no control characters or newlines; internal spaces are allowed for region names such
+/// as `"Europe West"`).
 pub fn validate_daytona_target(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("`target` must not be empty".to_string());
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("`target` must not contain whitespace or control characters".to_string());
+    if trimmed.len() > 128 {
+        return Err("`target` must be at most 128 characters".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return Err("`target` must not contain control characters, tabs, or newlines".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -2537,8 +2545,12 @@ LOCAL_ONLY = true
             "embedded",
         );
         check_err(
-            "[rigs.daytona]\nprovider = \"daytona\"\ntarget = \"us east\"\n",
-            "whitespace",
+            "[rigs.daytona]\nprovider = \"daytona\"\ntarget = \"us\\teast\"\n",
+            "control characters",
+        );
+        assert_eq!(
+            validate_daytona_target("Europe West").unwrap(),
+            "Europe West"
         );
 
         // Valid multi-rig config + dangling default_rig stays parseable so recovery works.

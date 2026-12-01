@@ -157,6 +157,9 @@ grep -q "PubkeyAuthentication no" "$CFG"
 grep -q "IdentityAgent none" "$CFG"
 grep -q "User $EXPECTED_TOKEN" "$CFG"
 
+# Verify generated remote command passes real POSIX `sh -n` syntax validation.
+/bin/sh -n -c "$REMOTE_CMD" || {{ echo "BAD_POSIX_SH_SYNTAX" >&2; exit 95; }}
+
 WS="$REMOTE_ROOT/workspace"
 STATE="$REMOTE_ROOT/state"
 mkdir -p "$WS" "$STATE"
@@ -1857,7 +1860,7 @@ exit 0
                 api_key: Some(SecretSource::Env {
                     var: "DAYTONA_API_KEY".to_string(),
                 }),
-                api_url: Some(base_url),
+                api_url: Some(base_url.clone()),
                 target: Some("Europe West".to_string()),
                 auto_stop_minutes: None,
                 auto_archive_days: None,
@@ -1911,6 +1914,50 @@ exit 0
     assert!(
         !dind_msg.contains("OFFRIG_DOCKER_TIMEOUT_SECS"),
         "must not leak Docker timeout env var: {dind_msg}"
+    );
+
+    // 4. Spaced region names like `"Europe West"` pass `validate_daytona_target` / config validation.
+    assert_eq!(
+        offrig::config::validate_daytona_target("  Europe West  ").unwrap(),
+        "Europe West"
+    );
+
+    // 5. SSH stderr token redaction holds even when the token straddles a 1 KiB read boundary.
+    let split_ssh_tok = "dtn_ssh_tok_region_dind_5678";
+    let split_stderr_ssh = tmp.path.join("stub-ssh-split-token");
+    fs::write(
+        &split_stderr_ssh,
+        format!(
+            "#!/bin/sh\nset -eu\n\
+             printf '%1018s%s tail\\n' '' '{split_ssh_tok}' >&2\n\
+             exit 1\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&split_stderr_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let prov_redact = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "eu-cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("Europe West".to_string()),
+        auto_stop_minutes: Some(15),
+        auto_archive_days: Some(3),
+        ssh_bin: Some(split_stderr_ssh.to_string_lossy().into_owned()),
+        worker_bin: Some(fake_elf),
+    })
+    .unwrap();
+    let redact_err = match prov_redact.open_worker_stream(&sb.id).await {
+        Ok(_) => panic!("expected SSH bootstrap failure"),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        !redact_err.contains(split_ssh_tok),
+        "cross-chunk SSH token leaked in error: {redact_err}"
+    );
+    assert!(
+        redact_err.contains("<redacted>"),
+        "expected <redacted> marker in SSH stderr error: {redact_err}"
     );
 
     srv.abort();
