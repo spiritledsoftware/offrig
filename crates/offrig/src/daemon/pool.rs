@@ -281,6 +281,16 @@ impl PooledSlot {
         self.sync_gate.lock().await
     }
 
+    /// Return an existing live pooled `WorkerSession` without establishing a new connection.
+    pub async fn try_get_warm_session(&self) -> Option<Arc<WorkerSession>> {
+        let mut guard = self.inner.lock().await;
+        if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
+            guard.last_used_at = Instant::now();
+            return Some(session);
+        }
+        None
+    }
+
     /// Return an existing live `WorkerSession` without an extra `Ping` RTT, or establish
     /// a fresh one under `connect_lock`. Returns `(session, was_reused)`.
     pub async fn get_or_connect(

@@ -25,6 +25,7 @@ use crate::daemon::ipc::{
 use crate::daemon::pool::{DaemonPool, ProviderFactory};
 use crate::daemon::{DaemonConfig, PidLockGuard, unlink_socket_if_same_inode};
 use crate::error::OffrigError;
+use crate::progress::ProgressEvent;
 use crate::runner::{
     ExecutionSink, ForwardSink, ForwardStopSignal, RunInputControl, execute_forward_core,
     execute_run_core_with_git_callbacks, execute_sync_pull_core,
@@ -680,6 +681,11 @@ struct DaemonIpcSink {
 
 #[async_trait]
 impl ExecutionSink for DaemonIpcSink {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonEvent::Progress { event }, &self.limits).await
+    }
+
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         let mut w = self.writer.lock().await;
         write_ipc_control(&mut *w, &DaemonEvent::Warning { message }, &self.limits).await
@@ -759,6 +765,11 @@ struct DaemonForwardSink {
 
 #[async_trait]
 impl ForwardSink for DaemonForwardSink {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonEvent::Progress { event }, &self.limits).await
+    }
+
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         let mut w = self.writer.lock().await;
         write_ipc_control(&mut *w, &DaemonEvent::Warning { message }, &self.limits).await

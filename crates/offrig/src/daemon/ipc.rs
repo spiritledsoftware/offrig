@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
 use crate::error::OffrigError;
+use crate::progress::ProgressEvent;
 use crate::provider::ProviderRuntimeEnv;
 use crate::secrets::SecretValue;
 use crate::sync::index::WatchedWorktreeStatus;
@@ -99,6 +100,10 @@ pub struct DaemonRunRequest {
     pub pull_globs: Vec<String>,
     pub conflict_policy: SyncConflictPolicy,
     pub quiet: bool,
+    /// Suppress stderr phase progress without disabling interactive git credentials or OOM warnings
+    /// (set for `--json` modes and quiet **Shims**).
+    #[serde(default)]
+    pub suppress_progress: bool,
     pub capture_streams: bool,
     pub emit_stream_events: bool,
 }
@@ -239,6 +244,10 @@ impl DaemonErrorKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    Progress {
+        #[serde(rename = "progress")]
+        event: ProgressEvent,
+    },
     Warning {
         message: String,
     },

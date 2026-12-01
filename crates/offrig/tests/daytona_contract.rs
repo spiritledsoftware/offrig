@@ -1507,15 +1507,23 @@ async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_ro
     assert!(resize_err.to_string().contains("offrig sandbox reset"));
 
     // 4. Mark Sandbox `archived` + change `[resources]` -> explicitly assert BOTH
-    //    the transparent unarchive stderr notice AND the E2 resource-drift warning!
+    //    the transparent unarchive ProgressEvent AND the E2 resource-drift warning!
     #[derive(Default)]
     struct CaptureSink {
+        progress: Vec<offrig::progress::ProgressEvent>,
         warnings: Vec<String>,
         stderr: Vec<u8>,
     }
 
     #[async_trait]
     impl ExecutionSink for CaptureSink {
+        async fn progress(
+            &mut self,
+            event: offrig::progress::ProgressEvent,
+        ) -> Result<(), OffrigError> {
+            self.progress.push(event);
+            Ok(())
+        }
         async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
             self.warnings.push(message);
             Ok(())
@@ -1580,10 +1588,21 @@ async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_ro
         state.lock().unwrap().sandboxes.get(&sb_id.0).unwrap().state,
         "started"
     );
+    let rendered_progress: Vec<String> = sink
+        .progress
+        .iter()
+        .map(offrig::progress::render_progress_event)
+        .collect();
+    assert!(
+        rendered_progress
+            .iter()
+            .any(|line| line.contains("unarchiving Sandbox")),
+        "expected unarchive ProgressEvent, got: {rendered_progress:?}"
+    );
     let captured_stderr = String::from_utf8_lossy(&sink.stderr);
     assert!(
-        captured_stderr.contains("unarchiving Sandbox"),
-        "expected unarchive notice on stderr, got: {captured_stderr:?}"
+        !captured_stderr.contains("unarchiving Sandbox"),
+        "lifecycle progress must not pollute command stderr, got: {captured_stderr:?}"
     );
     assert!(
         sink.warnings.iter().any(|w| {
