@@ -14,12 +14,85 @@ use toml::Spanned;
 
 use crate::cli::resolve_env_flags;
 use crate::error::OffrigError;
-use crate::provider::ResourceSpec;
+use crate::provider::{ProviderRuntimeEnv, ResourceSpec};
+use crate::secrets::effective_daytona_api_key_source;
 
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
 pub const DEFAULT_GIT_MAX_BYTES: u64 = 104_857_600;
 pub const MIN_MEMORY_MIB: u64 = 64;
 pub const DEFAULT_SSH_DOCKER_SOCKET: &str = "/var/run/docker.sock";
+pub const DEFAULT_DAYTONA_API_URL: &str = "https://app.daytona.io/api";
+pub const ENV_DAYTONA_API_URL: &str = "DAYTONA_API_URL";
+pub const ENV_DAYTONA_TARGET: &str = "DAYTONA_TARGET";
+
+/// Validate and normalize a Daytona REST API base URL (`http://` or `https://`,
+/// non-empty host, no whitespace/control chars, no embedded `user:pass@` userinfo,
+/// trailing `/` trimmed).
+pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`api_url` must not be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`api_url` must not contain whitespace or control characters".to_string());
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err(format!(
+            "`api_url` `{trimmed}` must start with `https://` or `http://`"
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("`api_url` `{trimmed}` must include a host"));
+    }
+    if authority.contains('@') {
+        return Err(
+            "`api_url` must not contain embedded `user:pass@` credentials (use `api_key` instead)"
+                .to_string(),
+        );
+    }
+    let host_part = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host_part.is_empty() {
+        return Err(format!(
+            "`api_url` `{trimmed}` must include a non-empty host"
+        ));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err("`api_url` must not contain query or fragment components".to_string());
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Validate a Daytona region/target identifier or display name (non-empty, printable,
+/// no control characters or newlines; internal spaces are allowed for region names such
+/// as `"Europe West"`).
+pub fn validate_daytona_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`target` must not be empty".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("`target` must be at most 128 characters".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return Err("`target` must not contain control characters, tabs, or newlines".to_string());
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Which of the 3 configuration layers were discovered on disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +281,10 @@ pub enum RigProviderConfig {
     },
     Daytona {
         api_key: Option<SecretSource>,
+        #[serde(default)]
+        api_url: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
         auto_stop_minutes: Option<u64>,
         auto_archive_days: Option<u64>,
     },
@@ -250,21 +327,36 @@ impl RigConfig {
                 let sock = socket.as_deref().unwrap_or(DEFAULT_SSH_DOCKER_SOCKET);
                 format!("ssh://{host}{sock}")
             }
-            RigProviderConfig::Daytona { api_key, .. } => match api_key {
-                Some(src) => format!("daytona ({})", src.descriptor()),
-                None => "daytona".to_string(),
-            },
+            RigProviderConfig::Daytona {
+                api_key,
+                api_url,
+                target,
+                ..
+            } => {
+                let url = api_url.as_deref().unwrap_or(DEFAULT_DAYTONA_API_URL);
+                let key_desc = effective_daytona_api_key_source(api_key.as_ref()).descriptor();
+                match target {
+                    Some(t) => format!("{url} (target={t}, {key_desc})"),
+                    None => format!("{url} ({key_desc})"),
+                }
+            }
         }
     }
 
-    /// Stable endpoint fingerprint used to key **Local daemon** provider caches and
-    /// `DaemonPool` slots so config / `OFFRIG_CONFIG` / `DOCKER_HOST` edits take effect
-    /// immediately without restarting the daemon.
-    pub fn endpoint_fingerprint(&self, docker_host_env: Option<&str>) -> String {
+    /// Stable non-secret endpoint fingerprint used to key **Local daemon** provider caches
+    /// and `DaemonPool` slots so config / `OFFRIG_CONFIG` / `DOCKER_HOST` /
+    /// `DAYTONA_API_URL` / `DAYTONA_TARGET` edits take effect immediately without
+    /// restarting the daemon (never embeds resolved secret values).
+    pub fn endpoint_fingerprint(&self, runtime_env: &ProviderRuntimeEnv) -> String {
         match &self.provider {
             RigProviderConfig::Local { socket: Some(s) } => format!("local:socket:{s}"),
             RigProviderConfig::Local { socket: None } => {
-                if let Some(env_val) = docker_host_env.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(env_val) = runtime_env
+                    .docker_host_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     format!("local:env:{env_val}")
                 } else {
                     "local:auto".to_string()
@@ -274,9 +366,75 @@ impl RigConfig {
                 let sock = socket.as_deref().unwrap_or(DEFAULT_SSH_DOCKER_SOCKET);
                 format!("ssh:{host}:{sock}")
             }
-            RigProviderConfig::Daytona { .. } => "daytona".to_string(),
+            RigProviderConfig::Daytona {
+                api_key,
+                api_url,
+                target,
+                ..
+            } => {
+                let (eff_url, eff_target) =
+                    resolve_daytona_endpoint(api_url.as_deref(), target.as_deref(), runtime_env)
+                        .unwrap_or_else(|_| {
+                            (
+                                api_url
+                                    .as_deref()
+                                    .or(runtime_env.daytona_api_url_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(DEFAULT_DAYTONA_API_URL)
+                                    .to_string(),
+                                target
+                                    .as_deref()
+                                    .or(runtime_env.daytona_target_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                            )
+                        });
+                let eff_target_str = eff_target.as_deref().unwrap_or("default");
+                let key_desc = effective_daytona_api_key_source(api_key.as_ref()).descriptor();
+                format!("daytona:{eff_url}:{eff_target_str}:{key_desc}")
+            }
         }
     }
+}
+
+/// Resolve and validate effective Daytona `(api_url, target)` applying explicit Rig fields,
+/// caller environment fallbacks (`DAYTONA_API_URL` / `DAYTONA_TARGET`), and defaults.
+pub fn resolve_daytona_endpoint(
+    api_url: Option<&str>,
+    target: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<(String, Option<String>), OffrigError> {
+    let eff_url = match api_url {
+        Some(u) => normalize_daytona_api_url(u).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .daytona_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_daytona_api_url(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_DAYTONA_API_URL}: {msg}"))
+            })?,
+            None => DEFAULT_DAYTONA_API_URL.to_string(),
+        },
+    };
+    let eff_target = match target {
+        Some(t) => Some(validate_daytona_target(t).map_err(OffrigError::Config)?),
+        None => match runtime_env
+            .daytona_target_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_daytona_target(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_DAYTONA_TARGET}: {msg}"))
+            })?),
+            None => None,
+        },
+    };
+    Ok((eff_url, eff_target))
 }
 
 /// One parsed `[run].ports` mapping (`local:remote`).
@@ -456,21 +614,12 @@ impl ResolvedConfig {
         )))
     }
 
-    /// Resolve a **Rig** for active operations (status, snap, sandbox, sync pull),
-    /// rejecting unimplemented providers (`daytona` until M4b) with a clear diagnostic.
+    /// Resolve a **Rig** for active operations (status, snap, sandbox, sync pull).
     pub fn resolve_active_rig(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
-        let rig = self.resolve_rig(effective_rig)?;
-        if matches!(rig.provider, RigProviderConfig::Daytona { .. }) {
-            return Err(OffrigError::Config(format!(
-                "Rig `{}` uses provider `daytona`, which is not implemented yet \
-                 (DaytonaProvider lands in M4b)",
-                rig.name
-            )));
-        }
-        Ok(rig)
+        self.resolve_rig(effective_rig)
     }
 
-    /// Enforce M4a–M5 activation and ADR-0005 trust-boundary guards for every
+    /// Enforce M4–M5 activation and ADR-0005 trust-boundary guards for every
     /// build/create/run entrypoint (`run`, `shell`, `snap build`, `sandbox reset`,
     /// `snap rollback`).
     pub fn validate_run_activation(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
@@ -489,13 +638,23 @@ impl ResolvedConfig {
                     .to_string(),
             ));
         }
-        if self.run.docker == DockerMode::Host && !rig.allow_host_docker {
-            return Err(OffrigError::Config(format!(
-                "`run.docker = \"host\"` is blocked on Rig `{}` because `allow_host_docker` is \
-                 not enabled (ADR-0005); opt in under `[rigs.{}]` with `allow_host_docker = true` \
-                 in `~/.config/offrig/config.toml`",
-                rig.name, rig.name
-            )));
+        if self.run.docker == DockerMode::Host {
+            if matches!(rig.provider, RigProviderConfig::Daytona { .. }) {
+                return Err(OffrigError::Config(format!(
+                    "`run.docker = \"host\"` is not supported on Daytona Rig `{}` \
+                     (hosted cloud Sandboxes have no host Docker socket; use `docker = \"dind\"` \
+                     or target a `local`/`ssh` Rig)",
+                    rig.name
+                )));
+            }
+            if !rig.allow_host_docker {
+                return Err(OffrigError::Config(format!(
+                    "`run.docker = \"host\"` is blocked on Rig `{}` because `allow_host_docker` is \
+                     not enabled (ADR-0005); opt in under `[rigs.{}]` with `allow_host_docker = true` \
+                     in `~/.config/offrig/config.toml`",
+                    rig.name, rig.name
+                )));
+            }
         }
         Ok(rig)
     }
@@ -557,6 +716,8 @@ struct RigConfigFile {
     socket: Option<Spanned<String>>,
     idle_minutes: Option<Spanned<u64>>,
     api_key: Option<Spanned<SecretDefFile>>,
+    api_url: Option<Spanned<String>>,
+    target: Option<Spanned<String>>,
     auto_stop_minutes: Option<Spanned<u64>>,
     auto_archive_days: Option<Spanned<u64>>,
 }
@@ -936,6 +1097,38 @@ pub(crate) fn validate_user_config_text(path: &Path, src: &str) -> Result<(), Of
     merger.finish().map(|_| ())
 }
 
+fn reject_daytona_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let checks: [(&str, Option<usize>); 5] = [
+        ("api_key", inner.api_key.as_ref().map(|v| v.span().start)),
+        ("api_url", inner.api_url.as_ref().map(|v| v.span().start)),
+        ("target", inner.target.as_ref().map(|v| v.span().start)),
+        (
+            "auto_stop_minutes",
+            inner.auto_stop_minutes.as_ref().map(|v| v.span().start),
+        ),
+        (
+            "auto_archive_days",
+            inner.auto_archive_days.as_ref().map(|v| v.span().start),
+        ),
+    ];
+    for (field, span_start) in checks {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for provider `daytona`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<(), OffrigError> {
     if let Some(rig) = &cfg.default_rig
         && rig.get_ref().trim().is_empty()
@@ -963,34 +1156,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         format!("`rigs.{name}.host` is only valid for provider `ssh`"),
                     ));
                 }
-                if let Some(api_key) = &inner.api_key {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_key.span().start,
-                        format!("`rigs.{name}.api_key` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.auto_stop_minutes {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_stop_minutes` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
-                if let Some(v) = &inner.auto_archive_days {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_archive_days` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
+                reject_daytona_only_fields(path, src, name, inner)?;
                 if let Some(socket) = &inner.socket
                     && let Err(msg) = validate_socket_path(socket.get_ref())
                 {
@@ -1033,34 +1199,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         format!("`rigs.{name}`: {msg}"),
                     ));
                 }
-                if let Some(api_key) = &inner.api_key {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_key.span().start,
-                        format!("`rigs.{name}.api_key` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.auto_stop_minutes {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_stop_minutes` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
-                if let Some(v) = &inner.auto_archive_days {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_archive_days` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
+                reject_daytona_only_fields(path, src, name, inner)?;
             }
             "daytona" => {
                 if let Some(host) = &inner.host {
@@ -1093,6 +1232,26 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
+                }
+                if let Some(api_url) = &inner.api_url
+                    && let Err(msg) = normalize_daytona_api_url(api_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(target) = &inner.target
+                    && let Err(msg) = validate_daytona_target(target.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        target.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
                 }
             }
             other => {
@@ -1422,6 +1581,12 @@ impl ConfigLayerMerger {
                 },
                 "daytona" => RigProviderConfig::Daytona {
                     api_key: rig.api_key.map(|s| secret_def_to_source(s.into_inner())),
+                    api_url: rig.api_url.map(|s| {
+                        normalize_daytona_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    target: rig.target.map(|s| {
+                        validate_daytona_target(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
                     auto_stop_minutes: rig.auto_stop_minutes.map(Spanned::into_inner),
                     auto_archive_days: rig.auto_archive_days.map(Spanned::into_inner),
                 },
@@ -2258,12 +2423,9 @@ LOCAL_ONLY = true
         assert_eq!(resolved.resources.memory_mib, Some(4096));
         assert!(resolved.run.ports.is_empty());
 
-        // Inactive M5 definitions in user config pass activation for `local` Rig.
+        // Inactive M5 definitions in user config pass activation for `local` and `daytona` Rigs.
         resolved.validate_run_activation("local").unwrap();
-
-        // Daytona Rig fails active execution with M4b-pending message.
-        let daytona_err = resolved.validate_run_activation("daytona").unwrap_err();
-        assert!(daytona_err.to_string().contains("M4b"), "err={daytona_err}");
+        resolved.validate_run_activation("daytona").unwrap();
 
         // Resolve [run.env] overlaid by CLI -e flags.
         let proc_env = HashMap::from([
@@ -2366,6 +2528,30 @@ LOCAL_ONLY = true
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_key = { env = \"K\" }\n",
             "only valid for provider `daytona`",
         );
+        check_err(
+            "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_url = \"https://daytona.example/api\"\n",
+            "only valid for provider `daytona`",
+        );
+        check_err(
+            "[rigs.local]\nprovider = \"local\"\ntarget = \"us\"\n",
+            "only valid for provider `daytona`",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\napi_url = \"ftp://daytona.example\"\n",
+            "https://",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\napi_url = \"https://user:pass@daytona.example/api\"\n",
+            "embedded",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\ntarget = \"us\\teast\"\n",
+            "control characters",
+        );
+        assert_eq!(
+            validate_daytona_target("Europe West").unwrap(),
+            "Europe West"
+        );
 
         // Valid multi-rig config + dangling default_rig stays parseable so recovery works.
         fs::write(
@@ -2386,6 +2572,8 @@ socket = "/run/user/1000/podman/podman.sock"
 [rigs.cloud]
 provider = "daytona"
 api_key = { env = "DAYTONA_API_KEY" }
+api_url = "https://daytona.example/api/"
+target = "eu"
 auto_stop_minutes = 15
 "#,
         )
@@ -2399,9 +2587,14 @@ auto_stop_minutes = 15
         // while resolve_active_rig still succeeds for recovery commands like `sync pull`.
         let local_rig = cfg.resolve_active_rig("local").unwrap();
         assert!(!local_rig.allow_host_docker);
-        assert_eq!(local_rig.endpoint_fingerprint(None), "local:auto");
         assert_eq!(
-            local_rig.endpoint_fingerprint(Some("unix:///tmp/d.sock")),
+            local_rig.endpoint_fingerprint(&ProviderRuntimeEnv::default()),
+            "local:auto"
+        );
+        assert_eq!(
+            local_rig.endpoint_fingerprint(&ProviderRuntimeEnv::with_docker_host(Some(
+                "unix:///tmp/d.sock".to_string()
+            ))),
             "local:env:unix:///tmp/d.sock"
         );
         let hd_err = cfg.validate_run_activation("local").unwrap_err();
@@ -2410,26 +2603,35 @@ auto_stop_minutes = 15
         // `box` has allow_host_docker = true -> passes run activation.
         let box_rig = cfg.validate_run_activation("box").unwrap();
         assert_eq!(
-            box_rig.endpoint_fingerprint(None),
+            box_rig.endpoint_fingerprint(&ProviderRuntimeEnv::default()),
             "ssh:dev@homelab.ts.net:/var/run/docker.sock"
         );
 
         // `pod` has custom socket and allow_host_docker = false -> blocked for host docker.
         let pod_rig = cfg.resolve_active_rig("pod").unwrap();
         assert_eq!(
-            pod_rig.endpoint_fingerprint(None),
+            pod_rig.endpoint_fingerprint(&ProviderRuntimeEnv::default()),
             "ssh:podhost:/run/user/1000/podman/podman.sock"
         );
         assert!(cfg.validate_run_activation("pod").is_err());
 
-        // `cloud` resolves in config but fails active execution with M4b-pending error.
-        let cloud = cfg.resolve_rig("cloud").unwrap();
-        assert_eq!(cloud.endpoint_summary(), "daytona (env:DAYTONA_API_KEY)");
+        // `cloud` resolves actively, normalizes trailing `/` on `api_url`, exposes safe
+        // non-secret summary/fingerprint, and refuses `docker = "host"`.
+        let cloud = cfg.resolve_active_rig("cloud").unwrap();
+        assert_eq!(
+            cloud.endpoint_summary(),
+            "https://daytona.example/api (target=eu, env:DAYTONA_API_KEY)"
+        );
+        assert_eq!(
+            cloud.endpoint_fingerprint(&ProviderRuntimeEnv::default()),
+            "daytona:https://daytona.example/api:eu:env:DAYTONA_API_KEY"
+        );
+        let cloud_hd_err = cfg.validate_run_activation("cloud").unwrap_err();
         assert!(
-            cfg.resolve_active_rig("cloud")
-                .unwrap_err()
+            cloud_hd_err
                 .to_string()
-                .contains("M4b")
+                .contains("not supported on Daytona"),
+            "err={cloud_hd_err}"
         );
 
         // Dangling default fails on resolve_rig.

@@ -11,13 +11,14 @@ use crate::cli::{RigCommand, RigProviderArg};
 use crate::config::rig_store::{remove_rig, set_default_rig, upsert_rig};
 use crate::config::{
     DEFAULT_SSH_DOCKER_SOCKET, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
-    validate_rig_name, validate_socket_path, validate_ssh_host,
+    normalize_daytona_api_url, validate_daytona_target, validate_rig_name, validate_socket_path,
+    validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
 use crate::provider::sidecar::WorkerSidecarLocator;
 use crate::provider::{
-    ContainerRuntimeKind, Provider, SandboxFilter, SnapshotFilter, TargetArch,
+    ContainerRuntimeKind, Provider, ProviderRuntimeEnv, SandboxFilter, SnapshotFilter, TargetArch,
     build_provider_for_rig_with_ssh_bin, check_ssh_binary, check_ssh_connectivity,
     probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
     ssh_probe_timeout,
@@ -47,6 +48,10 @@ pub struct RigListEntry {
     pub idle_minutes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_stop_minutes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +84,8 @@ pub struct RigStatusEntry {
     pub allow_host_docker: bool,
     pub max_cpu: Option<u32>,
     pub max_memory_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_disk_mib: Option<u64>,
     pub sandboxes: Option<usize>,
     pub snapshots: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,24 +144,29 @@ pub struct RigDoctorEnvelope {
 
 pub async fn run_rig(cmd: &RigCommand) -> Result<RigCommandOutcome, OffrigError> {
     let config_path = ResolvedConfig::user_config_write_path()?;
-    let docker_host_env = std::env::var("DOCKER_HOST").ok();
+    let runtime_env = ProviderRuntimeEnv::from_process_env();
     let ssh_bin = resolve_ssh_bin();
-    run_rig_with_paths(
-        cmd,
-        &config_path,
-        docker_host_env.as_deref(),
-        &ssh_bin,
-        true,
-    )
-    .await
+    run_rig_with_runtime_env(cmd, &config_path, &runtime_env, &ssh_bin, true).await
 }
 
 /// Testable `offrig rig` entrypoint accepting an explicit `config.toml` path,
-/// `DOCKER_HOST`, and `ssh` binary without touching process env or global daemon.
+/// `DOCKER_HOST`, and `ssh` binary without touching global daemon.
 pub async fn run_rig_with_paths(
     cmd: &RigCommand,
     config_path: &Path,
     docker_host_env: Option<&str>,
+    ssh_bin: &str,
+    notify_daemon: bool,
+) -> Result<RigCommandOutcome, OffrigError> {
+    let runtime_env = ProviderRuntimeEnv::with_docker_host(docker_host_env.map(str::to_owned));
+    run_rig_with_runtime_env(cmd, config_path, &runtime_env, ssh_bin, notify_daemon).await
+}
+
+/// Fully injectable `offrig rig` entrypoint accepting an explicit [`ProviderRuntimeEnv`].
+pub async fn run_rig_with_runtime_env(
+    cmd: &RigCommand,
+    config_path: &Path,
+    runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
     notify_daemon: bool,
 ) -> Result<RigCommandOutcome, OffrigError> {
@@ -172,6 +184,8 @@ pub async fn run_rig_with_paths(
             idle_minutes,
             api_key_env,
             api_key_file,
+            api_url,
+            target,
             auto_stop_minutes,
             auto_archive_days,
             default,
@@ -180,7 +194,7 @@ pub async fn run_rig_with_paths(
         } => {
             run_rig_add(
                 config_path,
-                docker_host_env,
+                runtime_env,
                 ssh_bin,
                 notify_daemon,
                 RigAddParams {
@@ -192,6 +206,8 @@ pub async fn run_rig_with_paths(
                     idle_minutes: *idle_minutes,
                     api_key_env: api_key_env.as_deref(),
                     api_key_file: api_key_file.as_deref(),
+                    api_url: api_url.as_deref(),
+                    target: target.as_deref(),
                     auto_stop_minutes: *auto_stop_minutes,
                     auto_archive_days: *auto_archive_days,
                     set_default: *default,
@@ -244,11 +260,11 @@ pub async fn run_rig_with_paths(
         },
         RigCommand::Status { name, all, json } => {
             let cfg = load_user_config_allowing_missing(config_path)?;
-            run_rig_status(&cfg, name.as_deref(), *all, *json, docker_host_env, ssh_bin).await
+            run_rig_status(&cfg, name.as_deref(), *all, *json, runtime_env, ssh_bin).await
         }
         RigCommand::Doctor { name, json } => {
             let cfg = load_user_config_allowing_missing(config_path)?;
-            run_rig_doctor(&cfg, name.as_deref(), *json, docker_host_env, ssh_bin).await
+            run_rig_doctor(&cfg, name.as_deref(), *json, runtime_env, ssh_bin).await
         }
     }
 }
@@ -293,18 +309,23 @@ fn run_rig_ls(
     let entries: Vec<RigListEntry> = collect_all_rigs(cfg)
         .into_iter()
         .map(|(rig, implicit)| {
-            let (api_key_source, auto_stop_minutes, auto_archive_days) = match &rig.provider {
-                RigProviderConfig::Daytona {
-                    api_key,
-                    auto_stop_minutes,
-                    auto_archive_days,
-                } => (
-                    api_key.as_ref().map(SecretSource::descriptor),
-                    *auto_stop_minutes,
-                    *auto_archive_days,
-                ),
-                _ => (None, None, None),
-            };
+            let (api_key_source, api_url, target, auto_stop_minutes, auto_archive_days) =
+                match &rig.provider {
+                    RigProviderConfig::Daytona {
+                        api_key,
+                        api_url,
+                        target,
+                        auto_stop_minutes,
+                        auto_archive_days,
+                    } => (
+                        api_key.as_ref().map(SecretSource::descriptor),
+                        api_url.clone(),
+                        target.clone(),
+                        *auto_stop_minutes,
+                        *auto_archive_days,
+                    ),
+                    _ => (None, None, None, None, None),
+                };
             RigListEntry {
                 is_default: rig.name == default_rig,
                 provider: rig.provider_kind().to_string(),
@@ -314,6 +335,8 @@ fn run_rig_ls(
                 allow_host_docker: rig.allow_host_docker,
                 idle_minutes: rig.idle_minutes,
                 api_key_source,
+                api_url,
+                target,
                 auto_stop_minutes,
                 auto_archive_days,
             }
@@ -378,6 +401,8 @@ struct RigAddParams<'a> {
     idle_minutes: Option<u64>,
     api_key_env: Option<&'a str>,
     api_key_file: Option<&'a str>,
+    api_url: Option<&'a str>,
+    target: Option<&'a str>,
     auto_stop_minutes: Option<u64>,
     auto_archive_days: Option<u64>,
     set_default: bool,
@@ -387,7 +412,7 @@ struct RigAddParams<'a> {
 
 async fn run_rig_add(
     config_path: &Path,
-    docker_host_env: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
     notify_daemon: bool,
     p: RigAddParams<'_>,
@@ -428,8 +453,7 @@ async fn run_rig_add(
             };
             if !p.no_probe {
                 let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, docker_host_env, Some(ssh_bin))
-                        .await?;
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
                 note = Some(format!(
                     "Probed {} {} ({})",
@@ -463,12 +487,9 @@ async fn run_rig_add(
                         allow_host_docker: p.allow_host_docker,
                         idle_minutes: p.idle_minutes,
                     };
-                    let prov = build_provider_for_rig_with_ssh_bin(
-                        &probe_rig,
-                        docker_host_env,
-                        Some(ssh_bin),
-                    )
-                    .await?;
+                    let prov =
+                        build_provider_for_rig_with_ssh_bin(&probe_rig, runtime_env, Some(ssh_bin))
+                            .await?;
                     let caps = prov.probe().await?;
                     note = Some(format!(
                         "Probed {} {} ({}) via {explicit_sock}",
@@ -493,7 +514,7 @@ async fn run_rig_add(
                         };
                         let prov = build_provider_for_rig_with_ssh_bin(
                             &probe_rig,
-                            docker_host_env,
+                            runtime_env,
                             Some(ssh_bin),
                         )
                         .await?;
@@ -593,19 +614,38 @@ async fn run_rig_add(
             } else {
                 None
             };
-            note = Some(
-                "Note: DaytonaProvider runtime is not implemented yet (lands in M4b).".to_string(),
-            );
-            RigConfig {
+            let api_url = match p.api_url {
+                Some(raw) => Some(normalize_daytona_api_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let target = match p.target {
+                Some(raw) => Some(validate_daytona_target(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let rig = RigConfig {
                 name: p.name.to_string(),
                 provider: RigProviderConfig::Daytona {
                     api_key,
+                    api_url,
+                    target,
                     auto_stop_minutes: p.auto_stop_minutes,
                     auto_archive_days: p.auto_archive_days,
                 },
                 allow_host_docker: false,
                 idle_minutes: p.idle_minutes,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
             }
+            rig
         }
     };
 
@@ -644,6 +684,16 @@ fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(),
             "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, not `{provider}`"
         )));
     }
+    if p.api_url.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--api-url` is only valid with `--provider daytona`, not `{provider}`"
+        )));
+    }
+    if p.target.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--target` is only valid with `--provider daytona`, not `{provider}`"
+        )));
+    }
     if p.auto_stop_minutes.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--auto-stop-minutes` is only valid with `--provider daytona`, not `{provider}`"
@@ -662,7 +712,7 @@ async fn run_rig_status(
     name: Option<&str>,
     all: bool,
     json: bool,
-    docker_host_env: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
 ) -> Result<RigCommandOutcome, OffrigError> {
     let default_rig = cfg
@@ -681,7 +731,7 @@ async fn run_rig_status(
 
     for rig in selected_rigs {
         let is_default = rig.name == default_rig;
-        let entry = probe_single_rig_status(&rig, is_default, docker_host_env, ssh_bin).await;
+        let entry = probe_single_rig_status(&rig, is_default, runtime_env, ssh_bin).await;
         if !entry.reachable {
             all_reachable = false;
         }
@@ -759,7 +809,7 @@ async fn run_rig_status(
 async fn probe_single_rig_status(
     rig: &RigConfig,
     is_default: bool,
-    docker_host_env: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
 ) -> RigStatusEntry {
     let base_entry = |error: Option<String>| RigStatusEntry {
@@ -779,6 +829,7 @@ async fn probe_single_rig_status(
         allow_host_docker: rig.allow_host_docker,
         max_cpu: None,
         max_memory_mib: None,
+        max_disk_mib: None,
         sandboxes: None,
         snapshots: None,
         error,
@@ -786,7 +837,7 @@ async fn probe_single_rig_status(
 
     let started = Instant::now();
     let provider: Arc<dyn Provider> =
-        match build_provider_for_rig_with_ssh_bin(rig, docker_host_env, Some(ssh_bin)).await {
+        match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
             Ok(p) => p,
             Err(err) => return base_entry(Some(err.to_string())),
         };
@@ -831,6 +882,7 @@ async fn probe_single_rig_status(
         allow_host_docker: rig.allow_host_docker,
         max_cpu: caps.max_cpu,
         max_memory_mib: caps.max_memory_mib,
+        max_disk_mib: caps.max_disk_mib,
         sandboxes,
         snapshots,
         error: None,
@@ -841,7 +893,7 @@ async fn run_rig_doctor(
     cfg: &ResolvedConfig,
     name: Option<&str>,
     json: bool,
-    docker_host_env: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
 ) -> Result<RigCommandOutcome, OffrigError> {
     let default_rig = cfg
@@ -911,36 +963,6 @@ async fn run_rig_doctor(
     }
 
     // 2. provider_supported
-    let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
-    if is_daytona {
-        checks.push(DoctorCheck {
-            id: "provider_supported".to_string(),
-            status: DoctorCheckStatus::Fail,
-            detail: "provider `daytona` is not implemented yet (DaytonaProvider lands in M4b)"
-                .to_string(),
-            hint: Some("Use a `local` or `ssh` Rig in M4a.".to_string()),
-        });
-        // Emit remaining checks as skipped/warn/fail cleanly so the 10-check shape is consistent.
-        for id in [
-            "ssh_binary",
-            "ssh_connectivity",
-            "ssh_socket_tunnel",
-            "daemon_reachable",
-            "arch_supported",
-            "worker_sidecar",
-            "docker_modes",
-            "runtime_compatibility",
-        ] {
-            checks.push(DoctorCheck {
-                id: id.to_string(),
-                status: DoctorCheckStatus::Warn,
-                detail: "skipped (provider not implemented yet)".to_string(),
-                hint: None,
-            });
-        }
-        return finish_doctor(&rig, checks, json);
-    }
-
     checks.push(DoctorCheck {
         id: "provider_supported".to_string(),
         status: DoctorCheckStatus::Pass,
@@ -1029,7 +1051,42 @@ async fn run_rig_doctor(
                 });
             }
         }
-        _ => {
+        RigProviderConfig::Daytona { .. } => {
+            match check_ssh_binary(ssh_bin).await {
+                Ok(ver) => checks.push(DoctorCheck {
+                    id: "ssh_binary".to_string(),
+                    status: DoctorCheckStatus::Pass,
+                    detail: ver,
+                    hint: None,
+                }),
+                Err(err) => {
+                    checks.push(DoctorCheck {
+                        id: "ssh_binary".to_string(),
+                        status: DoctorCheckStatus::Fail,
+                        detail: err,
+                        hint: Some(
+                            "Install OpenSSH client (`ssh`) or set `OFFRIG_SSH_BIN` (required for Daytona Worker streams)."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail:
+                    "not pre-tested for daytona (uses ephemeral per-Sandbox SSH gateway tokens)"
+                        .to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for daytona Rig (uses REST API + SSH gateway)".to_string(),
+                hint: None,
+            });
+        }
+        RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
                 status: DoctorCheckStatus::Pass,
@@ -1052,8 +1109,9 @@ async fn run_rig_doctor(
     }
 
     // 6. daemon_reachable
+    let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
     let caps_res = if ssh_ready {
-        match build_provider_for_rig_with_ssh_bin(&rig, docker_host_env, Some(ssh_bin)).await {
+        match build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await {
             Ok(p) => {
                 let t0 = Instant::now();
                 p.probe()
@@ -1082,14 +1140,16 @@ async fn run_rig_doctor(
             Some(c)
         }
         Err(err) => {
+            let hint = if is_daytona {
+                "Verify your Daytona API key (`DAYTONA_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `target`."
+            } else {
+                "Ensure Docker/Podman is running and accessible at the configured endpoint."
+            };
             checks.push(DoctorCheck {
                 id: "daemon_reachable".to_string(),
                 status: DoctorCheckStatus::Fail,
                 detail: err,
-                hint: Some(
-                    "Ensure Docker/Podman is running and accessible at the configured endpoint."
-                        .to_string(),
-                ),
+                hint: Some(hint.to_string()),
             });
             None
         }
@@ -1152,7 +1212,11 @@ async fn run_rig_doctor(
                 "dind=unsupported (rootless)".to_string()
             });
             parts.push(if !c.supports_host_docker {
-                "host=unsupported (non-Unix transport)".to_string()
+                if c.runtime_kind == ContainerRuntimeKind::Daytona {
+                    "host=unsupported (hosted cloud Sandbox)".to_string()
+                } else {
+                    "host=unsupported (non-Unix transport)".to_string()
+                }
             } else if rig.allow_host_docker {
                 "host=enabled (allow_host_docker=true)".to_string()
             } else {
@@ -1183,7 +1247,27 @@ async fn run_rig_doctor(
     // 10. runtime_compatibility
     match &caps {
         Some(c) => {
-            if c.runtime_kind == ContainerRuntimeKind::Podman && c.rootless == Some(true) {
+            if c.runtime_kind == ContainerRuntimeKind::Daytona {
+                let live_snap = if c.supports_live_snapshot {
+                    "yes"
+                } else {
+                    "no"
+                };
+                let resize = if c.supports_resize { "yes" } else { "no" };
+                let resize_note = if c.supports_resize {
+                    String::new()
+                } else {
+                    "; use `offrig sandbox reset` to change resources".to_string()
+                };
+                checks.push(DoctorCheck {
+                    id: "runtime_compatibility".to_string(),
+                    status: DoctorCheckStatus::Pass,
+                    detail: format!(
+                        "daytona hosted container runtime (live_snapshot={live_snap}, resize={resize}{resize_note})"
+                    ),
+                    hint: None,
+                });
+            } else if c.runtime_kind == ContainerRuntimeKind::Podman && c.rootless == Some(true) {
                 checks.push(DoctorCheck {
                     id: "runtime_compatibility".to_string(),
                     status: DoctorCheckStatus::Warn,
@@ -1352,7 +1436,7 @@ mod tests {
         assert_eq!(parsed["rigs"][0]["name"], "local");
         assert_eq!(parsed["rigs"][0]["implicit"], true);
 
-        // Add daytona Rig (no secret value ever stored or printed).
+        // Add daytona Rig with `--no-probe` (no secret value ever stored or printed).
         let add_daytona = run_rig_with_paths(
             &RigCommand::Add {
                 name: "cloud".to_string(),
@@ -1361,12 +1445,14 @@ mod tests {
                 socket: None,
                 allow_host_docker: false,
                 idle_minutes: Some(20),
-                api_key_env: Some("DAYTONA_API_KEY".to_string()),
+                api_key_env: Some("OFFRIG_UNSET_DAYTONA_TEST_KEY".to_string()),
                 api_key_file: None,
+                api_url: Some("https://daytona.example/api/".to_string()),
+                target: Some("us".to_string()),
                 auto_stop_minutes: Some(15),
                 auto_archive_days: Some(7),
                 default: false,
-                no_probe: false,
+                no_probe: true,
                 force: false,
             },
             &cfg_path,
@@ -1377,9 +1463,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(add_daytona.exit_code, 0);
-        assert!(add_daytona.output.contains("M4b"));
+        assert!(add_daytona.output.contains("https://daytona.example/api"));
 
-        // `rig ls --json` includes descriptor `env:DAYTONA_API_KEY`.
+        // `rig ls --json` includes descriptor, normalized `api_url`, and `target`.
         let ls1 = run_rig_with_paths(
             &RigCommand::Ls { json: true },
             &cfg_path,
@@ -1396,9 +1482,11 @@ mod tests {
             .iter()
             .find(|r| r["name"] == "cloud")
             .unwrap();
-        assert_eq!(cloud["api_key_source"], "env:DAYTONA_API_KEY");
+        assert_eq!(cloud["api_key_source"], "env:OFFRIG_UNSET_DAYTONA_TEST_KEY");
+        assert_eq!(cloud["api_url"], "https://daytona.example/api");
+        assert_eq!(cloud["target"], "us");
 
-        // `rig status cloud --json` emits valid JSON and exits 125 for M4b-pending daytona.
+        // `rig status cloud --json` emits valid JSON and exits 125 when key env var is unset.
         let st = run_rig_with_paths(
             &RigCommand::Status {
                 name: Some("cloud".to_string()),
@@ -1416,7 +1504,12 @@ mod tests {
         let st_v: serde_json::Value = serde_json::from_str(&st.output).unwrap();
         assert_eq!(st_v["schema_version"], 1);
         assert_eq!(st_v["rigs"][0]["reachable"], false);
-        assert!(st_v["rigs"][0]["error"].as_str().unwrap().contains("M4b"));
+        assert!(
+            st_v["rigs"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("OFFRIG_UNSET_DAYTONA_TEST_KEY")
+        );
 
         // `rig doctor cloud --json` emits 10 checks and exits 125.
         let doc = run_rig_with_paths(
@@ -1612,6 +1705,8 @@ echo "OK:{mock_sock}"
                 idle_minutes: None,
                 api_key_env: None,
                 api_key_file: None,
+                api_url: None,
+                target: None,
                 auto_stop_minutes: None,
                 auto_archive_days: None,
                 default: false,

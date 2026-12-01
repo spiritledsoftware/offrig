@@ -223,12 +223,20 @@ fn build_rig_table(rig: &RigConfig) -> Table {
         }
         RigProviderConfig::Daytona {
             api_key,
+            api_url,
+            target,
             auto_stop_minutes,
             auto_archive_days,
         } => {
             table["provider"] = value("daytona");
             if let Some(key) = api_key {
                 table["api_key"] = Item::Value(Value::InlineTable(secret_source_inline_table(key)));
+            }
+            if let Some(url) = api_url {
+                table["api_url"] = value(url.as_str());
+            }
+            if let Some(t) = target {
+                table["target"] = value(t.as_str());
             }
             if let Some(idle) = rig.idle_minutes {
                 table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));

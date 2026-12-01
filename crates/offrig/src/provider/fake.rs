@@ -109,6 +109,7 @@ impl FakeProvider {
             supports_live_snapshot: false,
             max_cpu: self.max_cpu,
             max_memory_mib: self.max_memory_mib,
+            max_disk_mib: None,
         }
     }
 }
@@ -371,7 +372,7 @@ impl Provider for FakeProvider {
                 filter
                     .env_hash
                     .as_deref()
-                    .is_none_or(|h| s.info.env_hash == h)
+                    .is_none_or(|h| crate::provider::hash_prefix_matches(&s.info.env_hash, h))
             })
             .filter(|s| {
                 filter
@@ -380,10 +381,12 @@ impl Provider for FakeProvider {
                     .is_none_or(|r| s.info.repo.as_deref() == Some(r))
             })
             .filter(|s| {
-                filter
-                    .lock_hash
-                    .as_deref()
-                    .is_none_or(|l| s.info.lock_hash.as_deref() == Some(l))
+                filter.lock_hash.as_deref().is_none_or(|l| {
+                    s.info
+                        .lock_hash
+                        .as_deref()
+                        .is_some_and(|sl| crate::provider::hash_prefix_matches(sl, l))
+                })
             })
             .filter(|s| filter.arch.is_none_or(|a| s.info.arch == Some(a)))
             .map(|s| s.info.clone())

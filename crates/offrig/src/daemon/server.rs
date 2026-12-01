@@ -200,15 +200,15 @@ impl BoundDaemonServer {
 
 async fn resolve_request_provider(
     rig_res: Result<crate::config::RigConfig, OffrigError>,
-    docker_host_env: Option<&str>,
+    runtime_env: &crate::provider::ProviderRuntimeEnv,
     pool: &Arc<DaemonPool>,
     factory: &Arc<dyn ProviderFactory>,
 ) -> Result<Arc<dyn crate::provider::Provider>, OffrigError> {
     let rig_cfg = rig_res?;
-    let endpoint_fp = rig_cfg.endpoint_fingerprint(docker_host_env);
+    let endpoint_fp = rig_cfg.endpoint_fingerprint(runtime_env);
     pool.reconcile_rig_endpoint(&rig_cfg.name, &endpoint_fp)
         .await;
-    factory.provider_for_rig(&rig_cfg, docker_host_env).await
+    factory.provider_for_rig(&rig_cfg, runtime_env).await
 }
 
 async fn handle_connection(
@@ -346,7 +346,7 @@ async fn handle_connection(
             pool.touch_activity();
             let provider = match resolve_request_provider(
                 pull_req.config.resolve_active_rig(&pull_req.rig),
-                pull_req.docker_host_env.as_deref(),
+                &pull_req.provider_env,
                 &pool,
                 &factory,
             )
@@ -397,7 +397,7 @@ async fn handle_connection(
             pool.touch_activity();
             let provider = match resolve_request_provider(
                 run_req.config.validate_run_activation(&run_req.rig),
-                run_req.docker_host_env.as_deref(),
+                &run_req.provider_env,
                 &pool,
                 &factory,
             )

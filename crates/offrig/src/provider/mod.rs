@@ -1,4 +1,5 @@
 pub mod base_image;
+pub mod daytona;
 pub mod docker;
 pub mod fake;
 pub mod sidecar;
@@ -11,18 +12,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::config::{DockerMode, RigConfig, RigProviderConfig};
+use crate::config::{
+    DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig, RigProviderConfig,
+};
 use crate::error::OffrigError;
+use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::ssh::SshDockerTransport;
 pub use crate::provider::ssh::{
     RemoteSocketProbeResult, check_ssh_binary, check_ssh_connectivity,
     probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
     ssh_probe_timeout,
+};
+use crate::secrets::{
+    LocalSecretResolver, SecretResolver, SecretValue, effective_daytona_api_key_source,
 };
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
@@ -132,12 +139,13 @@ impl TargetArch {
     }
 }
 
-/// Container daemon implementation reported by a Docker-compatible **Rig**.
+/// Container daemon or hosted runtime implementation reported by a **Rig**.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerRuntimeKind {
     Docker,
     Podman,
+    Daytona,
     #[default]
     Unknown,
 }
@@ -147,6 +155,7 @@ impl ContainerRuntimeKind {
         match self {
             Self::Docker => "docker",
             Self::Podman => "podman",
+            Self::Daytona => "daytona",
             Self::Unknown => "unknown",
         }
     }
@@ -164,6 +173,7 @@ pub struct RigCapabilities {
     pub supports_live_snapshot: bool,
     pub max_cpu: Option<u32>,
     pub max_memory_mib: Option<u64>,
+    pub max_disk_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -248,6 +258,10 @@ pub struct BaseSnapshotSpec {
     pub build: BaseSnapshotBuild,
     pub force_rebuild: bool,
     pub no_cache: bool,
+    /// Optional Sandbox resource profile baked into Layer-0 **Base Snapshots** on
+    /// hosted-sandbox **Providers** (ignored by `DockerProvider`, which applies
+    /// resources at `create_sandbox`; `ADR-0013`).
+    pub resources: ResourceSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +291,9 @@ pub struct SnapshotFilter {
     pub lock_hash: Option<String>,
     pub arch: Option<TargetArch>,
     pub include_intermediate: bool,
+    /// Optional resource profile filter used by hosted-sandbox **Providers** whose
+    /// **Snapshots** bake compute/disk sizing (`ADR-0013`). Ignored by `DockerProvider`.
+    pub resources: Option<ResourceSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -361,6 +378,7 @@ pub enum SandboxState {
     Created,
     Running,
     Stopped,
+    Archived,
     Other(String),
 }
 
@@ -370,6 +388,7 @@ impl SandboxState {
             Self::Created => "created",
             Self::Running => "running",
             Self::Stopped => "stopped",
+            Self::Archived => "archived",
             Self::Other(s) => s.as_str(),
         }
     }
@@ -451,19 +470,146 @@ pub trait Provider: Send + Sync {
     fn recreate_hint(&self, _sandbox: &SandboxInfo) -> Option<String> {
         Some("offrig sandbox reset".to_string())
     }
+
+    /// Normalize a configured [`ResourceSpec`] into the effective resource granularity
+    /// enforced by this **Provider** (for example, GiB ceiling rounding on hosted-sandbox
+    /// Providers) so drift detection stays provider-agnostic in callers.
+    fn normalize_resource_spec(&self, spec: &ResourceSpec) -> ResourceSpec {
+        spec.clone()
+    }
 }
 
-/// Shared resource bounds validator used by both `DockerProvider` and `FakeProvider`.
+/// Minimum lowercase ASCII hex length required for prefix-based hash matching (`ADR-0013`).
+pub const MIN_HASH_PREFIX_LEN: usize = 12;
+
+/// Compare two `env_hash` or `lock_hash` values with prefix support for hosted-sandbox
+/// **Providers** whose **Snapshot** names carry 12-char hex prefixes (`ADR-0013`).
+///
+/// - Empty strings never match.
+/// - Exact equality always matches (preserving arbitrary test fixtures).
+/// - Otherwise, both strings must be at least 12 lowercase ASCII hex characters and one
+///   must be a prefix of the other.
+pub fn hash_prefix_matches(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let is_lower_hex = |s: &str| {
+        s.len() >= MIN_HASH_PREFIX_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    };
+    is_lower_hex(a) && is_lower_hex(b) && (a.starts_with(b) || b.starts_with(a))
+}
+
+/// Shared positive-integer timeout env parser used across `DockerProvider`,
+/// `SshDockerTransport`, and `DaytonaProvider`.
+pub(crate) fn parse_optional_timeout_env(var: &'static str) -> Result<Option<u64>, ProviderError> {
+    match std::env::var(var) {
+        Ok(raw) => {
+            let parsed = raw
+                .parse::<u64>()
+                .map_err(|err| ProviderError::InvalidEnv {
+                    env_var: var,
+                    value: raw.clone(),
+                    reason: err.to_string(),
+                })?;
+            if parsed == 0 {
+                return Err(ProviderError::InvalidEnv {
+                    env_var: var,
+                    value: raw,
+                    reason: "must be greater than zero".to_string(),
+                });
+            }
+            Ok(Some(parsed))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ProviderError::InvalidEnv {
+            env_var: var,
+            value: "<non-unicode>".to_string(),
+            reason: "environment variable is not valid UTF-8".to_string(),
+        }),
+    }
+}
+
+/// Caller-scoped runtime environment and memory-only credentials passed from the CLI
+/// process into `build_provider_for_rig` and across the `0600` **Local daemon** IPC
+/// socket (`ADR-0011`, `ADR-0013`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRuntimeEnv {
+    #[serde(default)]
+    pub docker_host_env: Option<String>,
+    #[serde(default)]
+    pub daytona_api_url_env: Option<String>,
+    #[serde(default)]
+    pub daytona_target_env: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub daytona_api_key: Option<SecretValue>,
+}
+
+impl ProviderRuntimeEnv {
+    /// Snapshot non-secret provider env fallbacks from the current process environment.
+    pub fn from_process_env() -> Self {
+        Self {
+            docker_host_env: std::env::var("DOCKER_HOST").ok(),
+            daytona_api_url_env: std::env::var(ENV_DAYTONA_API_URL).ok(),
+            daytona_target_env: std::env::var(ENV_DAYTONA_TARGET).ok(),
+            daytona_api_key: None,
+        }
+    }
+
+    /// Construct a `ProviderRuntimeEnv` with only `DOCKER_HOST` set (convenience for tests).
+    pub fn with_docker_host(docker_host_env: Option<String>) -> Self {
+        Self {
+            docker_host_env,
+            ..Self::default()
+        }
+    }
+
+    /// Snapshot caller env fallbacks and, when `rig` uses `daytona`, resolve its `api_key`
+    /// locally via [`LocalSecretResolver`] so the detached **Local daemon** never depends
+    /// on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`).
+    pub async fn resolve_for_rig(rig: &RigConfig) -> Result<Self, OffrigError> {
+        let mut env = Self::from_process_env();
+        if let RigProviderConfig::Daytona { api_key, .. } = &rig.provider {
+            let source = effective_daytona_api_key_source(api_key.as_ref());
+            let resolver = LocalSecretResolver::new();
+            let resolved = resolver
+                .resolve(&format!("rigs.{}.api_key", rig.name), &source)
+                .await?;
+            env.daytona_api_key = Some(resolved);
+        }
+        Ok(env)
+    }
+}
+
+/// Shared resource bounds validator used by `DockerProvider`, `DaytonaProvider`, and `FakeProvider`.
 pub fn validate_resource_spec(
     provider_name: &str,
     caps: &RigCapabilities,
     resources: &ResourceSpec,
     reject_disk: bool,
 ) -> Result<(), ProviderError> {
-    if reject_disk && resources.disk_mib.is_some() {
-        return Err(ProviderError::InvalidResource(format!(
-            "{provider_name} does not support resizing `disk_mib` (no portable live rootfs quota resize)"
-        )));
+    if let Some(disk) = resources.disk_mib {
+        if reject_disk {
+            return Err(ProviderError::InvalidResource(format!(
+                "{provider_name} does not support resizing `disk_mib` (no portable live rootfs quota resize)"
+            )));
+        }
+        if disk == 0 {
+            return Err(ProviderError::InvalidResource(
+                "`disk_mib` must be at least 1 MiB".to_string(),
+            ));
+        }
+        if let Some(max_disk) = caps.max_disk_mib
+            && disk > max_disk
+        {
+            return Err(ProviderError::InvalidResource(format!(
+                "requested `disk_mib = {disk}` exceeds Rig capacity (`max_disk_mib = {max_disk}` MiB)"
+            )));
+        }
     }
     if let Some(cpu) = resources.cpu {
         if cpu < 1 {
@@ -523,23 +669,37 @@ pub trait DockerTransport: Send + Sync {
 /// **Local daemon**'s `DefaultProviderFactory`.
 pub async fn build_provider_for_rig(
     rig: &RigConfig,
-    docker_host_env: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
 ) -> Result<Arc<dyn Provider>, OffrigError> {
-    build_provider_for_rig_with_ssh_bin(rig, docker_host_env, None).await
+    build_provider_for_rig_with_ssh_bin(rig, runtime_env, None).await
 }
 
 /// Variant of [`build_provider_for_rig`] accepting an explicit `ssh` binary override
-/// (keeping `DockerProvider`/`LocalDockerTransport`/`SshDockerTransport` encapsulated
-/// behind the `provider` seam).
+/// (keeping `DockerProvider`/`DaytonaProvider` encapsulated behind the `provider` seam).
 pub async fn build_provider_for_rig_with_ssh_bin(
     rig: &RigConfig,
-    docker_host_env: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
     ssh_bin: Option<&str>,
+) -> Result<Arc<dyn Provider>, OffrigError> {
+    build_provider_for_rig_with_overrides(rig, runtime_env, ssh_bin, None).await
+}
+
+/// Variant of [`build_provider_for_rig`] accepting explicit `ssh` and `offrigd` worker
+/// overrides (for deterministic offline tests without mutating process env).
+pub async fn build_provider_for_rig_with_overrides(
+    rig: &RigConfig,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: Option<&str>,
+    worker_bin: Option<&std::path::Path>,
 ) -> Result<Arc<dyn Provider>, OffrigError> {
     match &rig.provider {
         RigProviderConfig::Local { socket } => {
             let transport = Arc::new(
-                LocalDockerTransport::discover_for_rig(socket.as_deref(), docker_host_env).await?,
+                LocalDockerTransport::discover_for_rig(
+                    socket.as_deref(),
+                    runtime_env.docker_host_env.as_deref(),
+                )
+                .await?,
             );
             let provider = DockerProvider::new(transport)?;
             Ok(Arc::new(provider))
@@ -557,10 +717,96 @@ pub async fn build_provider_for_rig_with_ssh_bin(
             let provider = DockerProvider::new(transport)?;
             Ok(Arc::new(provider))
         }
-        RigProviderConfig::Daytona { .. } => Err(OffrigError::Config(format!(
-            "Rig `{}` uses provider `daytona`, which is not implemented yet \
-             (DaytonaProvider lands in M4b)",
-            rig.name
-        ))),
+        RigProviderConfig::Daytona {
+            api_key,
+            api_url,
+            target,
+            auto_stop_minutes,
+            auto_archive_days,
+        } => {
+            let (eff_url, eff_target) = crate::config::resolve_daytona_endpoint(
+                api_url.as_deref(),
+                target.as_deref(),
+                runtime_env,
+            )?;
+            let key_source = effective_daytona_api_key_source(api_key.as_ref());
+            let resolved_key = match &runtime_env.daytona_api_key {
+                Some(k) => k.clone(),
+                None => {
+                    let resolver = LocalSecretResolver::new();
+                    resolver
+                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
+                        .await?
+                }
+            };
+            let provider = DaytonaProvider::new(DaytonaProviderConfig {
+                rig_name: rig.name.clone(),
+                api_url: eff_url,
+                api_key: resolved_key,
+                api_key_descriptor: key_source.descriptor(),
+                target: eff_target,
+                auto_stop_minutes: auto_stop_minutes.or(rig.idle_minutes),
+                auto_archive_days: *auto_archive_days,
+                ssh_bin: ssh_bin.map(str::to_string),
+                worker_bin: worker_bin.map(PathBuf::from),
+            })?;
+            Ok(Arc::new(provider))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_prefix_matches_supports_exact_and_12_hex_prefixes() {
+        assert!(!hash_prefix_matches("", ""));
+        assert!(!hash_prefix_matches("a1b2c3d4e5f6", ""));
+        // Non-hex exact fixtures still match exactly, never by prefix.
+        assert!(hash_prefix_matches("env-active", "env-active"));
+        assert!(!hash_prefix_matches("env-active", "env-act"));
+        // Short hex (< 12 chars) does not prefix-match.
+        assert!(!hash_prefix_matches("a1b2c3d4e5", "a1b2c3d4e5f60000"));
+        // 12+ lowercase hex prefixes match full 64-char hashes in either direction.
+        let full = "a1b2c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef0123";
+        assert!(hash_prefix_matches("a1b2c3d4e5f6", full));
+        assert!(hash_prefix_matches(full, "a1b2c3d4e5f6"));
+        assert!(!hash_prefix_matches("a1b2c3d4e5f7", full));
+        // Uppercase hex is rejected for prefix mode.
+        assert!(!hash_prefix_matches("A1B2C3D4E5F6", full));
+    }
+
+    #[test]
+    fn validate_resource_spec_checks_disk_bounds_when_enabled() {
+        let caps = RigCapabilities {
+            arch: TargetArch::X86_64,
+            runtime_kind: ContainerRuntimeKind::Daytona,
+            runtime_version: None,
+            rootless: Some(false),
+            supports_dind: true,
+            supports_host_docker: false,
+            supports_resize: false,
+            supports_live_snapshot: true,
+            max_cpu: Some(16),
+            max_memory_mib: Some(32_768),
+            max_disk_mib: Some(262_144),
+        };
+        let ok = ResourceSpec {
+            cpu: Some(4),
+            memory_mib: Some(8192),
+            disk_mib: Some(20_480),
+        };
+        validate_resource_spec("DaytonaProvider", &caps, &ok, false).unwrap();
+
+        let too_big = ResourceSpec {
+            disk_mib: Some(300_000),
+            ..Default::default()
+        };
+        let err = validate_resource_spec("DaytonaProvider", &caps, &too_big, false).unwrap_err();
+        assert!(err.to_string().contains("max_disk_mib"));
+
+        let rejected = validate_resource_spec("DockerProvider", &caps, &ok, true).unwrap_err();
+        assert!(rejected.to_string().contains("does not support resizing"));
     }
 }

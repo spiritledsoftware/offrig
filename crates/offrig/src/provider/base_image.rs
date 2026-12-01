@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,9 @@ use futures_util::Stream;
 use tokio::sync::mpsc;
 
 use crate::config::DockerMode;
-use crate::provider::{BaseSnapshotBuild, BaseSnapshotSpec, ProviderError, TargetArch};
+use crate::provider::{
+    BaseSnapshotBuild, BaseSnapshotSpec, ProviderError, ResourceSpec, TargetArch,
+};
 
 /// Official Docker APT repository signing key GPG fingerprint (`docs/research/m4a-ssh-rig-and-nested-docker.md`).
 pub const DOCKER_APT_GPG_FINGERPRINT: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
@@ -46,6 +48,7 @@ pub fn curated_base_snapshot_spec(arch: TargetArch) -> BaseSnapshotSpec {
         },
         force_rebuild: false,
         no_cache: false,
+        resources: ResourceSpec::default(),
     }
 }
 
@@ -385,6 +388,684 @@ fn append_setup_layer(out: &mut String, setup: Option<&str>, chown_user: Option<
     out.push_str("RUN /bin/sh -e /tmp/offrig-setup.sh && rm -f /tmp/offrig-setup.sh\n");
 }
 
+/// Default cap on rendered inline `dockerfileContent` sent to Daytona `POST /api/snapshots` (`1 MiB`).
+pub const DEFAULT_DAYTONA_MAX_DOCKERFILE_BYTES: usize = 1024 * 1024;
+/// Environment variable overriding [`DEFAULT_DAYTONA_MAX_DOCKERFILE_BYTES`].
+pub const ENV_DAYTONA_MAX_DOCKERFILE_BYTES: &str = "OFFRIG_DAYTONA_MAX_DOCKERFILE_BYTES";
+
+/// Path inside `CustomImage`/`CustomDockerfile` Daytona **Base Snapshots** storing the
+/// image's build-time `uid:gid:uname:home` captured by `offrig_probe` (`ADR-0013`).
+pub const DAYTONA_RUNTIME_USER_FILE: &str = "/usr/local/lib/offrig/runtime-user";
+
+/// Pure-Rust RFC 4648 standard base64 encoder (used to inline `mise` files and `setup`
+/// scripts safely into Daytona inline Dockerfiles with zero BuildKit heredoc assumptions).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn daytona_max_dockerfile_bytes() -> Result<usize, ProviderError> {
+    match std::env::var(ENV_DAYTONA_MAX_DOCKERFILE_BYTES) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(ProviderError::InvalidEnv {
+                env_var: ENV_DAYTONA_MAX_DOCKERFILE_BYTES,
+                value: raw,
+                reason: "must be a positive integer byte count".to_string(),
+            }),
+        },
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(DEFAULT_DAYTONA_MAX_DOCKERFILE_BYTES),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ProviderError::InvalidEnv {
+            env_var: ENV_DAYTONA_MAX_DOCKERFILE_BYTES,
+            value: "<non-unicode>".to_string(),
+            reason: "value must be valid UTF-8".to_string(),
+        }),
+    }
+}
+
+/// Parse leading Dockerfile parser directives (`# escape=...`, `# syntax=...`),
+/// returning `(escape_char, directive_lines_consumed)`.
+fn parse_leading_dockerfile_directives(lines: &[&str]) -> (char, usize) {
+    let mut escape_char = '\\';
+    let mut consumed = 0usize;
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r').trim();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let body = rest.trim();
+            if let Some((k, v)) = body.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("escape") {
+                    let val = v.trim();
+                    if val == "`" {
+                        escape_char = '`';
+                    } else if val == "\\" {
+                        escape_char = '\\';
+                    }
+                    consumed += 1;
+                    continue;
+                } else if k.trim().eq_ignore_ascii_case("syntax") {
+                    consumed += 1;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    (escape_char, consumed)
+}
+
+/// Detect whether `dockerfile_text` references any local build-context inputs that cannot
+/// be satisfied by Daytona's inline `buildInfo.dockerfileContent` API (`ADR-0013`).
+///
+/// Honors `# escape=<char>` parser directives, comments inside continuations, and
+/// `RUN`/`COPY`/`ADD` heredoc blocks. Allows `COPY --from=`, `COPY`/`ADD <<EOF`, and
+/// remote `ADD` URLs (`http://`, `https://`, `git://`, `git@`, `ssh://`). Fails closed
+/// on local `COPY`/`ADD`, unresolved `$VAR`/`${VAR}`, unparseable JSON arrays, and
+/// `RUN --mount=type=bind` lacking `from=`.
+pub fn detect_local_build_context_inputs(dockerfile_text: &str) -> Result<(), Vec<String>> {
+    let lines: Vec<&str> = dockerfile_text.lines().collect();
+    let (escape_char, consumed) = parse_leading_dockerfile_directives(&lines);
+
+    let mut offending: Vec<String> = Vec::new();
+    let mut pending_heredocs: VecDeque<String> = VecDeque::new();
+    let mut current = String::new();
+
+    for &raw in &lines[consumed..] {
+        let line_no_cr = raw.trim_end_matches('\r');
+        if let Some(marker) = pending_heredocs.front() {
+            if line_no_cr.trim() == marker.as_str() {
+                pending_heredocs.pop_front();
+            }
+            continue;
+        }
+        let trimmed = line_no_cr.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if current.is_empty() && trimmed.is_empty() {
+            continue;
+        }
+        if let Some(before_esc) = line_no_cr.strip_suffix(escape_char) {
+            current.push_str(before_esc);
+            current.push(' ');
+            continue;
+        }
+        current.push_str(line_no_cr);
+        let logical = std::mem::take(&mut current);
+        inspect_logical_dockerfile_line(&logical, &mut pending_heredocs, &mut offending);
+    }
+    if !current.is_empty() {
+        inspect_logical_dockerfile_line(&current, &mut pending_heredocs, &mut offending);
+    }
+
+    if offending.is_empty() {
+        Ok(())
+    } else {
+        Err(offending)
+    }
+}
+
+fn extract_heredoc_markers(text: &str, out: &mut VecDeque<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 2 <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'<' {
+            // Avoid matching `<<<` bash here-strings.
+            if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            if j < bytes.len() && bytes[j] == b'-' {
+                j += 1;
+            }
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            let quote = if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                let q = bytes[j];
+                j += 1;
+                Some(q)
+            } else {
+                None
+            };
+            let start = j;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        break;
+                    }
+                } else if b.is_ascii_whitespace()
+                    || b == b';'
+                    || b == b')'
+                    || b == b'&'
+                    || b == b'|'
+                {
+                    break;
+                }
+                j += 1;
+            }
+            if j > start {
+                let marker = &text[start..j];
+                if marker
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    out.push_back(marker.to_string());
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn inspect_logical_dockerfile_line(
+    logical: &str,
+    pending_heredocs: &mut VecDeque<String>,
+    offending: &mut Vec<String>,
+) {
+    let trimmed = logical.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let Some(instr) = parts.next() else {
+        return;
+    };
+    let rest = parts.next().unwrap_or("").trim();
+
+    if instr.eq_ignore_ascii_case("RUN") {
+        // Check leading `--mount=...` options for host build-context bind mounts.
+        let mut remaining = rest;
+        while remaining.starts_with("--") {
+            let (opt, tail) = match remaining.split_once(char::is_whitespace) {
+                Some((o, t)) => (o, t.trim_start()),
+                None => (remaining, ""),
+            };
+            if let Some(mount_val) = opt.strip_prefix("--mount=") {
+                let fields: Vec<&str> = mount_val.split(',').collect();
+                let is_bind = fields
+                    .iter()
+                    .any(|f| f.trim().eq_ignore_ascii_case("type=bind"))
+                    || !fields
+                        .iter()
+                        .any(|f| f.trim().to_ascii_lowercase().starts_with("type="));
+                let has_from = fields
+                    .iter()
+                    .any(|f| f.trim().to_ascii_lowercase().starts_with("from="));
+                if is_bind && !has_from {
+                    offending.push(format!("RUN {opt}"));
+                }
+            }
+            remaining = tail;
+        }
+        extract_heredoc_markers(remaining, pending_heredocs);
+        return;
+    }
+
+    let is_copy = instr.eq_ignore_ascii_case("COPY");
+    let is_add = instr.eq_ignore_ascii_case("ADD");
+    if !is_copy && !is_add {
+        return;
+    }
+    if rest.is_empty() {
+        return;
+    }
+
+    let mut skip_stage = false;
+    let mut remaining = rest;
+    while remaining.starts_with("--") {
+        let (opt, tail) = match remaining.split_once(char::is_whitespace) {
+            Some((o, t)) => (o, t.trim_start()),
+            None => (remaining, ""),
+        };
+        if is_copy && opt.starts_with("--from=") {
+            skip_stage = true;
+        }
+        remaining = tail;
+    }
+    if skip_stage {
+        return;
+    }
+
+    let tokens: Vec<String> = if remaining.starts_with('[') {
+        match serde_json::from_str::<Vec<String>>(remaining) {
+            Ok(v) => v,
+            Err(_) => {
+                offending.push(format!("{instr} (unparseable JSON array form)"));
+                return;
+            }
+        }
+    } else {
+        remaining
+            .split_whitespace()
+            .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
+            .collect()
+    };
+
+    if tokens.len() < 2 {
+        offending.push(format!("{instr} {remaining}"));
+        return;
+    }
+
+    for src in &tokens[..tokens.len() - 1] {
+        if let Some(after_hd) = src.strip_prefix("<<") {
+            let marker = after_hd
+                .trim_start_matches('-')
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !marker.is_empty() {
+                pending_heredocs.push_back(marker.to_string());
+            }
+            continue;
+        }
+        if is_add
+            && (src.starts_with("http://")
+                || src.starts_with("https://")
+                || src.starts_with("git://")
+                || src.starts_with("git@")
+                || src.starts_with("ssh://"))
+        {
+            continue;
+        }
+        offending.push(format!("{instr} {src}"));
+    }
+}
+
+/// Render a POSIX `sh` snippet that drops privileges from `root` to the runtime user
+/// persisted in [`DAYTONA_RUNTIME_USER_FILE`] (`uid:gid:username:home`) via `setpriv`,
+/// `chroot --userspec`, or `su`.
+///
+/// Used both during Daytona inline Dockerfile `mise`/`setup` execution (`use_exec = false`)
+/// and when launching `offrigd worker` over SSH (`use_exec = true`).
+pub(crate) fn render_runtime_user_drop_snippet(
+    direct_cmd: &str,
+    su_sh_c_arg: &str,
+    use_exec: bool,
+) -> String {
+    let exec_prefix = if use_exec { "exec " } else { "" };
+    format!(
+        "if [ \"$(id -u)\" -eq 0 ] && [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+           IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+           if [ -n \"$_uid\" ] && [ \"$_uid\" != \"0\" ]; then \
+             if command -v setpriv >/dev/null 2>&1; then \
+               HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups {direct_cmd}; \
+             elif command -v chroot >/dev/null 2>&1; then \
+               HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}chroot --userspec=\"$_uid:$_gid\" / {direct_cmd}; \
+             elif [ -n \"$_uname\" ] && command -v su >/dev/null 2>&1; then \
+               {exec_prefix}su -p \"$_uname\" -s /bin/sh -c {su_sh_c_arg}; \
+             else \
+               echo 'offrig: cannot drop privileges to non-root runtime user (missing setpriv/chroot/su)' >&2; exit 1; \
+             fi; \
+           else \
+             {exec_prefix}{direct_cmd}; \
+           fi; \
+         else \
+           {exec_prefix}{direct_cmd}; \
+         fi"
+    )
+}
+
+fn append_daytona_inline_mise_and_setup(
+    out: &mut String,
+    mise_files: &[(String, Vec<u8>)],
+    setup: Option<&str>,
+    drop_to_runtime_user: bool,
+) {
+    let exec_as_runtime = |inner: &str| -> String {
+        if !drop_to_runtime_user {
+            return inner.to_string();
+        }
+        let inner_q = shell_single_quote(inner);
+        let direct = format!("/bin/sh -eu -c {inner_q}");
+        render_runtime_user_drop_snippet(&direct, &inner_q, false)
+    };
+
+    if !mise_files.is_empty() {
+        let mut sorted = mise_files.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut script = String::from("set -eu; mkdir -p /tmp/offrig-mise; ");
+        let mut trust_cmds = Vec::new();
+        for (rel, bytes) in &sorted {
+            let dest = format!("/tmp/offrig-mise/{rel}");
+            let dest_q = shell_single_quote(&dest);
+            let b64 = base64_encode(bytes);
+            script.push_str(&format!(
+                "mkdir -p \"$(dirname {dest_q})\"; printf '%s' '{b64}' | base64 -d > {dest_q}; "
+            ));
+            trust_cmds.push(format!("mise trust {dest_q}"));
+        }
+        let mise_exec = format!(
+            "if ! command -v mise >/dev/null 2>&1; then \
+               echo 'offrig: mise is not installed in this image' >&2; exit 1; \
+             fi; \
+             cd /tmp/offrig-mise; {}; mise install --yes && mise reshim",
+            trust_cmds.join("; ")
+        );
+        script.push_str(&exec_as_runtime(&mise_exec));
+        script.push_str("; rm -rf /tmp/offrig-mise");
+        out.push_str(&format!("RUN {script}\n"));
+    }
+
+    if let Some(setup_script) = setup
+        && !setup_script.trim().is_empty()
+    {
+        let b64 = base64_encode(setup_script.as_bytes());
+        let run_part = exec_as_runtime("/bin/sh -e /tmp/offrig-setup.sh");
+        out.push_str(&format!(
+            "RUN set -eu; printf '%s' '{b64}' | base64 -d > /tmp/offrig-setup.sh; \
+             chmod 0755 /tmp/offrig-setup.sh; {run_part}; rm -f /tmp/offrig-setup.sh\n"
+        ));
+    }
+}
+
+fn append_daytona_custom_probe_wrapper(
+    out: &mut String,
+    from_stage_or_image: &str,
+    docker_mode: DockerMode,
+    packages: &[String],
+    mise_files: &[(String, Vec<u8>)],
+    setup: Option<&str>,
+    escape_is_backtick: bool,
+) -> Result<(), ProviderError> {
+    if docker_mode == DockerMode::Host {
+        return Err(ProviderError::Other(
+            "`run.docker = \"host\"` is not supported on DaytonaProvider".to_string(),
+        ));
+    }
+    // Emit Stage 1 (`offrig_probe`) capturing the base image's declared `USER` without
+    // requiring laptop-to-registry HTTP inspect (`ADR-0013`).
+    out.push_str(&format!(
+        "\nFROM {from_stage_or_image} AS offrig_probe\n\
+         RUN mkdir -p /tmp && uid=\"$(id -u 2>/dev/null || awk '/^Uid:/{{print $2}}' /proc/self/status)\"; \
+         gid=\"$(id -g 2>/dev/null || awk '/^Gid:/{{print $2}}' /proc/self/status)\"; \
+         uname=\"$(id -un 2>/dev/null || true)\"; \
+         uhome=\"${{HOME:-}}\"; \
+         printf '%s:%s:%s:%s\\n' \"$uid\" \"$gid\" \"$uname\" \"$uhome\" > /tmp/.offrig-runtime-user\n"
+    ));
+
+    out.push_str(&format!(
+        "\nFROM {from_stage_or_image}\n\
+         USER root\n"
+    ));
+
+    if docker_mode != DockerMode::Off {
+        let mut docker_layer = String::new();
+        append_docker_install_layer(&mut docker_layer, docker_mode, true);
+        if escape_is_backtick {
+            docker_layer = docker_layer.replace(" \\\n", " `\n");
+        }
+        out.push_str(&docker_layer);
+    }
+
+    if !packages.is_empty() {
+        let pkg_list = packages.join(" ");
+        out.push_str(&format!(
+            "RUN set -eu; \
+             if command -v apt-get >/dev/null 2>&1; then \
+               DEBIAN_FRONTEND=noninteractive apt-get update && \
+               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkg_list} && \
+               rm -rf /var/lib/apt/lists/*; \
+             elif command -v apk >/dev/null 2>&1; then \
+               apk add --no-cache {pkg_list}; \
+             elif command -v dnf >/dev/null 2>&1; then \
+               dnf install -y {pkg_list} && dnf clean all; \
+             else \
+               echo 'offrig: no supported package manager (apt-get/apk/dnf) in custom image' >&2; exit 1; \
+             fi\n"
+        ));
+    }
+
+    out.push_str(&format!(
+        "COPY --from=offrig_probe /tmp/.offrig-runtime-user {DAYTONA_RUNTIME_USER_FILE}\n"
+    ));
+    out.push_str(&format!(
+        "RUN set -eu; \
+         mkdir -p /usr/local/lib/offrig; \
+         chown 0:0 /usr/local/lib/offrig {DAYTONA_RUNTIME_USER_FILE}; \
+         chmod 0755 /usr/local/lib/offrig; \
+         chmod 0644 {DAYTONA_RUNTIME_USER_FILE}; \
+         IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+         mkdir -p /workspace /var/lib/offrig /var/cache/offrig/pnpm-store /var/cache/offrig/pnpm-home /var/cache/offrig/cargo /var/cache/offrig/uv /var/cache/offrig/turbo /var/cache/offrig/mise /var/cache/offrig/mise-cache; \
+         chown -R \"${{_uid:-0}}:${{_gid:-0}}\" /workspace /var/lib/offrig /var/cache/offrig\n"
+    ));
+    out.push_str(
+        "ENV OFFRIG_IN_SANDBOX=1 \
+         PNPM_HOME=/var/cache/offrig/pnpm-home \
+         CARGO_HOME=/var/cache/offrig/cargo \
+         UV_CACHE_DIR=/var/cache/offrig/uv \
+         TURBO_CACHE_DIR=/var/cache/offrig/turbo \
+         MISE_DATA_DIR=/var/cache/offrig/mise \
+         MISE_CACHE_DIR=/var/cache/offrig/mise-cache \
+         MISE_TRUSTED_CONFIG_PATHS=/workspace \
+         PATH=\"/var/cache/offrig/mise/shims:/var/cache/offrig/pnpm-home:/var/cache/offrig/cargo/bin:$PATH\"\n",
+    );
+
+    append_daytona_inline_mise_and_setup(out, mise_files, setup, true);
+    out.push_str("WORKDIR /workspace\n");
+    Ok(())
+}
+
+fn ensure_final_from_has_stage(
+    dockerfile_text: &str,
+) -> Result<(String, String, bool), ProviderError> {
+    let lines: Vec<&str> = dockerfile_text.lines().collect();
+    let (escape_char, _) = parse_leading_dockerfile_directives(&lines);
+    let escape_is_backtick = escape_char == '`';
+
+    let mut used_stages: BTreeSet<String> = BTreeSet::new();
+    let mut last_from_idx: Option<usize> = None;
+    let mut last_from_alias: Option<String> = None;
+    let mut pending_heredocs: VecDeque<String> = VecDeque::new();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(marker) = pending_heredocs.front() {
+            if line.trim() == marker.as_str() {
+                pending_heredocs.pop_front();
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(instr) = parts.next() else {
+            continue;
+        };
+        if instr.eq_ignore_ascii_case("RUN")
+            || instr.eq_ignore_ascii_case("COPY")
+            || instr.eq_ignore_ascii_case("ADD")
+        {
+            extract_heredoc_markers(trimmed, &mut pending_heredocs);
+            continue;
+        }
+        if instr.eq_ignore_ascii_case("FROM") {
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let mut alias = None;
+            for w in tokens.windows(2) {
+                if w[0].eq_ignore_ascii_case("AS") {
+                    alias = Some(w[1].to_string());
+                    used_stages.insert(w[1].to_ascii_lowercase());
+                }
+            }
+            last_from_idx = Some(idx);
+            last_from_alias = alias;
+        }
+    }
+
+    let Some(final_idx) = last_from_idx else {
+        return Err(ProviderError::ImageBuild(
+            "custom Dockerfile contains no `FROM` instruction".to_string(),
+        ));
+    };
+
+    if let Some(existing_alias) = last_from_alias {
+        return Ok((
+            dockerfile_text.to_string(),
+            existing_alias,
+            escape_is_backtick,
+        ));
+    }
+
+    let mut stage = "offrig_custom_final".to_string();
+    let mut counter = 1u32;
+    while used_stages.contains(&stage) {
+        stage = format!("offrig_custom_final_{counter}");
+        counter += 1;
+    }
+
+    let mut rewritten = String::with_capacity(dockerfile_text.len() + stage.len() + 8);
+    for (idx, raw) in lines.iter().enumerate() {
+        if idx == final_idx {
+            rewritten.push_str(raw.trim_end_matches('\r'));
+            rewritten.push_str(" AS ");
+            rewritten.push_str(&stage);
+            rewritten.push('\n');
+        } else {
+            rewritten.push_str(raw.trim_end_matches('\r'));
+            rewritten.push('\n');
+        }
+    }
+    Ok((rewritten, stage, escape_is_backtick))
+}
+
+/// Render any [`BaseSnapshotSpec`] into a single inline Dockerfile string for Daytona
+/// `POST /api/snapshots` (`buildInfo.dockerfileContent`, `ADR-0013`).
+pub fn render_daytona_inline_dockerfile(spec: &BaseSnapshotSpec) -> Result<String, ProviderError> {
+    let rendered = match &spec.build {
+        BaseSnapshotBuild::CuratedDefault { dockerfile } => dockerfile.clone(),
+        BaseSnapshotBuild::CuratedDerived {
+            base_dockerfile,
+            docker_mode,
+            packages,
+            mise_files,
+            setup,
+            ..
+        } => {
+            if *docker_mode == DockerMode::Host {
+                return Err(ProviderError::Other(
+                    "`run.docker = \"host\"` is not supported on DaytonaProvider".to_string(),
+                ));
+            }
+            let mut out = base_dockerfile.clone();
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if *docker_mode != DockerMode::Off {
+                out.push_str("USER root\n");
+                append_docker_install_layer(&mut out, *docker_mode, false);
+                out.push_str("USER ubuntu\n");
+            }
+            if !packages.is_empty() {
+                out.push_str("USER root\n");
+                out.push_str(&format!(
+                    "RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+                     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {} && \
+                     rm -rf /var/lib/apt/lists/*\n",
+                    packages.join(" ")
+                ));
+                out.push_str("USER ubuntu\n");
+            }
+            append_daytona_inline_mise_and_setup(&mut out, mise_files, setup.as_deref(), false);
+            out.push_str("WORKDIR /workspace\n");
+            out
+        }
+        BaseSnapshotBuild::CustomImage {
+            image,
+            docker_mode,
+            packages,
+            mise_files,
+            setup,
+        } => {
+            let mut out = String::new();
+            append_daytona_custom_probe_wrapper(
+                &mut out,
+                image,
+                *docker_mode,
+                packages,
+                mise_files,
+                setup.as_deref(),
+                false,
+            )?;
+            out
+        }
+        BaseSnapshotBuild::CustomDockerfile {
+            worktree_root,
+            dockerfile_rel_path,
+            docker_mode,
+            packages,
+            mise_files,
+            setup,
+            ..
+        } => {
+            let full_path = worktree_root.join(dockerfile_rel_path);
+            let raw_df = fs::read_to_string(&full_path).map_err(|err| {
+                ProviderError::ImageBuild(format!(
+                    "failed reading custom Dockerfile `{}`: {err}",
+                    full_path.display()
+                ))
+            })?;
+            if let Err(offending) = detect_local_build_context_inputs(&raw_df) {
+                let preview = offending
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ProviderError::ImageBuild(format!(
+                    "DaytonaProvider cannot build `env.dockerfile` (`{dockerfile_rel_path}`) \
+                     because it references local build-context inputs ({preview}); Daytona \
+                     `POST /api/snapshots` accepts inline Dockerfile content only with no \
+                     build-context upload. Publish the image to an OCI registry and set \
+                     `[env] image = \"...\"`, inline small files via `COPY <<EOF`, or run on \
+                     a `local`/`ssh` Rig."
+                )));
+            }
+            let (mut out, stage, escape_is_backtick) = ensure_final_from_has_stage(&raw_df)?;
+            append_daytona_custom_probe_wrapper(
+                &mut out,
+                &stage,
+                *docker_mode,
+                packages,
+                mise_files,
+                setup.as_deref(),
+                escape_is_backtick,
+            )?;
+            out
+        }
+    };
+
+    let max_bytes = daytona_max_dockerfile_bytes()?;
+    if rendered.len() > max_bytes {
+        return Err(ProviderError::ImageBuild(format!(
+            "daytona_dockerfile_max_bytes exceeded ({} bytes > {max_bytes} bytes); \
+             raise it via {ENV_DAYTONA_MAX_DOCKERFILE_BYTES}",
+            rendered.len()
+        )));
+    }
+    Ok(rendered)
+}
+
 fn append_mise_layer(out: &mut String, mise_files: &[(String, Vec<u8>)], chown_user: Option<&str>) {
     if mise_files.is_empty() {
         return;
@@ -414,7 +1095,7 @@ fn append_mise_layer(out: &mut String, mise_files: &[(String, Vec<u8>)], chown_u
     ));
 }
 
-fn shell_single_quote(raw: &str) -> String {
+pub(crate) fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 

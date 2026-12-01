@@ -410,6 +410,7 @@ impl DockerProvider {
                         supports_live_snapshot: false,
                         max_cpu,
                         max_memory_mib,
+                        max_disk_mib: None,
                     },
                     swap_limit,
                 })
@@ -996,6 +997,7 @@ impl Provider for DockerProvider {
                     },
                     force_rebuild: false,
                     no_cache: false,
+                    resources: ResourceSpec::default(),
                 };
                 let parent_ref = self.ensure_base_snapshot(&parent_spec).await?;
                 let derived_df = render_curated_derived_dockerfile(
@@ -2060,33 +2062,7 @@ impl AsyncWrite for DockerExecStream {
     }
 }
 
-pub(crate) fn parse_optional_timeout_env(var: &'static str) -> Result<Option<u64>, ProviderError> {
-    match std::env::var(var) {
-        Ok(raw) => {
-            let parsed = raw
-                .parse::<u64>()
-                .map_err(|err| ProviderError::InvalidEnv {
-                    env_var: var,
-                    value: raw.clone(),
-                    reason: err.to_string(),
-                })?;
-            if parsed == 0 {
-                return Err(ProviderError::InvalidEnv {
-                    env_var: var,
-                    value: raw,
-                    reason: "timeout must be greater than zero".to_string(),
-                });
-            }
-            Ok(Some(parsed))
-        }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(ProviderError::InvalidEnv {
-            env_var: var,
-            value: "<non-unicode>".to_string(),
-            reason: "value must be valid UTF-8".to_string(),
-        }),
-    }
-}
+pub(crate) use crate::provider::parse_optional_timeout_env;
 
 fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()

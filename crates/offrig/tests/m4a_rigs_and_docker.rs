@@ -149,9 +149,9 @@ impl ProviderFactory for RecordingProviderFactory {
     async fn provider_for_rig(
         &self,
         rig: &RigConfig,
-        docker_host_env: Option<&str>,
+        runtime_env: &offrig::provider::ProviderRuntimeEnv,
     ) -> Result<Arc<dyn Provider>, OffrigError> {
-        let fp = rig.endpoint_fingerprint(docker_host_env);
+        let fp = rig.endpoint_fingerprint(runtime_env);
         self.seen_fingerprints
             .lock()
             .unwrap()
@@ -324,7 +324,7 @@ socket = "/run/user/1000/podman/podman.sock"
         false,
     )
     .unwrap();
-    req_l.docker_host_env = Some("unix:///tmp/alt-docker.sock".to_string());
+    req_l.provider_env.docker_host_env = Some("unix:///tmp/alt-docker.sock".to_string());
     let DaemonConnectOutcome::Connected { stream, .. } =
         connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
             .await

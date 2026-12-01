@@ -525,6 +525,12 @@ pub enum RigCommand {
         /// File path holding Daytona API key (`--provider daytona`).
         #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
         api_key_file: Option<String>,
+        /// Daytona REST API base URL (`--provider daytona`; defaults to `https://app.daytona.io/api`).
+        #[arg(long = "api-url")]
+        api_url: Option<String>,
+        /// Daytona region/target identifier (`--provider daytona`, e.g. `us`).
+        #[arg(long)]
+        target: Option<String>,
         /// Daytona auto-stop interval in minutes (`--provider daytona`).
         #[arg(long = "auto-stop-minutes")]
         auto_stop_minutes: Option<u64>,

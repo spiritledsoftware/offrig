@@ -1,0 +1,598 @@
+//! Local-only `SecretResolver` seam (`docs/architecture/overview.md`, `ADR-0005`).
+//!
+//! Resolves `SecretSource` definitions (`env`, `file`, `cmd`) parsed strictly from
+//! user-local `~/.config/offrig/config.toml` into memory-only [`SecretValue`]s whose
+//! `Debug` and `Display` representations never reveal the secret.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+use crate::config::SecretSource;
+use crate::error::OffrigError;
+
+/// Default Daytona API key environment variable when `[rigs.<name>].api_key` is omitted.
+pub const DEFAULT_DAYTONA_API_KEY_ENV: &str = "DAYTONA_API_KEY";
+
+/// Default maximum secret payload size in bytes (`64 KiB`).
+pub const DEFAULT_MAX_SECRET_BYTES: usize = 64 * 1024;
+/// Environment variable overriding [`DEFAULT_MAX_SECRET_BYTES`].
+pub const ENV_MAX_SECRET_BYTES: &str = "OFFRIG_MAX_SECRET_BYTES";
+
+/// Default timeout in seconds for `SecretSource::Cmd` subprocess resolvers (`30 s` so
+/// biometric / keychain / 1Password prompts have time to complete).
+pub const DEFAULT_SECRET_CMD_TIMEOUT_SECS: u64 = 30;
+/// Environment variable overriding [`DEFAULT_SECRET_CMD_TIMEOUT_SECS`].
+pub const ENV_SECRET_CMD_TIMEOUT_SECS: &str = "OFFRIG_SECRET_CMD_TIMEOUT_SECS";
+
+const MAX_STDERR_BYTES: usize = 512;
+const MIN_REDACT_LEN: usize = 4;
+
+/// Memory-only wrapper for a resolved secret value.
+///
+/// `Debug` and `Display` always emit `"<redacted>"` so accidental formatting into
+/// logs, errors, or tracing spans cannot leak secret material. Does NOT implement
+/// `serde::Serialize` globally so secrets cannot be accidentally written into JSON
+/// reports, logs, or config files; only the `0600` Local daemon IPC field uses
+/// [`ipc_option_serde`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretValue(String);
+
+/// Crate-private serde adapter used exclusively for passing memory-only credentials
+/// across the `0600` **Local daemon** Unix socket (`ProviderRuntimeEnv`).
+pub(crate) mod ipc_option_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::SecretValue;
+
+    pub fn serialize<S>(val: &Option<SecretValue>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(s) => serializer.serialize_some(s.expose()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SecretValue>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.map(SecretValue::new))
+    }
+}
+
+impl SecretValue {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl fmt::Display for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Redact every non-empty secret (of length `>= 4`) from `text`, replacing occurrences
+/// with `"<redacted>"`.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.len() >= MIN_REDACT_LEN && out.contains(*secret) {
+            out = out.replace(*secret, "<redacted>");
+        }
+    }
+    out
+}
+
+/// Seam for resolving user-local [`SecretSource`] descriptors into memory-only
+/// [`SecretValue`]s (`M4b` Rig API keys; extended in `M5` for `[secrets.*]`).
+#[async_trait]
+pub trait SecretResolver: Send + Sync {
+    async fn resolve(&self, name: &str, source: &SecretSource) -> Result<SecretValue, OffrigError>;
+}
+
+/// Default local adapter resolving `env`, `file`, and `cmd` sources.
+#[derive(Debug, Clone, Default)]
+pub struct LocalSecretResolver {
+    env_override: Option<BTreeMap<String, String>>,
+    home_override: Option<PathBuf>,
+    max_bytes_override: Option<usize>,
+    cmd_timeout_override: Option<Duration>,
+}
+
+impl LocalSecretResolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a deterministic resolver for tests without mutating process env.
+    pub fn with_env_and_home(env: BTreeMap<String, String>, home: Option<PathBuf>) -> Self {
+        Self {
+            env_override: Some(env),
+            home_override: home,
+            max_bytes_override: None,
+            cmd_timeout_override: None,
+        }
+    }
+
+    pub fn with_limits(mut self, max_bytes: Option<usize>, cmd_timeout: Option<Duration>) -> Self {
+        self.max_bytes_override = max_bytes;
+        self.cmd_timeout_override = cmd_timeout;
+        self
+    }
+
+    fn get_env(&self, key: &str) -> Option<String> {
+        if let Some(ref map) = self.env_override {
+            map.get(key).cloned()
+        } else {
+            std::env::var(key).ok()
+        }
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        if let Some(ref home) = self.home_override {
+            Some(home.clone())
+        } else {
+            self.get_env("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        }
+    }
+
+    fn max_secret_bytes(&self) -> Result<usize, OffrigError> {
+        if let Some(v) = self.max_bytes_override {
+            return Ok(v);
+        }
+        match self.get_env(ENV_MAX_SECRET_BYTES) {
+            None => Ok(DEFAULT_MAX_SECRET_BYTES),
+            Some(raw) if raw.trim().is_empty() => Ok(DEFAULT_MAX_SECRET_BYTES),
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(n) if n > 0 => Ok(n),
+                _ => Err(OffrigError::Config(format!(
+                    "invalid environment variable {ENV_MAX_SECRET_BYTES}={raw:?}: \
+                     must be a positive integer byte count"
+                ))),
+            },
+        }
+    }
+
+    fn cmd_timeout(&self) -> Result<Duration, OffrigError> {
+        if let Some(d) = self.cmd_timeout_override {
+            return Ok(d);
+        }
+        match self.get_env(ENV_SECRET_CMD_TIMEOUT_SECS) {
+            None => Ok(Duration::from_secs(DEFAULT_SECRET_CMD_TIMEOUT_SECS)),
+            Some(raw) if raw.trim().is_empty() => {
+                Ok(Duration::from_secs(DEFAULT_SECRET_CMD_TIMEOUT_SECS))
+            }
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+                _ => Err(OffrigError::Config(format!(
+                    "invalid environment variable {ENV_SECRET_CMD_TIMEOUT_SECS}={raw:?}: \
+                     must be a positive integer number of seconds"
+                ))),
+            },
+        }
+    }
+}
+
+/// Resolve the default [`SecretSource`] for a Daytona **Rig**'s `api_key`.
+pub fn effective_daytona_api_key_source(configured: Option<&SecretSource>) -> SecretSource {
+    configured.cloned().unwrap_or_else(|| SecretSource::Env {
+        var: DEFAULT_DAYTONA_API_KEY_ENV.to_string(),
+    })
+}
+
+fn expand_tilde(path: &str, home: Option<&Path>) -> Result<PathBuf, OffrigError> {
+    if path == "~" {
+        let Some(home) = home else {
+            return Err(OffrigError::Config(
+                "cannot expand `~` in secret file path because `HOME` is not set".to_string(),
+            ));
+        };
+        return Ok(home.to_path_buf());
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        let Some(home) = home else {
+            return Err(OffrigError::Config(format!(
+                "cannot expand `{path}` because `HOME` is not set"
+            )));
+        };
+        return Ok(home.join(rest));
+    }
+    if path.starts_with('~') {
+        return Err(OffrigError::Config(format!(
+            "secret file path `{path}` uses `~user` expansion, which is not supported \
+             (use `~/...` or an absolute path)"
+        )));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn validate_secret_bytes(
+    name: &str,
+    source: &SecretSource,
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    trim_trailing_newlines: bool,
+) -> Result<SecretValue, OffrigError> {
+    if bytes.len() > max_bytes {
+        return Err(OffrigError::Config(format!(
+            "secret `{name}` from `{}` exceeded max_secret_bytes ({max_bytes} bytes); \
+             raise it via {ENV_MAX_SECRET_BYTES}",
+            source.descriptor()
+        )));
+    }
+    if bytes.contains(&0) {
+        return Err(OffrigError::Config(format!(
+            "secret `{name}` from `{}` contains NUL bytes",
+            source.descriptor()
+        )));
+    }
+    let raw = String::from_utf8(bytes).map_err(|_| {
+        OffrigError::Config(format!(
+            "secret `{name}` from `{}` is not valid UTF-8",
+            source.descriptor()
+        ))
+    })?;
+    let cleaned = if trim_trailing_newlines {
+        raw.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        raw
+    };
+    if cleaned.trim().is_empty() {
+        return Err(OffrigError::Config(format!(
+            "secret `{name}` from `{}` resolved to an empty value",
+            source.descriptor()
+        )));
+    }
+    Ok(SecretValue::new(cleaned))
+}
+
+#[async_trait]
+impl SecretResolver for LocalSecretResolver {
+    async fn resolve(&self, name: &str, source: &SecretSource) -> Result<SecretValue, OffrigError> {
+        let max_bytes = self.max_secret_bytes()?;
+        match source {
+            SecretSource::Env { var } => {
+                let Some(val) = self.get_env(var) else {
+                    return Err(OffrigError::Config(format!(
+                        "secret `{name}` could not be resolved: environment variable `{var}` \
+                         (source `{}`) is not set (export `{var}` or configure it in \
+                         `~/.config/offrig/config.toml`)",
+                        source.descriptor()
+                    )));
+                };
+                validate_secret_bytes(name, source, val.into_bytes(), max_bytes, false)
+            }
+            SecretSource::File { path } => {
+                let resolved_path = expand_tilde(path, self.home_dir().as_deref())?;
+                let file = tokio::fs::File::open(&resolved_path).await.map_err(|err| {
+                    OffrigError::Config(format!(
+                        "failed to read secret `{name}` from `{}` (`{}`): {err}",
+                        source.descriptor(),
+                        resolved_path.display()
+                    ))
+                })?;
+                let mut limited = file.take((max_bytes as u64).saturating_add(1));
+                let mut buf = Vec::new();
+                limited.read_to_end(&mut buf).await.map_err(|err| {
+                    OffrigError::Config(format!(
+                        "failed reading secret `{name}` from `{}` (`{}`): {err}",
+                        source.descriptor(),
+                        resolved_path.display()
+                    ))
+                })?;
+                validate_secret_bytes(name, source, buf, max_bytes, true)
+            }
+            SecretSource::Cmd { argv } => {
+                let Some((prog, args)) = argv.split_first() else {
+                    return Err(OffrigError::Config(format!(
+                        "secret `{name}` command resolver (`{}`) must have a non-empty argv",
+                        source.descriptor()
+                    )));
+                };
+                let timeout = self.cmd_timeout()?;
+                let mut cmd = Command::new(prog);
+                cmd.args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                if let Some(ref env_map) = self.env_override {
+                    cmd.env_clear().envs(env_map);
+                }
+                let mut child = cmd.spawn().map_err(|err| {
+                    OffrigError::Config(format!(
+                        "failed spawning secret `{name}` resolver `{}`: {err}",
+                        source.descriptor()
+                    ))
+                })?;
+
+                let mut stdout = child.stdout.take().expect("stdout piped");
+                let mut stderr = child.stderr.take().expect("stderr piped");
+                let cap = max_bytes.saturating_add(1);
+
+                let run_fut = async {
+                    let stdout_task = async {
+                        let mut buf = Vec::new();
+                        let mut limited = (&mut stdout).take(cap as u64);
+                        limited.read_to_end(&mut buf).await?;
+                        // Drain remaining stdout so the child does not block on SIGPIPE
+                        // while we check size cap, capped at 1 MiB.
+                        if buf.len() > max_bytes {
+                            let mut sink = tokio::io::sink();
+                            let _ =
+                                tokio::io::copy(&mut (&mut stdout).take(1024 * 1024), &mut sink)
+                                    .await;
+                        }
+                        Ok::<Vec<u8>, std::io::Error>(buf)
+                    };
+                    let stderr_task = async {
+                        let mut buf = Vec::new();
+                        let mut limited = (&mut stderr).take((MAX_STDERR_BYTES + 1) as u64);
+                        limited.read_to_end(&mut buf).await?;
+                        Ok::<Vec<u8>, std::io::Error>(buf)
+                    };
+                    let (out_res, err_res, status_res) =
+                        tokio::join!(stdout_task, stderr_task, child.wait());
+                    Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
+                };
+
+                let (stdout_bytes, stderr_bytes, status) =
+                    match tokio::time::timeout(timeout, run_fut).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(err)) => {
+                            return Err(OffrigError::Config(format!(
+                                "failed reading output of secret `{name}` resolver `{}`: {err}",
+                                source.descriptor()
+                            )));
+                        }
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            return Err(OffrigError::Config(format!(
+                                "secret_cmd_timeout exceeded after {}s while resolving secret \
+                                 `{name}` via `{}`; raise it via {ENV_SECRET_CMD_TIMEOUT_SECS}",
+                                timeout.as_secs(),
+                                source.descriptor()
+                            )));
+                        }
+                    };
+
+                if !status.success() {
+                    let code = status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string());
+                    let err_tail = String::from_utf8_lossy(
+                        &stderr_bytes[..stderr_bytes.len().min(MAX_STDERR_BYTES)],
+                    )
+                    .trim()
+                    .to_string();
+                    let detail = if err_tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {err_tail}")
+                    };
+                    return Err(OffrigError::Config(format!(
+                        "secret `{name}` resolver `{}` failed with exit status {code}{detail}",
+                        source.descriptor()
+                    )));
+                }
+
+                validate_secret_bytes(name, source, stdout_bytes, max_bytes, true)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_value_debug_and_display_redact() {
+        let s = SecretValue::new("dtn_super_secret_token_12345".to_string());
+        assert_eq!(format!("{s:?}"), "<redacted>");
+        assert_eq!(format!("{s}"), "<redacted>");
+        assert_eq!(s.expose(), "dtn_super_secret_token_12345");
+        assert_eq!(
+            redact_secrets(
+                "auth failed for dtn_super_secret_token_12345 here",
+                &[s.expose()]
+            ),
+            "auth failed for <redacted> here"
+        );
+        // Short strings (< 4 chars) are not aggressively replaced.
+        assert_eq!(redact_secrets("abc def", &["abc"]), "abc def");
+    }
+
+    #[tokio::test]
+    async fn resolves_env_and_rejects_missing_or_empty() {
+        let mut env = BTreeMap::new();
+        env.insert("MY_KEY".to_string(), "dtn_live_value".to_string());
+        env.insert("EMPTY_KEY".to_string(), "   ".to_string());
+        let resolver = LocalSecretResolver::with_env_and_home(env, None);
+
+        let val = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::Env {
+                    var: "MY_KEY".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(val.expose(), "dtn_live_value");
+
+        let missing = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::Env {
+                    var: "MISSING_KEY".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("MISSING_KEY"));
+        assert!(missing.to_string().contains("env:MISSING_KEY"));
+
+        let empty = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::Env {
+                    var: "EMPTY_KEY".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(empty.to_string().contains("empty"));
+    }
+
+    #[tokio::test]
+    async fn resolves_file_with_tilde_expansion_trims_newlines_and_enforces_cap() {
+        let td = std::env::temp_dir().join(format!("offrig-secret-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let key_file = td.join("daytona.key");
+        std::fs::write(&key_file, "line1\nline2\r\n").unwrap();
+
+        let resolver = LocalSecretResolver::with_env_and_home(BTreeMap::new(), Some(td.clone()))
+            .with_limits(Some(64), None);
+
+        // Tilde expansion + trailing CR/LF stripped while preserving internal newline.
+        let val = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::File {
+                    path: "~/daytona.key".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(val.expose(), "line1\nline2");
+
+        // Reject ~otheruser expansion.
+        let other_user = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::File {
+                    path: "~otheruser/key".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(other_user.to_string().contains("~user"));
+
+        // Reject oversized file before reading unbounded data.
+        let big_file = td.join("big.key");
+        std::fs::write(&big_file, vec![b'a'; 65]).unwrap();
+        let big_err = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::File {
+                    path: big_file.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(big_err.to_string().contains("max_secret_bytes"));
+        assert!(big_err.to_string().contains(ENV_MAX_SECRET_BYTES));
+
+        // Reject NUL bytes.
+        let nul_file = td.join("nul.key");
+        std::fs::write(&nul_file, b"abc\0def").unwrap();
+        let nul_err = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::File {
+                    path: nul_file.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(nul_err.to_string().contains("NUL"));
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn resolves_cmd_directly_enforces_timeout_and_hides_stdout_on_failure() {
+        let resolver =
+            LocalSecretResolver::new().with_limits(Some(1024), Some(Duration::from_secs(1)));
+
+        // Direct argv exec (no shell interpolation: `; echo pwned` is printed literally, not executed).
+        let val = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::Cmd {
+                    argv: vec!["/bin/echo".into(), "tok_$(whoami)".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(val.expose(), "tok_$(whoami)");
+
+        // Failure includes stderr only, never stdout.
+        let fail_err = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::Cmd {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "echo LEAKED_STDOUT; echo safe-stderr >&2; exit 7".into(),
+                    ],
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg = fail_err.to_string();
+        assert!(msg.contains("exit status 7"), "msg={msg}");
+        assert!(msg.contains("safe-stderr"), "msg={msg}");
+        assert!(!msg.contains("LEAKED_STDOUT"), "stdout leaked: {msg}");
+
+        // Timeout names limit and env var.
+        let to_err = resolver
+            .resolve(
+                "daytona.api_key",
+                &SecretSource::Cmd {
+                    argv: vec!["/bin/sleep".into(), "5".into()],
+                },
+            )
+            .await
+            .unwrap_err();
+        let to_msg = to_err.to_string();
+        assert!(to_msg.contains("secret_cmd_timeout"), "msg={to_msg}");
+        assert!(to_msg.contains(ENV_SECRET_CMD_TIMEOUT_SECS), "msg={to_msg}");
+    }
+}
