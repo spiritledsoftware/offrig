@@ -5,14 +5,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, ExitCode, ExitStatus};
+use std::process::{Command as StdCommand, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use offrig_protocol::ProtocolError;
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
@@ -22,15 +21,15 @@ use tokio::process::Command as TokioCommand;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::{RunArgs, ShimCommand, ShimShellArg};
+pub use crate::config::ShimModeSource;
 use crate::config::{
-    ResolvedConfig, RigProviderConfig, ShimConfig, ShimMode, ShimRoutingConfig,
-    validate_shim_command_name,
+    ResolvedConfig, ShimConfig, ShimMode, ShimRoutingConfig, validate_shim_command_name,
 };
 use crate::daemon::DaemonConfig;
 use crate::daemon::client::{DaemonConnectOutcome, connect_or_start};
 use crate::error::OffrigError;
-use crate::provider::sidecar::ENV_CACHE_DIR;
-use crate::provider::{ProviderError, ProviderRuntimeEnv, build_provider_for_rig};
+use crate::provider::sidecar::{ENV_CACHE_DIR, resolve_cache_root};
+use crate::provider::{ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
     RunIoConfig, TrackedRunFailure, build_daemon_run_request, populate_run_request_secrets,
     run_prepared_with_provider_tracked, run_via_daemon_stream_tracked,
@@ -121,30 +120,20 @@ pub fn resolve_shim_slots_dir_with_env<F>(mut lookup: F) -> Result<PathBuf, Offr
 where
     F: FnMut(&str) -> Option<String>,
 {
-    if let Some(explicit) = lookup(ENV_CACHE_DIR) {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed).join("shim-slots"));
-        }
-    }
-    if let Some(xdg) = lookup("XDG_CACHE_HOME") {
-        let p = PathBuf::from(&xdg);
-        if p.is_absolute() {
-            return Ok(p.join("offrig").join("shim-slots"));
-        }
-    }
-    if let Some(home) = lookup("HOME")
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home)
-            .join(".cache")
-            .join("offrig")
-            .join("shim-slots"));
-    }
-    Err(OffrigError::Config(
-        "cannot determine shim-slots cache directory (set `OFFRIG_CACHE_DIR`, `XDG_CACHE_HOME`, or `HOME`)"
-            .to_string(),
-    ))
+    let cache_dir = lookup(ENV_CACHE_DIR).and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    });
+    let xdg_cache = lookup("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = lookup("HOME").map(PathBuf::from);
+    resolve_cache_root(cache_dir.as_deref(), xdg_cache.as_deref(), home.as_deref())
+        .map(|root| root.join("shim-slots"))
+        .ok_or_else(|| {
+            OffrigError::Config(
+                "cannot determine shim-slots cache directory (set `OFFRIG_CACHE_DIR`, `XDG_CACHE_HOME`, or `HOME`)"
+                    .to_string(),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -271,16 +260,16 @@ pub fn inspect_shim_entry(path: &Path) -> Result<ShimEntryKind, OffrigError> {
         return Ok(ShimEntryKind::Other);
     }
 
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut line1 = String::new();
-    let mut line2 = String::new();
-    let _ = reader.read_line(&mut line1)?;
-    let _ = reader.read_line(&mut line2)?;
-    if line2
-        .trim_end_matches(['\r', '\n'])
-        .starts_with(SHIM_MARKER_PREFIX)
-    {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf)?;
+    let header = &buf[..n];
+    // Split on raw `\n` bytes so binary (non-UTF-8) foreign files cleanly classify as ForeignFile.
+    let line2 = header
+        .split(|&b| b == b'\n')
+        .nth(1)
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    if line2.is_some_and(|line| line.starts_with(SHIM_MARKER_PREFIX.as_bytes())) {
         let executable = meta.permissions().mode() & 0o111 != 0;
         Ok(ShimEntryKind::Managed { executable })
     } else {
@@ -288,12 +277,20 @@ pub fn inspect_shim_entry(path: &Path) -> Result<ShimEntryKind, OffrigError> {
     }
 }
 
+/// One managed `# offrig-shim` wrapper discovered in `<shim_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedShimEntry {
+    pub command: String,
+    pub path: PathBuf,
+    pub executable: bool,
+}
+
 /// Summary of `<shim_dir>` contents used by `offrig shim ls` and `offrig doctor`.
 #[derive(Debug, Clone)]
 pub struct ShimDirInspection {
     pub shim_dir: PathBuf,
     pub exists: bool,
-    pub managed: Vec<(String, PathBuf, bool)>,
+    pub managed: Vec<ManagedShimEntry>,
     pub foreign: Vec<String>,
 }
 
@@ -314,12 +311,16 @@ pub fn inspect_shims_dir(shim_dir: &Path) -> Result<ShimDirInspection, OffrigErr
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         match inspect_shim_entry(&path)? {
-            ShimEntryKind::Managed { executable } => managed.push((name, path, executable)),
+            ShimEntryKind::Managed { executable } => managed.push(ManagedShimEntry {
+                command: name,
+                path,
+                executable,
+            }),
             ShimEntryKind::Absent => {}
             _ => foreign.push(name),
         }
     }
-    managed.sort_by(|a, b| a.0.cmp(&b.0));
+    managed.sort_by(|a, b| a.command.cmp(&b.command));
     foreign.sort();
     Ok(ShimDirInspection {
         shim_dir: shim_dir.to_path_buf(),
@@ -682,34 +683,15 @@ pub fn evaluate_auto_routing(
 pub fn is_fallback_eligible_error(
     err: &OffrigError,
     remote_command_started: bool,
-    daemon_connect_error: bool,
+    daemon_disconnected: bool,
 ) -> bool {
     if remote_command_started {
         return false;
     }
-    match err {
-        OffrigError::Config(_)
-        | OffrigError::Cli(_)
-        | OffrigError::WritebackConflict { .. }
-        | OffrigError::ReportFile(_) => false,
-        OffrigError::Protocol(ProtocolError::Remote { .. }) => false,
-        OffrigError::Protocol(
-            ProtocolError::Io(_)
-            | ProtocolError::ProtocolMismatch { .. }
-            | ProtocolError::SessionClosed
-            | ProtocolError::Transport(_),
-        ) => true,
-        OffrigError::Protocol(_) => false,
-        OffrigError::Provider(
-            ProviderError::DaemonUnreachable(_)
-            | ProviderError::Transport(_)
-            | ProviderError::Timeout { .. }
-            | ProviderError::WorkerSidecar(_),
-        ) => true,
-        OffrigError::Provider(_) => false,
-        OffrigError::Io(_) => true,
-        OffrigError::Sync(_) => daemon_connect_error,
+    if err.is_provider_unavailable() {
+        return true;
     }
+    matches!(err, OffrigError::Sync(_)) && daemon_disconnected
 }
 
 // ---------------------------------------------------------------------------
@@ -744,39 +726,12 @@ fn has_offrig_config_file(dir: &Path) -> bool {
     dir.join("offrig.toml").is_file() || dir.join("offrig.local.toml").is_file()
 }
 
-/// Origin of an effective **Shim** routing mode reported by `offrig shim ls`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShimModeSource {
-    Default,
-    UserConfig,
-    LocalConfig,
-    CommandConfig,
-    EnvOverride,
-    InSandbox,
-}
-
-impl ShimModeSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::UserConfig => "user_config",
-            Self::LocalConfig => "local_config",
-            Self::CommandConfig => "command_config",
-            Self::EnvOverride => "env_override",
-            Self::InSandbox => "in_sandbox",
-        }
-    }
-}
-
 /// Resolve the effective `(ShimMode, ShimModeSource)` for one command.
 pub fn effective_shim_mode_for_command(
     cfg: &ShimConfig,
     cmd: &str,
     env_override: Option<ShimMode>,
     in_sandbox: bool,
-    has_user_config: bool,
-    has_local_config: bool,
 ) -> (ShimMode, ShimModeSource) {
     if in_sandbox {
         return (ShimMode::Off, ShimModeSource::InSandbox);
@@ -787,14 +742,7 @@ pub fn effective_shim_mode_for_command(
     if let Some(cmd_cfg) = cfg.commands.get(cmd) {
         return (cmd_cfg.mode, ShimModeSource::CommandConfig);
     }
-    let source = if has_local_config {
-        ShimModeSource::LocalConfig
-    } else if has_user_config {
-        ShimModeSource::UserConfig
-    } else {
-        ShimModeSource::Default
-    };
-    (cfg.mode, source)
+    (cfg.mode, cfg.mode_source)
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,19 +1040,12 @@ where
     } else {
         ResolvedConfig::load_user_only_with_env(&mut env_lookup)?
     };
-    let has_user = cfg.layers.user_global.is_some();
-    let has_local = cfg.layers.local_override.is_some();
-
     let (default_mode, default_mode_source) = if in_sandbox {
         (ShimMode::Off, ShimModeSource::InSandbox)
     } else if let Some(m) = env_mode {
         (m, ShimModeSource::EnvOverride)
-    } else if has_local {
-        (cfg.shim.mode, ShimModeSource::LocalConfig)
-    } else if has_user {
-        (cfg.shim.mode, ShimModeSource::UserConfig)
     } else {
-        (cfg.shim.mode, ShimModeSource::Default)
+        (cfg.shim.mode, cfg.shim.mode_source)
     };
     let quiet = env_quiet.unwrap_or(cfg.shim.quiet);
 
@@ -1114,19 +1055,18 @@ where
     let entries: Vec<ShimListEntry> = inspection
         .managed
         .into_iter()
-        .map(|(cmd, path, executable)| {
-            let (effective_mode, mode_source) = effective_shim_mode_for_command(
-                &cfg.shim, &cmd, env_mode, in_sandbox, has_user, has_local,
-            );
-            let local_bin = match resolve_local_command_binary(&cmd, shim_dir, path_env.as_deref())
-            {
-                LocalBinaryLookup::Found(p) => Some(p.display().to_string()),
-                _ => None,
-            };
+        .map(|entry| {
+            let (effective_mode, mode_source) =
+                effective_shim_mode_for_command(&cfg.shim, &entry.command, env_mode, in_sandbox);
+            let local_bin =
+                match resolve_local_command_binary(&entry.command, shim_dir, path_env.as_deref()) {
+                    LocalBinaryLookup::Found(p) => Some(p.display().to_string()),
+                    _ => None,
+                };
             ShimListEntry {
-                command: cmd,
-                path: path.display().to_string(),
-                executable,
+                command: entry.command,
+                path: entry.path.display().to_string(),
+                executable: entry.executable,
                 effective_mode,
                 mode_source,
                 local_bin,
@@ -1195,25 +1135,31 @@ where
 // Local command execution (unslotted `exec` + slotted `spawn` with `O_CLOEXEC`)
 // ---------------------------------------------------------------------------
 
-fn exec_local_command(cmd: &str, args: &[String], shim_dir: &Path) -> u8 {
+struct LocalExecTarget {
+    binary: PathBuf,
+    stripped_path: OsString,
+}
+
+fn prepare_local_exec(cmd: &str, shim_dir: &Path) -> Result<LocalExecTarget, u8> {
     let path_env = env::var("PATH").ok();
     let stripped_path = strip_shim_dir_from_path(shim_dir, path_env.as_deref());
-    let target = match resolve_local_command_binary(cmd, shim_dir, path_env.as_deref()) {
-        LocalBinaryLookup::Found(p) => p,
+    match resolve_local_command_binary(cmd, shim_dir, path_env.as_deref()) {
+        LocalBinaryLookup::Found(binary) => Ok(LocalExecTarget {
+            binary,
+            stripped_path,
+        }),
         LocalBinaryLookup::PermissionDenied(p) => {
             eprintln!("offrig shim: permission denied executing `{}`", p.display());
-            return 126;
+            Err(126)
         }
         LocalBinaryLookup::NotFound => {
             eprintln!("offrig shim: command not found on PATH: `{cmd}`");
-            return 127;
+            Err(127)
         }
-    };
+    }
+}
 
-    let err = StdCommand::new(&target)
-        .args(args)
-        .env("PATH", &stripped_path)
-        .exec();
+fn map_local_exec_io_error(target: &Path, verb: &str, err: io::Error) -> u8 {
     match err.kind() {
         io::ErrorKind::PermissionDenied => {
             eprintln!(
@@ -1230,13 +1176,23 @@ fn exec_local_command(cmd: &str, args: &[String], shim_dir: &Path) -> u8 {
             127
         }
         _ => {
-            eprintln!(
-                "offrig shim: failed executing `{}`: {err}",
-                target.display()
-            );
+            eprintln!("offrig shim: failed {verb} `{}`: {err}", target.display());
             125
         }
     }
+}
+
+fn exec_local_command(cmd: &str, args: &[String], shim_dir: &Path) -> u8 {
+    let target = match prepare_local_exec(cmd, shim_dir) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+
+    let err = StdCommand::new(&target.binary)
+        .args(args)
+        .env("PATH", &target.stripped_path)
+        .exec();
+    map_local_exec_io_error(&target.binary, "executing", err)
 }
 
 fn exit_status_to_code(status: ExitStatus) -> u8 {
@@ -1258,50 +1214,23 @@ async fn run_local_command_slotted(
     shim_dir: &Path,
     slot_guard: ShimSlotGuard,
 ) -> u8 {
-    let path_env = env::var("PATH").ok();
-    let stripped_path = strip_shim_dir_from_path(shim_dir, path_env.as_deref());
-    let target = match resolve_local_command_binary(cmd, shim_dir, path_env.as_deref()) {
-        LocalBinaryLookup::Found(p) => p,
-        LocalBinaryLookup::PermissionDenied(p) => {
+    let target = match prepare_local_exec(cmd, shim_dir) {
+        Ok(t) => t,
+        Err(code) => {
             drop(slot_guard);
-            eprintln!("offrig shim: permission denied executing `{}`", p.display());
-            return 126;
-        }
-        LocalBinaryLookup::NotFound => {
-            drop(slot_guard);
-            eprintln!("offrig shim: command not found on PATH: `{cmd}`");
-            return 127;
+            return code;
         }
     };
 
-    let mut child = match TokioCommand::new(&target)
+    let mut child = match TokioCommand::new(&target.binary)
         .args(args)
-        .env("PATH", &stripped_path)
+        .env("PATH", &target.stripped_path)
         .spawn()
     {
         Ok(c) => c,
         Err(err) => {
             drop(slot_guard);
-            return match err.kind() {
-                io::ErrorKind::PermissionDenied => {
-                    eprintln!(
-                        "offrig shim: permission denied executing `{}`: {err}",
-                        target.display()
-                    );
-                    126
-                }
-                io::ErrorKind::NotFound => {
-                    eprintln!(
-                        "offrig shim: command not found `{}`: {err}",
-                        target.display()
-                    );
-                    127
-                }
-                _ => {
-                    eprintln!("offrig shim: failed spawning `{}`: {err}", target.display());
-                    125
-                }
-            };
+            return map_local_exec_io_error(&target.binary, "spawning", err);
         }
     };
 
@@ -1311,13 +1240,12 @@ async fn run_local_command_slotted(
         .and_then(Pid::from_raw);
     let stdin_is_tty = io::stdin().is_terminal();
 
+    // Always install a SIGINT handler so Ctrl-C on a TTY does not terminate `offrig` (and drop
+    // the flock slot) before a SIGINT-trapping child finishes cleanup; only forward SIGINT
+    // explicitly when stdin is NOT a TTY (on a TTY the kernel delivers SIGINT to the process group).
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sighup = signal(SignalKind::hangup()).ok();
-    let mut sigint = if !stdin_is_tty {
-        signal(SignalKind::interrupt()).ok()
-    } else {
-        None
-    };
+    let mut sigint = signal(SignalKind::interrupt()).ok();
 
     let status = loop {
         tokio::select! {
@@ -1325,7 +1253,7 @@ async fn run_local_command_slotted(
                 break match res {
                     Ok(s) => exit_status_to_code(s),
                     Err(err) => {
-                        eprintln!("offrig shim: failed waiting on `{}`: {err}", target.display());
+                        eprintln!("offrig shim: failed waiting on `{}`: {err}", target.binary.display());
                         125
                     }
                 };
@@ -1356,7 +1284,9 @@ async fn run_local_command_slotted(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(pid) = child_pid {
+                if !stdin_is_tty
+                    && let Some(pid) = child_pid
+                {
                     let _ = kill_process(pid, Signal::INT);
                 }
             }
@@ -1441,25 +1371,8 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
     // an offrig.toml / offrig.local.toml Worktree.
     let activated_root = discover_shim_worktree_root(cwd);
     let layout = match activated_root {
-        Some(root) => match WorktreeLayout::discover(cwd) {
-            Ok(mut l) => {
-                // Non-git directory with ancestor offrig.toml: anchor layout root to that ancestor.
-                if l.root != root
-                    && !l.root.join(".git").exists()
-                    && let Ok(canon_cwd) = fs::canonicalize(cwd)
-                {
-                    l.relative_cwd = canon_cwd.strip_prefix(&root).ok().and_then(|p| {
-                        (!p.as_os_str().is_empty()).then(|| {
-                            p.components()
-                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                .collect::<Vec<_>>()
-                                .join("/")
-                        })
-                    });
-                    l.root = root;
-                }
-                l
-            }
+        Some(root) => match WorktreeLayout::discover_with_root(cwd, &root) {
+            Ok(l) => l,
             Err(err) => {
                 eprintln!("offrig shim: {err}");
                 return err.exit_code();
@@ -1488,14 +1401,7 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         }
     };
 
-    let (effective_mode, _) = effective_shim_mode_for_command(
-        &cfg.shim,
-        command,
-        env_mode,
-        false,
-        cfg.layers.user_global.is_some(),
-        cfg.layers.local_override.is_some(),
-    );
+    let (effective_mode, _) = effective_shim_mode_for_command(&cfg.shim, command, env_mode, false);
     let quiet = env_quiet.unwrap_or(cfg.shim.quiet);
 
     if effective_mode == ShimMode::Off {
@@ -1513,7 +1419,7 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
 
     if effective_mode == ShimMode::Auto {
         // Under `auto`, never spill load onto a `local` Docker Rig on the same machine.
-        if matches!(rig_cfg.provider, RigProviderConfig::Local { .. }) {
+        if rig_cfg.is_local() {
             return exec_local_command(command, args, &shim_dir);
         }
 
@@ -1579,7 +1485,7 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
     let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
     daemon_req.provider_env = provider_env.clone();
 
-    let (remote_result, daemon_connect_error) = execute_shim_remote(
+    let remote_result = execute_shim_remote(
         &rig_cfg,
         &provider_env,
         &run_args,
@@ -1594,10 +1500,11 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         Err(TrackedRunFailure {
             error,
             remote_command_started,
+            daemon_disconnected,
         }) => {
             let error = error.redact_with(&secret_refs);
             if effective_mode == ShimMode::Auto
-                && is_fallback_eligible_error(&error, remote_command_started, daemon_connect_error)
+                && is_fallback_eligible_error(&error, remote_command_started, daemon_disconnected)
             {
                 if !quiet {
                     eprintln!(
@@ -1619,22 +1526,11 @@ async fn execute_shim_remote(
     daemon_req: crate::daemon::ipc::DaemonRunRequest,
     io_cfg: RunIoConfig,
     quiet: bool,
-) -> (
-    Result<crate::runner::RunExecutionResult, TrackedRunFailure>,
-    bool,
-) {
+) -> Result<crate::runner::RunExecutionResult, TrackedRunFailure> {
     match DaemonConfig::from_env() {
         Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
             Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
-                let res = run_via_daemon_stream_tracked(stream, run_args, daemon_req, io_cfg).await;
-                let disconnected_pre_start = matches!(
-                    &res,
-                    Err(TrackedRunFailure {
-                        error: OffrigError::Sync(_),
-                        remote_command_started: false,
-                    })
-                );
-                return (res, disconnected_pre_start);
+                return run_via_daemon_stream_tracked(stream, run_args, daemon_req, io_cfg).await;
             }
             Ok(DaemonConnectOutcome::FallbackBusy { active_runs }) => {
                 if !quiet {
@@ -1645,47 +1541,33 @@ async fn execute_shim_remote(
                 }
             }
             Err(err) => {
-                return (
-                    Err(TrackedRunFailure {
-                        error: err,
-                        remote_command_started: false,
-                    }),
-                    true,
-                );
+                return Err(TrackedRunFailure {
+                    error: err,
+                    remote_command_started: false,
+                    daemon_disconnected: true,
+                });
             }
         },
         Err(err) => {
-            return (
-                Err(TrackedRunFailure {
-                    error: err,
-                    remote_command_started: false,
-                }),
-                false,
-            );
+            return Err(TrackedRunFailure {
+                error: err,
+                remote_command_started: false,
+                daemon_disconnected: false,
+            });
         }
     }
 
     let provider = match build_provider_for_rig(rig_cfg, provider_env).await {
         Ok(p) => p,
         Err(err) => {
-            return (
-                Err(TrackedRunFailure {
-                    error: err,
-                    remote_command_started: false,
-                }),
-                false,
-            );
+            return Err(TrackedRunFailure {
+                error: err,
+                remote_command_started: false,
+                daemon_disconnected: false,
+            });
         }
     };
-    let res =
-        run_prepared_with_provider_tracked(provider.as_ref(), run_args, daemon_req, io_cfg, None)
-            .await;
-    (res, false)
-}
-
-/// Helper converting a `u8` exit code to `ExitCode`.
-pub fn exit_code_from_u8(code: u8) -> ExitCode {
-    ExitCode::from(code)
+    run_prepared_with_provider_tracked(provider.as_ref(), run_args, daemon_req, io_cfg, None).await
 }
 
 #[cfg(test)]
@@ -1693,6 +1575,11 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::os::unix::fs::symlink;
+
+    use offrig_protocol::ProtocolError;
+
+    use crate::config::ENV_OFFRIG_CONFIG;
+    use crate::provider::ProviderError;
 
     struct TempDir(PathBuf);
 
@@ -1981,5 +1868,72 @@ mod tests {
         assert_eq!(v["default_mode"], "auto");
         assert_eq!(v["shims"][0]["command"], "mytool");
         assert_eq!(v["shims"][0]["local_bin"], fake_tool.display().to_string());
+    }
+
+    #[test]
+    fn binary_foreign_file_in_shim_dir_is_classified_as_foreign_and_skipped() {
+        let tmp = TempDir::new("binary-foreign");
+        let shim_dir = tmp.0.join("shims");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let bin_file = shim_dir.join("custombin");
+        fs::write(&bin_file, [0x7f, b'E', b'L', b'F', 0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+        assert_eq!(
+            inspect_shim_entry(&bin_file).unwrap(),
+            ShimEntryKind::ForeignFile
+        );
+        let inspected = inspect_shims_dir(&shim_dir).unwrap();
+        assert!(inspected.managed.is_empty());
+        assert_eq!(inspected.foreign, vec!["custombin"]);
+
+        // Refused without --force; skipped by remove --all.
+        assert!(
+            run_shim_install(&shim_dir, &["custombin".to_string()], false, None, None).is_err()
+        );
+        run_shim_remove(&shim_dir, &[], true).unwrap();
+        assert!(bin_file.exists());
+    }
+
+    #[test]
+    fn shim_mode_source_tracks_actual_layer_and_non_git_ancestor_layout_uses_root() {
+        let tmp = TempDir::new("mode-source-and-root");
+        let user_cfg = tmp.0.join("config.toml");
+        // User config exists without `[shim].mode` -> mode_source must remain `default`!
+        fs::write(&user_cfg, "default_rig = \"local\"\n").unwrap();
+        let root = tmp.0.join("project");
+        let sub = root.join("nested/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("offrig.toml"), "[env]\n").unwrap();
+        fs::write(root.join("offrig.local.toml"), "[shim]\nquiet = true\n").unwrap();
+
+        let shim_dir = tmp.0.join("shims");
+        let env_map = HashMap::from([
+            (ENV_OFFRIG_CONFIG, user_cfg.display().to_string()),
+            ("HOME", tmp.0.display().to_string()),
+        ]);
+        let ls_json = run_shim_ls(&shim_dir, &sub, true, |k| env_map.get(k).cloned()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&ls_json).unwrap();
+        assert_eq!(v["default_mode"], "auto");
+        assert_eq!(v["default_mode_source"], "default");
+
+        // Setting `[shim].mode` in `offrig.local.toml` reports `local_config`.
+        fs::write(
+            root.join("offrig.local.toml"),
+            "[shim]\nmode = \"always\"\n",
+        )
+        .unwrap();
+        let ls_json2 = run_shim_ls(&shim_dir, &sub, true, |k| env_map.get(k).cloned()).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&ls_json2).unwrap();
+        assert_eq!(v2["default_mode"], "always");
+        assert_eq!(v2["default_mode_source"], "local_config");
+
+        // Non-git ancestor WorktreeLayout::discover_with_root matches root identity, not sub.
+        let root_layout = WorktreeLayout::discover(&root).unwrap();
+        let anchored = WorktreeLayout::discover_with_root(&sub, &root).unwrap();
+        assert_eq!(anchored.root, root_layout.root);
+        assert_eq!(anchored.worktree_hash, root_layout.worktree_hash);
+        assert_eq!(anchored.repo_slug, root_layout.repo_slug);
+        assert_eq!(anchored.repo_id, root_layout.repo_id);
+        assert_eq!(anchored.relative_cwd.as_deref(), Some("nested/sub"));
     }
 }

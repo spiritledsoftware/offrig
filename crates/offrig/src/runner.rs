@@ -128,6 +128,7 @@ pub struct RunExecutionResult {
 pub struct TrackedRunFailure {
     pub error: OffrigError,
     pub remote_command_started: bool,
+    pub daemon_disconnected: bool,
 }
 
 /// `schema_version: 1` JSON envelope emitted by `offrig sync pull --json`.
@@ -417,6 +418,39 @@ pub async fn run_with_provider_and_config(
     run_prepared_with_provider(provider, args, req, io_cfg, None).await
 }
 
+struct InnerRunOutcome {
+    result: Result<Result<RunExecutionResult, Box<CoreRunError>>, OffrigError>,
+    remote_command_started: bool,
+    daemon_disconnected: bool,
+}
+
+fn extract_secret_values(req: &DaemonRunRequest) -> Vec<String> {
+    req.secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect()
+}
+
+fn finalize_tracked_run(
+    inner: InnerRunOutcome,
+    secret_values: &[String],
+) -> Result<RunExecutionResult, TrackedRunFailure> {
+    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    match inner.result {
+        Ok(Ok(exec)) => Ok(exec),
+        Ok(Err(core_err)) => Err(TrackedRunFailure {
+            error: core_err.error.redact_with(&secret_refs),
+            remote_command_started: inner.remote_command_started,
+            daemon_disconnected: inner.daemon_disconnected,
+        }),
+        Err(error) => Err(TrackedRunFailure {
+            error: error.redact_with(&secret_refs),
+            remote_command_started: inner.remote_command_started,
+            daemon_disconnected: inner.daemon_disconnected,
+        }),
+    }
+}
+
 /// Direct (`--no-daemon`) **Run** engine accepting an already-built & secret-populated
 /// [`DaemonRunRequest`] (preventing double secret resolution on daemon fallback and
 /// allowing custom `GitCredentialProvider` injection in tests).
@@ -428,13 +462,10 @@ pub async fn run_prepared_with_provider(
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
 ) -> Result<RunExecutionResult, OffrigError> {
     let effective_rig = req.rig.clone();
-    let secret_values: Vec<String> = req
-        .secrets
-        .iter()
-        .map(|(_, v)| v.expose().to_string())
-        .collect();
-    let (res, _started) =
-        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider).await?;
+    let secret_values = extract_secret_values(&req);
+    let inner =
+        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider).await;
+    let res = inner.result?;
     let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
     finalize_run_output(args, &effective_rig, res, &secret_refs)
 }
@@ -449,28 +480,10 @@ pub async fn run_prepared_with_provider_tracked(
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
 ) -> Result<RunExecutionResult, TrackedRunFailure> {
-    let secret_values: Vec<String> = req
-        .secrets
-        .iter()
-        .map(|(_, v)| v.expose().to_string())
-        .collect();
-    let (res, remote_command_started) =
-        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider)
-            .await
-            .map_err(|error| TrackedRunFailure {
-                error,
-                remote_command_started: false,
-            })?;
-    match res {
-        Ok(exec) => Ok(exec),
-        Err(core_err) => {
-            let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-            Err(TrackedRunFailure {
-                error: core_err.error.redact_with(&secret_refs),
-                remote_command_started,
-            })
-        }
-    }
+    let secret_values = extract_secret_values(&req);
+    let inner =
+        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider).await;
+    finalize_tracked_run(inner, &secret_values)
 }
 
 async fn execute_prepared_with_provider_inner(
@@ -479,7 +492,7 @@ async fn execute_prepared_with_provider_inner(
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
-) -> Result<(Result<RunExecutionResult, Box<CoreRunError>>, bool), OffrigError> {
+) -> InnerRunOutcome {
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
     let cmd = req.cmd.clone();
@@ -513,8 +526,16 @@ async fn execute_prepared_with_provider_inner(
     }
     signal_pump.abort();
     drop(_raw_guard);
-    sink.finish_streams()?;
-    Ok((res, sink.remote_command_started))
+    let remote_command_started = sink.remote_command_started;
+    let result = match sink.finish_streams() {
+        Ok(()) => Ok(res),
+        Err(err) => Err(err),
+    };
+    InnerRunOutcome {
+        result,
+        remote_command_started,
+        daemon_disconnected: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,13 +567,9 @@ pub async fn run_via_daemon_stream_with_git_provider(
     git_provider: Arc<dyn GitCredentialProvider>,
 ) -> Result<RunExecutionResult, OffrigError> {
     let effective_rig = req.rig.clone();
-    let secret_values: Vec<String> = req
-        .secrets
-        .iter()
-        .map(|(_, v)| v.expose().to_string())
-        .collect();
-    let (final_res, _started) =
-        execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider).await?;
+    let secret_values = extract_secret_values(&req);
+    let inner = execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider).await;
+    let final_res = inner.result?;
     let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
     finalize_run_output(args, &effective_rig, final_res, &secret_refs)
 }
@@ -570,28 +587,9 @@ pub async fn run_via_daemon_stream_tracked(
         &req.config.git.credential_hosts,
         non_interactive,
     ));
-    let secret_values: Vec<String> = req
-        .secrets
-        .iter()
-        .map(|(_, v)| v.expose().to_string())
-        .collect();
-    let (final_res, remote_command_started) =
-        execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider)
-            .await
-            .map_err(|error| TrackedRunFailure {
-                error,
-                remote_command_started: false,
-            })?;
-    match final_res {
-        Ok(exec) => Ok(exec),
-        Err(core_err) => {
-            let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-            Err(TrackedRunFailure {
-                error: core_err.error.redact_with(&secret_refs),
-                remote_command_started,
-            })
-        }
-    }
+    let secret_values = extract_secret_values(&req);
+    let inner = execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider).await;
+    finalize_tracked_run(inner, &secret_values)
 }
 
 async fn execute_daemon_stream_inner(
@@ -600,7 +598,7 @@ async fn execute_daemon_stream_inner(
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
     git_provider: Arc<dyn GitCredentialProvider>,
-) -> Result<(Result<RunExecutionResult, Box<CoreRunError>>, bool), OffrigError> {
+) -> InnerRunOutcome {
     let limits = ProtocolLimits::from_env().unwrap_or_default();
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
@@ -613,7 +611,15 @@ async fn execute_daemon_stream_inner(
 
     {
         let mut w = writer.lock().await;
-        write_ipc_control(&mut *w, &DaemonRequest::Run(Box::new(req)), &limits).await?;
+        if let Err(err) =
+            write_ipc_control(&mut *w, &DaemonRequest::Run(Box::new(req)), &limits).await
+        {
+            return InnerRunOutcome {
+                result: Err(err),
+                remote_command_started: false,
+                daemon_disconnected: true,
+            };
+        }
     }
 
     let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
@@ -672,99 +678,103 @@ async fn execute_daemon_stream_inner(
     let mut outcome: Option<Result<RunExecutionResult, Box<CoreRunError>>> = None;
     let mut git_tasks = tokio::task::JoinSet::new();
 
-    while let Some((kind, payload)) = read_ipc_envelope(&mut reader, &limits).await? {
-        while git_tasks.try_join_next().is_some() {}
-        match kind {
-            IPC_KIND_STDOUT => {
-                sink.stdout(&payload).await?;
-            }
-            IPC_KIND_STDERR => {
-                sink.stderr(&payload).await?;
-            }
-            IPC_KIND_CONTROL => {
-                let ev: DaemonEvent = rmp_serde::from_slice(&payload).map_err(|err| {
-                    OffrigError::Sync(format!("malformed DaemonEvent frame: {err}"))
-                })?;
-                match ev {
-                    DaemonEvent::Warning { message } => {
-                        sink.warning(message).await?;
-                    }
-                    DaemonEvent::SyncComplete { sandbox, sync } => {
-                        sink.sync_complete(&sandbox, &sync).await?;
-                    }
-                    DaemonEvent::RunStarted { run_id, sandbox } => {
-                        sink.run_started(run_id, &sandbox).await?;
-                    }
-                    DaemonEvent::OomEvent { sandbox, oom } => {
-                        sink.oom_event(&sandbox, &oom).await?;
-                    }
-                    DaemonEvent::GitCredentialRequest {
-                        callback_id,
-                        request,
-                    } => {
-                        let prov = Arc::clone(&git_provider);
-                        let writer_clone = Arc::clone(&writer);
-                        let reply_limits = limits.clone();
-                        git_tasks.spawn(async move {
-                            let response = prov.fill(request).await;
-                            let mut w = writer_clone.lock().await;
-                            let _ = write_ipc_control(
-                                &mut *w,
-                                &DaemonClientControl::GitCredentialReply {
-                                    callback_id,
-                                    response,
-                                },
-                                &reply_limits,
-                            )
-                            .await;
-                        });
-                    }
-                    DaemonEvent::WritebackComplete { sandbox, writeback } => {
-                        sink.writeback_complete(&sandbox, &writeback).await?;
-                    }
-                    DaemonEvent::RunFinished { exit_code, report } => {
-                        outcome = Some(Ok(RunExecutionResult {
-                            exit_code,
-                            report: *report,
-                        }));
-                        break;
-                    }
-                    DaemonEvent::Error {
-                        kind,
-                        message,
-                        sandbox,
-                        sync,
-                        writeback,
-                        remote_exit_code,
-                        ..
-                    } => {
-                        let err = reconstruct_ipc_error(
+    let loop_res: Result<(), OffrigError> = async {
+        while let Some((kind, payload)) = read_ipc_envelope(&mut reader, &limits).await? {
+            while git_tasks.try_join_next().is_some() {}
+            match kind {
+                IPC_KIND_STDOUT => {
+                    sink.stdout(&payload).await?;
+                }
+                IPC_KIND_STDERR => {
+                    sink.stderr(&payload).await?;
+                }
+                IPC_KIND_CONTROL => {
+                    let ev: DaemonEvent = rmp_serde::from_slice(&payload).map_err(|err| {
+                        OffrigError::Sync(format!("malformed DaemonEvent frame: {err}"))
+                    })?;
+                    match ev {
+                        DaemonEvent::Warning { message } => {
+                            sink.warning(message).await?;
+                        }
+                        DaemonEvent::SyncComplete { sandbox, sync } => {
+                            sink.sync_complete(&sandbox, &sync).await?;
+                        }
+                        DaemonEvent::RunStarted { run_id, sandbox } => {
+                            sink.run_started(run_id, &sandbox).await?;
+                        }
+                        DaemonEvent::OomEvent { sandbox, oom } => {
+                            sink.oom_event(&sandbox, &oom).await?;
+                        }
+                        DaemonEvent::GitCredentialRequest {
+                            callback_id,
+                            request,
+                        } => {
+                            let prov = Arc::clone(&git_provider);
+                            let writer_clone = Arc::clone(&writer);
+                            let reply_limits = limits.clone();
+                            git_tasks.spawn(async move {
+                                let response = prov.fill(request).await;
+                                let mut w = writer_clone.lock().await;
+                                let _ = write_ipc_control(
+                                    &mut *w,
+                                    &DaemonClientControl::GitCredentialReply {
+                                        callback_id,
+                                        response,
+                                    },
+                                    &reply_limits,
+                                )
+                                .await;
+                            });
+                        }
+                        DaemonEvent::WritebackComplete { sandbox, writeback } => {
+                            sink.writeback_complete(&sandbox, &writeback).await?;
+                        }
+                        DaemonEvent::RunFinished { exit_code, report } => {
+                            outcome = Some(Ok(RunExecutionResult {
+                                exit_code,
+                                report: *report,
+                            }));
+                            break;
+                        }
+                        DaemonEvent::Error {
                             kind,
                             message,
-                            writeback
-                                .as_ref()
-                                .map(|w| w.conflicts.clone())
-                                .unwrap_or_default(),
-                            remote_exit_code,
-                        );
-                        outcome = Some(Err(Box::new(CoreRunError {
-                            error: err,
                             sandbox,
                             sync,
                             writeback,
-                            duration_ms: 0,
-                            stdout: String::new(),
-                            stderr: String::new(),
                             remote_exit_code,
-                        })));
-                        break;
+                            ..
+                        } => {
+                            let err = reconstruct_ipc_error(
+                                kind,
+                                message,
+                                writeback
+                                    .as_ref()
+                                    .map(|w| w.conflicts.clone())
+                                    .unwrap_or_default(),
+                                remote_exit_code,
+                            );
+                            outcome = Some(Err(Box::new(CoreRunError {
+                                error: err,
+                                sandbox,
+                                sync,
+                                writeback,
+                                duration_ms: 0,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                remote_exit_code,
+                            })));
+                            break;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
     }
+    .await;
 
     if let Some(h) = stdin_pump {
         h.abort();
@@ -773,24 +783,47 @@ async fn execute_daemon_stream_inner(
     forward_task.abort();
     git_tasks.abort_all();
     drop(_raw_guard);
-    sink.finish_streams()?;
+    let remote_command_started = sink.remote_command_started;
+    let finish_res = sink.finish_streams();
 
-    let final_res = outcome.unwrap_or_else(|| {
-        Err(Box::new(CoreRunError {
-            error: OffrigError::Sync(
-                "Local daemon disconnected before RunFinished was received".to_string(),
-            ),
-            sandbox: None,
-            sync: None,
-            writeback: None,
-            duration_ms: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-            remote_exit_code: None,
-        }))
-    });
+    if let Err(err) = loop_res {
+        return InnerRunOutcome {
+            result: Err(err),
+            remote_command_started,
+            daemon_disconnected: false,
+        };
+    }
+    if let Err(err) = finish_res {
+        return InnerRunOutcome {
+            result: Err(err),
+            remote_command_started,
+            daemon_disconnected: false,
+        };
+    }
 
-    Ok((final_res, sink.remote_command_started))
+    match outcome {
+        Some(final_res) => InnerRunOutcome {
+            result: Ok(final_res),
+            remote_command_started,
+            daemon_disconnected: false,
+        },
+        None => InnerRunOutcome {
+            result: Ok(Err(Box::new(CoreRunError {
+                error: OffrigError::Sync(
+                    "Local daemon disconnected before RunFinished was received".to_string(),
+                ),
+                sandbox: None,
+                sync: None,
+                writeback: None,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                remote_exit_code: None,
+            }))),
+            remote_command_started,
+            daemon_disconnected: true,
+        },
+    }
 }
 
 /// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream.

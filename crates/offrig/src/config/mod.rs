@@ -394,6 +394,19 @@ impl RigConfig {
         }
     }
 
+    /// Return `true` when this **Rig** runs on the local machine (`local` Provider).
+    pub fn is_local(&self) -> bool {
+        matches!(self.provider, RigProviderConfig::Local { .. })
+    }
+
+    /// Return `true` when this **Rig** requires the local OpenSSH client binary (`ssh`).
+    pub fn requires_ssh_client(&self) -> bool {
+        matches!(
+            self.provider,
+            RigProviderConfig::Ssh { .. } | RigProviderConfig::Daytona { .. }
+        )
+    }
+
     /// Safe human/JSON summary of the Rig's endpoint (never leaks secret values).
     pub fn endpoint_summary(&self) -> String {
         match &self.provider {
@@ -634,11 +647,39 @@ pub struct ShimCommandConfig {
     pub mode: ShimMode,
 }
 
+/// Origin of an effective **Shim** routing mode reported by `offrig shim ls`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShimModeSource {
+    #[default]
+    Default,
+    UserConfig,
+    LocalConfig,
+    CommandConfig,
+    EnvOverride,
+    InSandbox,
+}
+
+impl ShimModeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::UserConfig => "user_config",
+            Self::LocalConfig => "local_config",
+            Self::CommandConfig => "command_config",
+            Self::EnvOverride => "env_override",
+            Self::InSandbox => "in_sandbox",
+        }
+    }
+}
+
 /// Resolved local-only `[shim]` section after merging `~/.config/offrig/config.toml` and
 /// `offrig.local.toml` (`ADR-0005`, `ADR-0015`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimConfig {
     pub mode: ShimMode,
+    #[serde(default)]
+    pub mode_source: ShimModeSource,
     pub quiet: bool,
     pub routing: ShimRoutingConfig,
     pub commands: BTreeMap<String, ShimCommandConfig>,
@@ -1995,7 +2036,7 @@ impl ConfigLayerMerger {
             self.apply_git(path, src, git)?;
         }
         if let Some(shim) = cfg.shim {
-            self.apply_shim(path, src, shim)?;
+            self.apply_shim(path, src, shim, ShimModeSource::UserConfig)?;
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
@@ -2066,7 +2107,7 @@ impl ConfigLayerMerger {
             self.apply_git(path, src, git)?;
         }
         if let Some(shim) = cfg.shim {
-            self.apply_shim(path, src, shim)?;
+            self.apply_shim(path, src, shim, ShimModeSource::LocalConfig)?;
         }
         self.apply_sections(
             path,
@@ -2287,11 +2328,18 @@ impl ConfigLayerMerger {
         Ok(())
     }
 
-    fn apply_shim(&mut self, path: &Path, src: &str, shim: ShimSection) -> Result<(), OffrigError> {
+    fn apply_shim(
+        &mut self,
+        path: &Path,
+        src: &str,
+        shim: ShimSection,
+        layer_source: ShimModeSource,
+    ) -> Result<(), OffrigError> {
         if let Some(mode) = shim.mode {
             let parsed = ShimMode::parse_config_str(mode.get_ref())
                 .map_err(|msg| spanned_error(path, src, mode.span().start, msg))?;
             self.shim.mode = parsed;
+            self.shim.mode_source = layer_source;
         }
         if let Some(quiet) = shim.quiet {
             self.shim.quiet = *quiet.get_ref();

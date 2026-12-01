@@ -169,6 +169,17 @@ pub fn parse_sha256_manifest(
     Ok(entries)
 }
 
+/// Search environment inputs for [`WorkerSidecarLocator::locate_detailed_in`].
+#[derive(Debug, Default, Clone)]
+pub struct SidecarSearchEnv<'a> {
+    pub env_override: Option<PathBuf>,
+    pub current_exe: Option<&'a Path>,
+    pub current_dir: Option<&'a Path>,
+    pub cache_dir_override: Option<&'a Path>,
+    pub xdg_cache_home: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+}
+
 /// Locates and validates the static Linux `offrigd` sidecar for a **Rig**'s target architecture.
 #[derive(Debug, Default, Clone)]
 pub struct WorkerSidecarLocator;
@@ -185,14 +196,16 @@ impl WorkerSidecarLocator {
         let cache_dir_override = std::env::var_os(ENV_CACHE_DIR).map(PathBuf::from);
         let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-        self.locate_detailed_with(
+        self.locate_detailed_in(
             arch,
-            env_override,
-            current_exe.as_deref(),
-            current_dir.as_deref(),
-            cache_dir_override.as_deref(),
-            xdg_cache_home.as_deref(),
-            home_dir.as_deref(),
+            &SidecarSearchEnv {
+                env_override,
+                current_exe: current_exe.as_deref(),
+                current_dir: current_dir.as_deref(),
+                cache_dir_override: cache_dir_override.as_deref(),
+                xdg_cache_home: xdg_cache_home.as_deref(),
+                home_dir: home_dir.as_deref(),
+            },
         )
     }
 
@@ -204,29 +217,31 @@ impl WorkerSidecarLocator {
         current_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) -> Result<WorkerSidecar, ProviderError> {
-        self.locate_detailed_with(
+        self.locate_detailed_in(
             arch,
-            env_override,
-            current_exe,
-            current_dir,
-            None,
-            None,
-            home_dir,
+            &SidecarSearchEnv {
+                env_override,
+                current_exe,
+                current_dir,
+                cache_dir_override: None,
+                xdg_cache_home: None,
+                home_dir,
+            },
         )
         .map_err(ProviderError::from)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn locate_detailed_with(
+    pub fn locate_detailed_in(
         &self,
         arch: TargetArch,
-        env_override: Option<PathBuf>,
-        current_exe: Option<&Path>,
-        current_dir: Option<&Path>,
-        cache_dir_override: Option<&Path>,
-        xdg_cache_home: Option<&Path>,
-        home_dir: Option<&Path>,
+        env: &SidecarSearchEnv<'_>,
     ) -> Result<WorkerSidecar, SidecarLocateError> {
+        let env_override = env.env_override.as_ref();
+        let current_exe = env.current_exe;
+        let current_dir = env.current_dir;
+        let cache_dir_override = env.cache_dir_override;
+        let xdg_cache_home = env.xdg_cache_home;
+        let home_dir = env.home_dir;
         if let Some(explicit) = env_override {
             if !explicit.is_file() {
                 return Err(SidecarLocateError::InvalidBinary(format!(
@@ -234,7 +249,7 @@ impl WorkerSidecarLocator {
                     explicit.display()
                 )));
             }
-            return load_verify_candidate(&explicit, arch, SidecarOrigin::EnvOverride);
+            return load_verify_candidate(explicit, arch, SidecarOrigin::EnvOverride);
         }
 
         let filename = sidecar_filename(arch);
@@ -393,7 +408,9 @@ fn libexec_dir_for_exe(exe: &Path) -> Option<PathBuf> {
     Some(prefix.join("libexec"))
 }
 
-fn resolve_cache_root(
+/// Resolve the user-local `offrig` cache root:
+/// `$OFFRIG_CACHE_DIR` → absolute `$XDG_CACHE_HOME/offrig` → `$HOME/.cache/offrig`.
+pub fn resolve_cache_root(
     cache_dir_override: Option<&Path>,
     xdg_cache_home: Option<&Path>,
     home_dir: Option<&Path>,
@@ -692,14 +709,12 @@ mod tests {
 
         let locator = WorkerSidecarLocator;
         let sc = locator
-            .locate_detailed_with(
+            .locate_detailed_in(
                 TargetArch::X86_64,
-                None,
-                Some(&link_exe),
-                None,
-                None,
-                None,
-                None,
+                &SidecarSearchEnv {
+                    current_exe: Some(&link_exe),
+                    ..Default::default()
+                },
             )
             .unwrap();
         assert_eq!(sc.origin, SidecarOrigin::Libexec);
@@ -735,14 +750,13 @@ mod tests {
         fs::write(cache_workers.join("offrigd-linux-x86_64"), &bytes).unwrap();
 
         let err = WorkerSidecarLocator
-            .locate_detailed_with(
+            .locate_detailed_in(
                 TargetArch::X86_64,
-                None,
-                Some(&exe),
-                None,
-                Some(&cache_dir),
-                None,
-                None,
+                &SidecarSearchEnv {
+                    current_exe: Some(&exe),
+                    cache_dir_override: Some(&cache_dir),
+                    ..Default::default()
+                },
             )
             .unwrap_err();
         assert!(
@@ -775,14 +789,13 @@ mod tests {
         fs::write(cache_workers.join("offrigd-linux-aarch64"), &bytes).unwrap();
 
         let err = WorkerSidecarLocator
-            .locate_detailed_with(
+            .locate_detailed_in(
                 TargetArch::Aarch64,
-                None,
-                Some(&exe),
-                None,
-                Some(&cache_dir),
-                None,
-                None,
+                &SidecarSearchEnv {
+                    current_exe: Some(&exe),
+                    cache_dir_override: Some(&cache_dir),
+                    ..Default::default()
+                },
             )
             .unwrap_err();
         assert!(
@@ -802,14 +815,12 @@ mod tests {
         fs::write(target_bin.join("offrigd"), &bytes).unwrap();
 
         let sc = WorkerSidecarLocator
-            .locate_detailed_with(
+            .locate_detailed_in(
                 TargetArch::X86_64,
-                None,
-                None,
-                Some(&repo),
-                None,
-                None,
-                None,
+                &SidecarSearchEnv {
+                    current_dir: Some(&repo),
+                    ..Default::default()
+                },
             )
             .unwrap();
         assert_eq!(sc.origin, SidecarOrigin::CargoTarget);
@@ -826,14 +837,13 @@ mod tests {
         .unwrap();
 
         let sc_xdg = WorkerSidecarLocator
-            .locate_detailed_with(
+            .locate_detailed_in(
                 TargetArch::Aarch64,
-                None,
-                None,
-                None,
-                None,
-                Some(&xdg),
-                Some(&tmp.0),
+                &SidecarSearchEnv {
+                    xdg_cache_home: Some(&xdg),
+                    home_dir: Some(&tmp.0),
+                    ..Default::default()
+                },
             )
             .unwrap();
         assert_eq!(sc_xdg.origin, SidecarOrigin::Cache);

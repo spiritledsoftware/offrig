@@ -12,13 +12,13 @@ use crate::commands::rig::{
     DoctorCheck, DoctorCheckStatus, RigDoctorReport, collect_all_rigs,
     diagnose_dangling_default_rig, diagnose_rig, format_rig_doctor_section,
 };
-use crate::config::{ResolvedConfig, RigConfig, RigProviderConfig};
+use crate::config::{ResolvedConfig, RigConfig};
 use crate::daemon::client::query_daemon_status;
 use crate::daemon::{DaemonConfig, is_pid_lock_held};
 use crate::error::OffrigError;
 use crate::provider::sidecar::{
     ENV_CACHE_DIR, ENV_WORKER_BIN, SidecarChecksumStatus, SidecarLocateError, SidecarOrigin,
-    WorkerSidecarLocator,
+    SidecarSearchEnv, WorkerSidecarLocator,
 };
 use crate::provider::{ProviderRuntimeEnv, TargetArch, check_ssh_binary, resolve_ssh_bin};
 use crate::shim::{
@@ -112,14 +112,9 @@ where
     workstation.push(check_worker_sidecars(cwd, current_exe, &mut env_lookup));
 
     // 5. ssh_client
-    let has_remote_rig = config_result.as_ref().is_ok_and(|cfg| {
-        cfg.rigs.values().any(|r| {
-            matches!(
-                r.provider,
-                RigProviderConfig::Ssh { .. } | RigProviderConfig::Daytona { .. }
-            )
-        })
-    });
+    let has_remote_rig = config_result
+        .as_ref()
+        .is_ok_and(|cfg| cfg.rigs.values().any(RigConfig::requires_ssh_client));
     workstation.push(check_ssh_client(ssh_bin, has_remote_rig).await);
 
     // 6. shims
@@ -363,27 +358,19 @@ where
     let cache_dir = env_lookup(ENV_CACHE_DIR).map(PathBuf::from);
     let xdg_cache = env_lookup("XDG_CACHE_HOME").map(PathBuf::from);
     let home = env_lookup("HOME").map(PathBuf::from);
+    let search_env = SidecarSearchEnv {
+        env_override: env_override.clone(),
+        current_exe,
+        current_dir: Some(cwd),
+        cache_dir_override: cache_dir.as_deref(),
+        xdg_cache_home: xdg_cache.as_deref(),
+        home_dir: home.as_deref(),
+    };
     let locator = WorkerSidecarLocator;
 
     if let Some(ref explicit) = env_override {
-        let r_x86 = locator.locate_detailed_with(
-            TargetArch::X86_64,
-            Some(explicit.clone()),
-            current_exe,
-            Some(cwd),
-            cache_dir.as_deref(),
-            xdg_cache.as_deref(),
-            home.as_deref(),
-        );
-        let r_arm = locator.locate_detailed_with(
-            TargetArch::Aarch64,
-            Some(explicit.clone()),
-            current_exe,
-            Some(cwd),
-            cache_dir.as_deref(),
-            xdg_cache.as_deref(),
-            home.as_deref(),
-        );
+        let r_x86 = locator.locate_detailed_in(TargetArch::X86_64, &search_env);
+        let r_arm = locator.locate_detailed_in(TargetArch::Aarch64, &search_env);
         for res in [&r_x86, &r_arm] {
             if let Err(SidecarLocateError::ChecksumFailure(msg)) = res {
                 return DoctorCheck {
@@ -437,15 +424,7 @@ where
     let mut unverified_libexec = Vec::new();
 
     for arch in arches {
-        match locator.locate_detailed_with(
-            arch,
-            None,
-            current_exe,
-            Some(cwd),
-            cache_dir.as_deref(),
-            xdg_cache.as_deref(),
-            home.as_deref(),
-        ) {
+        match locator.locate_detailed_in(arch, &search_env) {
             Ok(sc) => {
                 let cs = match sc.checksum_status {
                     SidecarChecksumStatus::Verified => "verified",
@@ -637,8 +616,8 @@ where
     let non_exec: Vec<&str> = inspection
         .managed
         .iter()
-        .filter(|(_, _, exec)| !*exec)
-        .map(|(name, _, _)| name.as_str())
+        .filter(|e| !e.executable)
+        .map(|e| e.command.as_str())
         .collect();
 
     let mut issues = Vec::new();
@@ -767,7 +746,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::config::ENV_OFFRIG_CONFIG;
+    use crate::config::{ENV_OFFRIG_CONFIG, RigProviderConfig};
     use crate::provider::sidecar::{SIDECAR_MANIFEST_FILENAME, sha256_hex};
     use crate::shim::{ENV_OFFRIG_SHIM_DIR, run_shim_install};
 

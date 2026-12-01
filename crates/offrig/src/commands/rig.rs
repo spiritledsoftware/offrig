@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
-use crate::provider::sidecar::{SidecarChecksumStatus, SidecarLocateError, WorkerSidecarLocator};
+use crate::provider::sidecar::{SidecarLocateError, WorkerSidecarLocator};
 use crate::provider::{
     ContainerRuntimeKind, Provider, ProviderRuntimeEnv, SandboxFilter, SnapshotFilter, TargetArch,
     build_provider_for_rig_with_ssh_bin, check_ssh_binary, check_ssh_connectivity,
@@ -1256,23 +1256,16 @@ pub async fn diagnose_rig(
     // 8. worker_sidecar
     match &caps {
         Some(c) => match WorkerSidecarLocator.locate_detailed(c.arch) {
-            Ok(sc) => {
-                let status_label = match sc.checksum_status {
-                    SidecarChecksumStatus::Verified => "sha256 verified",
-                    SidecarChecksumStatus::Unverified => "unverified",
-                };
-                checks.push(DoctorCheck {
-                    id: "worker_sidecar".to_string(),
-                    status: DoctorCheckStatus::Pass,
-                    detail: format!(
-                        "found offrigd for {} ({} bytes, {}, {status_label})",
-                        c.arch.musl_triple(),
-                        sc.bytes.len(),
-                        sc.origin.as_str()
-                    ),
-                    hint: None,
-                });
-            }
+            Ok(sc) => checks.push(DoctorCheck {
+                id: "worker_sidecar".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: format!(
+                    "found offrigd for {} ({} bytes)",
+                    c.arch.musl_triple(),
+                    sc.bytes.len()
+                ),
+                hint: None,
+            }),
             Err(err @ SidecarLocateError::ChecksumFailure(_)) => checks.push(DoctorCheck {
                 id: "worker_sidecar".to_string(),
                 status: DoctorCheckStatus::Fail,
