@@ -1159,22 +1159,14 @@ fn is_damerau_levenshtein_one(a: &str, b: &str) -> bool {
         return i + 1 < a.len() && a[i] == b[i + 1] && a[i + 1] == b[i] && a[i + 2..] == b[i + 2..];
     }
 
-    if a.len() + 1 == b.len() {
-        let i = a
+    if a.len().abs_diff(b.len()) == 1 {
+        let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        let i = short
             .iter()
-            .zip(b.iter())
+            .zip(long.iter())
             .position(|(x, y)| x != y)
-            .unwrap_or(a.len());
-        return a[i..] == b[i + 1..];
-    }
-
-    if a.len() == b.len() + 1 {
-        let i = a
-            .iter()
-            .zip(b.iter())
-            .position(|(x, y)| x != y)
-            .unwrap_or(b.len());
-        return a[i + 1..] == b[i..];
+            .unwrap_or(short.len());
+        return short[i..] == long[i + 1..];
     }
 
     false
@@ -1630,6 +1622,7 @@ mod tests {
             (vec!["offrig", "sanbox"], "sanbox", "sandbox"),
             (vec!["offrig", "damon"], "damon", "daemon"),
             (vec!["offrig", "versoin"], "versoin", "version"),
+            (vec!["offrig", "shellx"], "shellx", "shell"),
             (vec!["offrig", "Snap"], "Snap", "snap"),
             (vec!["offrig", "STATUS"], "STATUS", "status"),
         ];
@@ -1669,6 +1662,13 @@ mod tests {
         assert!(!json_err.management_json);
         assert_eq!(json_err.error.exit_code(), 125);
         assert_eq!(json_err.error.error_code(), "cli_error");
+
+        let stream_err = parse_argv(["offrig", "--json=stream", "snapshot", "ls"]).unwrap_err();
+        assert_eq!(stream_err.json_mode, Some(JsonMode::Stream));
+        assert_eq!(stream_err.rig, "local");
+        assert!(!stream_err.management_json);
+        assert_eq!(stream_err.error.exit_code(), 125);
+        assert_eq!(stream_err.error.error_code(), "cli_error");
 
         let report_err = parse_argv([
             "offrig",
