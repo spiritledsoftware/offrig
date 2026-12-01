@@ -197,12 +197,16 @@ export function computeAlarmDecision(
     probe.forward_tunnels > 0 ||
     probe.reverse_tunnels > 0
   ) {
+    // Mirror `LifecycleTracker::evaluate` (`crates/offrigd/src/supervisor.rs`):
+    // `hold_cap_minutes === 0` inherits `idle_minutes`, so `0/0` disables Hold-cap stop.
     const effectiveHoldMin =
-      probe.hold_cap_minutes > 0
-        ? probe.hold_cap_minutes
-        : probe.idle_minutes > 0
-          ? probe.idle_minutes
-          : fallbackHoldCapMinutes;
+      typeof probe.hold_cap_minutes === "number"
+        ? probe.hold_cap_minutes > 0
+          ? probe.hold_cap_minutes
+          : typeof probe.idle_minutes === "number"
+            ? probe.idle_minutes
+            : fallbackHoldCapMinutes
+        : fallbackHoldCapMinutes;
     if (effectiveHoldMin === 0) {
       return { action: "rearm", delayMs: ALARM_REARM_MS };
     }
@@ -822,8 +826,11 @@ export class SandboxDO {
           await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
           return;
         }
-        const startedAt =
-          (await this.ctx.storage.get<number>(STORAGE_STARTED_AT_MS)) ?? this.now();
+        let startedAt = await this.ctx.storage.get<number>(STORAGE_STARTED_AT_MS);
+        if (startedAt === undefined) {
+          startedAt = this.now();
+          await this.ctx.storage.put(STORAGE_STARTED_AT_MS, startedAt);
+        }
         const graceMs = Math.max(fallbackIdle * 60_000, STARTUP_SUPERVISOR_GRACE_MS);
         if (this.now() - startedAt < graceMs) {
           await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
@@ -1028,9 +1035,38 @@ export class SandboxDO {
     };
     const sb = await this.getSandboxRecord(sandboxId);
     const dockerMode = body.docker_mode ?? sb.docker_mode;
+    if (dockerMode !== "off" && dockerMode !== "dind") {
+      return errorResponse(
+        400,
+        "invalid_request",
+        `invalid \`docker_mode\` \`${String(dockerMode)}\` (expected "off" or "dind")`,
+      );
+    }
     const idleMinutes = body.idle_minutes ?? sb.idle_minutes;
     const holdCapMinutes = body.hold_cap_minutes ?? sb.hold_cap_minutes;
-    const timeoutSecs = Math.max(5, Math.min(180, body.timeout_secs ?? (dockerMode === "dind" ? 60 : 30)));
+    const rawTimeoutSecs = body.timeout_secs ?? (dockerMode === "dind" ? 60 : 30);
+    if (!Number.isInteger(idleMinutes) || idleMinutes < 0) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "`idle_minutes` must be a non-negative integer",
+      );
+    }
+    if (!Number.isInteger(holdCapMinutes) || holdCapMinutes < 0) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "`hold_cap_minutes` must be a non-negative integer",
+      );
+    }
+    if (!Number.isInteger(rawTimeoutSecs) || rawTimeoutSecs <= 0) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "`timeout_secs` must be a positive integer",
+      );
+    }
+    const timeoutSecs = Math.max(5, Math.min(180, rawTimeoutSecs));
 
     const dindFlag = dockerMode === "dind" ? " --dind" : "";
     const reqDindFlag = dockerMode === "dind" ? " --require-dind" : "";
@@ -1408,7 +1444,27 @@ export class SandboxDO {
       return jsonResponse(updated, 200);
     }
 
-    // Running Sandbox: fail closed on scan/snapshot and keep Container alive!
+    // Running Sandbox with no supervisor started yet (e.g. `sandbox start` -> `sandbox resize`
+    // or back-to-back `sandbox resize`) or no Run since boot: rootfs is unchanged from the
+    // restored snapshot, so destroy and restart cleanly on the new spec without requiring
+    // `supervisor.sock` or capturing a redundant snapshot.
+    const supervisorStarted =
+      (await this.ctx.storage.get<boolean>(STORAGE_SUPERVISOR_STARTED)) ?? false;
+    const probe = await this.probeSupervisor();
+    if ((!probe && !supervisorStarted) || (probe && !probe.had_run_since_boot)) {
+      await this.container.destroy();
+      await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, false);
+      await this.ctx.storage.delete(STORAGE_STARTED_AT_MS);
+      const updated = await this.patchSandboxRecord(sandboxId, {
+        resources: merged,
+        state: "stopped",
+      });
+      await this.startContainerForSandbox(updated);
+      const restarted = await this.getSandboxRecord(sandboxId);
+      return jsonResponse(restarted, 200);
+    }
+
+    // Running Sandbox with active/dirty state: fail closed on scan/snapshot and keep Container alive!
     const scan = await this.runSecretScan(30);
     if (scan.exitCode !== 0) {
       return errorResponse(
@@ -1441,6 +1497,8 @@ export class SandboxDO {
     }
 
     await this.container.destroy();
+    await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, false);
+    await this.ctx.storage.delete(STORAGE_STARTED_AT_MS);
     const updated = await this.patchSandboxRecord(sandboxId, {
       resources: merged,
       latest_cf_snapshot_id: capturedId,

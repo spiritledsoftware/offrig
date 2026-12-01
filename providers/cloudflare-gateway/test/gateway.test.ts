@@ -625,6 +625,35 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
         60,
       ).action,
     ).toBe("none");
+    // Explicit `hold_cap_minutes === 0` + `idle_minutes === 0` disables Hold-cap stop instead of
+    // falling back to `fallbackHoldCapMinutes`.
+    expect(
+      computeAlarmDecision(
+        baseProbe({
+          lifecycle_state: "tunnel_held",
+          forward_tunnels: 1,
+          hold_cap_minutes: 0,
+          idle_minutes: 0,
+          phase_elapsed_ms: 24 * 60 * 60_000,
+        }),
+        30,
+        60,
+      ).action,
+    ).toBe("rearm");
+    // `hold_cap_minutes === 0` with non-zero `idle_minutes` inherits `idle_minutes`.
+    expect(
+      computeAlarmDecision(
+        baseProbe({
+          lifecycle_state: "tunnel_held",
+          forward_tunnels: 1,
+          hold_cap_minutes: 0,
+          idle_minutes: 5,
+          phase_elapsed_ms: 5 * 60_000 + 15_000,
+        }),
+        30,
+        60,
+      ),
+    ).toEqual({ action: "stop", reason: "hold_cap_expired" });
   });
 
   it("handles unchanged wake, clean auto-snapshot, leak exit 10 sticky warning, and mid-snapshot activity re-check", async () => {
@@ -869,6 +898,20 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     expect(supCall?.cmd[2]).toContain("--socket-user 1000:1000");
     expect(supCall?.cmd[2]).toContain("--dind");
     expect(supCall?.cmd[2]).not.toContain("--runtime-dir");
+
+    // Non-integer / invalid fields are rejected with 400 before shell interpolation.
+    const badRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-sup/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idle_minutes: "10; rm -rf /" }),
+      }),
+      h.env,
+    );
+    expect(badRes.status).toBe(400);
   });
 });
 
@@ -1164,6 +1207,7 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     });
     const entry = h.getOrCreateSandbox("sb-rsz");
     entry.container.running = true;
+    await entry.state.storage.put("supervisor_started", true);
 
     // Disk shrink rejected with 400.
     const shrinkRes = await handleGatewayRequest(
@@ -1181,6 +1225,17 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
 
     // Running resize with secret leak -> aborts with 422 AND keeps Container alive!
     entry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            pid: 10,
+            started_marker_ns: 1,
+            dind_ready: false,
+            had_run_since_boot: true,
+          }),
+        };
+      }
       if (cmd[1] === "secret-scan") {
         return {
           exitCode: 10,
@@ -1209,6 +1264,17 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
 
     // Clean running resize -> snapshots, destroys, and restarts on new spec!
     entry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            pid: 10,
+            started_marker_ns: 1,
+            dind_ready: false,
+            had_run_since_boot: true,
+          }),
+        };
+      }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
       }
@@ -1228,7 +1294,40 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     expect(okRes.status).toBe(200);
     const updated = (await okRes.json()) as SandboxRecord;
     expect(updated.resources).toEqual({ cpu: 4, memory_mib: 12288, disk_mib: 20480 });
+    expect(updated.latest_cf_snapshot_id).toBe("cf-snap-1");
     expect(entry.container.destroyCount).toBe(1);
+    expect(entry.container.snapshots).toHaveLength(1);
+    expect(entry.container.running).toBe(true);
+
+    // Back-to-back running resize before supervisor starts (`probe-supervisor` fails because
+    // supervisor hasn't started yet in the restarted Container) -> cleanly restarts on the new
+    // spec without failing 422 or capturing a redundant snapshot, preserving `latest_cf_snapshot_id`!
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        return { exitCode: 0 };
+      }
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 1, stderr: "socket not ready" };
+      }
+      throw new Error(`unexpected exec on pre-supervisor resize: ${cmd.join(" ")}`);
+    });
+    const secondRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 3, memory_mib: 10240 }),
+      }),
+      h.env,
+    );
+    expect(secondRes.status).toBe(200);
+    const secondUpdated = (await secondRes.json()) as SandboxRecord;
+    expect(secondUpdated.resources).toEqual({ cpu: 3, memory_mib: 10240, disk_mib: 20480 });
+    expect(secondUpdated.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(entry.container.destroyCount).toBe(2);
+    expect(entry.container.snapshots).toHaveLength(1);
     expect(entry.container.running).toBe(true);
 
     // Stopped resize updates resources in place without scanning, snapshotting, or starting!
