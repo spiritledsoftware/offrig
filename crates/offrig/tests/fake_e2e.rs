@@ -1039,14 +1039,14 @@ fn cli_binary_reserved_subcommands_and_json_error_envelopes() {
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).contains("protocol v1"));
 
-    // Unimplemented reserved subcommand (`doctor`) fails exit 125 with hint.
+    // Reserved subcommand (`doctor`) preceded by Run flags without `--` fails exit 125 with hint.
     let doc = StdCommand::new(offrig_bin())
-        .arg("doctor")
+        .args(["--ro", "doctor"])
         .output()
         .unwrap();
     assert_eq!(doc.status.code(), Some(125));
     assert!(
-        String::from_utf8_lossy(&doc.stderr).contains("offrig -- doctor"),
+        String::from_utf8_lossy(&doc.stderr).contains("offrig [OPTIONS] -- doctor"),
         "stderr={}",
         String::from_utf8_lossy(&doc.stderr)
     );
