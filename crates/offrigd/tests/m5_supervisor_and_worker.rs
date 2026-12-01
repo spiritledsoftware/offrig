@@ -1,0 +1,481 @@
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use offrig_protocol::{
+    ClientHello, ClientInboundHandler, ErrorCode, ErrorFrame, GitCredentialRequest,
+    GitCredentialResponse, HoldCapOutcome, MemoryGuardConfig, PROTOCOL_VERSION, ProtocolLimits,
+    RunStart, RuntimePolicy, SecretMatch, SecretScanRequest, TcpReverseOpen, TcpTunnelResponder,
+    WorkerSession,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Keep path short so Unix domain socket paths stay under macOS 104-byte SUN_LEN.
+        let path = PathBuf::from(format!("/tmp/offrigd-m5-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn offrigd_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_offrigd")
+}
+
+struct TestClientHandler {
+    allowed_bind_id: u64,
+    local_target_port: u16,
+}
+
+impl ClientInboundHandler for TestClientHandler {
+    fn handle_git_credential(
+        &self,
+        req: GitCredentialRequest,
+    ) -> Pin<Box<dyn Future<Output = GitCredentialResponse> + Send + '_>> {
+        Box::pin(async move {
+            if req.host.eq_ignore_ascii_case("github.com") {
+                GitCredentialResponse::Found {
+                    username: "x-access-token".to_string(),
+                    password: "ghs_ephemeral_minted_token_987654".to_string(),
+                }
+            } else {
+                GitCredentialResponse::NotFound
+            }
+        })
+    }
+
+    fn handle_tcp_reverse(
+        &self,
+        req: TcpReverseOpen,
+        responder: TcpTunnelResponder,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let allowed = self.allowed_bind_id;
+        let port = self.local_target_port;
+        Box::pin(async move {
+            if req.bind_id != allowed {
+                let _ = responder
+                    .reject(ErrorFrame::new(
+                        ErrorCode::InvalidRequest,
+                        format!("unknown bind_id {}", req.bind_id),
+                    ))
+                    .await;
+                return;
+            }
+            match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(mut local) => {
+                    if let Ok(mut sub) = responder.accept().await {
+                        let _ = tokio::io::copy_bidirectional(&mut sub, &mut local).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = responder
+                        .reject(ErrorFrame::new(ErrorCode::Internal, err.to_string()))
+                        .await;
+                }
+            }
+        })
+    }
+}
+
+async fn spawn_supervisor(
+    runtime_dir: &Path,
+    scan_root: &Path,
+    extra_args: &[&str],
+    minute_ms: u64,
+) -> Child {
+    let mut cmd = Command::new(offrigd_bin());
+    cmd.arg("supervisor")
+        .arg("--runtime-dir")
+        .arg(runtime_dir)
+        .arg("--scan-root")
+        .arg(scan_root)
+        .args(extra_args)
+        .env("OFFRIG_SUPERVISOR_MINUTE_MS", minute_ms.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().expect("spawn supervisor");
+
+    let sock = runtime_dir.join("supervisor.sock");
+    let status = Command::new(offrigd_bin())
+        .args(["wait-ready", "--socket"])
+        .arg(&sock)
+        .args(["--timeout-secs", "5"])
+        .status()
+        .await
+        .expect("run wait-ready");
+    assert!(status.success(), "wait-ready --socket should succeed");
+    child
+}
+
+async fn spawn_worker_with_handler<H: ClientInboundHandler>(
+    workspace: &Path,
+    state_dir: &Path,
+    runtime_dir: &Path,
+    handler: Arc<H>,
+) -> (Child, WorkerSession) {
+    let mut child = Command::new(offrigd_bin())
+        .arg("worker")
+        .arg("--workspace")
+        .arg(workspace)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--runtime-dir")
+        .arg(runtime_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn offrigd worker");
+
+    let child_in = child.stdin.take().unwrap();
+    let child_out = child.stdout.take().unwrap();
+    let io = tokio::io::join(child_out, child_in);
+
+    let session = WorkerSession::connect_with_handler(
+        io,
+        ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: "0.1.0-m5-test".to_string(),
+        },
+        ProtocolLimits::default(),
+        handler,
+    )
+    .await
+    .expect("connect bidirectional worker session");
+
+    (child, session)
+}
+
+#[tokio::test]
+async fn probe_supervisor_distinguishes_live_from_stale_socket() {
+    let tmp = TempDir::new("probe");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    fs::create_dir_all(&scan_root).unwrap();
+
+    let sock = rt_dir.join("supervisor.sock");
+    // Missing socket -> probe fails (exit != 0).
+    let before = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .status()
+        .await
+        .unwrap();
+    assert!(!before.success());
+
+    // Live supervisor -> probe succeeds (exit 0).
+    let mut sup = spawn_supervisor(&rt_dir, &scan_root, &[], 60_000).await;
+    let live = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .status()
+        .await
+        .unwrap();
+    assert!(live.success());
+
+    // Kill supervisor abruptly so socket file stays stale on disk -> probe MUST fail!
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+    let after = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .status()
+        .await
+        .unwrap();
+    assert!(
+        !after.success(),
+        "stale supervisor.sock from killed/snapshotted process must fail probe"
+    );
+}
+
+#[tokio::test]
+async fn secrets_git_credential_callback_secret_scan_and_tcp_tunnels_e2e() {
+    let tmp = TempDir::new("e2e");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    let ws = scan_root.join("workspace");
+    let state = scan_root.join("var/lib/offrig");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(scan_root.join("tmp")).unwrap();
+
+    let mut sup = spawn_supervisor(&rt_dir, &scan_root, &[], 60_000).await;
+
+    // Local echo server on laptop side for -R reverse TCP test.
+    let local_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_port = local_echo.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = local_echo.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf).await
+                && n > 0
+            {
+                let mut reply = b"LOCAL:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = s.write_all(&reply).await;
+            }
+        }
+    });
+
+    // Sandbox-side server for -p forward TCP test.
+    let remote_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_port = remote_echo.local_addr().unwrap().port();
+    let remote_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = remote_echo.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf).await
+                && n > 0
+            {
+                let mut reply = b"REMOTE:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = s.write_all(&reply).await;
+            }
+        }
+    });
+
+    let handler = Arc::new(TestClientHandler {
+        allowed_bind_id: 77,
+        local_target_port: local_port,
+    });
+    let (mut worker, session) = spawn_worker_with_handler(&ws, &state, &rt_dir, handler).await;
+
+    // 1. Run with injected secret + git credentials enabled:
+    //    - verifies secret arrives in env
+    //    - invokes `git credential fill` which triggers `0x04` callback and registers `git:github.com` in supervisor RAM
+    //    - writes both secret and minted git token to `<scan_root>/tmp/leak`
+    let leak_path = scan_root.join("tmp/leak");
+    let script = format!(
+        "printf 'protocol=https\\nhost=github.com\\npath=org/repo.git\\n\\n' | git credential fill > '{0}'; \
+         printf 'APP=%s\\n' \"$APP_SECRET\" >> '{0}'; \
+         echo OK",
+        leak_path.display()
+    );
+    let run = session
+        .start_run(RunStart {
+            run_id: 101,
+            argv: vec!["sh".to_string(), "-c".to_string(), script],
+            cwd: None,
+            env: Vec::new(),
+            secrets: vec![(
+                "APP_SECRET".to_string(),
+                "super_secret_app_value_123".to_string(),
+            )],
+            git_credentials_enabled: true,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+    let out = run.wait_with_output().await.unwrap();
+    assert_eq!(
+        out.complete.exit_code,
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+
+    // 2. SecretScan detects BOTH APP_SECRET and minted git:github.com token in /tmp/leak!
+    let scan = session
+        .secret_scan(SecretScanRequest {
+            force_full_scan: false,
+            extra_secrets: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        scan.full_scan,
+        "first scan of Sandbox boot must be full scan"
+    );
+    assert_eq!(
+        scan.matches,
+        vec![
+            SecretMatch {
+                path: "/tmp/leak".to_string(),
+                secret_name: "APP_SECRET".to_string(),
+            },
+            SecretMatch {
+                path: "/tmp/leak".to_string(),
+                secret_name: "git:github.com".to_string(),
+            },
+        ]
+    );
+
+    // Remove leak -> clean full scan -> subsequent scan is incremental (full_scan == false)!
+    fs::remove_file(&leak_path).unwrap();
+    let clean = session
+        .secret_scan(SecretScanRequest::default())
+        .await
+        .unwrap();
+    assert!(clean.matches.is_empty());
+    assert!(clean.full_scan);
+
+    let inc = session
+        .secret_scan(SecretScanRequest::default())
+        .await
+        .unwrap();
+    assert!(inc.matches.is_empty());
+    assert!(
+        !inc.full_scan,
+        "second scan with unchanged secrets must be ctime-incremental"
+    );
+
+    // 3. 0x05 TcpForward connects to remote_port.
+    let mut fwd = session.open_tcp_forward(remote_port).await.unwrap();
+    fwd.write_all(b"hi-fwd").await.unwrap();
+    fwd.flush().await.unwrap();
+    let mut fwd_reply = Vec::new();
+    fwd.read_to_end(&mut fwd_reply).await.unwrap();
+    assert_eq!(fwd_reply, b"REMOTE:hi-fwd");
+
+    // 4. 0x06 TcpReverse binds a Sandbox loopback port and tunnels back via bind_id 77.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free_remote_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    session
+        .reverse_forward_bind(77, free_remote_port)
+        .await
+        .unwrap();
+    let mut rev_client = TcpStream::connect(("127.0.0.1", free_remote_port))
+        .await
+        .unwrap();
+    rev_client.write_all(b"hi-rev").await.unwrap();
+    rev_client.shutdown().await.unwrap();
+    let mut rev_reply = Vec::new();
+    rev_client.read_to_end(&mut rev_reply).await.unwrap();
+    assert_eq!(rev_reply, b"LOCAL:hi-rev");
+    session.reverse_forward_unbind(77).await.unwrap();
+
+    let _ = echo_task.await;
+    let _ = remote_task.await;
+    session.close().await.unwrap();
+    let _ = worker.wait().await;
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+}
+
+#[tokio::test]
+async fn supervisor_idle_self_stop_and_hold_cap_expiry_pid1_vs_background() {
+    // 1. PID-1 mode: warm idle worker connection does NOT prevent autonomous idle self-stop.
+    let tmp = TempDir::new("idle");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    let ws = scan_root.join("ws");
+    let state = scan_root.join("st");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let mut sup = spawn_supervisor(
+        &rt_dir,
+        &scan_root,
+        &["--idle-minutes", "2", "--hold-cap-minutes", "2"],
+        150, // 1 "minute" = 150 ms -> 2 minutes = 300 ms
+    )
+    .await;
+
+    let handler = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker, session) = spawn_worker_with_handler(&ws, &state, &rt_dir, handler).await;
+    session.ping().await.unwrap();
+
+    // Even with the warm yamux session open, supervisor MUST self-stop after ~300 ms!
+    let status = tokio::time::timeout(Duration::from_secs(3), sup.wait())
+        .await
+        .expect("PID-1 supervisor must autonomously self-stop while warm yamux is idle")
+        .unwrap();
+    assert!(status.success());
+    let _ = session.close().await;
+    let _ = worker.wait().await;
+
+    // 2. Background mode (Daytona): Hold cap expires and notifies AwaitHoldCap WITHOUT exiting supervisor!
+    let tmp2 = TempDir::new("bg-hold");
+    let rt_dir2 = tmp2.path.join("rt");
+    let scan_root2 = tmp2.path.join("root");
+    let ws2 = scan_root2.join("ws");
+    let state2 = scan_root2.join("st");
+    fs::create_dir_all(&ws2).unwrap();
+    fs::create_dir_all(&state2).unwrap();
+
+    let mut bg_sup = spawn_supervisor(
+        &rt_dir2,
+        &scan_root2,
+        &[
+            "--background",
+            "--idle-minutes",
+            "1",
+            "--hold-cap-minutes",
+            "2",
+        ],
+        150,
+    )
+    .await;
+
+    let handler2 = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker2, session2) =
+        spawn_worker_with_handler(&ws2, &state2, &rt_dir2, handler2).await;
+
+    // Push dynamic policy via ConfigureRuntime and enter TunnelHeld.
+    session2
+        .configure_runtime(RuntimePolicy {
+            idle_minutes: 1,
+            hold_cap_minutes: 2,
+            memory_guard: MemoryGuardConfig::default(),
+        })
+        .await
+        .unwrap();
+    session2.set_forward_tunnel_count(1).await.unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), session2.await_hold_cap())
+        .await
+        .expect("AwaitHoldCap should resolve on Hold cap expiry")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        HoldCapOutcome::Expired {
+            hold_cap_minutes: 2
+        }
+    );
+
+    // Background supervisor must STILL be alive after Hold cap expiry!
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        bg_sup.try_wait().unwrap().is_none(),
+        "Daytona --background supervisor must stay alive after Hold cap expiry"
+    );
+
+    session2.close().await.unwrap();
+    let _ = worker2.wait().await;
+    bg_sup.kill().await.unwrap();
+    let _ = bg_sup.wait().await;
+}

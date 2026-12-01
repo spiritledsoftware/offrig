@@ -1,18 +1,21 @@
 //! **Local daemon** Unix-socket server (`offrig daemon run`) with warm `yamux` pool,
 //! live `notify` watcher index, binary-digest self-heal, and two-tier idle self-exit (`ADR-0011`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use offrig_protocol::{PROTOCOL_VERSION, ProtocolLimits};
+use offrig_protocol::{
+    GitCredentialRequest, GitCredentialResponse, OomEvent, PROTOCOL_VERSION, ProtocolLimits,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use crate::daemon::ipc::{
     DAEMON_IPC_VERSION, DaemonClientControl, DaemonEvent, DaemonHello, DaemonRequest,
@@ -22,9 +25,13 @@ use crate::daemon::ipc::{
 use crate::daemon::pool::{DaemonPool, ProviderFactory};
 use crate::daemon::{DaemonConfig, PidLockGuard, unlink_socket_if_same_inode};
 use crate::error::OffrigError;
-use crate::runner::{ExecutionSink, RunInputControl, execute_run_core, execute_sync_pull_core};
+use crate::runner::{
+    ExecutionSink, ForwardSink, ForwardStopSignal, RunInputControl, execute_forward_core,
+    execute_run_core_with_git_callbacks, execute_sync_pull_core,
+};
 use crate::sync::SyncStats;
 use crate::telemetry::{TELEMETRY_SCHEMA_VERSION, WritebackStats};
+use crate::tunnels::{ForwardPortSpec, ReversePortSpec};
 
 const IDLE_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -246,8 +253,9 @@ async fn handle_connection(
     }
 
     if !hello.allow_version_mismatch && hello.build_digest != config.build_digest {
-        let active = pool.active_runs();
-        if active == 0 {
+        let active_runs = pool.active_runs();
+        let active_tunnels = pool.active_tunnels();
+        if active_runs == 0 && active_tunnels == 0 {
             draining.store(true, Ordering::Release);
             {
                 let mut w = writer.lock().await;
@@ -261,7 +269,7 @@ async fn handle_connection(
         let _ = write_ipc_control(
             &mut *w,
             &DaemonWelcome::VersionMismatchBusy {
-                active_runs: active,
+                active_runs: active_runs + active_tunnels,
             },
             &limits,
         )
@@ -393,11 +401,11 @@ async fn handle_connection(
                 }
             }
         }
-        DaemonRequest::Run(run_req) => {
+        DaemonRequest::Forward(fwd_req) => {
             pool.touch_activity();
             let provider = match resolve_request_provider(
-                run_req.config.validate_run_activation(&run_req.rig),
-                &run_req.provider_env,
+                fwd_req.config.validate_run_activation(&fwd_req.rig),
+                &fwd_req.provider_env,
                 &pool,
                 &factory,
             )
@@ -410,8 +418,113 @@ async fn handle_connection(
                 }
             };
 
-            let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+            let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
             let reader_limits = limits.clone();
+            let input_task = tokio::spawn(async move {
+                loop {
+                    match read_ipc_envelope(&mut reader, &reader_limits).await {
+                        Ok(Some((IPC_KIND_CONTROL, payload))) => {
+                            if let Ok(DaemonClientControl::StopForward) =
+                                rmp_serde::from_slice::<DaemonClientControl>(&payload)
+                            {
+                                let _ = stop_tx.send(ForwardStopSignal::Interrupted).await;
+                                break;
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => {
+                            let _ = stop_tx.send(ForwardStopSignal::ClientDisconnected).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut sink = DaemonForwardSink {
+                writer: Arc::clone(&writer),
+                limits: limits.clone(),
+            };
+            let result = execute_forward_core(
+                provider.as_ref(),
+                Some(Arc::clone(&pool)),
+                *fwd_req,
+                stop_rx,
+                &mut sink,
+            )
+            .await;
+            input_task.abort();
+
+            if let Err(err) = result {
+                send_error_event(&writer, &limits, &err, None, None, None, None).await;
+            }
+        }
+        DaemonRequest::Run(run_req) => {
+            pool.touch_activity();
+            let secret_values: Vec<String> = run_req
+                .secrets
+                .iter()
+                .map(|(_, v)| v.expose().to_string())
+                .collect();
+            let provider = match resolve_request_provider(
+                run_req.config.validate_run_activation(&run_req.rig),
+                &run_req.provider_env,
+                &pool,
+                &factory,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+                    let err = err.redact_with(&refs);
+                    send_error_event(&writer, &limits, &err, None, None, None, None).await;
+                    return;
+                }
+            };
+
+            let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+            let (git_cred_tx, mut git_cred_rx) =
+                mpsc::channel::<(GitCredentialRequest, oneshot::Sender<GitCredentialResponse>)>(16);
+            let pending_git_replies: Arc<
+                StdMutex<HashMap<u64, oneshot::Sender<GitCredentialResponse>>>,
+            > = Arc::new(StdMutex::new(HashMap::new()));
+            let next_callback_id = Arc::new(AtomicU64::new(1));
+
+            let git_writer = Arc::clone(&writer);
+            let git_limits = limits.clone();
+            let git_pending = Arc::clone(&pending_git_replies);
+            let git_cb_ids = Arc::clone(&next_callback_id);
+            let git_forward_task = tokio::spawn(async move {
+                while let Some((request, reply_tx)) = git_cred_rx.recv().await {
+                    let callback_id = git_cb_ids.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut map) = git_pending.lock() {
+                        map.insert(callback_id, reply_tx);
+                    }
+                    let send_res = {
+                        let mut w = git_writer.lock().await;
+                        write_ipc_control(
+                            &mut *w,
+                            &DaemonEvent::GitCredentialRequest {
+                                callback_id,
+                                request,
+                            },
+                            &git_limits,
+                        )
+                        .await
+                    };
+                    if send_res.is_err() {
+                        if let Ok(mut map) = git_pending.lock()
+                            && let Some(tx) = map.remove(&callback_id)
+                        {
+                            let _ = tx.send(GitCredentialResponse::NotFound);
+                        }
+                        break;
+                    }
+                }
+            });
+
+            let reader_limits = limits.clone();
+            let reader_git_pending = Arc::clone(&pending_git_replies);
             let input_task = tokio::spawn(async move {
                 loop {
                     match read_ipc_envelope(&mut reader, &reader_limits).await {
@@ -423,26 +536,57 @@ async fn handle_connection(
                         Ok(Some((IPC_KIND_CONTROL, payload))) => {
                             if let Ok(ctl) = rmp_serde::from_slice::<DaemonClientControl>(&payload)
                             {
-                                let mapped = match ctl {
-                                    DaemonClientControl::StdinEof => RunInputControl::StdinEof,
+                                match ctl {
+                                    DaemonClientControl::StdinEof => {
+                                        if input_tx.send(RunInputControl::StdinEof).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                     DaemonClientControl::Signal {
                                         signal,
                                         forced_abort,
-                                    } => RunInputControl::Signal {
-                                        signal,
-                                        forced_abort,
-                                    },
-                                    DaemonClientControl::ResizePty { cols, rows } => {
-                                        RunInputControl::ResizePty { cols, rows }
+                                    } => {
+                                        if input_tx
+                                            .send(RunInputControl::Signal {
+                                                signal,
+                                                forced_abort,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
-                                };
-                                if input_tx.send(mapped).await.is_err() {
-                                    break;
+                                    DaemonClientControl::ResizePty { cols, rows } => {
+                                        if input_tx
+                                            .send(RunInputControl::ResizePty { cols, rows })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    DaemonClientControl::GitCredentialReply {
+                                        callback_id,
+                                        response,
+                                    } => {
+                                        if let Ok(mut map) = reader_git_pending.lock()
+                                            && let Some(tx) = map.remove(&callback_id)
+                                        {
+                                            let _ = tx.send(response);
+                                        }
+                                    }
+                                    DaemonClientControl::StopForward => {}
                                 }
                             }
                         }
                         Ok(Some(_)) => {}
                         Ok(None) | Err(_) => {
+                            if let Ok(mut map) = reader_git_pending.lock() {
+                                for (_, tx) in map.drain() {
+                                    let _ = tx.send(GitCredentialResponse::NotFound);
+                                }
+                            }
                             let _ = input_tx.send(RunInputControl::ClientDisconnected).await;
                             break;
                         }
@@ -454,15 +598,21 @@ async fn handle_connection(
                 writer: Arc::clone(&writer),
                 limits: limits.clone(),
             };
-            let result = execute_run_core(
+            let result = execute_run_core_with_git_callbacks(
                 provider.as_ref(),
                 Some(Arc::clone(&pool)),
                 *run_req,
                 input_rx,
+                Some(git_cred_tx),
+                None,
                 &mut sink,
             )
             .await;
             input_task.abort();
+            git_forward_task.abort();
+            if let Ok(mut map) = pending_git_replies.lock() {
+                map.clear();
+            }
 
             match result {
                 Ok(exec_res) => {
@@ -478,10 +628,12 @@ async fn handle_connection(
                     .await;
                 }
                 Err(run_err) => {
+                    let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+                    let err = run_err.error.redact_with(&refs);
                     send_error_event(
                         &writer,
                         &limits,
-                        &run_err.error,
+                        &err,
                         run_err.sandbox,
                         run_err.sync,
                         run_err.writeback,
@@ -559,6 +711,19 @@ impl ExecutionSink for DaemonIpcSink {
         .await
     }
 
+    async fn oom_event(&mut self, sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(
+            &mut *w,
+            &DaemonEvent::OomEvent {
+                sandbox: sandbox.to_string(),
+                oom: event.clone(),
+            },
+            &self.limits,
+        )
+        .await
+    }
+
     async fn stdout(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
         let mut w = self.writer.lock().await;
         write_ipc_chunked(&mut *w, IPC_KIND_STDOUT, bytes, &self.limits).await
@@ -580,6 +745,59 @@ impl ExecutionSink for DaemonIpcSink {
             &DaemonEvent::WritebackComplete {
                 sandbox: sandbox.to_string(),
                 writeback: stats.clone(),
+            },
+            &self.limits,
+        )
+        .await
+    }
+}
+
+struct DaemonForwardSink {
+    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    limits: ProtocolLimits,
+}
+
+#[async_trait]
+impl ForwardSink for DaemonForwardSink {
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonEvent::Warning { message }, &self.limits).await
+    }
+
+    async fn ready(
+        &mut self,
+        sandbox: &str,
+        hold_cap_minutes: u64,
+        forwards: &[ForwardPortSpec],
+        reverses: &[ReversePortSpec],
+    ) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(
+            &mut *w,
+            &DaemonEvent::ForwardReady {
+                sandbox: sandbox.to_string(),
+                hold_cap_minutes,
+                forwards: forwards.to_vec(),
+                reverses: reverses.to_vec(),
+            },
+            &self.limits,
+        )
+        .await
+    }
+
+    async fn closed(
+        &mut self,
+        sandbox: &str,
+        reason: &str,
+        hold_cap_minutes: Option<u64>,
+    ) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(
+            &mut *w,
+            &DaemonEvent::ForwardClosed {
+                sandbox: sandbox.to_string(),
+                reason: reason.to_string(),
+                hold_cap_minutes,
             },
             &self.limits,
         )

@@ -362,6 +362,7 @@ pub struct CreateSandboxReq {
     pub docker_mode: DockerMode,
     pub allow_host_docker: bool,
     pub quiet_warnings: bool,
+    pub runtime_policy: Option<offrig_protocol::RuntimePolicy>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -51,6 +51,7 @@ const STREAMING_CLIENT_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
 const WORKER_REMOTE_DIR: &str = "/usr/local/lib/offrig";
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
 const APPLIED_LOCK_HASH_REMOTE_PATH: &str = "/var/lib/offrig/applied-lock-hash";
+const SUPERVISOR_REMOTE_SOCKET: &str = "/run/offrig/supervisor.sock";
 const HOST_DOCKER_UPSTREAM_MOUNT: &str = "/run/offrig/host-docker.sock";
 const DIND_READY_PATH: &str = "/run/offrig/dind.ready";
 const DIND_FAILED_PATH: &str = "/run/offrig/dind.failed";
@@ -1522,6 +1523,12 @@ impl Provider for DockerProvider {
         let mut has_host_config = nano_cpus.is_some() || memory.is_some();
 
         let mut supervisor_cmd = vec![WORKER_REMOTE_PATH.to_string(), "supervisor".to_string()];
+        if let Some(ref policy) = req.runtime_policy {
+            supervisor_cmd.push("--idle-minutes".to_string());
+            supervisor_cmd.push(policy.idle_minutes.to_string());
+            supervisor_cmd.push("--hold-cap-minutes".to_string());
+            supervisor_cmd.push(policy.hold_cap_minutes.to_string());
+        }
         let mut container_volumes: Option<Vec<String>> = None;
         let mut container_user: Option<String> = None;
 
@@ -1656,6 +1663,9 @@ impl Provider for DockerProvider {
                     vec![
                         WORKER_REMOTE_PATH.to_string(),
                         "wait-ready".to_string(),
+                        "--socket".to_string(),
+                        SUPERVISOR_REMOTE_SOCKET.to_string(),
+                        "--require-dind".to_string(),
                         "--ready".to_string(),
                         ready_path.to_string(),
                         "--failed".to_string(),

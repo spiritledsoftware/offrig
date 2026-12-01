@@ -3,6 +3,7 @@ pub mod commands;
 pub mod config;
 pub mod daemon;
 pub mod error;
+pub mod git_cred;
 pub mod loopback;
 pub mod provider;
 pub mod runner;
@@ -10,6 +11,7 @@ pub mod secrets;
 pub mod snapshot;
 pub mod sync;
 pub mod telemetry;
+pub mod tunnels;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -34,10 +36,13 @@ use crate::daemon::server::BoundDaemonServer;
 use crate::error::OffrigError;
 use crate::provider::{Provider, ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
-    RunIoConfig, SyncPullEnvelope, build_daemon_run_request, emit_error_report,
-    run_via_daemon_stream, run_with_provider_and_config, shell_args_to_run_args,
-    shell_trampoline_argv, sync_pull_via_daemon_stream, sync_pull_with_provider,
+    RunIoConfig, SyncPullEnvelope, build_daemon_forward_request, build_daemon_run_request,
+    emit_error_report, forward_via_daemon_stream, forward_with_provider,
+    populate_run_request_secrets, run_prepared_with_provider, run_via_daemon_stream,
+    shell_args_to_run_args, shell_trampoline_argv, sync_pull_via_daemon_stream,
+    sync_pull_with_provider,
 };
+use crate::secrets::LocalSecretResolver;
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ErrorEnvelopeContext, TELEMETRY_SCHEMA_VERSION};
 
@@ -182,6 +187,14 @@ pub async fn run_cli() -> ExitCode {
                 }
             }
         }
+        ParsedCommand::Sandbox(SandboxCommand::Forward {
+            port,
+            reverse_port,
+            no_ports,
+            json,
+            no_daemon,
+            rig,
+        }) => handle_sandbox_forward(port, reverse_port, no_ports, json, no_daemon, rig).await,
         ParsedCommand::Sandbox(cmd) => {
             let wants_json = matches!(
                 cmd,
@@ -332,6 +345,23 @@ async fn execute_cli_run(
             return ExitCode::from(err.exit_code());
         }
     };
+    let secret_resolver = LocalSecretResolver::new();
+    if let Err(err) =
+        populate_run_request_secrets(&mut daemon_req, &args.secret, &secret_resolver).await
+    {
+        emit_error_report(
+            args.json,
+            args.report_file.as_deref(),
+            early_ctx(&effective_rig),
+            &err,
+        );
+        return ExitCode::from(err.exit_code());
+    }
+    let secret_values: Vec<String> = daemon_req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
     daemon_req.provider_env = provider_env.clone();
 
     // Route through the Local daemon unless `--no-daemon` was passed.
@@ -342,6 +372,9 @@ async fn execute_cli_run(
                     return match run_via_daemon_stream(stream, args, daemon_req, io_cfg).await {
                         Ok(res) => ExitCode::from(res.exit_code),
                         Err(err) => {
+                            let refs: Vec<&str> =
+                                secret_values.iter().map(String::as_str).collect();
+                            let err = err.redact_with(&refs);
                             emit_error_report(
                                 args.json,
                                 args.report_file.as_deref(),
@@ -361,6 +394,8 @@ async fn execute_cli_run(
                     }
                 }
                 Err(err) => {
+                    let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+                    let err = err.redact_with(&refs);
                     emit_error_report(
                         args.json,
                         args.report_file.as_deref(),
@@ -371,6 +406,8 @@ async fn execute_cli_run(
                 }
             },
             Err(err) => {
+                let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+                let err = err.redact_with(&refs);
                 emit_error_report(
                     args.json,
                     args.report_file.as_deref(),
@@ -386,6 +423,8 @@ async fn execute_cli_run(
     let provider = match build_provider_for_rig(&rig_cfg, &provider_env).await {
         Ok(p) => p,
         Err(err) => {
+            let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+            let err = err.redact_with(&refs);
             emit_error_report(
                 args.json,
                 args.report_file.as_deref(),
@@ -396,19 +435,11 @@ async fn execute_cli_run(
         }
     };
 
-    match run_with_provider_and_config(
-        provider.as_ref(),
-        &cfg,
-        &layout,
-        args,
-        cmd,
-        io_cfg,
-        skip_sync,
-    )
-    .await
-    {
+    match run_prepared_with_provider(provider.as_ref(), args, daemon_req, io_cfg, None).await {
         Ok(res) => ExitCode::from(res.exit_code),
         Err(err) => {
+            let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+            let err = err.redact_with(&refs);
             emit_error_report(
                 args.json,
                 args.report_file.as_deref(),
@@ -631,6 +662,120 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                     ExitCode::from(err.exit_code())
                 }
             }
+        }
+    }
+}
+
+async fn handle_sandbox_forward(
+    port: Vec<String>,
+    reverse_port: Vec<String>,
+    no_ports: bool,
+    json: bool,
+    no_daemon: bool,
+    rig: Option<String>,
+) -> ExitCode {
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(io_err) => {
+            let err = OffrigError::Io(io_err);
+            emit_management_error(json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let layout = match WorktreeLayout::discover(&cwd) {
+        Ok(l) => l,
+        Err(err) => {
+            emit_management_error(json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let cfg = match ResolvedConfig::load(&layout.root) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_management_error(json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let effective_rig = cfg.effective_rig(rig.as_deref());
+    let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_management_error(json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let provider_env = match ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await {
+        Ok(env) => env,
+        Err(err) => {
+            emit_management_error(json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let mut fwd_req = match build_daemon_forward_request(
+        &cfg,
+        &layout,
+        &effective_rig,
+        &port,
+        &reverse_port,
+        no_ports,
+        json,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_management_error(json, &err);
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    fwd_req.provider_env = provider_env.clone();
+
+    let daemon_res = if !no_daemon {
+        match DaemonConfig::from_env() {
+            Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
+                Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
+                    Some(forward_via_daemon_stream(stream, fwd_req).await)
+                }
+                Ok(DaemonConnectOutcome::FallbackBusy { active_runs }) => {
+                    if !json {
+                        eprintln!(
+                            "offrig: warning: older Local daemon is serving {active_runs} active Run(s); \
+                             falling back to in-process forward (`--no-daemon`)"
+                        );
+                    }
+                    None
+                }
+                Err(err) => Some(Err(err)),
+            },
+            Err(err) => Some(Err(err)),
+        }
+    } else {
+        None
+    };
+
+    let result = match daemon_res {
+        Some(res) => res,
+        None => match build_provider_for_rig(&rig_cfg, &provider_env).await {
+            Ok(provider) => {
+                forward_with_provider(
+                    provider.as_ref(),
+                    &cfg,
+                    &layout,
+                    &effective_rig,
+                    &port,
+                    &reverse_port,
+                    no_ports,
+                    json,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        },
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            emit_management_error(json, &err);
+            ExitCode::from(err.exit_code())
         }
     }
 }

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -86,6 +88,205 @@ pub enum RunSignalKind {
     Quit,
 }
 
+/// Memory-guard threshold level that triggered an OOM intervention.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OomTrigger {
+    #[default]
+    Soft,
+    Hard,
+}
+
+/// Structured OOM intervention record emitted live on `0x03` and attached to `RunComplete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OomEvent {
+    pub pid: u32,
+    pub comm: String,
+    pub rss_bytes: u64,
+    pub limit_bytes: u64,
+    #[serde(default)]
+    pub used_bytes: u64,
+    pub signal: i32,
+    #[serde(default)]
+    pub trigger: OomTrigger,
+    #[serde(default)]
+    pub threshold_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    pub timestamp: String,
+}
+
+/// Cgroup v2 / `/proc/meminfo` memory-guard threshold configuration applied by `offrigd supervisor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryGuardConfig {
+    pub enabled: bool,
+    pub soft_pct: u8,
+    pub hard_pct: u8,
+    pub soft_min_mib: u64,
+    pub hard_min_mib: u64,
+}
+
+impl Default for MemoryGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            soft_pct: 90,
+            hard_pct: 95,
+            soft_min_mib: 512,
+            hard_min_mib: 256,
+        }
+    }
+}
+
+/// Dynamic runtime lifecycle and memory-guard policy pushed via `0x01` `ConfigureRuntime`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePolicy {
+    pub idle_minutes: u64,
+    pub hold_cap_minutes: u64,
+    pub memory_guard: MemoryGuardConfig,
+}
+
+/// Redacted pre-snapshot secret match naming only the file path and logical secret name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SecretMatch {
+    pub path: String,
+    pub secret_name: String,
+}
+
+/// Request payload for `0x01` `SecretScan`.
+///
+/// `Debug` intentionally redacts `extra_secrets` values, printing only secret names.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretScanRequest {
+    #[serde(default)]
+    pub force_full_scan: bool,
+    #[serde(default)]
+    pub extra_secrets: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SecretScanRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.extra_secrets.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("SecretScanRequest")
+            .field("force_full_scan", &self.force_full_scan)
+            .field("extra_secrets", &names)
+            .finish()
+    }
+}
+
+/// Response payload for `0x01` `SecretScan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretScanResponse {
+    pub matches: Vec<SecretMatch>,
+    pub files_scanned: u64,
+    pub files_skipped_large: u64,
+    pub full_scan: bool,
+}
+
+/// Outcome returned by a drop-cancellable `0x01` `AwaitHoldCap` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum HoldCapOutcome {
+    Expired { hold_cap_minutes: u64 },
+    Released,
+}
+
+/// Worker-initiated `0x04` `GitCredential` lookup request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCredentialRequest {
+    pub run_id: u64,
+    pub protocol: String,
+    pub host: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+impl GitCredentialRequest {
+    /// Reject `\r`, `\n`, and `\0` in all fields to prevent `git-credential` line injection.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_cred_field("protocol", &self.protocol)?;
+        validate_cred_field("host", &self.host)?;
+        if let Some(path) = &self.path {
+            validate_cred_field("path", path)?;
+        }
+        if let Some(username) = &self.username {
+            validate_cred_field("username", username)?;
+        }
+        Ok(())
+    }
+}
+
+/// Client reply on a `0x04` `GitCredential` substream.
+///
+/// `Debug` intentionally redacts `password`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GitCredentialResponse {
+    Found { username: String, password: String },
+    NotFound,
+    Error { message: String },
+}
+
+impl fmt::Debug for GitCredentialResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Found { username, .. } => f
+                .debug_struct("Found")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::NotFound => write!(f, "NotFound"),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
+}
+
+impl GitCredentialResponse {
+    /// Reject `\r`, `\n`, and `\0` in credential values to prevent `git-credential` line injection.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if let Self::Found { username, password } = self {
+            validate_cred_field("username", username)?;
+            validate_cred_field("password", password)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_cred_field(field: &str, value: &str) -> Result<(), ProtocolError> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(ProtocolError::InvalidFrame(format!(
+            "git credential `{field}` contains forbidden CR, LF, or NUL byte"
+        )));
+    }
+    Ok(())
+}
+
+/// Initial request frame on a client-initiated `0x05` `TcpForward` substream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpForwardOpen {
+    pub remote_port: u16,
+}
+
+/// Initial request frame on a Worker-initiated `0x06` `TcpReverse` substream.
+///
+/// Carries only the client-assigned `bind_id` (and informational `remote_port`);
+/// the client looks up the trusted local target port from its own active table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpReverseOpen {
+    pub bind_id: u64,
+    pub remote_port: u16,
+}
+
+/// Handshake acknowledgement returned before switching a `0x05`/`0x06` substream to raw TCP bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TcpStreamAck {
+    Ok,
+    Error(ErrorFrame),
+}
+
 /// Unary request sent on a `0x01` Control RPC substream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -115,6 +316,19 @@ pub enum ControlRequest {
         paths: Vec<String>,
     },
     WritebackCommit(WritebackCommitRequest),
+    ConfigureRuntime(RuntimePolicy),
+    SecretScan(SecretScanRequest),
+    ReverseForwardBind {
+        bind_id: u64,
+        remote_port: u16,
+    },
+    ReverseForwardUnbind {
+        bind_id: u64,
+    },
+    SetForwardTunnelCount {
+        count: u32,
+    },
+    AwaitHoldCap,
 }
 
 /// Unary response returned on a `0x01` Control RPC substream.
@@ -133,19 +347,43 @@ pub enum ControlResponse {
         entries: Vec<WritebackHashEntry>,
     },
     WritebackCommit(WritebackCommitResponse),
+    SecretScan(SecretScanResponse),
+    HoldCap(HoldCapOutcome),
     Error(ErrorFrame),
 }
 
 /// Initial request frame on a `0x03` Run substream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` intentionally redacts `secrets` values, printing only secret names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunStart {
     pub run_id: u64,
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub secrets: Vec<(String, String)>,
+    #[serde(default)]
+    pub git_credentials_enabled: bool,
     pub stdin_closed: bool,
     #[serde(default)]
     pub pty: Option<PtySpec>,
+}
+
+impl fmt::Debug for RunStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_names: Vec<&str> = self.secrets.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("RunStart")
+            .field("run_id", &self.run_id)
+            .field("argv", &self.argv)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env)
+            .field("secrets", &secret_names)
+            .field("git_credentials_enabled", &self.git_credentials_enabled)
+            .field("stdin_closed", &self.stdin_closed)
+            .field("pty", &self.pty)
+            .finish()
+    }
 }
 
 /// Terminal completion frame sent by the Worker on a `0x03` Run substream.
@@ -157,6 +395,8 @@ pub struct RunComplete {
     pub peak_memory_bytes: Option<u64>,
     #[serde(default)]
     pub cpu_ms: Option<u64>,
+    #[serde(default)]
+    pub oom_events: Vec<OomEvent>,
 }
 
 /// Worker → Client binary envelope kinds for `0x02` `SyncBlob` substreams.
@@ -171,6 +411,7 @@ pub(crate) const RUN_CLIENT_STDIN_EOF: u8 = 0x02;
 pub(crate) const RUN_WORKER_STDOUT: u8 = 0x01;
 pub(crate) const RUN_WORKER_STDERR: u8 = 0x02;
 pub(crate) const RUN_WORKER_COMPLETE: u8 = 0x03;
+pub(crate) const RUN_WORKER_OOM: u8 = 0x04;
 
 /// Universal structured error envelope kind for non-`0x01` substreams.
 pub(crate) const SUBSTREAM_ERROR_KIND: u8 = 0xFF;

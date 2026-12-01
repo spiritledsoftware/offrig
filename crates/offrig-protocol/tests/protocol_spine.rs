@@ -66,6 +66,7 @@ impl WorkerHandler for TestHandler {
                             signal: None,
                             peak_memory_bytes: None,
                             cpu_ms: None,
+                            oom_events: Vec::new(),
                         })
                         .await;
                 }
@@ -80,6 +81,7 @@ impl WorkerHandler for TestHandler {
                             signal: None,
                             peak_memory_bytes: None,
                             cpu_ms: None,
+                            oom_events: Vec::new(),
                         })
                         .await;
                 }
@@ -91,6 +93,7 @@ impl WorkerHandler for TestHandler {
                             signal: None,
                             peak_memory_bytes: None,
                             cpu_ms: None,
+                            oom_events: Vec::new(),
                         })
                         .await;
                 }
@@ -109,6 +112,7 @@ impl WorkerHandler for TestHandler {
                             signal: None,
                             peak_memory_bytes: None,
                             cpu_ms: None,
+                            oom_events: Vec::new(),
                         })
                         .await;
                 }
@@ -223,6 +227,8 @@ async fn frame_exceeding_limit_names_limit_and_env_var() {
             argv: vec!["fast".to_string(), oversized_arg],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -409,6 +415,8 @@ async fn max_concurrent_streams_limit_returns_typed_error_without_killing_sessio
             argv: vec!["slow".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -470,6 +478,8 @@ async fn max_concurrent_streams_limit_returns_typed_error_without_killing_sessio
             argv: vec!["slow".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -523,6 +533,8 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
             argv: vec!["echo-stdin".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: false,
             pty: None,
         })
@@ -541,6 +553,7 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
         match event {
             RunEvent::Stdout(b) => stdout.extend_from_slice(&b),
             RunEvent::Stderr(b) => stderr.extend_from_slice(&b),
+            RunEvent::OomEvent(_) => {}
             RunEvent::Complete(c) => complete = Some(c),
         }
     }
@@ -553,6 +566,7 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
             signal: None,
             peak_memory_bytes: None,
             cpu_ms: None,
+            oom_events: Vec::new(),
         })
     );
 
@@ -562,6 +576,8 @@ async fn run_streams_stdin_stdout_stderr_and_maps_spawn_errors() {
             argv: vec!["missing".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -606,6 +622,8 @@ async fn multiplexed_ping_and_parallel_run_complete_while_slow_run_is_active() {
             argv: vec!["slow".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -630,6 +648,8 @@ async fn multiplexed_ping_and_parallel_run_complete_while_slow_run_is_active() {
             argv: vec!["fast".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -655,6 +675,7 @@ async fn multiplexed_ping_and_parallel_run_complete_while_slow_run_is_active() {
             signal: None,
             peak_memory_bytes: None,
             cpu_ms: None,
+            oom_events: Vec::new(),
         }))
     );
 

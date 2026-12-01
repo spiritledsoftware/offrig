@@ -54,6 +54,22 @@ pub struct RunArgs {
     #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
     pub env: Vec<String>,
 
+    /// Inject a local-only named secret defined under `[secrets.<NAME>]` (name-only, repeatable).
+    #[arg(long = "secret", value_name = "NAME")]
+    pub secret: Vec<String>,
+
+    /// Forward a Sandbox loopback port to laptop localhost (`[LOCAL:]REMOTE`, repeatable).
+    #[arg(short = 'p', long = "port", value_name = "[LOCAL:]REMOTE")]
+    pub port: Vec<String>,
+
+    /// Reverse-forward a laptop localhost port into Sandbox localhost (`[REMOTE:][localhost:]LOCAL`, repeatable).
+    #[arg(short = 'R', long = "reverse-port", value_name = "[REMOTE:]LOCAL")]
+    pub reverse_port: Vec<String>,
+
+    /// Do not bind `[run].ports` from config for this Run.
+    #[arg(long = "no-ports")]
+    pub no_ports: bool,
+
     /// Emit structured JSON telemetry (`--json` / `--json=summary`, or `--json=stream` for NDJSON).
     #[arg(
         long = "json",
@@ -115,6 +131,22 @@ pub struct ShellArgs {
     /// Pass an environment variable (`KEY=VAL`, or `KEY` from the local environment).
     #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
     pub env: Vec<String>,
+
+    /// Inject a local-only named secret defined under `[secrets.<NAME>]` (name-only, repeatable).
+    #[arg(long = "secret", value_name = "NAME")]
+    pub secret: Vec<String>,
+
+    /// Forward a Sandbox loopback port to laptop localhost (`[LOCAL:]REMOTE`, repeatable).
+    #[arg(short = 'p', long = "port", value_name = "[LOCAL:]REMOTE")]
+    pub port: Vec<String>,
+
+    /// Reverse-forward a laptop localhost port into Sandbox localhost (`[REMOTE:][localhost:]LOCAL`, repeatable).
+    #[arg(short = 'R', long = "reverse-port", value_name = "[REMOTE:]LOCAL")]
+    pub reverse_port: Vec<String>,
+
+    /// Do not bind `[run].ports` from config for this Run.
+    #[arg(long = "no-ports")]
+    pub no_ports: bool,
 
     /// Force PTY allocation even when local stdin is not a TTY.
     #[arg(short = 't', long = "tty")]
@@ -209,7 +241,7 @@ pub enum SnapCommand {
         /// Overwrite an existing Saved Snapshot with the same name.
         #[arg(long)]
         force: bool,
-        /// Allow saving without secret scan blocking (forward-compatible no-op until M5).
+        /// Allow saving without secret scan blocking (emits a warning and skips scanning).
         #[arg(long = "allow-secrets")]
         allow_secrets: bool,
         /// Target Rig name.
@@ -352,6 +384,27 @@ pub enum SandboxCommand {
         #[arg(long)]
         rig: Option<String>,
     },
+    /// Hold `-p`/`-R` TCP port forwards open against the current Worktree's Sandbox until Ctrl-C or Hold cap.
+    Forward {
+        /// Forward a Sandbox loopback port to laptop localhost (`[LOCAL:]REMOTE`, repeatable).
+        #[arg(short = 'p', long = "port", value_name = "[LOCAL:]REMOTE")]
+        port: Vec<String>,
+        /// Reverse-forward a laptop localhost port into Sandbox localhost (`[REMOTE:][localhost:]LOCAL`, repeatable).
+        #[arg(short = 'R', long = "reverse-port", value_name = "[REMOTE:]LOCAL")]
+        reverse_port: Vec<String>,
+        /// Do not inherit `[run].ports` from config.
+        #[arg(long = "no-ports")]
+        no_ports: bool,
+        /// Emit schema_version 1 NDJSON lifecycle events (`forward_ready`, `forward_closed`).
+        #[arg(long)]
+        json: bool,
+        /// Bypass the Local daemon and run in-process.
+        #[arg(long = "no-daemon")]
+        no_daemon: bool,
+        /// Target Rig name.
+        #[arg(long)]
+        rig: Option<String>,
+    },
 }
 
 impl SandboxCommand {
@@ -362,7 +415,8 @@ impl SandboxCommand {
             | Self::Stop { rig, .. }
             | Self::Rm { rig, .. }
             | Self::Reset { rig }
-            | Self::Resize { rig, .. } => rig.as_deref(),
+            | Self::Resize { rig, .. }
+            | Self::Forward { rig, .. } => rig.as_deref(),
         }
     }
 }
@@ -789,7 +843,17 @@ fn parse_tokens(
         // Known flags that take a separate value token when written without `=`.
         if matches!(
             tok,
-            "--rig" | "-e" | "--env" | "--report-file" | "--pull" | "--conflict"
+            "--rig"
+                | "-e"
+                | "--env"
+                | "--secret"
+                | "-p"
+                | "--port"
+                | "-R"
+                | "--reverse-port"
+                | "--report-file"
+                | "--pull"
+                | "--conflict"
         ) {
             flag_tokens.push(tokens[i].clone());
             i += 1;

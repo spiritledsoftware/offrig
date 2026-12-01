@@ -164,7 +164,7 @@ WS="$REMOTE_ROOT/workspace"
 STATE="$REMOTE_ROOT/state"
 mkdir -p "$WS" "$STATE"
 
-# Distinguish upload, DinD setup, and bootstrap/worker exec calls.
+# Distinguish upload, supervisor/DinD setup, and bootstrap/worker exec calls.
 case "$REMOTE_CMD" in
   *"offrigd.tmp."*)
     echo "UPLOAD" >> "$LOG"
@@ -173,9 +173,17 @@ case "$REMOTE_CMD" in
     printf '%s\n' "$EXPECTED_FP"
     exit 0
     ;;
-  *"supervisor --dind"*)
-    echo "DIND_START" >> "$LOG"
-    printf 'ready\n' > "$REMOTE_ROOT/dind.ready"
+  *"supervisor --background"*)
+    case "$REMOTE_CMD" in
+      *"--dind"*)
+        echo "DIND_START" >> "$LOG"
+        printf 'ready\n' > "$REMOTE_ROOT/dind.ready"
+        ;;
+      *)
+        echo "SUPERVISOR_START" >> "$LOG"
+        ;;
+    esac
+    printf 'ready\n' > "$REMOTE_ROOT/supervisor.ready"
     exit 0
     ;;
   *"OFFRIG_NEED_SETUP:"*)
@@ -183,21 +191,28 @@ case "$REMOTE_CMD" in
     if [ -f "$REMOTE_ROOT/installed.fp" ] && [ "$(cat "$REMOTE_ROOT/installed.fp")" = "$EXPECTED_FP" ]; then
       NEED_UP=0
     fi
-    NEED_DIND=0
+    NEED_SUP=0
     case "$REMOTE_CMD" in
-      *"/run/offrig/dind.ready"*)
-        if [ ! -f "$REMOTE_ROOT/dind.ready" ]; then
-          NEED_DIND=1
+      *"probe-supervisor --socket"*)
+        if [ ! -f "$REMOTE_ROOT/supervisor.ready" ]; then
+          NEED_SUP=1
         fi
+        case "$REMOTE_CMD" in
+          *"--require-dind"*)
+            if [ ! -f "$REMOTE_ROOT/dind.ready" ]; then
+              NEED_SUP=1
+            fi
+            ;;
+        esac
         ;;
     esac
-    if [ "$NEED_UP" = 0 ] && [ "$NEED_DIND" = 0 ]; then
+    if [ "$NEED_UP" = 0 ] && [ "$NEED_SUP" = 0 ]; then
       echo "WARM_GO" >> "$LOG"
       printf 'OFFRIG_STREAM_GO\n'
       exec "$HOST_OFFRIGD" worker --workspace "$WS" --state-dir "$STATE"
     else
-      echo "NEED_SETUP:$NEED_UP:$NEED_DIND" >> "$LOG"
-      printf 'OFFRIG_NEED_SETUP:%s:%s\n' "$NEED_UP" "$NEED_DIND"
+      echo "NEED_SETUP:$NEED_UP:$NEED_SUP" >> "$LOG"
+      printf 'OFFRIG_NEED_SETUP:%s:%s\n' "$NEED_UP" "$NEED_SUP"
       exit 0
     fi
     ;;
@@ -841,6 +856,10 @@ fn default_run_args(rig: &str) -> RunArgs {
     RunArgs {
         rig: Some(rig.to_string()),
         env: Vec::new(),
+        secret: Vec::new(),
+        port: Vec::new(),
+        reverse_port: Vec::new(),
+        no_ports: false,
         json: Some(JsonMode::Summary),
         report_file: None,
         tty: false,
@@ -1111,6 +1130,7 @@ async fn daytona_snapshots_pagination_async_enospc_force_delete_and_prefix_prune
             docker_mode: DockerMode::Off,
             allow_host_docker: false,
             quiet_warnings: true,
+            runtime_policy: None,
         })
         .await
         .unwrap();
@@ -1717,6 +1737,7 @@ COPY --from=builder /tmp/hello.txt /tmp/hello.txt
         },
         allow_host_docker: false,
         idle_minutes: None,
+        hold_cap_minutes: None,
     };
 }
 
@@ -1824,6 +1845,7 @@ exit 0
             docker_mode: DockerMode::Dind,
             allow_host_docker: false,
             quiet_warnings: false,
+            runtime_policy: None,
         })
         .await
         .unwrap();
@@ -1867,6 +1889,7 @@ exit 0
             },
             allow_host_docker: true,
             idle_minutes: None,
+            hold_cap_minutes: None,
         },
     );
     let act_err = cfg
@@ -1887,6 +1910,7 @@ exit 0
             docker_mode: DockerMode::Host,
             allow_host_docker: true,
             quiet_warnings: false,
+            runtime_policy: None,
         })
         .await
         .unwrap_err()

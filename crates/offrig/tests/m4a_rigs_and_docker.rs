@@ -91,6 +91,10 @@ fn base_run_args(rig: &str) -> RunArgs {
     RunArgs {
         rig: Some(rig.to_string()),
         env: Vec::new(),
+        secret: Vec::new(),
+        port: Vec::new(),
+        reverse_port: Vec::new(),
+        no_ports: false,
         json: Some(JsonMode::Summary),
         report_file: None,
         tty: false,
@@ -413,6 +417,10 @@ async fn host_docker_adr0005_all_entrypoints_docker_drift_recovery_builder_off_a
     let shell_args = ShellArgs {
         rig: Some("local".to_string()),
         env: Vec::new(),
+        secret: Vec::new(),
+        port: Vec::new(),
+        reverse_port: Vec::new(),
+        no_ports: false,
         tty: true,
         isolated: false,
         recreate: false,

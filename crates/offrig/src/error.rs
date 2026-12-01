@@ -90,4 +90,41 @@ impl OffrigError {
             Self::Io(_) => "io_error",
         }
     }
+
+    /// Redact any resolved secret values from this error's message while preserving its
+    /// exit code and classification (`ADR-0005`, `ADR-0014`).
+    pub fn redact_with(self, secret_values: &[&str]) -> Self {
+        if secret_values.is_empty() {
+            return self;
+        }
+        let redact = |s: String| crate::secrets::redact_secrets(&s, secret_values);
+        match self {
+            Self::Cli(msg) => Self::Cli(redact(msg)),
+            Self::Config(msg) => Self::Config(redact(msg)),
+            Self::Sync(msg) => Self::Sync(redact(msg)),
+            Self::ReportFile(msg) => Self::ReportFile(redact(msg)),
+            Self::Protocol(ProtocolError::Remote { code, message }) => {
+                Self::Protocol(ProtocolError::Remote {
+                    code,
+                    message: redact(message),
+                })
+            }
+            Self::WritebackConflict {
+                paths,
+                remote_exit_code,
+            } => Self::WritebackConflict {
+                paths: paths.into_iter().map(redact).collect(),
+                remote_exit_code,
+            },
+            other => {
+                let raw = other.to_string();
+                let cleaned = redact(raw.clone());
+                if cleaned == raw {
+                    other
+                } else {
+                    Self::Sync(cleaned)
+                }
+            }
+        }
+    }
 }

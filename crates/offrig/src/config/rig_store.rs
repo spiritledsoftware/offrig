@@ -501,6 +501,7 @@ cpu = 4 # inline comment
             },
             allow_host_docker: true,
             idle_minutes: Some(30),
+            hold_cap_minutes: None,
         };
 
         let out = upsert_rig(&cfg_path, &ssh_rig, true, false).unwrap();
@@ -565,6 +566,7 @@ cpu = 4 # inline comment
             },
             allow_host_docker: true,
             idle_minutes: None,
+            hold_cap_minutes: None,
         };
         let out = upsert_rig(&cfg_path, &local_rig, false, false).unwrap();
         assert!(!out.replaced_existing);

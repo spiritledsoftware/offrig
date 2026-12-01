@@ -66,6 +66,10 @@ fn json_run_args() -> RunArgs {
     RunArgs {
         rig: Some("local".to_string()),
         env: Vec::new(),
+        secret: Vec::new(),
+        port: Vec::new(),
+        reverse_port: Vec::new(),
+        no_ports: false,
         json: Some(JsonMode::Summary),
         report_file: None,
         tty: false,
@@ -258,6 +262,10 @@ async fn docker_local_rig_end_to_end_m1() {
         let pty_args = RunArgs {
             rig: Some("local".to_string()),
             env: Vec::new(),
+            secret: Vec::new(),
+            port: Vec::new(),
+            reverse_port: Vec::new(),
+            no_ports: false,
             json: None,
             report_file: None,
             tty: true,
@@ -1343,4 +1351,278 @@ echo "OK:{local_sock}"
         fs::read_to_string(repo.join("hello.txt")).unwrap(),
         "after-ssh\n"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker daemon and linux-musl offrigd"]
+async fn docker_e2e_m5_secret_scan_oom_memory_guard_and_port_forwarding() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let tmp = TempDir::new("m5-docker");
+    let repo = tmp.path.join("repo");
+    let secret_file = tmp.path.join("secret.txt");
+    let user_cfg = tmp.path.join("config.toml");
+    fs::create_dir_all(&repo).unwrap();
+
+    let secret_val = "sk_docker_e2e_m5_secret_value_0123456789";
+    fs::write(&secret_file, format!("{secret_val}\n")).unwrap();
+    fs::write(
+        &user_cfg,
+        format!(
+            "[secrets.E2E_SECRET]\nfile = \"{}\"\n",
+            secret_file.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("offrig.toml"),
+        r#"
+[deps]
+enabled = false
+
+[resources]
+memory_mib = 128
+memory_guard = true
+memory_guard_soft_pct = 50
+memory_guard_hard_pct = 75
+memory_guard_soft_min_mib = 16
+memory_guard_hard_min_mib = 8
+
+[run]
+secrets = ["E2E_SECRET"]
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("base.txt"), "initial\n").unwrap();
+
+    let transport = Arc::new(
+        LocalDockerTransport::discover()
+            .await
+            .expect("connect local Docker"),
+    );
+    let provider = DockerProvider::new(transport).unwrap();
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let cfg = ResolvedConfig::load_with_env(&repo, |k| {
+        (k == ENV_OFFRIG_CONFIG).then(|| user_cfg.to_string_lossy().into_owned())
+    })
+    .unwrap();
+
+    let test_res = async {
+        // 1. Secret written to `/tmp/leak` inside the Sandbox blocks `offrig snap save` with
+        //    `{path, secret_name}` only (never value), while `--allow-secrets` succeeds.
+        let mut args = json_run_args();
+        args.ro = true;
+        let r1 = run_with_provider_and_config(
+            &provider,
+            &cfg,
+            &layout,
+            &args,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf '%s' \"$E2E_SECRET\" > /tmp/leak && echo leaked-ok".to_string(),
+            ],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .expect("secret write run");
+        assert_eq!(r1.exit_code, 0);
+
+        let blocked = run_snap_with_config(
+            &provider,
+            &cfg,
+            &layout,
+            &SnapCommand::Save {
+                name: "m5-e2e-blocked".to_string(),
+                force: true,
+                allow_secrets: false,
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .expect_err("secret scan must block snap save");
+        let err_str = blocked.to_string();
+        assert!(err_str.contains("/tmp/leak"), "err={err_str}");
+        assert!(err_str.contains("E2E_SECRET"), "err={err_str}");
+        assert!(!err_str.contains(secret_val), "leaked secret: {err_str}");
+
+        let allowed = run_snap_with_config(
+            &provider,
+            &cfg,
+            &layout,
+            &SnapCommand::Save {
+                name: "m5-e2e-allowed".to_string(),
+                force: true,
+                allow_secrets: true,
+                rig: Some("local".to_string()),
+            },
+        )
+        .await
+        .expect("--allow-secrets should succeed");
+        assert!(allowed.contains("Saved Snapshot"));
+
+        // 2. Memory-bomb inside cgroup-limited Sandbox is terminated cleanly by `offrigd`'s
+        //    memory guard while `offrigd` stays responsive, reports OOM events, and skips Write-back!
+        let oom_args = json_run_args();
+        let oom_res = run_with_provider_and_config(
+            &provider,
+            &cfg,
+            &layout,
+            &oom_args,
+            &[
+                "python3".to_string(),
+                "-c".to_string(),
+                "import time; open('partial.txt','w').write('dirty'); a = bytearray(105 * 1024 * 1024); a[:] = b'x' * len(a); time.sleep(5)"
+                    .to_string(),
+            ],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .expect("oom run should complete cleanly with telemetry");
+        assert_ne!(oom_res.exit_code, 0);
+        assert!(
+            !oom_res.report.telemetry.oom_events.is_empty(),
+            "expected memory guard OOM event in report: {:?}",
+            oom_res.report
+        );
+        assert_eq!(
+            oom_res
+                .report
+                .writeback
+                .as_ref()
+                .and_then(|w| w.skipped_reason.as_deref()),
+            Some("oom_killed")
+        );
+        assert!(!repo.join("partial.txt").exists());
+
+        // Follow-up Run verifies `offrigd` stayed alive and responsive after killing the memory bomb!
+        let alive = run_with_provider_and_config(
+            &provider,
+            &cfg,
+            &layout,
+            &args,
+            &["echo".to_string(), "still-responsive".to_string()],
+            non_interactive_io(),
+            false,
+        )
+        .await
+        .expect("follow-up run");
+        assert_eq!(alive.exit_code, 0);
+        assert_eq!(
+            alive.report.stdout.as_deref(),
+            Some("still-responsive\n")
+        );
+
+        // 3. `-p` and `-R` live TCP round-trips against the Docker Sandbox!
+        let local_fwd_port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let laptop_srv = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let laptop_port = laptop_srv.local_addr().unwrap().port();
+        let laptop_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = laptop_srv.accept().await {
+                let mut buf = [0u8; 32];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let mut reply = b"host:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = s.write_all(&reply).await;
+                }
+            }
+        });
+
+        let mut port_args = json_run_args();
+        port_args.ro = true;
+        port_args.port = vec![format!("{local_fwd_port}:18080")];
+        port_args.reverse_port = vec![format!("15432:127.0.0.1:{laptop_port}")];
+        let prov_ref = &provider;
+        let cfg_ref = &cfg;
+        let layout_ref = &layout;
+        let port_cmd = [
+            "python3".to_string(),
+            "-c".to_string(),
+            r#"
+import socket
+r = socket.create_connection(('127.0.0.1', 15432), 5)
+r.sendall(b'hi')
+assert r.recv(32) == b'host:hi'
+r.close()
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', 18080))
+srv.listen(1)
+srv.settimeout(10)
+conn, _ = srv.accept()
+data = conn.recv(32)
+conn.sendall(b'sandbox:' + data)
+conn.close()
+srv.close()
+print('ports-ok')
+"#
+            .to_string(),
+        ];
+        let run_fut = run_with_provider_and_config(
+            prov_ref,
+            cfg_ref,
+            layout_ref,
+            &port_args,
+            &port_cmd,
+            non_interactive_io(),
+            false,
+        );
+        let client_fut = async {
+            for _ in 0..80 {
+                if let Ok(mut c) = TcpStream::connect(("127.0.0.1", local_fwd_port)).await {
+                    let _ = c.write_all(b"ping").await;
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = c.read(&mut buf).await
+                        && &buf[..n] == b"sandbox:ping"
+                    {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        let (port_res, fwd_ok) = tokio::join!(run_fut, client_fut);
+        laptop_task.abort();
+        let port_res = port_res.expect("port run");
+        assert_eq!(port_res.exit_code, 0, "stderr={:?}", port_res.report.stderr);
+        assert!(fwd_ok, "expected -p forward tunnel to receive sandbox:ping");
+        assert_eq!(port_res.report.stdout.as_deref(), Some("ports-ok\n"));
+        Ok::<(), String>(())
+    }
+    .await;
+
+    for sb in provider
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+    {
+        let _ = provider.delete_sandbox(&sb.id).await;
+    }
+    for snap in provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+    {
+        if snap.name.as_deref() == Some("m5-e2e-allowed")
+            || snap.name.as_deref() == Some("m5-e2e-blocked")
+        {
+            let _ = provider.delete_snapshot(&snap.id).await;
+        }
+    }
+
+    test_res.unwrap();
 }

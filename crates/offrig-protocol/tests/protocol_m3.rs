@@ -308,6 +308,7 @@ impl WorkerHandler for M3Handler {
                     signal: None,
                     peak_memory_bytes: None,
                     cpu_ms: None,
+                    oom_events: Vec::new(),
                 })
                 .await;
         })

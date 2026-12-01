@@ -97,6 +97,8 @@ pub async fn run_loopback(worker: Option<PathBuf>, cmd: Vec<String>) -> Result<u
             argv: cmd,
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: false,
             pty: None,
         })
@@ -144,6 +146,11 @@ pub async fn run_loopback(worker: Option<PathBuf>, cmd: Vec<String>) -> Result<u
                 }
                 RunEvent::Stderr(bytes) => {
                     local_stderr.write_all(&bytes).await?;
+                    local_stderr.flush().await?;
+                }
+                RunEvent::OomEvent(oom) => {
+                    let msg = format!("{}\n", crate::telemetry::format_oom_diagnostic(&oom));
+                    local_stderr.write_all(msg.as_bytes()).await?;
                     local_stderr.flush().await?;
                 }
                 RunEvent::Complete(complete) => {

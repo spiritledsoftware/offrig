@@ -73,9 +73,9 @@ const DEFAULT_MAX_PAGINATION_PAGES: usize = 100;
 const MAX_ERROR_BODY_CHARS: usize = 512;
 const SSH_STDERR_RING_LIMIT: usize = 8 * 1024;
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
+const SUPERVISOR_REMOTE_SOCKET: &str = "/run/offrig/supervisor.sock";
 const STREAM_GO_SENTINEL: &str = "OFFRIG_STREAM_GO";
 const NEED_SETUP_PREFIX: &str = "OFFRIG_NEED_SETUP:";
-const DIND_READY_CHECK_EXPR: &str = "[ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && _dpid=$(cat /var/run/docker.pid 2>/dev/null) && [ -n \"$_dpid\" ] && [ -d \"/proc/$_dpid\" ]";
 
 const LBL_MANAGED: &str = "dev.offrig.managed";
 const LBL_KIND: &str = "dev.offrig.kind";
@@ -1394,13 +1394,14 @@ impl DaytonaProvider {
         Ok(())
     }
 
-    async fn ensure_dind_over_ssh(
+    async fn ensure_supervisor_over_ssh(
         &self,
         cfg_path: &Path,
         ssh_token: &str,
+        enable_dind: bool,
     ) -> Result<(), ProviderError> {
         let timeout_secs = self.timeouts.dind.as_secs();
-        let remote_cmd = build_ensure_dind_shell_cmd(timeout_secs);
+        let remote_cmd = build_ensure_supervisor_shell_cmd(enable_dind, timeout_secs);
         self.run_ssh_command_with_input(
             cfg_path,
             &remote_cmd,
@@ -1973,6 +1974,10 @@ impl Provider for DaytonaProvider {
             .cfg
             .auto_archive_days
             .map(|days| days.saturating_mul(1440));
+        let effective_auto_stop = self
+            .cfg
+            .auto_stop_minutes
+            .or_else(|| req.runtime_policy.as_ref().map(|p| p.idle_minutes));
         // Daytona rejects `cpu`/`memory`/`disk` alongside `snapshot` (HTTP 400);
         // compute and disk come from the Layer-0/Layer-1 Snapshot (`ADR-0013`).
         let payload = serde_json::to_value(CreateDaytonaSandboxReq {
@@ -1980,7 +1985,7 @@ impl Provider for DaytonaProvider {
             snapshot: req.snapshot.tag.clone(),
             labels,
             target: resolved_target.clone(),
-            auto_stop_interval: self.cfg.auto_stop_minutes,
+            auto_stop_interval: effective_auto_stop,
             auto_archive_interval,
         })
         .map_err(|e| {
@@ -2224,8 +2229,8 @@ impl Provider for DaytonaProvider {
             self.timeouts.ssh.as_secs(),
         )?;
 
-        let check_dind = info.docker_mode == DockerMode::Dind;
-        let bootstrap_cmd = build_bootstrap_shell_cmd(&sidecar.fingerprint, check_dind);
+        let enable_dind = info.docker_mode == DockerMode::Dind;
+        let bootstrap_cmd = build_bootstrap_shell_cmd(&sidecar.fingerprint, enable_dind);
 
         match self
             .spawn_ssh_worker_bootstrap(cfg_guard, &bootstrap_cmd, &ssh_dto.token)
@@ -2235,15 +2240,19 @@ impl Provider for DaytonaProvider {
             BootstrapAttempt::NeedSetup {
                 cfg_guard,
                 need_upload,
-                need_dind,
+                need_dind: need_supervisor,
             } => {
                 if need_upload {
                     self.upload_worker_over_ssh(&cfg_guard.config_path, &sidecar, &ssh_dto.token)
                         .await?;
                 }
-                if need_dind {
-                    self.ensure_dind_over_ssh(&cfg_guard.config_path, &ssh_dto.token)
-                        .await?;
+                if need_supervisor {
+                    self.ensure_supervisor_over_ssh(
+                        &cfg_guard.config_path,
+                        &ssh_dto.token,
+                        enable_dind,
+                    )
+                    .await?;
                 }
                 let exec_cmd = build_exec_worker_shell_cmd();
                 match self
@@ -2301,28 +2310,45 @@ fn unique_ephemeral_tag() -> String {
     digest[..8].to_string()
 }
 
-fn build_ensure_dind_shell_cmd(timeout_secs: u64) -> String {
-    // Hold the lock across both supervisor launch AND `wait-ready` so concurrent cold
-    // starts serialize until `dind.ready` is written (avoiding competing `dockerd` daemons),
+fn supervisor_probe_expr(require_dind: bool) -> String {
+    if require_dind {
+        format!(
+            "{WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind >/dev/null 2>&1"
+        )
+    } else {
+        format!(
+            "{WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1"
+        )
+    }
+}
+
+fn build_ensure_supervisor_shell_cmd(enable_dind: bool, timeout_secs: u64) -> String {
+    // Hold one lock across both supervisor launch AND `wait-ready --socket` so concurrent cold
+    // starts serialize cleanly (avoiding competing supervisors or `dockerd` daemons),
     // while `9>&-` ensures the detached supervisor does not inherit the flock descriptor.
+    // `--background` disables PID-1 idle exit so Daytona's native `autoStopInterval` owns
+    // stopping compute while `supervisor` enforces memory guard, SecretScan, and Hold cap.
+    let probe_expr = supervisor_probe_expr(enable_dind);
+    let dind_flag = if enable_dind { " --dind" } else { "" };
+    let wait_dind_flag = if enable_dind { " --require-dind" } else { "" };
     let inner_root = format!(
         "mkdir -p /run/offrig /var/log; \
-         start_and_wait_dind() {{ \
-           if {DIND_READY_CHECK_EXPR}; then \
+         start_and_wait_supervisor() {{ \
+           if {probe_expr}; then \
              return 0; \
            fi; \
            rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
-           nohup {WORKER_REMOTE_PATH} supervisor --dind --socket-user \"$1\" </dev/null >/var/log/offrig-dind-supervisor.log 2>&1 9>&- & \
-           {WORKER_REMOTE_PATH} wait-ready --ready /run/offrig/dind.ready --failed /run/offrig/dind.failed --timeout-secs {timeout_secs}; \
+           nohup {WORKER_REMOTE_PATH} supervisor --background{dind_flag} --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
+           {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET}{wait_dind_flag} --timeout-secs {timeout_secs}; \
          }}; \
          if command -v flock >/dev/null 2>&1; then \
-           exec 9>/run/offrig/dind-start.lock; flock -x 9; start_and_wait_dind \"$1\"; \
+           exec 9>/run/offrig/supervisor-start.lock; flock -x 9; start_and_wait_supervisor \"$1\"; \
          else \
-           i=0; while ! mkdir /run/offrig/dind-start.lockdir 2>/dev/null; do \
+           i=0; while ! mkdir /run/offrig/supervisor-start.lockdir 2>/dev/null; do \
              i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.1; \
            done; \
-           trap 'rmdir /run/offrig/dind-start.lockdir 2>/dev/null || true' EXIT INT TERM; \
-           start_and_wait_dind \"$1\"; \
+           trap 'rmdir /run/offrig/supervisor-start.lockdir 2>/dev/null || true' EXIT INT TERM; \
+           start_and_wait_supervisor \"$1\"; \
          fi"
     );
     let inner_root_q = shell_single_quote(&inner_root);
@@ -2346,20 +2372,21 @@ fn exec_worker_snippet() -> String {
     format!("printf '{STREAM_GO_SENTINEL}\\n'; {drop_and_exec}")
 }
 
-fn build_bootstrap_shell_cmd(expected_fingerprint: &str, check_dind: bool) -> String {
-    let dind_check = if check_dind {
-        format!("if {DIND_READY_CHECK_EXPR}; then need_dind=0; else need_dind=1; fi;")
-    } else {
-        "need_dind=0;".to_string()
-    };
+fn build_bootstrap_shell_cmd(expected_fingerprint: &str, require_dind: bool) -> String {
+    // Always verify live `offrigd supervisor` socket liveness via `probe-supervisor`
+    // (immune to stale runtime files or PID reuse on Saved Snapshot forks).
+    let probe_expr = supervisor_probe_expr(require_dind);
+    let sup_check = format!(
+        "if [ \"$need_upload\" = 0 ] && {probe_expr}; then need_sup=0; else need_sup=1; fi;"
+    );
     let exec_part = exec_worker_snippet();
     let body = format!(
         "if [ -x {WORKER_REMOTE_PATH} ] && [ \"$({WORKER_REMOTE_PATH} --fingerprint 2>/dev/null || true)\" = \"{expected_fingerprint}\" ]; then need_upload=0; else need_upload=1; fi; \
-         {dind_check} \
-         if [ \"$need_upload\" = 0 ] && [ \"$need_dind\" = 0 ]; then \
+         {sup_check} \
+         if [ \"$need_upload\" = 0 ] && [ \"$need_sup\" = 0 ]; then \
            {exec_part}; \
          else \
-           printf \"{NEED_SETUP_PREFIX}%s:%s\\n\" \"$need_upload\" \"$need_dind\"; \
+           printf \"{NEED_SETUP_PREFIX}%s:%s\\n\" \"$need_upload\" \"$need_sup\"; \
          fi"
     );
     format!("sh -eu -c {}", shell_single_quote(&body))
@@ -2785,7 +2812,14 @@ mod tests {
             ),
             ("exec_worker", build_exec_worker_shell_cmd()),
             ("upload_worker", build_upload_worker_shell_cmd(42)),
-            ("ensure_dind", build_ensure_dind_shell_cmd(60)),
+            (
+                "ensure_supervisor_basic",
+                build_ensure_supervisor_shell_cmd(false, 60),
+            ),
+            (
+                "ensure_supervisor_dind",
+                build_ensure_supervisor_shell_cmd(true, 60),
+            ),
         ];
         for (label, cmd) in cmds {
             // 1. Validate outer command syntax with `/bin/sh -n`.
@@ -2815,15 +2849,24 @@ mod tests {
                 String::from_utf8_lossy(&inner.stderr)
             );
         }
-        // Verify DinD warm check uses world-readable `/proc` (no `kill -0` EPERM), closes
-        // FD 9 on detached supervisor, and runs `wait-ready` inside the locked helper.
-        let dind_cmd = build_ensure_dind_shell_cmd(60);
-        assert!(dind_cmd.contains("/proc/$_dpid"), "dind_cmd={dind_cmd}");
+        // Verify supervisor warm check uses live `probe-supervisor` (immune to PID reuse),
+        // closes FD 9 on detached `--background` supervisor, and runs `wait-ready --socket`
+        // inside the locked helper.
+        let dind_cmd = build_ensure_supervisor_shell_cmd(true, 60);
+        assert!(
+            dind_cmd.contains("probe-supervisor --socket"),
+            "dind_cmd={dind_cmd}"
+        );
+        assert!(
+            dind_cmd.contains("supervisor --background --dind"),
+            "dind_cmd={dind_cmd}"
+        );
+        assert!(!dind_cmd.contains("/proc/$_dpid"), "dind_cmd={dind_cmd}");
         assert!(!dind_cmd.contains("kill -0"), "dind_cmd={dind_cmd}");
         assert!(dind_cmd.contains("9>&-"), "dind_cmd={dind_cmd}");
         assert!(
             dind_cmd.find("wait-ready").unwrap() < dind_cmd.find("flock -x 9").unwrap(),
-            "wait-ready must live inside the locked start_and_wait_dind helper: {dind_cmd}"
+            "wait-ready must live inside the locked start_and_wait_supervisor helper: {dind_cmd}"
         );
         assert!(dind_cmd.contains("trap "), "dind_cmd={dind_cmd}");
     }

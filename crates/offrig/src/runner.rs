@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use offrig_protocol::{
-    GlobRuleSet, ProtocolError, ProtocolLimits, PtySpec, RunEvent, RunSignalKind, RunStart,
-    SyncEntryKind, WorkerSession,
+    GlobRuleSet, HoldCapOutcome, OomEvent, ProtocolError, ProtocolLimits, PtySpec, RunEvent,
+    RunSignalKind, RunStart, SyncEntryKind, WorkerSession,
 };
 use rustix::stdio::stdin as raw_stdin;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
@@ -18,28 +18,42 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::cli::{JsonMode, RunArgs, ShellArgs};
-use crate::config::{ResolvedConfig, RigConfig, SyncConflictPolicy};
-use crate::daemon::ipc::{
-    DaemonClientControl, DaemonErrorKind, DaemonEvent, DaemonRequest, DaemonRunRequest,
-    DaemonSyncPullRequest, IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN, IPC_KIND_STDOUT,
-    read_ipc_envelope, write_ipc_chunked, write_ipc_control,
+use crate::config::{
+    ResolvedConfig, RigConfig, SyncConflictPolicy, validate_env_secret_collisions,
 };
-use crate::daemon::pool::{DaemonPool, PooledSlot, connect_worker_session};
+use crate::daemon::ipc::{
+    DaemonClientControl, DaemonErrorKind, DaemonEvent, DaemonForwardRequest, DaemonRequest,
+    DaemonRunRequest, DaemonSyncPullRequest, IPC_KIND_CONTROL, IPC_KIND_STDERR, IPC_KIND_STDIN,
+    IPC_KIND_STDOUT, read_ipc_envelope, write_ipc_chunked, write_ipc_control,
+};
+use crate::daemon::pool::{
+    DaemonPool, PooledSlot, connect_worker_session, connect_worker_session_with_handler,
+};
 use crate::error::OffrigError;
+use crate::git_cred::{
+    ChannelGitCredentialProvider, GitCredCallbackSender, GitCredentialProvider,
+    LocalGitCredentialProvider,
+};
 use crate::provider::{
     CreateSandboxReq, Provider, ProviderError, ProviderRuntimeEnv, ResourceSpec, RigCapabilities,
     SandboxFilter, SandboxId, SandboxInfo, SandboxKind, SandboxState, SnapshotRef,
     hash_prefix_matches,
 };
+use crate::secrets::{LocalSecretResolver, SecretResolver, SecretValue, resolve_named_secrets};
 use crate::snapshot::{
-    DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan, run_deps_command_on_session,
+    DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan,
+    run_deps_command_on_session_with_run_id,
 };
 use crate::sync::writeback::{WritebackOptions, WritebackOutcome, skipped_writeback_stats};
 use crate::sync::{LocalManifest, SyncEngine, SyncStats, WorktreeLayout};
 use crate::telemetry::{
     ErrorEnvelopeContext, ReportError, RunReport, RunTelemetry, StreamEvent,
-    TELEMETRY_SCHEMA_VERSION, Utf8StreamCarry, WritebackStats, validate_report_file_path,
-    write_report_file_atomic,
+    TELEMETRY_SCHEMA_VERSION, Utf8StreamCarry, WritebackStats, format_oom_diagnostic,
+    validate_report_file_path, write_report_file_atomic,
+};
+use crate::tunnels::{
+    ForwardPortSpec, ForwardStreamEvent, ReversePortSpec, SessionClientInboundHandler,
+    TunnelLeaseSet, TunnelManager, format_tunnel_summary_lines, resolve_tunnel_specs,
 };
 
 const STDIN_BUF_BYTES: usize = 16 * 1024;
@@ -140,6 +154,9 @@ pub trait ExecutionSink: Send {
     async fn warning(&mut self, message: String) -> Result<(), OffrigError>;
     async fn sync_complete(&mut self, sandbox: &str, stats: &SyncStats) -> Result<(), OffrigError>;
     async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError>;
+    async fn oom_event(&mut self, _sandbox: &str, _event: &OomEvent) -> Result<(), OffrigError> {
+        Ok(())
+    }
     async fn stdout(&mut self, bytes: &[u8]) -> Result<(), OffrigError>;
     async fn stderr(&mut self, bytes: &[u8]) -> Result<(), OffrigError>;
     async fn writeback_complete(
@@ -175,7 +192,11 @@ pub struct CoreSyncPullError {
 // ---------------------------------------------------------------------------
 
 /// Build a [`DaemonRunRequest`] locally in the CLI process so caller env vars,
-/// `WorktreeLayout`, `ResolvedConfig`, and TTY settings never skew against the daemon.
+/// `WorktreeLayout`, `ResolvedConfig`, tunnel specs, secret-name validation, and TTY
+/// settings never skew against the daemon.
+///
+/// Call [`populate_run_request_secrets`] once in the CLI process before sending the
+/// request to the **Local daemon** or executing in-process.
 pub fn build_daemon_run_request(
     cfg: &ResolvedConfig,
     layout: &WorktreeLayout,
@@ -193,6 +214,33 @@ pub fn build_daemon_run_request(
 
     let mut remote_env = cfg.resolve_run_env(&args.env, |k| std::env::var(k).ok())?;
     let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+
+    let requested_secrets = cfg.effective_secret_names(&args.secret)?;
+    for name in &requested_secrets {
+        if !cfg.secrets.contains_key(name) {
+            return Err(OffrigError::Config(format!(
+                "secret `{name}` is requested but has no local resolver definition; \
+                 define `[secrets.{name}]` (with `env`, `file`, or `cmd`) in \
+                 `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`"
+            )));
+        }
+        if cfg.run.env.contains_key(name) {
+            return Err(OffrigError::Config(format!(
+                "variable `{name}` is configured as both an environment variable (`[run.env]` / `-e`) \
+                 and a secret (`[run].secrets` / `--secret`); remove it from one of them"
+            )));
+        }
+    }
+    validate_env_secret_collisions(&remote_env, &requested_secrets)?;
+    validate_env_secret_collisions(&deps_env, &cfg.run.secrets)?;
+
+    let (forward_ports, reverse_ports) = resolve_tunnel_specs(
+        &cfg.run.ports,
+        &args.port,
+        &args.reverse_port,
+        args.no_ports,
+    )?;
+
     let use_pty = should_allocate_pty(args, io_cfg);
     if use_pty {
         apply_pty_term_defaults(&mut remote_env);
@@ -213,6 +261,10 @@ pub fn build_daemon_run_request(
         cmd: cmd.to_vec(),
         remote_env,
         deps_env,
+        secrets: Vec::new(),
+        deps_secrets: Vec::new(),
+        forward_ports,
+        reverse_ports,
         pty,
         stdin_closed,
         isolated: args.isolated,
@@ -225,6 +277,30 @@ pub fn build_daemon_run_request(
         capture_streams: args.json == Some(JsonMode::Summary),
         emit_stream_events: args.json == Some(JsonMode::Stream),
     })
+}
+
+/// Resolve every distinct requested secret (`[run].secrets` ∪ `--secret`) strictly **once**
+/// in the CLI process via `resolver`, populating `req.secrets` and `req.deps_secrets` (`ADR-0014`).
+pub async fn populate_run_request_secrets(
+    req: &mut DaemonRunRequest,
+    cli_secrets: &[String],
+    resolver: &dyn SecretResolver,
+) -> Result<(), OffrigError> {
+    let all_names = req.config.effective_secret_names(cli_secrets)?;
+    if all_names.is_empty() {
+        req.secrets.clear();
+        req.deps_secrets.clear();
+        return Ok(());
+    }
+    let resolved = resolve_named_secrets(resolver, &req.config.secrets, &all_names).await?;
+    let deps_set: BTreeSet<&str> = req.config.run.secrets.iter().map(String::as_str).collect();
+    req.deps_secrets = resolved
+        .iter()
+        .filter(|(k, _)| deps_set.contains(k.as_str()))
+        .cloned()
+        .collect();
+    req.secrets = resolved;
+    Ok(())
 }
 
 /// Execute an end-to-end **Run** directly against any `Provider` (`DockerProvider` or `FakeProvider`),
@@ -274,6 +350,10 @@ pub fn shell_args_to_run_args(args: &ShellArgs) -> RunArgs {
     RunArgs {
         rig: args.rig.clone(),
         env: args.env.clone(),
+        secret: args.secret.clone(),
+        port: args.port.clone(),
+        reverse_port: args.reverse_port.clone(),
+        no_ports: args.no_ports,
         json: None,
         report_file: None,
         tty: true,
@@ -323,9 +403,32 @@ pub async fn run_with_provider_and_config(
     io_cfg: RunIoConfig,
     skip_sync: bool,
 ) -> Result<RunExecutionResult, OffrigError> {
-    let req = build_daemon_run_request(cfg, layout, args, cmd, io_cfg, skip_sync)?;
+    let mut req = build_daemon_run_request(cfg, layout, args, cmd, io_cfg, skip_sync)?;
+    let resolver = LocalSecretResolver::new();
+    populate_run_request_secrets(&mut req, &args.secret, &resolver).await?;
+    run_prepared_with_provider(provider, args, req, io_cfg, None).await
+}
+
+/// Direct (`--no-daemon`) **Run** engine accepting an already-built & secret-populated
+/// [`DaemonRunRequest`] (preventing double secret resolution on daemon fallback and
+/// allowing custom `GitCredentialProvider` injection in tests).
+pub async fn run_prepared_with_provider(
+    provider: &dyn Provider,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+) -> Result<RunExecutionResult, OffrigError> {
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
+    let cmd = req.cmd.clone();
+    let quiet = req.quiet;
+    let stdin_closed = req.stdin_closed;
+    let secret_values: Vec<String> = req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
     let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
@@ -334,11 +437,20 @@ pub async fn run_with_provider_and_config(
         None
     };
 
-    let stdin_pump = spawn_local_stdin_pump(io_cfg, req.stdin_closed, use_pty, input_tx.clone());
-    let signal_pump = spawn_local_signal_pump(use_pty, io_cfg.stdin_is_tty, !req.quiet, input_tx);
+    let stdin_pump = spawn_local_stdin_pump(io_cfg, stdin_closed, use_pty, input_tx.clone());
+    let signal_pump = spawn_local_signal_pump(use_pty, io_cfg.stdin_is_tty, !quiet, input_tx);
 
-    let mut sink = LocalTerminalSink::new(args.json, &effective_rig, cmd, req.quiet);
-    let res = execute_run_core(provider, None, req, input_rx, &mut sink).await;
+    let mut sink = LocalTerminalSink::new(args.json, &effective_rig, &cmd, quiet);
+    let res = execute_run_core_with_git_callbacks(
+        provider,
+        None,
+        req,
+        input_rx,
+        None,
+        git_provider,
+        &mut sink,
+    )
+    .await;
 
     if let Some(h) = stdin_pump {
         h.abort();
@@ -347,11 +459,12 @@ pub async fn run_with_provider_and_config(
     drop(_raw_guard);
     sink.finish_streams()?;
 
-    finalize_run_output(args, &effective_rig, res)
+    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    finalize_run_output(args, &effective_rig, res, &secret_refs)
 }
 
 // ---------------------------------------------------------------------------
-// Thin-client daemon proxy entrypoints (`Run`, `shell`, `sync pull`)
+// Thin-client daemon proxy entrypoints (`Run`, `shell`, `sync pull`, `forward`)
 // ---------------------------------------------------------------------------
 
 /// Proxy a **Run** or `offrig shell` over an already-connected `daemon.sock` stream.
@@ -361,12 +474,34 @@ pub async fn run_via_daemon_stream(
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
 ) -> Result<RunExecutionResult, OffrigError> {
+    let non_interactive = req.quiet || req.pty.is_none();
+    let git_provider: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
+        &req.config.git.credential_hosts,
+        non_interactive,
+    ));
+    run_via_daemon_stream_with_git_provider(stream, args, req, io_cfg, git_provider).await
+}
+
+/// Same as [`run_via_daemon_stream`], accepting a custom [`GitCredentialProvider`] for
+/// deterministic daemon-proxied `0x04` git credential tests.
+pub async fn run_via_daemon_stream_with_git_provider(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Arc<dyn GitCredentialProvider>,
+) -> Result<RunExecutionResult, OffrigError> {
     let limits = ProtocolLimits::from_env().unwrap_or_default();
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
     let cmd = req.cmd.clone();
     let quiet = req.quiet;
     let stdin_closed = req.stdin_closed;
+    let secret_values: Vec<String> = req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
 
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -430,8 +565,10 @@ pub async fn run_via_daemon_stream(
 
     let mut sink = LocalTerminalSink::new(args.json, &effective_rig, &cmd, quiet);
     let mut outcome: Option<Result<RunExecutionResult, Box<CoreRunError>>> = None;
+    let mut git_tasks = tokio::task::JoinSet::new();
 
     while let Some((kind, payload)) = read_ipc_envelope(&mut reader, &limits).await? {
+        while git_tasks.try_join_next().is_some() {}
         match kind {
             IPC_KIND_STDOUT => {
                 sink.stdout(&payload).await?;
@@ -452,6 +589,30 @@ pub async fn run_via_daemon_stream(
                     }
                     DaemonEvent::RunStarted { run_id, sandbox } => {
                         sink.run_started(run_id, &sandbox).await?;
+                    }
+                    DaemonEvent::OomEvent { sandbox, oom } => {
+                        sink.oom_event(&sandbox, &oom).await?;
+                    }
+                    DaemonEvent::GitCredentialRequest {
+                        callback_id,
+                        request,
+                    } => {
+                        let prov = Arc::clone(&git_provider);
+                        let writer_clone = Arc::clone(&writer);
+                        let reply_limits = limits.clone();
+                        git_tasks.spawn(async move {
+                            let response = prov.fill(request).await;
+                            let mut w = writer_clone.lock().await;
+                            let _ = write_ipc_control(
+                                &mut *w,
+                                &DaemonClientControl::GitCredentialReply {
+                                    callback_id,
+                                    response,
+                                },
+                                &reply_limits,
+                            )
+                            .await;
+                        });
                     }
                     DaemonEvent::WritebackComplete { sandbox, writeback } => {
                         sink.writeback_complete(&sandbox, &writeback).await?;
@@ -505,6 +666,7 @@ pub async fn run_via_daemon_stream(
     }
     signal_pump.abort();
     forward_task.abort();
+    git_tasks.abort_all();
     drop(_raw_guard);
     sink.finish_streams()?;
 
@@ -523,7 +685,8 @@ pub async fn run_via_daemon_stream(
         }))
     });
 
-    finalize_run_output(args, &effective_rig, final_res)
+    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    finalize_run_output(args, &effective_rig, final_res, &secret_refs)
 }
 
 /// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream.
@@ -610,6 +773,7 @@ fn finalize_run_output(
     args: &RunArgs,
     effective_rig: &str,
     res: Result<RunExecutionResult, Box<CoreRunError>>,
+    secret_values: &[&str],
 ) -> Result<RunExecutionResult, OffrigError> {
     match res {
         Ok(exec) => {
@@ -642,7 +806,7 @@ fn finalize_run_output(
             core_err.duration_ms,
             core_err.stdout,
             core_err.stderr,
-            core_err.error,
+            core_err.error.redact_with(secret_values),
         ),
     }
 }
@@ -657,13 +821,36 @@ pub async fn execute_run_core(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonRunRequest,
+    input_rx: mpsc::Receiver<RunInputControl>,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    execute_run_core_with_git_callbacks(provider, pool, req, input_rx, None, None, sink).await
+}
+
+/// Extended **Run** core accepting an optional daemon-to-CLI git credential callback channel
+/// (`DaemonServer`) or a direct [`GitCredentialProvider`] override (`--no-daemon`/tests).
+pub async fn execute_run_core_with_git_callbacks(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonRunRequest,
     mut input_rx: mpsc::Receiver<RunInputControl>,
+    git_cred_tx: Option<GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
     let started = Instant::now();
+    let secret_values: Vec<String> = req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
+    let redact_err = |err: OffrigError| -> OffrigError {
+        let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+        err.redact_with(&refs)
+    };
     let early_err = |err: OffrigError| {
         Box::new(CoreRunError {
-            error: err,
+            error: redact_err(err),
             sandbox: None,
             sync: None,
             writeback: None,
@@ -703,6 +890,21 @@ pub async fn execute_run_core(
         sink.warning(warn.to_string()).await.map_err(early_err)?;
     }
 
+    let non_interactive = req.quiet || req.pty.is_none();
+    let builder_git_provider: Option<Arc<dyn GitCredentialProvider>> =
+        if req.config.git.credential_hosts.is_empty() {
+            None
+        } else if let Some(ref tx) = git_cred_tx {
+            Some(ChannelGitCredentialProvider::new(tx.clone()))
+        } else if let Some(ref prov) = git_provider_override {
+            Some(Arc::clone(prov))
+        } else {
+            Some(Arc::new(LocalGitCredentialProvider::new(
+                &req.config.git.credential_hosts,
+                non_interactive,
+            )))
+        };
+
     let acquired = acquire_sandbox_for_run(
         provider,
         pool.as_ref(),
@@ -713,6 +915,8 @@ pub async fn execute_run_core(
         &req.layout,
         &req.config,
         &req.deps_env,
+        &req.deps_secrets,
+        builder_git_provider,
         &base_ref,
         &deps_plan,
         req.isolated,
@@ -727,11 +931,14 @@ pub async fn execute_run_core(
     let res = execute_on_acquired_sandbox_core(
         provider,
         pool,
+        &rig_cfg,
         &req,
         &endpoint_fp,
         &deps_plan,
         acquired,
         started,
+        git_cred_tx,
+        git_provider_override,
         &mut input_rx,
         sink,
     )
@@ -742,7 +949,10 @@ pub async fn execute_run_core(
             tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id)).await;
     }
 
-    res
+    res.map_err(|mut core_err| {
+        core_err.error = redact_err(core_err.error);
+        core_err
+    })
 }
 
 /// Shared `offrig sync pull` core executed by both the **Local daemon** and `--no-daemon`.
@@ -931,6 +1141,8 @@ async fn acquire_sandbox_for_run(
     layout: &WorktreeLayout,
     cfg: &ResolvedConfig,
     deps_env: &[(String, String)],
+    deps_secrets: &[(String, SecretValue)],
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
     base_ref: &SnapshotRef,
     deps_plan: &DepsPlan,
     isolated: bool,
@@ -939,14 +1151,17 @@ async fn acquire_sandbox_for_run(
     sink: &mut dyn ExecutionSink,
 ) -> Result<AcquiredSandbox, OffrigError> {
     let rig = rig_cfg.name.as_str();
+    let runtime_policy = Some(cfg.effective_runtime_policy(rig_cfg));
     if isolated {
         let parent = store
-            .resolve_parent_for_new_sandbox_with_env(
+            .resolve_parent_for_new_sandbox_full(
                 layout,
                 cfg,
                 base_ref,
                 deps_plan,
                 Some(deps_env),
+                Some(deps_secrets),
+                git_provider,
                 quiet,
             )
             .await?;
@@ -963,6 +1178,7 @@ async fn acquire_sandbox_for_run(
                 docker_mode: cfg.run.docker,
                 allow_host_docker: rig_cfg.allow_host_docker,
                 quiet_warnings: quiet,
+                runtime_policy,
             })
             .await?;
         let iso_id = created.id.clone();
@@ -1004,12 +1220,14 @@ async fn acquire_sandbox_for_run(
             }
         }
         let parent = store
-            .resolve_parent_for_new_sandbox_with_env(
+            .resolve_parent_for_new_sandbox_full(
                 layout,
                 cfg,
                 base_ref,
                 deps_plan,
                 Some(deps_env),
+                Some(deps_secrets),
+                git_provider,
                 quiet,
             )
             .await?;
@@ -1032,6 +1250,7 @@ async fn acquire_sandbox_for_run(
                 docker_mode: cfg.run.docker,
                 allow_host_docker: rig_cfg.allow_host_docker,
                 quiet_warnings: quiet,
+                runtime_policy,
             })
             .await?;
         provider.start_sandbox(&created.id).await?;
@@ -1091,12 +1310,14 @@ async fn acquire_sandbox_for_run(
     }
 
     let parent = store
-        .resolve_parent_for_new_sandbox_with_env(
+        .resolve_parent_for_new_sandbox_full(
             layout,
             cfg,
             base_ref,
             deps_plan,
             Some(deps_env),
+            Some(deps_secrets),
+            git_provider,
             quiet,
         )
         .await?;
@@ -1113,6 +1334,7 @@ async fn acquire_sandbox_for_run(
             docker_mode: cfg.run.docker,
             allow_host_docker: rig_cfg.allow_host_docker,
             quiet_warnings: quiet,
+            runtime_policy,
         })
         .await?;
     provider.start_sandbox(&created.id).await?;
@@ -1127,6 +1349,8 @@ async fn acquire_sandbox_for_run(
 struct PreRunSetup {
     session: Arc<WorkerSession>,
     slot: Option<Arc<PooledSlot>>,
+    tunnels: Arc<TunnelManager>,
+    sandbox_key: String,
     sync_stats: Option<SyncStats>,
     pre_run_manifest: Option<BTreeMap<String, SyncEntryKind>>,
 }
@@ -1225,11 +1449,14 @@ async fn build_sync_engine(
 async fn execute_on_acquired_sandbox_core(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
+    rig_cfg: &RigConfig,
     req: &DaemonRunRequest,
     endpoint_fp: &str,
     deps_plan: &DepsPlan,
     acquired: AcquiredSandbox,
     started: Instant,
+    git_cred_tx: Option<GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
     input_rx: &mut mpsc::Receiver<RunInputControl>,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
@@ -1272,11 +1499,16 @@ async fn execute_on_acquired_sandbox_core(
 
     let setup = perform_pre_run_setup(
         provider,
+        pool.as_ref(),
         slot.clone(),
+        rig_cfg,
+        endpoint_fp,
         &sync_engine,
         req,
         deps_plan,
         &acquired,
+        git_cred_tx.as_ref(),
+        git_provider_override,
         sink,
     )
     .await
@@ -1296,6 +1528,8 @@ async fn execute_on_acquired_sandbox_core(
     let PreRunSetup {
         session,
         slot,
+        tunnels,
+        sandbox_key,
         sync_stats,
         pre_run_manifest,
     } = setup;
@@ -1334,12 +1568,54 @@ async fn execute_on_acquired_sandbox_core(
         run_env.push(("COMPOSE_PROJECT_NAME".to_string(), compose_project));
     }
 
+    let mut tunnel_leases: Option<TunnelLeaseSet> =
+        if !req.forward_ports.is_empty() || !req.reverse_ports.is_empty() {
+            match tunnels
+                .acquire_leases(
+                    sandbox_key.clone(),
+                    Arc::clone(&session),
+                    &req.forward_ports,
+                    &req.reverse_ports,
+                )
+                .await
+            {
+                Ok(leases) => Some(leases),
+                Err(err) => {
+                    if slot.is_none() {
+                        let _ = session.shutdown().await;
+                    }
+                    return Err(fail_with(err, &[], &[], None, None));
+                }
+            }
+        } else {
+            None
+        };
+
+    // Allocate a unique `run_id` and register the daemon git-credential route BEFORE
+    // starting the remote command so early `git credential fill` callbacks never race.
+    let allocated_run_id = pool.as_ref().map(|p| p.allocate_run_id()).unwrap_or(0);
+    let _git_route_guard = match (&pool, &slot, &git_cred_tx) {
+        (Some(p), Some(_), Some(tx)) if allocated_run_id != 0 => {
+            Some(p.git_bridge().register_run(allocated_run_id, tx.clone()))
+        }
+        _ => None,
+    };
+
+    let secrets_wire: Vec<(String, String)> = req
+        .secrets
+        .iter()
+        .map(|(k, v)| (k.clone(), v.expose().to_string()))
+        .collect();
+    let git_credentials_enabled = !req.config.git.credential_hosts.is_empty();
+
     let run = match session
         .start_run(RunStart {
-            run_id: 0,
+            run_id: allocated_run_id,
             argv: req.cmd.clone(),
             cwd: req.layout.relative_cwd.clone(),
             env: run_env,
+            secrets: secrets_wire,
+            git_credentials_enabled,
             stdin_closed: req.stdin_closed,
             pty: req.pty,
         })
@@ -1347,6 +1623,9 @@ async fn execute_on_acquired_sandbox_core(
     {
         Ok(r) => r,
         Err(err) => {
+            if let Some(leases) = tunnel_leases.take() {
+                leases.release().await;
+            }
             if slot.is_none() {
                 let _ = session.shutdown().await;
             }
@@ -1354,13 +1633,20 @@ async fn execute_on_acquired_sandbox_core(
         }
     };
     let run_id = run.run_id();
-    sink.run_started(run_id, &sandbox_name)
-        .await
-        .map_err(|e| fail_with(e, &[], &[], None, None))?;
+    if let Err(err) = sink.run_started(run_id, &sandbox_name).await {
+        if let Some(leases) = tunnel_leases.take() {
+            leases.release().await;
+        }
+        if slot.is_none() {
+            let _ = session.shutdown().await;
+        }
+        return Err(fail_with(err, &[], &[], None, None));
+    }
 
     let (mut run_stdin, mut run_output) = run.split();
     let mut captured_stdout = Vec::new();
     let mut captured_stderr = Vec::new();
+    let mut live_oom_events: Vec<OomEvent> = Vec::new();
     let mut forced_exit: Option<(i32, i32)> = None;
     let mut received_forwarded_interrupt = false;
     let mut client_disconnected = false;
@@ -1375,17 +1661,26 @@ async fn execute_on_acquired_sandbox_core(
                         if req.capture_streams {
                             captured_stdout.extend_from_slice(&bytes);
                         }
-                        sink.stdout(&bytes)
-                            .await
-                            .map_err(|e| fail_with(e, &captured_stdout, &captured_stderr, None, None))?;
+                        if let Err(err) = sink.stdout(&bytes).await {
+                            stream_err = Some(err);
+                            break;
+                        }
                     }
                     Ok(Some(RunEvent::Stderr(bytes))) => {
                         if req.capture_streams {
                             captured_stderr.extend_from_slice(&bytes);
                         }
-                        sink.stderr(&bytes)
-                            .await
-                            .map_err(|e| fail_with(e, &captured_stdout, &captured_stderr, None, None))?;
+                        if let Err(err) = sink.stderr(&bytes).await {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                    Ok(Some(RunEvent::OomEvent(oom))) => {
+                        if let Err(err) = sink.oom_event(&sandbox_name, &oom).await {
+                            stream_err = Some(err);
+                            break;
+                        }
+                        live_oom_events.push(oom);
                     }
                     Ok(Some(RunEvent::Complete(c))) => {
                         complete_frame = Some(c);
@@ -1449,6 +1744,10 @@ async fn execute_on_acquired_sandbox_core(
         }
     }
 
+    if let Some(leases) = tunnel_leases.take() {
+        leases.release().await;
+    }
+
     if let Some(err) = stream_err {
         if slot.is_none() {
             let _ = session.shutdown().await;
@@ -1475,35 +1774,54 @@ async fn execute_on_acquired_sandbox_core(
         ));
     }
 
-    let (exit_code, sig_num, peak_memory_bytes, cpu_ms) = if let Some((code, sig)) = forced_exit {
-        (code, Some(sig), None, None)
-    } else if let Some(c) = complete_frame {
-        (c.exit_code, c.signal, c.peak_memory_bytes, c.cpu_ms)
-    } else {
-        if slot.is_none() {
-            let _ = session.shutdown().await;
-        }
-        return Err(fail_with(
-            OffrigError::Protocol(ProtocolError::InvalidFrame(
-                "Worker closed Run substream without RunComplete".to_string(),
-            )),
-            &captured_stdout,
-            &captured_stderr,
-            None,
-            None,
-        ));
-    };
+    let (exit_code, sig_num, peak_memory_bytes, cpu_ms, complete_oom_events) =
+        if let Some((code, sig)) = forced_exit {
+            (code, Some(sig), None, None, Vec::new())
+        } else if let Some(c) = complete_frame {
+            (
+                c.exit_code,
+                c.signal,
+                c.peak_memory_bytes,
+                c.cpu_ms,
+                c.oom_events,
+            )
+        } else {
+            if slot.is_none() {
+                let _ = session.shutdown().await;
+            }
+            return Err(fail_with(
+                OffrigError::Protocol(ProtocolError::InvalidFrame(
+                    "Worker closed Run substream without RunComplete".to_string(),
+                )),
+                &captured_stdout,
+                &captured_stderr,
+                None,
+                None,
+            ));
+        };
 
-    // Post-Run smart Write-back evaluation.
-    let oom_events: Vec<crate::telemetry::OomEvent> = Vec::new();
+    // Merge live-streamed OOM events with any final events reported in `RunComplete`.
+    let mut oom_events = live_oom_events;
+    for ev in complete_oom_events {
+        let already_seen = oom_events.iter().any(|seen| {
+            seen.pid == ev.pid && seen.signal == ev.signal && seen.timestamp == ev.timestamp
+        });
+        if !already_seen {
+            let _ = sink.oom_event(&sandbox_name, &ev).await;
+            oom_events.push(ev);
+        }
+    }
+
+    // Post-Run smart Write-back evaluation: OOM interventions MUST take precedence over
+    // generic `remote_signal` so callers see `skipped_reason = "oom_killed"` (`ADR-0014`).
     let skip_reason: Option<&'static str> = if forced_exit.is_some() {
         Some("signal_abort")
+    } else if !oom_events.is_empty() {
+        Some("oom_killed")
     } else if sig_num.is_some() {
         Some("remote_signal")
     } else if req.pty.is_none() && received_forwarded_interrupt && exit_code != 0 {
         Some("signal_interrupt")
-    } else if !oom_events.is_empty() {
-        Some("oom")
     } else if req.ro && req.pull_globs.is_empty() {
         Some("read_only")
     } else {
@@ -1633,11 +1951,16 @@ async fn execute_on_acquired_sandbox_core(
 #[allow(clippy::too_many_arguments)]
 async fn perform_pre_run_setup(
     provider: &dyn Provider,
+    pool: Option<&Arc<DaemonPool>>,
     slot: Option<Arc<PooledSlot>>,
+    rig_cfg: &RigConfig,
+    endpoint_fp: &str,
     sync_engine: &SyncEngine,
     req: &DaemonRunRequest,
     deps_plan: &DepsPlan,
     acquired: &AcquiredSandbox,
+    git_cred_tx: Option<&GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
     sink: &mut dyn ExecutionSink,
 ) -> Result<PreRunSetup, OffrigError> {
     let _sync_gate = match &slot {
@@ -1659,23 +1982,44 @@ async fn perform_pre_run_setup(
     }
 
     // Acquire or connect WorkerSession (with 1-shot pre-Run reconnect on reused warm session).
-    let (mut session, was_reused) = if let Some(ref s) = slot {
-        s.get_or_connect(provider, &acquired.sandbox.id).await?
+    let (mut session, was_reused, tunnels, sandbox_key) = if let Some(ref s) = slot {
+        let (sess, reused) = s.get_or_connect(provider, &acquired.sandbox.id).await?;
+        let mgr = pool.map(|p| p.tunnels()).unwrap_or_else(TunnelManager::new);
+        (sess, reused, mgr, s.sandbox_key())
     } else {
-        (
-            connect_worker_session(provider, &acquired.sandbox.id).await?,
-            false,
-        )
+        let local_tunnels = TunnelManager::new();
+        let sb_key = format!("{}:{}:{}", req.rig, endpoint_fp, acquired.sandbox.id.0);
+        let non_interactive = req.quiet || req.pty.is_none();
+        let git_prov: Arc<dyn GitCredentialProvider> = if let Some(tx) = git_cred_tx {
+            ChannelGitCredentialProvider::new(tx.clone())
+        } else if let Some(prov) = git_provider_override {
+            prov
+        } else {
+            Arc::new(LocalGitCredentialProvider::new(
+                &req.config.git.credential_hosts,
+                non_interactive,
+            ))
+        };
+        let handler =
+            SessionClientInboundHandler::new(sb_key.clone(), git_prov, Arc::clone(&local_tunnels));
+        let sess =
+            connect_worker_session_with_handler(provider, &acquired.sandbox.id, handler).await?;
+        (sess, false, local_tunnels, sb_key)
     };
+
+    let runtime_policy = req.config.effective_runtime_policy(rig_cfg);
 
     let first_attempt = run_pre_command_sync_and_deps(
         &session,
+        pool,
         slot.as_deref(),
+        &runtime_policy,
         sync_engine,
         req,
         deps_plan,
         acquired,
         local_manifest.as_deref(),
+        git_cred_tx,
         sink,
     )
     .await;
@@ -1689,12 +2033,15 @@ async fn perform_pre_run_setup(
                     .await?;
                 run_pre_command_sync_and_deps(
                     &session,
+                    pool,
                     Some(s.as_ref()),
+                    &runtime_policy,
                     sync_engine,
                     req,
                     deps_plan,
                     acquired,
                     local_manifest.as_deref(),
+                    git_cred_tx,
                     sink,
                 )
                 .await?
@@ -1710,6 +2057,8 @@ async fn perform_pre_run_setup(
     Ok(PreRunSetup {
         session,
         slot,
+        tunnels,
+        sandbox_key,
         sync_stats,
         pre_run_manifest,
     })
@@ -1718,14 +2067,20 @@ async fn perform_pre_run_setup(
 #[allow(clippy::too_many_arguments)]
 async fn run_pre_command_sync_and_deps(
     session: &WorkerSession,
+    pool: Option<&Arc<DaemonPool>>,
     slot: Option<&PooledSlot>,
+    runtime_policy: &offrig_protocol::RuntimePolicy,
     sync_engine: &SyncEngine,
     req: &DaemonRunRequest,
     deps_plan: &DepsPlan,
     acquired: &AcquiredSandbox,
     local_manifest: Option<&LocalManifest>,
+    git_cred_tx: Option<&GitCredCallbackSender>,
     sink: &mut dyn ExecutionSink,
 ) -> Result<Option<SyncStats>, OffrigError> {
+    // Push current dynamic lifecycle + memory-guard policy onto existing/reused Sandboxes (`ADR-0014`).
+    session.configure_runtime(runtime_policy.clone()).await?;
+
     let sandbox_name = &acquired.sandbox.name;
     let (known_ws_digest, known_git_digest) = match slot {
         Some(s) => s.known_remote_digests().await,
@@ -1779,13 +2134,41 @@ async fn run_pre_command_sync_and_deps(
         None
     };
 
-    // Handle Layer-2 incremental dependency update using CLI-resolved `req.deps_env`.
+    // Handle Layer-2 incremental dependency update using CLI-resolved `req.deps_env` and `req.deps_secrets`.
     if let DepsPlan::Active {
         command: deps_cmd,
         lock_hash: target_lock_hash,
         ..
     } = deps_plan
     {
+        let run_incremental = async {
+            let deps_secrets_wire: Vec<(String, String)> = req
+                .deps_secrets
+                .iter()
+                .map(|(k, v)| (k.clone(), v.expose().to_string()))
+                .collect();
+            let git_enabled = !req.config.git.credential_hosts.is_empty();
+            let deps_run_id = pool.map(|p| p.allocate_run_id()).unwrap_or(0);
+            let _route_guard = match (pool, slot, git_cred_tx) {
+                (Some(p), Some(_), Some(tx)) if deps_run_id != 0 => {
+                    Some(p.git_bridge().register_run(deps_run_id, tx.clone()))
+                }
+                _ => None,
+            };
+            run_deps_command_on_session_with_run_id(
+                session,
+                deps_run_id,
+                deps_cmd,
+                req.deps_env.clone(),
+                deps_secrets_wire,
+                git_enabled,
+                req.quiet,
+            )
+            .await?;
+            session.record_lock_hash(target_lock_hash.clone()).await?;
+            Ok::<(), OffrigError>(())
+        };
+
         if acquired.needs_incremental_deps {
             if !req.quiet {
                 sink.warning(format!(
@@ -1793,8 +2176,7 @@ async fn run_pre_command_sync_and_deps(
                 ))
                 .await?;
             }
-            run_deps_command_on_session(session, deps_cmd, req.deps_env.clone(), req.quiet).await?;
-            session.record_lock_hash(target_lock_hash.clone()).await?;
+            run_incremental.await?;
         } else if !acquired.is_newly_created {
             let effective_applied = session
                 .server_hello()
@@ -1810,9 +2192,7 @@ async fn run_pre_command_sync_and_deps(
                         ))
                         .await?;
                     }
-                    run_deps_command_on_session(session, deps_cmd, req.deps_env.clone(), req.quiet)
-                        .await?;
-                    session.record_lock_hash(target_lock_hash.clone()).await?;
+                    run_incremental.await?;
                 } else {
                     sink.warning(format!(
                         "lockfile changed since Sandbox `{sandbox_name}` was prepared; \
@@ -1911,6 +2291,26 @@ impl ExecutionSink for LocalTerminalSink {
                 sandbox: sandbox.to_string(),
                 argv: self.cmd.clone(),
             })?;
+        }
+        Ok(())
+    }
+
+    async fn oom_event(&mut self, sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
+        match self.json_mode {
+            None => {
+                if !self.quiet {
+                    eprintln!("{}", format_oom_diagnostic(event));
+                }
+            }
+            Some(JsonMode::Summary) => {}
+            Some(JsonMode::Stream) => {
+                emit_ndjson(&StreamEvent::OomEvent {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    rig: self.rig.clone(),
+                    sandbox: sandbox.to_string(),
+                    event: event.clone(),
+                })?;
+            }
         }
         Ok(())
     }
@@ -2191,4 +2591,445 @@ fn emit_ndjson(event: &StreamEvent) -> Result<(), OffrigError> {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+// ---------------------------------------------------------------------------
+// Foreground `offrig sandbox forward` (daemon + `--no-daemon`, ADR-0014)
+// ---------------------------------------------------------------------------
+
+/// Stop trigger for an active `offrig sandbox forward` hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardStopSignal {
+    Interrupted,
+    ClientDisconnected,
+}
+
+/// Sink receiving lifecycle events from [`execute_forward_core`].
+#[async_trait]
+pub trait ForwardSink: Send {
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError>;
+    async fn ready(
+        &mut self,
+        sandbox: &str,
+        hold_cap_minutes: u64,
+        forwards: &[ForwardPortSpec],
+        reverses: &[ReversePortSpec],
+    ) -> Result<(), OffrigError>;
+    async fn closed(
+        &mut self,
+        sandbox: &str,
+        reason: &str,
+        hold_cap_minutes: Option<u64>,
+    ) -> Result<(), OffrigError>;
+}
+
+/// Local terminal / `--json` NDJSON sink for `offrig sandbox forward`.
+pub struct LocalForwardSink {
+    rig: String,
+    json: bool,
+}
+
+impl LocalForwardSink {
+    pub fn new(rig: impl Into<String>, json: bool) -> Self {
+        Self {
+            rig: rig.into(),
+            json,
+        }
+    }
+}
+
+#[async_trait]
+impl ForwardSink for LocalForwardSink {
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        if !self.json {
+            eprintln!("offrig: {message}");
+        }
+        Ok(())
+    }
+
+    async fn ready(
+        &mut self,
+        sandbox: &str,
+        hold_cap_minutes: u64,
+        forwards: &[ForwardPortSpec],
+        reverses: &[ReversePortSpec],
+    ) -> Result<(), OffrigError> {
+        if self.json {
+            emit_forward_ndjson(&ForwardStreamEvent::ForwardReady {
+                schema_version: TELEMETRY_SCHEMA_VERSION,
+                rig: self.rig.clone(),
+                sandbox: sandbox.to_string(),
+                hold_cap_minutes,
+                forwards: forwards.to_vec(),
+                reverses: reverses.to_vec(),
+            })?;
+        } else {
+            let cap_desc = if hold_cap_minutes == 0 {
+                "disabled".to_string()
+            } else {
+                format!("{hold_cap_minutes}m")
+            };
+            let mut stdout = io::stdout().lock();
+            writeln!(
+                stdout,
+                "Forwarding ports for Sandbox `{sandbox}` (Hold cap: {cap_desc}):"
+            )?;
+            for line in format_tunnel_summary_lines(forwards, reverses) {
+                writeln!(stdout, "{line}")?;
+            }
+            writeln!(stdout, "Press Ctrl-C to stop.")?;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+
+    async fn closed(
+        &mut self,
+        sandbox: &str,
+        reason: &str,
+        hold_cap_minutes: Option<u64>,
+    ) -> Result<(), OffrigError> {
+        if self.json {
+            emit_forward_ndjson(&ForwardStreamEvent::ForwardClosed {
+                schema_version: TELEMETRY_SCHEMA_VERSION,
+                rig: self.rig.clone(),
+                sandbox: sandbox.to_string(),
+                reason: reason.to_string(),
+                hold_cap_minutes,
+            })?;
+        } else if reason == "hold_cap_expired" {
+            let mins = hold_cap_minutes.unwrap_or(0);
+            eprintln!(
+                "offrig: Hold cap expired ({mins}m) for Sandbox `{sandbox}`; closed tunnels \
+                 (configure `[resources].hold_cap_minutes` or `idle_minutes`)."
+            );
+        } else {
+            eprintln!("offrig: closed tunnels for Sandbox `{sandbox}` ({reason}).");
+        }
+        Ok(())
+    }
+}
+
+fn emit_forward_ndjson(event: &ForwardStreamEvent) -> Result<(), OffrigError> {
+    let line =
+        serde_json::to_string(event).map_err(|err| OffrigError::ReportFile(err.to_string()))?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// Build a [`DaemonForwardRequest`] after resolving `[run].ports` ∪ `-p` / `-R`.
+pub fn build_daemon_forward_request(
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    rig: &str,
+    cli_ports: &[String],
+    cli_reverse_ports: &[String],
+    no_ports: bool,
+    json: bool,
+) -> Result<DaemonForwardRequest, OffrigError> {
+    let _rig_cfg = cfg.validate_run_activation(rig)?;
+    let (forward_ports, reverse_ports) =
+        resolve_tunnel_specs(&cfg.run.ports, cli_ports, cli_reverse_ports, no_ports)?;
+    if forward_ports.is_empty() && reverse_ports.is_empty() {
+        return Err(OffrigError::Cli(
+            "no ports configured to forward; pass `-p` / `-R` or configure `[run].ports` in `offrig.toml`"
+                .to_string(),
+        ));
+    }
+    Ok(DaemonForwardRequest {
+        layout: layout.clone(),
+        config: cfg.clone(),
+        rig: rig.to_string(),
+        provider_env: ProviderRuntimeEnv::from_process_env(),
+        forward_ports,
+        reverse_ports,
+        json,
+    })
+}
+
+/// Execute `offrig sandbox forward` core (used identically by `DaemonServer` and `--no-daemon`).
+pub async fn execute_forward_core(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonForwardRequest,
+    mut stop_rx: mpsc::Receiver<ForwardStopSignal>,
+    sink: &mut dyn ForwardSink,
+) -> Result<(), OffrigError> {
+    if req.forward_ports.is_empty() && req.reverse_ports.is_empty() {
+        return Err(OffrigError::Cli(
+            "no ports configured to forward; pass `-p` / `-R` or configure `[run].ports` in `offrig.toml`"
+                .to_string(),
+        ));
+    }
+
+    let rig_cfg = req.config.validate_run_activation(&req.rig)?;
+    let endpoint_fp = rig_cfg.endpoint_fingerprint(&req.provider_env);
+    let policy = req.config.effective_runtime_policy(&rig_cfg);
+
+    let existing = provider
+        .list_sandboxes(&SandboxFilter {
+            kind: Some(SandboxKind::Sandbox),
+            worktree_hash: Some(req.layout.worktree_hash.clone()),
+            repo_id: None,
+            include_ephemeral: false,
+        })
+        .await?;
+
+    let Some(sandbox) = existing.into_iter().next() else {
+        return Err(OffrigError::Provider(ProviderError::SandboxNotFound(
+            format!(
+                "no persistent Sandbox exists for Worktree `{}` (run a command first to create one)",
+                req.layout.root.display()
+            ),
+        )));
+    };
+
+    if sandbox.state != SandboxState::Running {
+        if sandbox.state == SandboxState::Archived {
+            sink.warning(format!("unarchiving Sandbox `{}`...", sandbox.name))
+                .await?;
+        }
+        provider.start_sandbox(&sandbox.id).await?;
+    }
+
+    let (slot, session, tunnels, sandbox_key) = if let Some(ref p) = pool {
+        let slot = p
+            .get_or_create_slot(
+                &req.rig,
+                &endpoint_fp,
+                &sandbox.id.0,
+                &req.layout.worktree_hash,
+            )
+            .await;
+        let (mut sess, was_reused) = slot.get_or_connect(provider, &sandbox.id).await?;
+        if let Err(err) = sess.configure_runtime(policy.clone()).await {
+            let err: OffrigError = err.into();
+            if was_reused && is_reconnectable_transport_error(&err) {
+                sess = slot
+                    .reconnect_after_transport_error(provider, &sandbox.id, &sess)
+                    .await?;
+                sess.configure_runtime(policy.clone()).await?;
+            } else {
+                return Err(err);
+            }
+        }
+        let key = slot.sandbox_key();
+        (Some(slot), sess, p.tunnels(), key)
+    } else {
+        let local_tunnels = TunnelManager::new();
+        let key = format!("{}:{}:{}", req.rig, endpoint_fp, sandbox.id.0);
+        let git_prov: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
+            &req.config.git.credential_hosts,
+            req.json,
+        ));
+        let handler =
+            SessionClientInboundHandler::new(key.clone(), git_prov, Arc::clone(&local_tunnels));
+        let sess = connect_worker_session_with_handler(provider, &sandbox.id, handler).await?;
+        if let Err(err) = sess.configure_runtime(policy.clone()).await {
+            let _ = sess.shutdown().await;
+            return Err(err.into());
+        }
+        (None, sess, local_tunnels, key)
+    };
+
+    let leases = match tunnels
+        .acquire_leases(
+            sandbox_key.clone(),
+            Arc::clone(&session),
+            &req.forward_ports,
+            &req.reverse_ports,
+        )
+        .await
+    {
+        Ok(leases) => leases,
+        Err(err) => {
+            if slot.is_none() {
+                let _ = session.shutdown().await;
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = sink
+        .ready(
+            &sandbox.name,
+            policy.hold_cap_minutes,
+            leases.forwards(),
+            leases.reverses(),
+        )
+        .await
+    {
+        leases.release().await;
+        if slot.is_none() {
+            let _ = session.shutdown().await;
+        }
+        return Err(err);
+    }
+
+    let (reason, hold_cap_opt) = tokio::select! {
+        sig = stop_rx.recv() => {
+            match sig {
+                Some(ForwardStopSignal::Interrupted) => ("interrupted", None),
+                Some(ForwardStopSignal::ClientDisconnected) | None => ("client_disconnected", None),
+            }
+        }
+        res = session.await_hold_cap() => {
+            match res {
+                Ok(HoldCapOutcome::Expired { hold_cap_minutes }) => {
+                    ("hold_cap_expired", Some(hold_cap_minutes))
+                }
+                Ok(HoldCapOutcome::Released) => ("released", None),
+                Err(_) => ("session_closed", None),
+            }
+        }
+    };
+
+    leases.release().await;
+    if slot.is_none() {
+        let _ = session.shutdown().await;
+    }
+
+    let _ = sink.closed(&sandbox.name, reason, hold_cap_opt).await;
+    Ok(())
+}
+
+/// Execute `offrig sandbox forward` directly against a `Provider` (`--no-daemon`).
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_with_provider(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    rig: &str,
+    cli_ports: &[String],
+    cli_reverse_ports: &[String],
+    no_ports: bool,
+    json: bool,
+) -> Result<(), OffrigError> {
+    let req = build_daemon_forward_request(
+        cfg,
+        layout,
+        rig,
+        cli_ports,
+        cli_reverse_ports,
+        no_ports,
+        json,
+    )?;
+    let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
+    let sig_task = spawn_forward_signal_pump(stop_tx);
+    let mut sink = LocalForwardSink::new(rig, json);
+    let res = execute_forward_core(provider, None, req, stop_rx, &mut sink).await;
+    sig_task.abort();
+    res
+}
+
+/// Proxy `offrig sandbox forward` over an already-connected `daemon.sock` stream.
+pub async fn forward_via_daemon_stream(
+    stream: UnixStream,
+    req: DaemonForwardRequest,
+) -> Result<(), OffrigError> {
+    let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
+    let sig_task = spawn_forward_signal_pump(stop_tx);
+    let mut sink = LocalForwardSink::new(req.rig.clone(), req.json);
+    let res = forward_via_daemon_stream_with_sink(stream, req, stop_rx, &mut sink).await;
+    sig_task.abort();
+    res
+}
+
+/// Deterministic test seam for `forward_via_daemon_stream` accepting a custom stop channel
+/// and [`ForwardSink`].
+pub async fn forward_via_daemon_stream_with_sink(
+    stream: UnixStream,
+    req: DaemonForwardRequest,
+    mut stop_rx: mpsc::Receiver<ForwardStopSignal>,
+    sink: &mut dyn ForwardSink,
+) -> Result<(), OffrigError> {
+    let limits = ProtocolLimits::from_env().unwrap_or_default();
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+
+    {
+        let mut w = writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonRequest::Forward(Box::new(req)), &limits).await?;
+    }
+
+    let writer_for_stop = Arc::clone(&writer);
+    let stop_limits = limits.clone();
+    let stop_task = tokio::spawn(async move {
+        if stop_rx.recv().await.is_some() {
+            let mut w = writer_for_stop.lock().await;
+            let _ =
+                write_ipc_control(&mut *w, &DaemonClientControl::StopForward, &stop_limits).await;
+        }
+    });
+
+    let mut result = Ok(());
+    while let Some((kind, payload)) = read_ipc_envelope(&mut reader, &limits).await? {
+        if kind != IPC_KIND_CONTROL {
+            continue;
+        }
+        let ev: DaemonEvent = rmp_serde::from_slice(&payload)
+            .map_err(|err| OffrigError::Sync(format!("malformed DaemonEvent frame: {err}")))?;
+        match ev {
+            DaemonEvent::Warning { message } => {
+                sink.warning(message).await?;
+            }
+            DaemonEvent::ForwardReady {
+                sandbox,
+                hold_cap_minutes,
+                forwards,
+                reverses,
+            } => {
+                sink.ready(&sandbox, hold_cap_minutes, &forwards, &reverses)
+                    .await?;
+            }
+            DaemonEvent::ForwardClosed {
+                sandbox,
+                reason,
+                hold_cap_minutes,
+            } => {
+                sink.closed(&sandbox, &reason, hold_cap_minutes).await?;
+                break;
+            }
+            DaemonEvent::Error {
+                kind,
+                message,
+                writeback,
+                remote_exit_code,
+                ..
+            } => {
+                result = Err(reconstruct_ipc_error(
+                    kind,
+                    message,
+                    writeback.map(|w| w.conflicts).unwrap_or_default(),
+                    remote_exit_code,
+                ));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    stop_task.abort();
+    result
+}
+
+fn spawn_forward_signal_pump(tx: mpsc::Sender<ForwardStopSignal>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
+            return;
+        };
+        let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        tokio::select! {
+            _ = sigint.recv() => {
+                let _ = tx.send(ForwardStopSignal::Interrupted).await;
+            }
+            _ = sigterm.recv() => {
+                let _ = tx.send(ForwardStopSignal::Interrupted).await;
+            }
+        }
+    })
 }

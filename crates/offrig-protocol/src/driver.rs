@@ -133,7 +133,7 @@ impl Drop for ClosedGuard {
 pub(crate) struct YamuxHandle {
     open_tx: mpsc::Sender<oneshot::Sender<Result<YamuxStream, ProtocolError>>>,
     close_tx: mpsc::Sender<oneshot::Sender<Result<(), ProtocolError>>>,
-    active_outbound: Arc<AtomicUsize>,
+    active_streams: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     limits: ProtocolLimits,
 }
@@ -143,8 +143,12 @@ impl YamuxHandle {
         self.closed.load(Ordering::Acquire) || self.open_tx.is_closed()
     }
 
+    pub(crate) fn active_streams(&self) -> &Arc<AtomicUsize> {
+        &self.active_streams
+    }
+
     pub(crate) async fn open_stream(&self) -> Result<Substream, ProtocolError> {
-        let permit = StreamPermit::try_acquire(&self.active_outbound, &self.limits)?;
+        let permit = StreamPermit::try_acquire(&self.active_streams, &self.limits)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.open_tx
             .send(reply_tx)
@@ -185,7 +189,7 @@ where
     let (open_tx, mut open_rx) =
         mpsc::channel::<oneshot::Sender<Result<YamuxStream, ProtocolError>>>(64);
     let (close_tx, mut close_rx) = mpsc::channel::<oneshot::Sender<Result<(), ProtocolError>>>(4);
-    let active_outbound = Arc::new(AtomicUsize::new(0));
+    let active_streams = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicBool::new(false));
 
     let driver_limits = limits.clone();
@@ -245,7 +249,7 @@ where
                         }
                         Poll::Ready(None) => {
                             open_closed = true;
-                            if inbound_tx.is_none() {
+                            if mode == Mode::Client || inbound_tx.is_none() {
                                 closing = true;
                                 continue;
                             }
@@ -309,7 +313,7 @@ where
         YamuxHandle {
             open_tx,
             close_tx,
-            active_outbound,
+            active_streams,
             closed,
             limits,
         },

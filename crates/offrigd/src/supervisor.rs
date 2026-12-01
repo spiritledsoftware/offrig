@@ -1,16 +1,29 @@
-use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, ExitCode, Stdio};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Gid, Uid, chown};
+use offrig_protocol::{
+    ErrorCode, ErrorFrame, MemoryGuardConfig, OomEvent, RuntimePolicy, SecretScanRequest,
+};
+use rustix::fs::{FlockOperation, Gid, Uid, chown, flock};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Notify, broadcast, mpsc};
+
+use crate::memory_guard::{LinuxMemoryPlatform, MemoryGuard, MemoryGuardContext};
+use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
+use crate::supervisor_ipc::{
+    SUPERVISOR_LOCK_NAME, SUPERVISOR_SOCK_NAME, SupervisorEnvelope, SupervisorFrame,
+    SupervisorPush, SupervisorRequest, SupervisorResponse, create_started_marker,
+    probe_supervisor_sync, read_ipc_frame, resolve_runtime_dir, write_ipc_frame,
+};
 
 pub(crate) const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
 pub(crate) const DEFAULT_DIND_PIDFILE: &str = "/var/run/docker.pid";
@@ -24,8 +37,12 @@ const DIND_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const DIND_RESTART_WINDOW: Duration = Duration::from_secs(60);
 const DIND_MAX_RESTARTS_IN_WINDOW: usize = 3;
 const DIND_SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
+const MEMORY_GUARD_INTERVAL: Duration = Duration::from_millis(250);
+const OOM_BUFFER_MAX: usize = 256;
+const HOLD_CAP_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+const ENV_SUPERVISOR_MINUTE_MS: &str = "OFFRIG_SUPERVISOR_MINUTE_MS";
 
-/// Operating mode for PID-1 `offrigd supervisor` (`ADR-0008`, `ADR-0012`).
+/// Operating mode for `offrigd supervisor` (`ADR-0008`, `ADR-0012`, `ADR-0014`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SupervisorMode {
     Basic,
@@ -44,13 +61,239 @@ pub(crate) enum SupervisorMode {
     },
 }
 
-/// Minimal PID-1 supervisor for `local`/`ssh` **Sandboxes** (`ADR-0008`, `ADR-0012`).
-///
-/// Reaps all reparented zombie children (`waitpid(-1, ..., WNOHANG)`) on every
-/// `SIGCHLD`, optionally supervises `dockerd` (`--dind`) or bridges the host
-/// Docker socket (`--host-docker`), and exits cleanly with code `0` on `SIGTERM`/`SIGINT`.
-pub(crate) fn run_supervisor(mode: SupervisorMode) -> ExitCode {
-    let rt = match tokio::runtime::Builder::new_current_thread()
+/// Full startup configuration for `offrigd supervisor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorConfig {
+    pub mode: SupervisorMode,
+    pub background: bool,
+    pub runtime_dir: Option<PathBuf>,
+    pub scan_root: PathBuf,
+    pub socket_user: Option<String>,
+    pub initial_policy: RuntimePolicy,
+}
+
+/// 3-state autonomous lifecycle state machine (`ADR-0006`, `ADR-0014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifecyclePhase {
+    Idle { since: Instant },
+    RunHeld,
+    TunnelHeld { since: Instant },
+}
+
+/// Action emitted by [`LifecycleTracker::evaluate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifecycleAction {
+    None,
+    IdleSelfStop,
+    HoldCapExpired {
+        hold_cap_minutes: u64,
+        shutdown_after_grace: bool,
+    },
+}
+
+/// Pure, clock-injected 3-state lifecycle tracker for `Idle` / `RunHeld` / `TunnelHeld`.
+#[derive(Debug, Clone)]
+pub(crate) struct LifecycleTracker {
+    phase: LifecyclePhase,
+    background: bool,
+    minute_unit: Duration,
+    hold_cap_fired_for_phase: bool,
+}
+
+impl LifecycleTracker {
+    pub(crate) fn new(now: Instant, background: bool, minute_unit: Duration) -> Self {
+        Self {
+            phase: LifecyclePhase::Idle { since: now },
+            background,
+            minute_unit,
+            hold_cap_fired_for_phase: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> LifecyclePhase {
+        self.phase
+    }
+
+    /// Recompute phase whenever active Run count or total tunnel count changes.
+    ///
+    /// Note: warm idle `yamux` connections (0 Runs, 0 tunnels) keep `Idle` without resetting
+    /// the idle clock; `RunHeld -> TunnelHeld` starts a fresh **Hold cap** clock.
+    pub(crate) fn update_counts(&mut self, now: Instant, active_runs: usize, total_tunnels: u64) {
+        let next = if active_runs > 0 {
+            LifecyclePhase::RunHeld
+        } else if total_tunnels > 0 {
+            match self.phase {
+                LifecyclePhase::TunnelHeld { since } => LifecyclePhase::TunnelHeld { since },
+                LifecyclePhase::Idle { .. } | LifecyclePhase::RunHeld => {
+                    self.hold_cap_fired_for_phase = false;
+                    LifecyclePhase::TunnelHeld { since: now }
+                }
+            }
+        } else {
+            match self.phase {
+                LifecyclePhase::Idle { since } => LifecyclePhase::Idle { since },
+                LifecyclePhase::RunHeld | LifecyclePhase::TunnelHeld { .. } => {
+                    self.hold_cap_fired_for_phase = false;
+                    LifecyclePhase::Idle { since: now }
+                }
+            }
+        };
+        self.phase = next;
+    }
+
+    /// Evaluate whether the current idle timer or **Hold cap** has expired.
+    pub(crate) fn evaluate(&mut self, now: Instant, policy: &RuntimePolicy) -> LifecycleAction {
+        match self.phase {
+            LifecyclePhase::RunHeld => LifecycleAction::None,
+            LifecyclePhase::Idle { since } => {
+                if self.background || policy.idle_minutes == 0 {
+                    return LifecycleAction::None;
+                }
+                let limit = self
+                    .minute_unit
+                    .saturating_mul(u32::try_from(policy.idle_minutes).unwrap_or(u32::MAX));
+                if now.duration_since(since) >= limit {
+                    LifecycleAction::IdleSelfStop
+                } else {
+                    LifecycleAction::None
+                }
+            }
+            LifecyclePhase::TunnelHeld { since } => {
+                if self.hold_cap_fired_for_phase {
+                    return LifecycleAction::None;
+                }
+                let effective_mins = if policy.hold_cap_minutes == 0 {
+                    policy.idle_minutes
+                } else {
+                    policy.hold_cap_minutes
+                };
+                if effective_mins == 0 {
+                    return LifecycleAction::None;
+                }
+                let limit = self
+                    .minute_unit
+                    .saturating_mul(u32::try_from(effective_mins).unwrap_or(u32::MAX));
+                if now.duration_since(since) >= limit {
+                    self.hold_cap_fired_for_phase = true;
+                    LifecycleAction::HoldCapExpired {
+                        hold_cap_minutes: effective_mins,
+                        shutdown_after_grace: !self.background,
+                    }
+                } else {
+                    LifecycleAction::None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRunMeta {
+    worker_conn_id: u64,
+    pgid: u32,
+    sid: Option<u32>,
+    started_at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkerLease {
+    worker_pid: Option<u32>,
+    forward_tunnels: u32,
+    reverse_tunnels: u32,
+}
+
+struct SharedState {
+    policy: RuntimePolicy,
+    lifecycle: LifecycleTracker,
+    workers: HashMap<u64, WorkerLease>,
+    active_runs: HashMap<u64, ActiveRunMeta>,
+    secrets: SecretRegistry,
+    oom_buffer: VecDeque<(Instant, OomEvent)>,
+    dockerd_pid: Option<u32>,
+    dind_ready: bool,
+    dind_failed: Option<String>,
+    runtime_dir: PathBuf,
+    scan_root: PathBuf,
+    started_ctime: (i64, i64),
+    started_marker_ns: u64,
+}
+
+impl SharedState {
+    fn recompute_lifecycle(&mut self, now: Instant) {
+        let active_runs = self.active_runs.len();
+        let total_tunnels: u64 = self
+            .workers
+            .values()
+            .map(|w| u64::from(w.forward_tunnels) + u64::from(w.reverse_tunnels))
+            .sum();
+        self.lifecycle
+            .update_counts(now, active_runs, total_tunnels);
+    }
+
+    fn memory_guard_context(&self) -> MemoryGuardContext {
+        let mut protected_pids = HashSet::new();
+        protected_pids.insert(std::process::id());
+        for w in self.workers.values() {
+            if let Some(pid) = w.worker_pid {
+                protected_pids.insert(pid);
+            }
+        }
+        let mut active_run_pgids = HashMap::new();
+        let mut active_run_sids = HashMap::new();
+        for (&run_id, meta) in &self.active_runs {
+            active_run_pgids.insert(meta.pgid, run_id);
+            if let Some(sid) = meta.sid {
+                active_run_sids.insert(sid, run_id);
+            }
+        }
+        MemoryGuardContext {
+            config: self.policy.memory_guard.clone(),
+            protected_pids,
+            active_run_pgids,
+            active_run_sids,
+            dockerd_pid: self.dockerd_pid,
+        }
+    }
+
+    fn record_oom_event(&mut self, now: Instant, ev: OomEvent) {
+        if self.oom_buffer.len() >= OOM_BUFFER_MAX {
+            self.oom_buffer.pop_front();
+        }
+        self.oom_buffer.push_back((now, ev));
+    }
+
+    fn collect_run_oom_events(&self, run_id: u64, started_at: Instant) -> Vec<OomEvent> {
+        self.oom_buffer
+            .iter()
+            .filter(|(ts, ev)| {
+                ev.run_id == Some(run_id) || (ev.run_id.is_none() && *ts >= started_at)
+            })
+            .map(|(_, ev)| ev.clone())
+            .collect()
+    }
+}
+
+struct WorkerConnGuard {
+    conn_id: u64,
+    state: Arc<StdMutex<SharedState>>,
+}
+
+impl Drop for WorkerConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.workers.remove(&self.conn_id);
+            st.active_runs
+                .retain(|_, meta| meta.worker_conn_id != self.conn_id);
+            st.recompute_lifecycle(Instant::now());
+        }
+    }
+}
+
+/// Unified resident `offrigd supervisor` across `local`, `ssh`, and `daytona` (`ADR-0014`).
+pub(crate) fn run_supervisor(config: SupervisorConfig) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
     {
@@ -61,48 +304,471 @@ pub(crate) fn run_supervisor(mode: SupervisorMode) -> ExitCode {
         }
     };
 
-    rt.block_on(async {
-        match mode {
-            SupervisorMode::Basic => run_basic_supervisor().await,
-            SupervisorMode::HostDocker {
-                upstream_socket,
-                listen_socket,
-                ready_file,
-                failed_file,
-                socket_user,
-            } => {
-                run_host_docker_supervisor(
-                    &upstream_socket,
-                    &listen_socket,
-                    &ready_file,
-                    &failed_file,
-                    socket_user.as_deref(),
-                )
-                .await
-            }
-            SupervisorMode::Dind {
-                listen_socket,
-                ready_file,
-                failed_file,
-                socket_user,
-            } => {
-                run_dind_supervisor(
-                    &listen_socket,
-                    &ready_file,
-                    &failed_file,
-                    socket_user.as_deref(),
-                )
-                .await
-            }
-        }
-    })
+    rt.block_on(run_supervisor_async(config))
 }
 
-async fn run_basic_supervisor() -> ExitCode {
+async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     let (mut sigchld, mut sigterm, mut sigint) = match install_signals() {
         Ok(s) => s,
         Err(code) => return code,
     };
+
+    let runtime_dir = match resolve_runtime_dir(config.runtime_dir.clone()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("offrigd supervisor: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let _lock_file = match acquire_supervisor_lock(&runtime_dir) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            // Another live supervisor already owns this runtime_dir.
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("offrigd supervisor: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let sock_path = runtime_dir.join(SUPERVISOR_SOCK_NAME);
+    let _ = fs::remove_file(&sock_path);
+
+    let (started_ctime, started_marker_ns) = match create_started_marker(&runtime_dir) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("offrigd supervisor: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    // Sleep 20 ms so any file created after supervisor startup strictly satisfies `ctime > started`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let supervisor_listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!(
+                "offrigd supervisor: failed binding `{}`: {err}",
+                sock_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+        eprintln!(
+            "offrigd supervisor: failed chmod 0600 on `{}`: {err}",
+            sock_path.display()
+        );
+        let _ = fs::remove_file(&sock_path);
+        return ExitCode::from(1);
+    }
+
+    let effective_socket_user = config.socket_user.as_deref().or(match &config.mode {
+        SupervisorMode::Dind { socket_user, .. }
+        | SupervisorMode::HostDocker { socket_user, .. } => socket_user.as_deref(),
+        SupervisorMode::Basic => None,
+    });
+    let mut allowed_peer_uid: Option<u32> = None;
+    if let Some(spec) = effective_socket_user
+        && !spec.trim().is_empty()
+    {
+        match resolve_socket_owner(spec) {
+            Ok((uid, gid)) => {
+                allowed_peer_uid = Some(uid);
+                let _ = chown(
+                    &sock_path,
+                    Some(Uid::from_raw(uid)),
+                    Some(Gid::from_raw(gid)),
+                );
+            }
+            Err(err) => {
+                eprintln!("offrigd supervisor: warning resolving `--socket-user`: {err}");
+            }
+        }
+    }
+
+    let minute_ms = std::env::var(ENV_SUPERVISOR_MINUTE_MS)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(60_000);
+    let now = Instant::now();
+    let state = Arc::new(StdMutex::new(SharedState {
+        policy: config.initial_policy.clone(),
+        lifecycle: LifecycleTracker::new(now, config.background, Duration::from_millis(minute_ms)),
+        workers: HashMap::new(),
+        active_runs: HashMap::new(),
+        secrets: SecretRegistry::new(),
+        oom_buffer: VecDeque::new(),
+        dockerd_pid: None,
+        dind_ready: false,
+        dind_failed: None,
+        runtime_dir: runtime_dir.clone(),
+        scan_root: config.scan_root.clone(),
+        started_ctime,
+        started_marker_ns,
+    }));
+
+    let (push_tx, _) = broadcast::channel::<SupervisorPush>(128);
+    let shutdown_notify = Arc::new(Notify::new());
+
+    // Spawn supervisor.sock IPC accept loop.
+    let ipc_task = tokio::spawn(run_supervisor_ipc_loop(
+        supervisor_listener,
+        Arc::clone(&state),
+        push_tx.clone(),
+        allowed_peer_uid,
+    ));
+
+    // Spawn 250 ms cgroup v2 / `/proc/meminfo` memory guard + lifecycle monitor loop.
+    let guard_task = tokio::spawn(run_guard_and_lifecycle_loop(
+        Arc::clone(&state),
+        push_tx.clone(),
+        Arc::clone(&shutdown_notify),
+    ));
+
+    // Run mode-specific nested Docker or basic signal loop until SIGTERM/SIGINT or autonomous stop.
+    let exit_code = match &config.mode {
+        SupervisorMode::Basic => {
+            run_basic_loop(&mut sigchld, &mut sigterm, &mut sigint, &shutdown_notify).await
+        }
+        SupervisorMode::HostDocker {
+            upstream_socket,
+            listen_socket,
+            ready_file,
+            failed_file,
+            socket_user,
+        } => {
+            run_host_docker_loop(
+                upstream_socket,
+                listen_socket,
+                ready_file,
+                failed_file,
+                socket_user.as_deref(),
+                &state,
+                &mut sigchld,
+                &mut sigterm,
+                &mut sigint,
+                &shutdown_notify,
+            )
+            .await
+        }
+        SupervisorMode::Dind {
+            listen_socket,
+            ready_file,
+            failed_file,
+            socket_user,
+        } => {
+            run_dind_loop(
+                listen_socket,
+                ready_file,
+                failed_file,
+                socket_user.as_deref(),
+                &state,
+                &mut sigchld,
+                &mut sigterm,
+                &mut sigint,
+                &shutdown_notify,
+            )
+            .await
+        }
+    };
+
+    guard_task.abort();
+    ipc_task.abort();
+    let _ = fs::remove_file(&sock_path);
+    reap_zombies();
+    exit_code
+}
+
+fn acquire_supervisor_lock(runtime_dir: &Path) -> Result<Option<File>, String> {
+    let lock_path = runtime_dir.join(SUPERVISOR_LOCK_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|err| format!("failed opening `{}`: {err}", lock_path.display()))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(err) => Err(format!("failed locking `{}`: {err}", lock_path.display())),
+    }
+}
+
+async fn run_supervisor_ipc_loop(
+    listener: UnixListener,
+    state: Arc<StdMutex<SharedState>>,
+    push_tx: broadcast::Sender<SupervisorPush>,
+    allowed_peer_uid: Option<u32>,
+) {
+    let my_euid = rustix::process::geteuid().as_raw();
+    let mut next_conn_id = 1u64;
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        let peer_uid = cred.uid();
+        let authorized = peer_uid == 0 || peer_uid == my_euid || Some(peer_uid) == allowed_peer_uid;
+        if !authorized {
+            continue;
+        }
+        let conn_id = next_conn_id;
+        next_conn_id = next_conn_id.wrapping_add(1);
+        let state = Arc::clone(&state);
+        let push_rx = push_tx.subscribe();
+        tokio::spawn(handle_supervisor_connection(
+            stream, conn_id, state, push_rx,
+        ));
+    }
+}
+
+async fn handle_supervisor_connection(
+    stream: UnixStream,
+    conn_id: u64,
+    state: Arc<StdMutex<SharedState>>,
+    mut push_rx: broadcast::Receiver<SupervisorPush>,
+) {
+    let _guard = WorkerConnGuard {
+        conn_id,
+        state: Arc::clone(&state),
+    };
+    let (mut reader, mut writer) = stream.into_split();
+    let (frame_tx, mut frame_rx) = mpsc::channel::<SupervisorFrame>(128);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = frame_rx.recv().await {
+            if write_ipc_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    let push_writer = frame_tx.clone();
+    let push_task = tokio::spawn(async move {
+        loop {
+            match push_rx.recv().await {
+                Ok(push) => {
+                    if push_writer.send(SupervisorFrame::Push(push)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    while let Ok(Some(env)) = read_ipc_frame::<_, SupervisorEnvelope>(&mut reader).await {
+        let resp = dispatch_supervisor_request(conn_id, env.req, &state).await;
+        if frame_tx
+            .send(SupervisorFrame::Response { id: env.id, resp })
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    push_task.abort();
+    drop(frame_tx);
+    let _ = writer_task.await;
+}
+
+async fn dispatch_supervisor_request(
+    conn_id: u64,
+    req: SupervisorRequest,
+    state: &Arc<StdMutex<SharedState>>,
+) -> SupervisorResponse {
+    match req {
+        SupervisorRequest::Ping { .. } => {
+            let st = state.lock().unwrap();
+            SupervisorResponse::Pong {
+                pid: std::process::id(),
+                started_marker_ns: st.started_marker_ns,
+                dind_ready: st.dind_ready,
+                dind_failed: st.dind_failed.clone(),
+                runtime_dir: st.runtime_dir.to_string_lossy().into_owned(),
+            }
+        }
+        SupervisorRequest::WorkerHello { worker_pid } => {
+            let mut st = state.lock().unwrap();
+            let entry = st.workers.entry(conn_id).or_default();
+            entry.worker_pid = Some(worker_pid);
+            SupervisorResponse::Ok
+        }
+        SupervisorRequest::RunStarted {
+            run_id,
+            pgid,
+            sid,
+            secrets,
+        } => {
+            let mut st = state.lock().unwrap();
+            let now = Instant::now();
+            for (k, v) in secrets {
+                st.secrets.register(k, v);
+            }
+            st.workers.entry(conn_id).or_default();
+            st.active_runs.insert(
+                run_id,
+                ActiveRunMeta {
+                    worker_conn_id: conn_id,
+                    pgid,
+                    sid,
+                    started_at: now,
+                },
+            );
+            st.recompute_lifecycle(now);
+            SupervisorResponse::Ok
+        }
+        SupervisorRequest::RunFinished { run_id } => {
+            let mut st = state.lock().unwrap();
+            let now = Instant::now();
+            let oom_events = if let Some(meta) = st.active_runs.remove(&run_id) {
+                st.collect_run_oom_events(run_id, meta.started_at)
+            } else {
+                Vec::new()
+            };
+            st.recompute_lifecycle(now);
+            SupervisorResponse::RunFinished { oom_events }
+        }
+        SupervisorRequest::RegisterSecret { name, value } => {
+            let mut st = state.lock().unwrap();
+            st.secrets.register(name, value);
+            SupervisorResponse::Ok
+        }
+        SupervisorRequest::SetTunnelHold {
+            forward_count,
+            reverse_count,
+        } => {
+            let mut st = state.lock().unwrap();
+            let now = Instant::now();
+            let entry = st.workers.entry(conn_id).or_default();
+            entry.forward_tunnels = forward_count;
+            entry.reverse_tunnels = reverse_count;
+            st.recompute_lifecycle(now);
+            SupervisorResponse::Ok
+        }
+        SupervisorRequest::ConfigureRuntime(policy) => {
+            let mut st = state.lock().unwrap();
+            st.policy = policy;
+            SupervisorResponse::Ok
+        }
+        SupervisorRequest::SecretScan(scan_req) => {
+            handle_supervisor_secret_scan(scan_req, state).await
+        }
+    }
+}
+
+async fn handle_supervisor_secret_scan(
+    req: SecretScanRequest,
+    state: &Arc<StdMutex<SharedState>>,
+) -> SupervisorResponse {
+    let (effective, opts) = {
+        let st = state.lock().unwrap();
+        let effective = st.secrets.effective_map(&req.extra_secrets);
+        let full_scan = st.secrets.needs_full_scan(req.force_full_scan, &effective);
+        let opts = SecretScanOptions::from_env(
+            st.scan_root.clone(),
+            Some(st.runtime_dir.clone()),
+            Some(st.started_ctime),
+            full_scan,
+        );
+        (effective, opts)
+    };
+
+    let effective_for_scan = effective.clone();
+    let scan_res =
+        tokio::task::spawn_blocking(move || run_secret_scan(&effective_for_scan, &opts)).await;
+
+    match scan_res {
+        Ok(Ok(resp)) => {
+            if resp.matches.is_empty() {
+                let mut st = state.lock().unwrap();
+                st.secrets.mark_clean(effective);
+            }
+            SupervisorResponse::SecretScan(resp)
+        }
+        Ok(Err(err)) => SupervisorResponse::Error(err),
+        Err(err) => SupervisorResponse::Error(ErrorFrame::new(
+            ErrorCode::Internal,
+            format!("secret scan task failed: {err}"),
+        )),
+    }
+}
+
+async fn run_guard_and_lifecycle_loop(
+    state: Arc<StdMutex<SharedState>>,
+    push_tx: broadcast::Sender<SupervisorPush>,
+    shutdown_notify: Arc<Notify>,
+) {
+    let platform = LinuxMemoryPlatform::default_linux();
+    let mut guard = MemoryGuard::new();
+    let mut tick = tokio::time::interval(MEMORY_GUARD_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pending_shutdown_at: Option<Instant> = None;
+
+    loop {
+        tick.tick().await;
+        let now = Instant::now();
+
+        if let Some(deadline) = pending_shutdown_at {
+            if now >= deadline {
+                shutdown_notify.notify_waiters();
+                break;
+            }
+            continue;
+        }
+
+        // 1. Evaluate memory guard outside the state lock (filesystem reads happen here).
+        let ctx = { state.lock().unwrap().memory_guard_context() };
+        let oom_events = guard.step(now, &platform, &ctx);
+        if !oom_events.is_empty() {
+            let mut st = state.lock().unwrap();
+            for ev in oom_events {
+                st.record_oom_event(now, ev.clone());
+                let _ = push_tx.send(SupervisorPush::OomEvent(ev));
+            }
+        }
+
+        // 2. Evaluate autonomous Idle self-stop / Hold cap lifecycle.
+        let action = {
+            let mut st = state.lock().unwrap();
+            let policy = st.policy.clone();
+            st.lifecycle.evaluate(now, &policy)
+        };
+        match action {
+            LifecycleAction::None => {}
+            LifecycleAction::IdleSelfStop => {
+                shutdown_notify.notify_waiters();
+                break;
+            }
+            LifecycleAction::HoldCapExpired {
+                hold_cap_minutes,
+                shutdown_after_grace,
+            } => {
+                let _ = push_tx.send(SupervisorPush::HoldCapExpired { hold_cap_minutes });
+                if shutdown_after_grace {
+                    pending_shutdown_at = Some(now + HOLD_CAP_SHUTDOWN_GRACE);
+                }
+            }
+        }
+    }
+}
+
+async fn run_basic_loop(
+    sigchld: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    shutdown_notify: &Notify,
+) -> ExitCode {
     reap_zombies();
     loop {
         tokio::select! {
@@ -117,22 +783,27 @@ async fn run_basic_supervisor() -> ExitCode {
                 reap_zombies();
                 return ExitCode::SUCCESS;
             }
+            _ = shutdown_notify.notified() => {
+                reap_zombies();
+                return ExitCode::SUCCESS;
+            }
         }
     }
 }
 
-async fn run_host_docker_supervisor(
+#[allow(clippy::too_many_arguments)]
+async fn run_host_docker_loop(
     upstream_socket: &Path,
     listen_socket: &Path,
     ready_file: &Path,
     failed_file: &Path,
     socket_user: Option<&str>,
+    state: &Arc<StdMutex<SharedState>>,
+    sigchld: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    shutdown_notify: &Notify,
 ) -> ExitCode {
-    let (mut sigchld, mut sigterm, mut sigint) = match install_signals() {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-
     let _ = fs::remove_file(ready_file);
     let _ = fs::remove_file(failed_file);
     let _ = fs::remove_file(listen_socket);
@@ -140,38 +811,37 @@ async fn run_host_docker_supervisor(
     ensure_parent_dir(failed_file);
     ensure_parent_dir(listen_socket);
 
-    // Probe upstream socket connectivity first so misconfigured/unmounted sockets fail fast.
     if let Err(err) = UnixStream::connect(upstream_socket).await {
-        write_marker_file(
-            failed_file,
-            &format!(
-                "failed connecting to upstream host Docker socket `{}`: {err}\n",
-                upstream_socket.display()
-            ),
+        let msg = format!(
+            "failed connecting to upstream host Docker socket `{}`: {err}",
+            upstream_socket.display()
         );
-        return idle_until_signal(&mut sigchld, &mut sigterm, &mut sigint).await;
+        state.lock().unwrap().dind_failed = Some(msg.clone());
+        write_marker_file(failed_file, &format!("{msg}\n"));
+        return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
     }
 
     let listener = match UnixListener::bind(listen_socket) {
         Ok(l) => l,
         Err(err) => {
-            write_marker_file(
-                failed_file,
-                &format!(
-                    "failed binding host-docker proxy socket `{}`: {err}\n",
-                    listen_socket.display()
-                ),
+            let msg = format!(
+                "failed binding host-docker proxy socket `{}`: {err}",
+                listen_socket.display()
             );
-            return idle_until_signal(&mut sigchld, &mut sigterm, &mut sigint).await;
+            state.lock().unwrap().dind_failed = Some(msg.clone());
+            write_marker_file(failed_file, &format!("{msg}\n"));
+            return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
         }
     };
 
     if let Err(err) = apply_socket_ownership_and_mode(listen_socket, socket_user) {
         let _ = fs::remove_file(listen_socket);
+        state.lock().unwrap().dind_failed = Some(err.clone());
         write_marker_file(failed_file, &format!("{err}\n"));
-        return idle_until_signal(&mut sigchld, &mut sigterm, &mut sigint).await;
+        return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
     }
 
+    state.lock().unwrap().dind_ready = true;
     write_marker_file(ready_file, "ready\n");
     reap_zombies();
 
@@ -196,6 +866,9 @@ async fn run_host_docker_supervisor(
             _ = sigint.recv() => {
                 break;
             }
+            _ = shutdown_notify.notified() => {
+                break;
+            }
         }
     }
 
@@ -205,17 +878,18 @@ async fn run_host_docker_supervisor(
     ExitCode::SUCCESS
 }
 
-async fn run_dind_supervisor(
+#[allow(clippy::too_many_arguments)]
+async fn run_dind_loop(
     listen_socket: &Path,
     ready_file: &Path,
     failed_file: &Path,
     socket_user: Option<&str>,
+    state: &Arc<StdMutex<SharedState>>,
+    sigchld: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    shutdown_notify: &Notify,
 ) -> ExitCode {
-    let (mut sigchld, mut sigterm, mut sigint) = match install_signals() {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-
     let _ = fs::remove_file(ready_file);
     let _ = fs::remove_file(failed_file);
     let _ = fs::remove_file(DEFAULT_DIND_PIDFILE);
@@ -228,14 +902,18 @@ async fn run_dind_supervisor(
     prepare_cgroup_v2_for_dind();
 
     let mut dockerd_pid: Option<u32> = match spawn_dockerd(listen_socket, true) {
-        Ok(pid) => Some(pid),
+        Ok(pid) => {
+            state.lock().unwrap().dockerd_pid = Some(pid);
+            Some(pid)
+        }
         Err(err) => {
-            write_marker_file(failed_file, &format!("failed spawning dockerd: {err}\n"));
-            return idle_until_signal(&mut sigchld, &mut sigterm, &mut sigint).await;
+            let msg = format!("failed spawning dockerd: {err}");
+            state.lock().unwrap().dind_failed = Some(msg.clone());
+            write_marker_file(failed_file, &format!("{msg}\n"));
+            return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
         }
     };
 
-    // Wait for initial dockerd `/_ping` readiness while still handling SIGCHLD & SIGTERM.
     let boot_deadline = Instant::now() + DIND_BOOT_TIMEOUT;
     let mut ping_tick = tokio::time::interval(Duration::from_millis(100));
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -246,8 +924,10 @@ async fn run_dind_supervisor(
             _ = ping_tick.tick() => {
                 if docker_unix_ping(listen_socket).await {
                     if let Err(err) = apply_socket_ownership_and_mode(listen_socket, socket_user) {
+                        state.lock().unwrap().dind_failed = Some(err.clone());
                         write_marker_file(failed_file, &format!("{err}\n"));
                     } else {
+                        state.lock().unwrap().dind_ready = true;
                         write_marker_file(ready_file, "ready\n");
                         initial_ready = true;
                     }
@@ -255,15 +935,14 @@ async fn run_dind_supervisor(
                 }
                 if Instant::now() >= boot_deadline {
                     let tail = read_file_tail(Path::new(DEFAULT_DIND_LOG), 2048);
-                    write_marker_file(
-                        failed_file,
-                        &format!(
-                            "dind_boot_timeout exceeded after {}s waiting for dockerd at `{}` \
-                             (inspect `{DEFAULT_DIND_LOG}` inside the Sandbox)\n{tail}",
-                            DIND_BOOT_TIMEOUT.as_secs(),
-                            listen_socket.display()
-                        ),
+                    let msg = format!(
+                        "dind_boot_timeout exceeded after {}s waiting for dockerd at `{}` \
+                         (inspect `{DEFAULT_DIND_LOG}` inside the Sandbox)\n{tail}",
+                        DIND_BOOT_TIMEOUT.as_secs(),
+                        listen_socket.display()
                     );
+                    state.lock().unwrap().dind_failed = Some(msg.clone());
+                    write_marker_file(failed_file, &msg);
                     break;
                 }
             }
@@ -273,11 +952,11 @@ async fn run_dind_supervisor(
                     && exited.iter().any(|(pid, _)| *pid == dpid)
                 {
                     dockerd_pid = None;
+                    state.lock().unwrap().dockerd_pid = None;
                     let tail = read_file_tail(Path::new(DEFAULT_DIND_LOG), 2048);
-                    write_marker_file(
-                        failed_file,
-                        &format!("dockerd exited before becoming ready:\n{tail}"),
-                    );
+                    let msg = format!("dockerd exited before becoming ready:\n{tail}");
+                    state.lock().unwrap().dind_failed = Some(msg.clone());
+                    write_marker_file(failed_file, &msg);
                     break;
                 }
             }
@@ -287,6 +966,11 @@ async fn run_dind_supervisor(
                 return ExitCode::SUCCESS;
             }
             _ = sigint.recv() => {
+                shutdown_dockerd(dockerd_pid).await;
+                let _ = fs::remove_file(ready_file);
+                return ExitCode::SUCCESS;
+            }
+            _ = shutdown_notify.notified() => {
                 shutdown_dockerd(dockerd_pid).await;
                 let _ = fs::remove_file(ready_file);
                 return ExitCode::SUCCESS;
@@ -308,6 +992,7 @@ async fn run_dind_supervisor(
                     && exited.iter().any(|(pid, _)| *pid == dpid)
                 {
                     dockerd_pid = None;
+                    state.lock().unwrap().dockerd_pid = None;
                     wait_ping_after_restart = false;
                     if initial_ready {
                         let now = Instant::now();
@@ -347,6 +1032,7 @@ async fn run_dind_supervisor(
                     let _ = fs::remove_file(listen_socket);
                     if let Ok(pid) = spawn_dockerd(listen_socket, false) {
                         dockerd_pid = Some(pid);
+                        state.lock().unwrap().dockerd_pid = Some(pid);
                         wait_ping_after_restart = true;
                     }
                 }
@@ -361,6 +1047,9 @@ async fn run_dind_supervisor(
             _ = sigint.recv() => {
                 break;
             }
+            _ = shutdown_notify.notified() => {
+                break;
+            }
         }
     }
 
@@ -371,28 +1060,94 @@ async fn run_dind_supervisor(
     ExitCode::SUCCESS
 }
 
-/// 1-RTT readiness helper (`offrigd wait-ready --ready <p> --failed <p> --timeout-secs <n>`).
-pub(crate) fn run_wait_ready(ready: &Path, failed: &Path, timeout_secs: u64) -> ExitCode {
+/// Fast synchronous liveness probe (`offrigd probe-supervisor --socket <path> [--require-dind]`).
+///
+/// Replaces `/proc/$pid` checks on Daytona and `wait-ready` so stale runtime files baked into
+/// **Saved Snapshots** can never cause PID-reuse false positives.
+pub(crate) fn run_probe_supervisor(socket_path: &Path, require_dind: bool) -> ExitCode {
+    match probe_supervisor_sync(socket_path, require_dind, Duration::from_secs(2)) {
+        Ok(SupervisorResponse::Pong {
+            dind_ready,
+            dind_failed,
+            ..
+        }) => {
+            if !require_dind {
+                return ExitCode::SUCCESS;
+            }
+            if dind_ready {
+                return ExitCode::SUCCESS;
+            }
+            if let Some(msg) = dind_failed {
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    eprintln!("{trimmed}");
+                }
+                return ExitCode::from(2);
+            }
+            ExitCode::from(1)
+        }
+        Ok(_) | Err(_) => ExitCode::from(1),
+    }
+}
+
+/// 1-RTT readiness helper (`offrigd wait-ready [--socket <p>] [--ready <p> --failed <p>] [--timeout-secs <n>]`).
+pub(crate) fn run_wait_ready(
+    ready: Option<&Path>,
+    failed: Option<&Path>,
+    socket: Option<&Path>,
+    require_dind: bool,
+    timeout_secs: u64,
+) -> ExitCode {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     loop {
-        if ready.exists() {
-            return ExitCode::SUCCESS;
-        }
-        if failed.exists() {
-            let msg = fs::read_to_string(failed).unwrap_or_default();
-            let trimmed = msg.trim();
-            if trimmed.is_empty() {
-                eprintln!("nested Docker initialization failed");
-            } else {
-                eprintln!("{trimmed}");
+        if let Some(sock) = socket {
+            if let Ok(SupervisorResponse::Pong {
+                dind_ready,
+                dind_failed,
+                ..
+            }) = probe_supervisor_sync(sock, require_dind, Duration::from_millis(500))
+            {
+                if !require_dind || dind_ready {
+                    return ExitCode::SUCCESS;
+                }
+                if let Some(msg) = dind_failed {
+                    let trimmed = msg.trim();
+                    if trimmed.is_empty() {
+                        eprintln!("nested Docker initialization failed");
+                    } else {
+                        eprintln!("{trimmed}");
+                    }
+                    return ExitCode::from(1);
+                }
             }
-            return ExitCode::from(1);
+        } else {
+            if let Some(r) = ready
+                && r.exists()
+            {
+                return ExitCode::SUCCESS;
+            }
+            if let Some(f) = failed
+                && f.exists()
+            {
+                let msg = fs::read_to_string(f).unwrap_or_default();
+                let trimmed = msg.trim();
+                if trimmed.is_empty() {
+                    eprintln!("nested Docker initialization failed");
+                } else {
+                    eprintln!("{trimmed}");
+                }
+                return ExitCode::from(1);
+            }
         }
+
         if Instant::now() >= deadline {
+            let target = socket
+                .or(ready)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "supervisor".to_string());
             eprintln!(
-                "docker_ready_timeout exceeded after {}s waiting for `{}` (raise via `OFFRIG_DOCKER_TIMEOUT_SECS`)",
+                "docker_ready_timeout exceeded after {}s waiting for `{target}` (raise via `OFFRIG_DOCKER_TIMEOUT_SECS`)",
                 timeout_secs.max(1),
-                ready.display()
             );
             return ExitCode::from(1);
         }
@@ -423,21 +1178,6 @@ fn install_signals() -> Result<
     Ok((sigchld, sigterm, sigint))
 }
 
-async fn idle_until_signal(
-    sigchld: &mut tokio::signal::unix::Signal,
-    sigterm: &mut tokio::signal::unix::Signal,
-    sigint: &mut tokio::signal::unix::Signal,
-) -> ExitCode {
-    loop {
-        tokio::select! {
-            _ = sigchld.recv() => { reap_zombies(); }
-            _ = sigterm.recv() => { reap_zombies(); return ExitCode::SUCCESS; }
-            _ = sigint.recv() => { reap_zombies(); return ExitCode::SUCCESS; }
-        }
-    }
-}
-
-/// Best-effort cgroup v2 init-subtree delegation for nested `dockerd` (`ADR-0012`).
 fn prepare_cgroup_v2_for_dind() {
     let controllers_path = Path::new("/sys/fs/cgroup/cgroup.controllers");
     let Ok(controllers) = fs::read_to_string(controllers_path) else {
@@ -462,8 +1202,6 @@ fn prepare_cgroup_v2_for_dind() {
     }
 }
 
-/// Spawn `dockerd` via `std::process::Command` (intentionally NOT `tokio::process::Child`,
-/// which would race with PID-1 `waitpid(-1, WNOHANG)` zombie reaping).
 fn spawn_dockerd(listen_socket: &Path, truncate_log: bool) -> Result<u32, String> {
     let log_file = OpenOptions::new()
         .create(true)
@@ -708,6 +1446,15 @@ fn reap_zombies_with_pids() -> Vec<(u32, i32)> {
     reaped
 }
 
+/// Default initial `RuntimePolicy` for `offrigd supervisor` when no policy flags are supplied.
+pub(crate) fn default_supervisor_policy(idle_minutes: u64, hold_cap_minutes: u64) -> RuntimePolicy {
+    RuntimePolicy {
+        idle_minutes,
+        hold_cap_minutes,
+        memory_guard: MemoryGuardConfig::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +1480,77 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn lifecycle_transitions_warm_idle_non_hold_and_hold_cap_pid1_vs_background() {
+        let t0 = Instant::now();
+        let minute = Duration::from_secs(60);
+        let policy = RuntimePolicy {
+            idle_minutes: 10,
+            hold_cap_minutes: 5,
+            memory_guard: MemoryGuardConfig::default(),
+        };
+
+        // PID-1 mode: warm idle connection (0 runs, 0 tunnels) does NOT reset idle clock.
+        let mut lc = LifecycleTracker::new(t0, false, minute);
+        assert_eq!(lc.phase(), LifecyclePhase::Idle { since: t0 });
+        lc.update_counts(t0 + Duration::from_secs(300), 0, 0);
+        assert_eq!(lc.phase(), LifecyclePhase::Idle { since: t0 });
+        assert_eq!(
+            lc.evaluate(t0 + Duration::from_secs(599), &policy),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            lc.evaluate(t0 + Duration::from_secs(600), &policy),
+            LifecycleAction::IdleSelfStop
+        );
+
+        // RunHeld -> TunnelHeld starts a fresh Hold cap clock.
+        let mut lc2 = LifecycleTracker::new(t0, false, minute);
+        lc2.update_counts(t0 + Duration::from_secs(100), 1, 1);
+        assert_eq!(lc2.phase(), LifecyclePhase::RunHeld);
+        // Unlimited during active Run.
+        assert_eq!(
+            lc2.evaluate(t0 + Duration::from_secs(10_000), &policy),
+            LifecycleAction::None
+        );
+        // Run ends with tunnel still active -> fresh TunnelHeld clock at t1.
+        let t1 = t0 + Duration::from_secs(10_000);
+        lc2.update_counts(t1, 0, 1);
+        assert_eq!(lc2.phase(), LifecyclePhase::TunnelHeld { since: t1 });
+        assert_eq!(
+            lc2.evaluate(t1 + Duration::from_secs(299), &policy),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            lc2.evaluate(t1 + Duration::from_secs(300), &policy),
+            LifecycleAction::HoldCapExpired {
+                hold_cap_minutes: 5,
+                shutdown_after_grace: true,
+            }
+        );
+
+        // Background mode (Daytona): never IdleSelfStop; HoldCapExpired sets shutdown_after_grace=false.
+        let mut bg = LifecycleTracker::new(t0, true, minute);
+        assert_eq!(
+            bg.evaluate(t0 + Duration::from_secs(10_000), &policy),
+            LifecycleAction::None
+        );
+        bg.update_counts(t0 + Duration::from_secs(10), 0, 2);
+        // hold_cap_minutes = 0 inherits idle_minutes (10).
+        let inherit_policy = RuntimePolicy {
+            idle_minutes: 10,
+            hold_cap_minutes: 0,
+            memory_guard: MemoryGuardConfig::default(),
+        };
+        assert_eq!(
+            bg.evaluate(t0 + Duration::from_secs(610), &inherit_policy),
+            LifecycleAction::HoldCapExpired {
+                hold_cap_minutes: 10,
+                shutdown_after_grace: false,
+            }
+        );
     }
 
     #[test]
@@ -783,7 +1601,6 @@ staff:x:50:
         let ready_file = tmp.path.join("host.ready");
         let failed_file = tmp.path.join("host.failed");
 
-        // Echo upstream Unix socket server.
         let upstream_listener = UnixListener::bind(&upstream_sock).unwrap();
         let upstream_task = tokio::spawn(async move {
             loop {
@@ -808,7 +1625,7 @@ staff:x:50:
         assert_eq!(mode, 0o660);
         write_marker_file(&ready_file, "ready\n");
         assert_eq!(
-            run_wait_ready(&ready_file, &failed_file, 2),
+            run_wait_ready(Some(&ready_file), Some(&failed_file), None, false, 2),
             ExitCode::SUCCESS
         );
 
