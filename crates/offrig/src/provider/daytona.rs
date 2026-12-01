@@ -15,6 +15,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -70,6 +71,8 @@ const MIN_SSH_TOKEN_MINUTES: u64 = 5;
 const MAX_SSH_TOKEN_MINUTES: u64 = 1440;
 
 const DEFAULT_MAX_PAGINATION_PAGES: usize = 100;
+const SANDBOX_HYDRATION_CONCURRENCY: usize = 8;
+const DEFAULT_LIST_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ERROR_BODY_CHARS: usize = 512;
 const SSH_STDERR_RING_LIMIT: usize = 8 * 1024;
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
@@ -116,6 +119,7 @@ struct DaytonaRuntimeLimits {
     snapshot: Duration,
     sandbox: Duration,
     delete: Duration,
+    list_visibility: Duration,
     ssh: Duration,
     dind: Duration,
     ssh_token_minutes: u64,
@@ -162,6 +166,7 @@ impl DaytonaRuntimeLimits {
             snapshot: Duration::from_secs(snapshot_secs),
             sandbox: Duration::from_secs(sandbox_secs),
             delete: Duration::from_secs(delete_secs),
+            list_visibility: DEFAULT_LIST_VISIBILITY_TIMEOUT,
             ssh: Duration::from_secs(ssh_secs),
             dind: Duration::from_secs(dind_secs),
             ssh_token_minutes,
@@ -623,6 +628,18 @@ impl DaytonaProvider {
             cached_region_ssh_gateway: Mutex::new(None),
             resolved_target_region_id: Mutex::new(None),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn with_delete_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.delete = timeout;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_list_visibility_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.list_visibility = timeout;
+        self
     }
 
     /// Fetch `GET /regions`, validate and resolve `self.cfg.target` (matching region `id`
@@ -1206,6 +1223,109 @@ impl DaytonaProvider {
             docker_mode,
             labels,
         })
+    }
+
+    fn matches_sandbox_filter(info: &SandboxInfo, filter: &SandboxFilter) -> bool {
+        if !filter.include_ephemeral && filter.kind.is_none() && info.kind != SandboxKind::Sandbox {
+            return false;
+        }
+        if filter.kind.is_some_and(|k| info.kind != k) {
+            return false;
+        }
+        if filter
+            .worktree_hash
+            .as_deref()
+            .is_some_and(|wt| info.worktree_hash != wt)
+        {
+            return false;
+        }
+        if filter
+            .repo_id
+            .as_deref()
+            .is_some_and(|r| info.repo_id.as_deref() != Some(r))
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn fetch_sandbox_list_page(
+        &self,
+        cursor: Option<&str>,
+        context: &str,
+    ) -> Result<PaginatedSandboxesDto, ProviderError> {
+        let path = match cursor {
+            Some(c) => format!("/sandbox?limit=100&cursor={}", pct_encode_segment(c)),
+            None => "/sandbox?limit=100".to_string(),
+        };
+        let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(status, &body, context, NotFoundKind::Generic));
+        }
+        serde_json::from_str(&body).map_err(|err| {
+            ProviderError::Other(format!("invalid Daytona PaginatedSandboxesDto JSON: {err}"))
+        })
+    }
+
+    async fn sandbox_visible_in_raw_list(
+        &self,
+        expected: &SandboxInfo,
+        resolved_target: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        let max_pages = self.timeouts.max_pages;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+
+        for _ in 0..max_pages {
+            let page = self
+                .fetch_sandbox_list_page(cursor.as_deref(), "create_sandbox_visibility")
+                .await?;
+            for dto in &page.items {
+                if dto.id == expected.id.0
+                    && let Some(listed) = self.sandbox_dto_to_info(dto, resolved_target)
+                    && listed.kind == expected.kind
+                    && listed.worktree_hash == expected.worktree_hash
+                {
+                    return Ok(true);
+                }
+            }
+            match page.next_cursor.filter(|c| !c.is_empty()) {
+                Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    async fn wait_sandbox_list_visible(
+        &self,
+        expected: &SandboxInfo,
+        resolved_target: Option<&str>,
+    ) {
+        let timeout = self.timeouts.list_visibility;
+        if timeout.is_zero() {
+            return;
+        }
+        let started = Instant::now();
+        let mut step = 0usize;
+        loop {
+            match self
+                .sandbox_visible_in_raw_list(expected, resolved_target)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => return,
+            }
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                return;
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::time::sleep(poll_delay_fast(step).min(remaining)).await;
+            step += 1;
+        }
     }
 
     async fn mint_ssh_access(&self, id: &SandboxId) -> Result<SshAccessDto, ProviderError> {
@@ -2013,13 +2133,21 @@ impl Provider for DaytonaProvider {
             .wait_sandbox_state(&SandboxId(created.id.clone()), &["started"])
             .await?;
 
-        self.sandbox_dto_to_info(&ready, resolved_target.as_deref())
+        let info = self
+            .sandbox_dto_to_info(&ready, resolved_target.as_deref())
             .ok_or_else(|| {
                 ProviderError::Other(format!(
                     "newly created Daytona Sandbox `{}` missing expected offrig labels",
                     ready.id
                 ))
-            })
+            })?;
+
+        if req.kind == SandboxKind::Sandbox {
+            self.wait_sandbox_list_visible(&info, resolved_target.as_deref())
+                .await;
+        }
+
+        Ok(info)
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
@@ -2069,10 +2197,7 @@ impl Provider for DaytonaProvider {
         let encoded = pct_encode_segment(&id.0);
         let path = format!("/sandbox/{encoded}");
         let (status, _, body) = self.send_request(Method::DELETE, &path, None, true).await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        if !status.is_success() {
+        if status != StatusCode::NOT_FOUND && !status.is_success() {
             return Err(self.map_http_error(
                 status,
                 &body,
@@ -2080,7 +2205,48 @@ impl Provider for DaytonaProvider {
                 NotFoundKind::Sandbox(&id.0),
             ));
         }
-        Ok(())
+
+        let started = Instant::now();
+        let mut step = 0usize;
+        loop {
+            match self.get_sandbox_dto(id).await {
+                Err(ProviderError::SandboxNotFound(_)) => return Ok(()),
+                Err(err) => return Err(err),
+                Ok(dto) => {
+                    let st = dto.state.to_ascii_lowercase();
+                    if matches!(st.as_str(), "destroyed" | "deleted") {
+                        return Ok(());
+                    }
+                    if st == "error" {
+                        let reason = dto
+                            .error_reason
+                            .as_deref()
+                            .map(|r| self.redact(r, &[]))
+                            .unwrap_or_else(|| "sandbox delete failed".to_string());
+                        return Err(ProviderError::Other(format!(
+                            "Daytona Sandbox `{}` delete entered error state: {reason}",
+                            id.0
+                        )));
+                    }
+                }
+            }
+            let Some(remaining) = self.timeouts.delete.checked_sub(started.elapsed()) else {
+                return Err(ProviderError::Timeout {
+                    limit: "daytona_delete_timeout",
+                    timeout_secs: self.timeouts.delete.as_secs(),
+                    env_var: ENV_DAYTONA_DELETE_TIMEOUT_SECS,
+                });
+            };
+            if remaining.is_zero() {
+                return Err(ProviderError::Timeout {
+                    limit: "daytona_delete_timeout",
+                    timeout_secs: self.timeouts.delete.as_secs(),
+                    env_var: ENV_DAYTONA_DELETE_TIMEOUT_SECS,
+                });
+            }
+            tokio::time::sleep(poll_delay_fast(step).min(remaining)).await;
+            step += 1;
+        }
     }
 
     async fn resize_sandbox(
@@ -2139,67 +2305,70 @@ impl Provider for DaytonaProvider {
     ) -> Result<Vec<SandboxInfo>, ProviderError> {
         let resolved_target = self.resolve_effective_target_id().await?;
         let max_pages = self.timeouts.max_pages;
-        let mut results = Vec::new();
+        let mut candidate_ids: Vec<SandboxId> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut exhausted = false;
 
         for _ in 0..max_pages {
-            let path = match &cursor {
-                Some(c) => format!("/sandbox?limit=100&cursor={}", pct_encode_segment(c)),
-                None => "/sandbox?limit=100".to_string(),
-            };
-            let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
-            if !status.is_success() {
-                return Err(self.map_http_error(
-                    status,
-                    &body,
-                    "list_sandboxes",
-                    NotFoundKind::Generic,
-                ));
-            }
-            let page: PaginatedSandboxesDto = serde_json::from_str(&body).map_err(|err| {
-                ProviderError::Other(format!("invalid Daytona PaginatedSandboxesDto JSON: {err}"))
-            })?;
+            let page = self
+                .fetch_sandbox_list_page(cursor.as_deref(), "list_sandboxes")
+                .await?;
             for dto in &page.items {
                 let Some(info) = self.sandbox_dto_to_info(dto, resolved_target.as_deref()) else {
                     continue;
                 };
-                if !filter.include_ephemeral
-                    && filter.kind.is_none()
-                    && info.kind != SandboxKind::Sandbox
-                {
+                if !Self::matches_sandbox_filter(&info, filter) {
                     continue;
                 }
-                if filter.kind.is_some_and(|k| info.kind != k) {
-                    continue;
+                if seen_ids.insert(dto.id.clone()) {
+                    candidate_ids.push(SandboxId(dto.id.clone()));
                 }
-                if filter
-                    .worktree_hash
-                    .as_deref()
-                    .is_some_and(|wt| info.worktree_hash != wt)
-                {
-                    continue;
-                }
-                if filter
-                    .repo_id
-                    .as_deref()
-                    .is_some_and(|r| info.repo_id.as_deref() != Some(r))
-                {
-                    continue;
-                }
-                results.push(info);
             }
             match page.next_cursor.filter(|c| !c.is_empty()) {
                 Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
-                _ => return Ok(results),
+                _ => {
+                    exhausted = true;
+                    break;
+                }
             }
         }
 
-        Err(ProviderError::Other(format!(
-            "daytona_pagination_limit exceeded after {max_pages} pages while listing \
-             Sandboxes (raise via {ENV_DAYTONA_MAX_PAGES} or remove unused Sandboxes with \
-             `offrig sandbox rm` / `offrig sandbox stop`)"
-        )))
+        if !exhausted {
+            return Err(ProviderError::Other(format!(
+                "daytona_pagination_limit exceeded after {max_pages} pages while listing \
+                 Sandboxes (raise via {ENV_DAYTONA_MAX_PAGES} or remove unused Sandboxes with \
+                 `offrig sandbox rm` / `offrig sandbox stop`)"
+            )));
+        }
+
+        // Hydrate matched candidates via authoritative `GET /api/sandbox/{id}` to reconcile
+        // Daytona's ~2 s `GET /api/sandbox` list-projection eventual-consistency lag.
+        let mut hydrated_stream = stream::iter(candidate_ids)
+            .map(|id| async move {
+                match self.get_sandbox_dto(&id).await {
+                    Ok(dto) => Ok(Some(dto)),
+                    Err(ProviderError::SandboxNotFound(_)) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .buffered(SANDBOX_HYDRATION_CONCURRENCY);
+
+        let mut results = Vec::new();
+        while let Some(item) = hydrated_stream.next().await {
+            let Some(dto) = item? else {
+                continue;
+            };
+            let Some(info) = self.sandbox_dto_to_info(&dto, resolved_target.as_deref()) else {
+                continue;
+            };
+            if Self::matches_sandbox_filter(&info, filter) {
+                results.push(info);
+            }
+        }
+
+        Ok(results)
     }
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {

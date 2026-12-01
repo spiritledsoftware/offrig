@@ -30,12 +30,13 @@ use offrig::provider::base_image::{
     render_daytona_inline_dockerfile,
 };
 use offrig::provider::daytona::{
-    DaytonaProvider, DaytonaProviderConfig, DaytonaResourceProfile, ENV_DAYTONA_DIND_TIMEOUT_SECS,
+    DaytonaProvider, DaytonaProviderConfig, DaytonaResourceProfile,
+    ENV_DAYTONA_DELETE_TIMEOUT_SECS, ENV_DAYTONA_DIND_TIMEOUT_SECS,
 };
 use offrig::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, CreateSandboxReq, Provider,
-    ProviderError, ProviderRuntimeEnv, ResourceSpec, SandboxFilter, SandboxKind, SnapshotFilter,
-    SnapshotKind, SnapshotMeta, TargetArch,
+    ProviderError, ProviderRuntimeEnv, ResourceSpec, SandboxFilter, SandboxId, SandboxKind,
+    SandboxState, SnapshotFilter, SnapshotKind, SnapshotMeta, TargetArch,
 };
 use offrig::runner::{
     ExecutionSink, RunIoConfig, build_daemon_run_request, execute_run_core, run_via_daemon_stream,
@@ -273,6 +274,12 @@ struct MockSandbox {
     auto_stop_interval: Option<u64>,
     auto_archive_interval: Option<u64>,
     unarchive_polls_left: usize,
+    list_state_override: Option<String>,
+    list_visibility_polls_left: usize,
+    delete_polls_left: usize,
+    delete_terminal_state: Option<String>,
+    error_reason: Option<String>,
+    get_status_override: Option<(&'static str, String)>,
 }
 
 struct MockDaytonaState {
@@ -286,6 +293,11 @@ struct MockDaytonaState {
     ssh_token: String,
     snapshot_page_size: usize,
     sandbox_page_size: usize,
+    hydrated_sandbox_ids: Vec<String>,
+    sandbox_list_queries: Vec<String>,
+    duplicate_list_id_on_next_page: Option<String>,
+    next_create_visibility_delay: usize,
+    next_create_list_state: Option<String>,
 }
 
 impl MockDaytonaState {
@@ -334,6 +346,11 @@ impl MockDaytonaState {
             ssh_token: ssh_token.to_string(),
             snapshot_page_size: 2, // Force multi-page pagination in tests!
             sandbox_page_size: 2,  // Force cursor pagination in tests!
+            hydrated_sandbox_ids: Vec::new(),
+            sandbox_list_queries: Vec::new(),
+            duplicate_list_id_on_next_page: None,
+            next_create_visibility_delay: 0,
+            next_create_list_state: None,
         }
     }
 
@@ -362,10 +379,14 @@ fn snapshot_to_json(s: &MockSnapshot) -> Value {
 }
 
 fn sandbox_to_json(sb: &MockSandbox) -> Value {
+    sandbox_to_json_with_state(sb, &sb.state)
+}
+
+fn sandbox_to_json_with_state(sb: &MockSandbox, state: &str) -> Value {
     json!({
         "id": sb.id,
         "name": sb.name,
-        "state": sb.state,
+        "state": state,
         "snapshot": sb.snapshot,
         "target": sb.target,
         "cpu": sb.cpu,
@@ -374,6 +395,7 @@ fn sandbox_to_json(sb: &MockSandbox) -> Value {
         "labels": sb.labels,
         "autoStopInterval": sb.auto_stop_interval,
         "autoArchiveInterval": sb.auto_archive_interval,
+        "errorReason": sb.error_reason,
         "createdAt": "2026-11-30T12:00:00Z",
     })
 }
@@ -659,16 +681,44 @@ fn handle_mock_request(
             )
         }
         ("GET", "/sandbox") => {
-            let mut all: Vec<Value> = guard.sandboxes.values().map(sandbox_to_json).collect();
-            all.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            guard.sandbox_list_queries.push(query_str.to_string());
             let offset: usize = query
                 .get("cursor")
                 .and_then(|c| c.parse().ok())
                 .unwrap_or(0);
+            // Only decrement visibility lag on top-level non-probe list scans.
+            let is_probe = query.get("limit").map(String::as_str) == Some("1");
+            if offset == 0 && !is_probe {
+                for sb in guard.sandboxes.values_mut() {
+                    if sb.list_visibility_polls_left > 0 {
+                        sb.list_visibility_polls_left -= 1;
+                    }
+                }
+            }
+            let mut all: Vec<Value> = guard
+                .sandboxes
+                .values()
+                .filter(|sb| sb.list_visibility_polls_left == 0)
+                .map(|sb| {
+                    let st = sb.list_state_override.as_deref().unwrap_or(&sb.state);
+                    sandbox_to_json_with_state(sb, st)
+                })
+                .collect();
+            all.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
             let page_sz = guard.sandbox_page_size.max(1);
-            let items: Vec<Value> = all.iter().skip(offset).take(page_sz).cloned().collect();
-            let next_cursor = if offset + items.len() < all.len() {
-                Some((offset + items.len()).to_string())
+            let mut items: Vec<Value> = all.iter().skip(offset).take(page_sz).cloned().collect();
+            if offset > 0
+                && let Some(ref dup_id) = guard.duplicate_list_id_on_next_page
+                && let Some(dup_sb) = guard.sandboxes.get(dup_id)
+            {
+                let st = dup_sb
+                    .list_state_override
+                    .as_deref()
+                    .unwrap_or(&dup_sb.state);
+                items.insert(0, sandbox_to_json_with_state(dup_sb, st));
+            }
+            let next_cursor = if offset + page_sz < all.len() {
+                Some((offset + page_sz).to_string())
             } else {
                 None
             };
@@ -708,6 +758,9 @@ fn handle_mock_request(
                         .collect()
                 })
                 .unwrap_or_default();
+            let visibility_delay = guard.next_create_visibility_delay;
+            guard.next_create_visibility_delay = 0;
+            let list_state_override = guard.next_create_list_state.take();
             let sb = MockSandbox {
                 id: id.clone(),
                 name: v["name"].as_str().unwrap_or(&id).to_string(),
@@ -721,6 +774,12 @@ fn handle_mock_request(
                 auto_stop_interval: v["autoStopInterval"].as_u64(),
                 auto_archive_interval: v["autoArchiveInterval"].as_u64(),
                 unarchive_polls_left: 0,
+                list_state_override,
+                list_visibility_polls_left: visibility_delay,
+                delete_polls_left: 0,
+                delete_terminal_state: None,
+                error_reason: None,
+                get_status_override: None,
             };
             let out = sandbox_to_json(&sb).to_string();
             guard.sandboxes.insert(id, sb);
@@ -728,20 +787,50 @@ fn handle_mock_request(
         }
         ("GET", p) if p.starts_with("/sandbox/") => {
             let id = pct_decode(&p["/sandbox/".len()..]);
-            if let Some(sb) = guard.sandboxes.get_mut(&id) {
-                if sb.state == "restoring" {
-                    if sb.unarchive_polls_left == 0 {
-                        sb.state = "started".to_string();
+            guard.hydrated_sandbox_ids.push(id.clone());
+            let mut remove_after = false;
+            let resp = if let Some(sb) = guard.sandboxes.get_mut(&id) {
+                if let Some((status, ref body)) = sb.get_status_override {
+                    Some((status, body.clone()))
+                } else if sb.state == "destroying" {
+                    if sb.delete_polls_left == 0 {
+                        match sb.delete_terminal_state.clone() {
+                            Some(term) => {
+                                sb.state = term;
+                                Some(("200 OK", sandbox_to_json(sb).to_string()))
+                            }
+                            None => {
+                                remove_after = true;
+                                None
+                            }
+                        }
                     } else {
-                        sb.unarchive_polls_left -= 1;
+                        sb.delete_polls_left -= 1;
+                        Some(("200 OK", sandbox_to_json(sb).to_string()))
                     }
+                } else {
+                    if sb.state == "restoring" {
+                        if sb.unarchive_polls_left == 0 {
+                            sb.state = "started".to_string();
+                        } else {
+                            sb.unarchive_polls_left -= 1;
+                        }
+                    }
+                    Some(("200 OK", sandbox_to_json(sb).to_string()))
                 }
-                return ("200 OK", sandbox_to_json(sb).to_string());
+            } else {
+                None
+            };
+            if remove_after {
+                guard.sandboxes.remove(&id);
             }
-            (
-                "404 Not Found",
-                json!({"statusCode": 404, "message": "Sandbox not found"}).to_string(),
-            )
+            match resp {
+                Some(r) => r,
+                None => (
+                    "404 Not Found",
+                    json!({"statusCode": 404, "message": "Sandbox not found"}).to_string(),
+                ),
+            }
         }
         ("POST", p) if p.starts_with("/sandbox/") && p.ends_with("/start") => {
             let id = pct_decode(&p["/sandbox/".len()..p.len() - "/start".len()]);
@@ -766,7 +855,12 @@ fn handle_mock_request(
         }
         ("DELETE", p) if p.starts_with("/sandbox/") => {
             let id = pct_decode(&p["/sandbox/".len()..]);
-            if guard.sandboxes.remove(&id).is_some() {
+            if let Some(sb) = guard.sandboxes.get_mut(&id) {
+                if sb.delete_polls_left > 0 || sb.delete_terminal_state.is_some() {
+                    sb.state = "destroying".to_string();
+                    return ("200 OK", json!({"deleted": true}).to_string());
+                }
+                guard.sandboxes.remove(&id);
                 return ("200 OK", json!({"deleted": true}).to_string());
             }
             ("404 Not Found", json!({"statusCode": 404}).to_string())
@@ -1983,6 +2077,618 @@ exit 0
         redact_err.contains("<redacted>"),
         "expected <redacted> marker in SSH stderr error: {redact_err}"
     );
+
+    srv.abort();
+}
+
+fn make_mock_sandbox(
+    id: &str,
+    state: &str,
+    target: &str,
+    managed: bool,
+    kind: &str,
+    worktree_hash: &str,
+    repo_id: &str,
+) -> MockSandbox {
+    let mut labels = BTreeMap::new();
+    if managed {
+        labels.insert("dev.offrig.managed".to_string(), "true".to_string());
+    }
+    labels.insert("dev.offrig.kind".to_string(), kind.to_string());
+    labels.insert("dev.offrig.worktree".to_string(), worktree_hash.to_string());
+    labels.insert("dev.offrig.repo".to_string(), repo_id.to_string());
+    labels.insert(
+        "dev.offrig.env_hash".to_string(),
+        "a1b2c3d4e5f6".to_string(),
+    );
+    labels.insert("dev.offrig.arch".to_string(), "x86_64".to_string());
+    MockSandbox {
+        id: id.to_string(),
+        name: format!("offrig-sb-{id}"),
+        state: state.to_string(),
+        snapshot: "offrig-base-amd64-a1b2c3d4e5f6-c2m4d10".to_string(),
+        target: target.to_string(),
+        cpu: 2,
+        memory: 4,
+        disk: 10,
+        labels,
+        auto_stop_interval: Some(15),
+        auto_archive_interval: Some(10080),
+        unarchive_polls_left: 0,
+        list_state_override: None,
+        list_visibility_polls_left: 0,
+        delete_polls_left: 0,
+        delete_terminal_state: None,
+        error_reason: None,
+        get_status_override: None,
+    }
+}
+
+#[tokio::test]
+async fn daytona_list_sandboxes_hydrates_stale_state_preserves_order_dedupes_and_skips_filtered() {
+    let secret = "dtn_list_hydrate_secret_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh_tok_hyd")));
+    {
+        let mut g = state.lock().unwrap();
+        g.sandbox_page_size = 2; // Force multi-page cursor pagination.
+
+        let mut sb1 =
+            make_mock_sandbox("sb-01", "stopped", "us", true, "sandbox", "wt-a", "repo-a");
+        sb1.list_state_override = Some("started".to_string()); // Stale after stop_sandbox.
+
+        let mut sb2 =
+            make_mock_sandbox("sb-02", "started", "us", true, "sandbox", "wt-a", "repo-a");
+        sb2.list_state_override = Some("stopped".to_string()); // Stale after start_sandbox.
+
+        let mut sb3 =
+            make_mock_sandbox("sb-03", "started", "us", true, "sandbox", "wt-a", "repo-a");
+        sb3.list_state_override = Some("archived".to_string()); // Stale after unarchive start_sandbox.
+
+        let sb4_unmanaged =
+            make_mock_sandbox("sb-04", "started", "us", false, "sandbox", "wt-a", "repo-a");
+        let sb5_wrong_region =
+            make_mock_sandbox("sb-05", "started", "eu", true, "sandbox", "wt-a", "repo-a");
+        let sb6_wrong_wt = make_mock_sandbox(
+            "sb-06", "started", "us", true, "sandbox", "wt-other", "repo-a",
+        );
+        let sb7_ephemeral =
+            make_mock_sandbox("sb-07", "started", "us", true, "isolated", "wt-a", "repo-a");
+        let sb8_wrong_repo = make_mock_sandbox(
+            "sb-08",
+            "started",
+            "us",
+            true,
+            "sandbox",
+            "wt-a",
+            "repo-other",
+        );
+
+        for sb in [
+            sb1,
+            sb2,
+            sb3,
+            sb4_unmanaged,
+            sb5_wrong_region,
+            sb6_wrong_wt,
+            sb7_ephemeral,
+            sb8_wrong_repo,
+        ] {
+            g.sandboxes.insert(sb.id.clone(), sb);
+        }
+        // Duplicate `sb-01` across cursor pages to verify dedup preserves first-seen order.
+        g.duplicate_list_id_on_next_page = Some("sb-01".to_string());
+    }
+
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+
+    let listed = prov
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some("wt-a".to_string()),
+            repo_id: Some("repo-a".to_string()),
+            include_ephemeral: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let got: Vec<(&str, SandboxState)> = listed
+        .iter()
+        .map(|s| (s.id.0.as_str(), s.state.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("sb-01", SandboxState::Stopped),
+            ("sb-02", SandboxState::Running),
+            ("sb-03", SandboxState::Running),
+        ],
+        "expected deterministic first-seen order with authoritative hydrated states"
+    );
+
+    // Filtered-out Sandboxes must NEVER be hydrated, and deduplicated `sb-01` hydrated once.
+    let mut hydrated = state.lock().unwrap().hydrated_sandbox_ids.clone();
+    hydrated.sort();
+    assert_eq!(
+        hydrated,
+        vec!["sb-01", "sb-02", "sb-03"],
+        "must hydrate only matched, deduplicated candidates"
+    );
+
+    // Verify immediate stop_sandbox -> list_sandboxes reconciliation when list stays stale `"started"`.
+    {
+        let mut g = state.lock().unwrap();
+        g.sandboxes.get_mut("sb-02").unwrap().list_state_override = Some("started".to_string());
+    }
+    prov.stop_sandbox(&SandboxId("sb-02".to_string()))
+        .await
+        .unwrap();
+    let after_stop = prov
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some("wt-a".to_string()),
+            repo_id: Some("repo-a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sb2_after = after_stop.iter().find(|s| s.id.0 == "sb-02").unwrap();
+    assert_eq!(sb2_after.state, SandboxState::Stopped);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn daytona_list_sandboxes_hydration_drops_404_and_destroying_destroyed_deleted() {
+    let secret = "dtn_list_drop_secret_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh_tok_drop")));
+    {
+        let mut g = state.lock().unwrap();
+
+        let live = make_mock_sandbox("sb-1-live", "started", "us", true, "sandbox", "wt-1", "r1");
+
+        let mut gone_404 =
+            make_mock_sandbox("sb-2-404", "started", "us", true, "sandbox", "wt-1", "r1");
+        gone_404.get_status_override = Some((
+            "404 Not Found",
+            json!({"statusCode": 404, "message": "Sandbox not found"}).to_string(),
+        ));
+
+        let mut destroying = make_mock_sandbox(
+            "sb-3-destroying",
+            "destroying",
+            "us",
+            true,
+            "sandbox",
+            "wt-1",
+            "r1",
+        );
+        destroying.list_state_override = Some("started".to_string());
+
+        let mut destroyed = make_mock_sandbox(
+            "sb-4-destroyed",
+            "destroyed",
+            "us",
+            true,
+            "sandbox",
+            "wt-1",
+            "r1",
+        );
+        destroyed.list_state_override = Some("started".to_string());
+
+        let mut deleted = make_mock_sandbox(
+            "sb-5-deleted",
+            "deleted",
+            "us",
+            true,
+            "sandbox",
+            "wt-1",
+            "r1",
+        );
+        deleted.list_state_override = Some("started".to_string());
+
+        for sb in [live, gone_404, destroying, destroyed, deleted] {
+            g.sandboxes.insert(sb.id.clone(), sb);
+        }
+    }
+
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+
+    let listed = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id.0, "sb-1-live");
+    assert_eq!(listed[0].state, SandboxState::Running);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn daytona_list_sandboxes_hydration_fails_closed_on_non_404_errors() {
+    let secret = "dtn_list_fail_closed_secret_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh_tok_err")));
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+
+    // 1. Persistent HTTP 500 on hydration (after retries) propagates Err instead of stale list DTO.
+    {
+        let mut g = state.lock().unwrap();
+        let mut sb_500 =
+            make_mock_sandbox("sb-500", "started", "us", true, "sandbox", "wt-err", "r1");
+        sb_500.get_status_override = Some((
+            "500 Internal Server Error",
+            json!({"statusCode": 500, "message": "upstream failure"}).to_string(),
+        ));
+        g.sandboxes.insert(sb_500.id.clone(), sb_500);
+    }
+    let err_500 = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err_500.to_string().contains("500"),
+        "expected HTTP 500 hydration error, got: {err_500}"
+    );
+
+    // 2. HTTP 401 on hydration fails closed with redacted Transport error.
+    {
+        let mut g = state.lock().unwrap();
+        g.sandboxes.clear();
+        let mut sb_401 =
+            make_mock_sandbox("sb-401", "started", "us", true, "sandbox", "wt-err", "r1");
+        sb_401.get_status_override = Some((
+            "401 Unauthorized",
+            json!({"statusCode": 401, "message": format!("rejected {secret}")}).to_string(),
+        ));
+        g.sandboxes.insert(sb_401.id.clone(), sb_401);
+    }
+    let err_401 = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_401, ProviderError::Transport(_)),
+        "expected Transport error on 401 hydration, got: {err_401:?}"
+    );
+    let err_401_msg = err_401.to_string();
+    assert!(
+        !err_401_msg.contains(secret),
+        "secret leaked: {err_401_msg}"
+    );
+    assert!(
+        err_401_msg.contains("<redacted>"),
+        "expected <redacted> marker: {err_401_msg}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn daytona_delete_sandbox_polls_past_destroying_fails_fast_on_error_and_times_out() {
+    let secret = "dtn_delete_poll_secret_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh_tok_del")));
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url.clone(),
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+
+    // 1. Polls past `destroying` until 404.
+    {
+        let mut g = state.lock().unwrap();
+        let mut sb = make_mock_sandbox("sb-del-404", "started", "us", true, "sandbox", "wt", "r");
+        sb.delete_polls_left = 1;
+        sb.delete_terminal_state = None;
+        g.sandboxes.insert(sb.id.clone(), sb);
+    }
+    prov.delete_sandbox(&SandboxId("sb-del-404".to_string()))
+        .await
+        .unwrap();
+    assert!(
+        !state.lock().unwrap().sandboxes.contains_key("sb-del-404"),
+        "sb-del-404 should have been polled until 404 removal"
+    );
+
+    // 2. Polls past `destroying` until `destroyed`.
+    {
+        let mut g = state.lock().unwrap();
+        let mut sb = make_mock_sandbox(
+            "sb-del-destroyed",
+            "started",
+            "us",
+            true,
+            "sandbox",
+            "wt",
+            "r",
+        );
+        sb.delete_polls_left = 1;
+        sb.delete_terminal_state = Some("destroyed".to_string());
+        g.sandboxes.insert(sb.id.clone(), sb);
+    }
+    prov.delete_sandbox(&SandboxId("sb-del-destroyed".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .get("sb-del-destroyed")
+            .unwrap()
+            .state,
+        "destroyed"
+    );
+
+    // 3. Fails fast on `destroying -> error` with redacted `errorReason`.
+    {
+        let mut g = state.lock().unwrap();
+        let mut sb = make_mock_sandbox("sb-del-err", "started", "us", true, "sandbox", "wt", "r");
+        sb.delete_polls_left = 1;
+        sb.delete_terminal_state = Some("error".to_string());
+        sb.error_reason = Some(format!("volume detach failed for key {secret}"));
+        g.sandboxes.insert(sb.id.clone(), sb);
+    }
+    let del_err = prov
+        .delete_sandbox(&SandboxId("sb-del-err".to_string()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(del_err, ProviderError::Other(_)),
+        "expected ProviderError::Other on delete error state, got: {del_err:?}"
+    );
+    let del_err_msg = del_err.to_string();
+    assert!(
+        !del_err_msg.contains(secret),
+        "secret leaked in delete errorReason: {del_err_msg}"
+    );
+    assert!(
+        del_err_msg.contains("<redacted>"),
+        "expected <redacted> in delete errorReason: {del_err_msg}"
+    );
+
+    // 4. Maps timeout to `daytona_delete_timeout` / `OFFRIG_DAYTONA_DELETE_TIMEOUT_SECS`.
+    {
+        let mut g = state.lock().unwrap();
+        let mut sb = make_mock_sandbox("sb-del-to", "started", "us", true, "sandbox", "wt", "r");
+        sb.delete_polls_left = 999;
+        sb.delete_terminal_state = None;
+        g.sandboxes.insert(sb.id.clone(), sb);
+    }
+    let prov_short = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap()
+    .with_delete_timeout(std::time::Duration::from_millis(80));
+    let timeout_err = prov_short
+        .delete_sandbox(&SandboxId("sb-del-to".to_string()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            timeout_err,
+            ProviderError::Timeout {
+                limit: "daytona_delete_timeout",
+                env_var: ENV_DAYTONA_DELETE_TIMEOUT_SECS,
+                ..
+            }
+        ),
+        "expected daytona_delete_timeout Timeout error, got: {timeout_err:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn daytona_create_sandbox_visibility_poll_persistent_only_and_best_effort() {
+    let secret = "dtn_create_vis_secret_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh_tok_vis")));
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url.clone(),
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "c1c2c3c4c5c60000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    // Seed an unrelated Sandbox to prove create visibility poll does NOT fan out per-ID GETs.
+    {
+        let mut g = state.lock().unwrap();
+        let other = make_mock_sandbox("sb-other", "started", "us", true, "sandbox", "wt-o", "ro");
+        g.sandboxes.insert(other.id.clone(), other);
+        g.next_create_visibility_delay = 2; // Missing on first list scan, appears on second.
+        g.next_create_list_state = Some("creating".to_string()); // Accepted as visible!
+        g.sandbox_list_queries.clear();
+        g.hydrated_sandbox_ids.clear();
+    }
+
+    // 1. Persistent `SandboxKind::Sandbox`: waits for delayed list appearance cleanly.
+    let persistent = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base.clone(),
+            worktree_hash: "wt-vis-1".to_string(),
+            worktree_path: "/tmp/vis-1".to_string(),
+            repo_id: "repo-vis".to_string(),
+            repo_slug: "repo-vis".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(persistent.state, SandboxState::Running);
+    {
+        let g = state.lock().unwrap();
+        let non_probe_lists = g
+            .sandbox_list_queries
+            .iter()
+            .filter(|q| q.as_str() != "limit=1")
+            .count();
+        assert!(
+            non_probe_lists >= 2,
+            "expected >= 2 non-probe list polls for delayed persistent Sandbox, got {non_probe_lists} ({:?})",
+            g.sandbox_list_queries
+        );
+        assert!(
+            !g.hydrated_sandbox_ids.iter().any(|id| id == "sb-other"),
+            "visibility poll must not hydrate unrelated Sandboxes: {:?}",
+            g.hydrated_sandbox_ids
+        );
+    }
+
+    // 2. Persistent `SandboxKind::Sandbox` with short timeout returns Ok(info) cleanly on timeout.
+    {
+        let mut g = state.lock().unwrap();
+        g.next_create_visibility_delay = 999;
+        g.sandbox_list_queries.clear();
+    }
+    let prov_short_vis = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap()
+    .with_list_visibility_timeout(std::time::Duration::from_millis(80));
+    let timed_out_vis = prov_short_vis
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base.clone(),
+            worktree_hash: "wt-vis-2".to_string(),
+            worktree_path: "/tmp/vis-2".to_string(),
+            repo_id: "repo-vis".to_string(),
+            repo_slug: "repo-vis".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(timed_out_vis.state, SandboxState::Running);
+
+    // 3. `SandboxKind::Isolated` and `SandboxKind::Builder` skip list-visibility polling entirely.
+    for kind in [SandboxKind::Isolated, SandboxKind::Builder] {
+        {
+            let mut g = state.lock().unwrap();
+            g.next_create_visibility_delay = 999;
+            g.sandbox_list_queries.clear();
+        }
+        let created = prov
+            .create_sandbox(&CreateSandboxReq {
+                kind,
+                snapshot: base.clone(),
+                worktree_hash: "wt-vis-ephem".to_string(),
+                worktree_path: "/tmp/vis-ephem".to_string(),
+                repo_id: "repo-vis".to_string(),
+                repo_slug: "repo-vis".to_string(),
+                lock_hash: String::new(),
+                resources: ResourceSpec::default(),
+                docker_mode: DockerMode::Off,
+                allow_host_docker: false,
+                quiet_warnings: true,
+                runtime_policy: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.kind, kind);
+        let non_probe_lists = state
+            .lock()
+            .unwrap()
+            .sandbox_list_queries
+            .iter()
+            .filter(|q| q.as_str() != "limit=1")
+            .count();
+        assert_eq!(
+            non_probe_lists,
+            0,
+            "kind {kind:?} must skip list-visibility polling, saw queries: {:?}",
+            state.lock().unwrap().sandbox_list_queries
+        );
+    }
 
     srv.abort();
 }
