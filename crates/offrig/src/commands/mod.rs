@@ -533,9 +533,10 @@ pub async fn run_snap_with_progress(
             if !*all {
                 snaps.retain(|s| match s.kind {
                     SnapshotKind::Base => true,
-                    SnapshotKind::Deps | SnapshotKind::Saved => {
-                        s.repo.as_deref().is_none_or(|r| r == layout.repo_id)
-                    }
+                    SnapshotKind::Deps | SnapshotKind::Saved => s
+                        .repo
+                        .as_deref()
+                        .is_none_or(|r| crate::provider::repo_id_matches(r, &layout.repo_id)),
                     SnapshotKind::BaseIntermediate => false,
                 });
             }

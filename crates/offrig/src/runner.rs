@@ -1137,7 +1137,9 @@ pub async fn execute_run_core_with_timing(
     .map_err(early_err)?;
 
     let cleanup_id = acquired.ephemeral_id.clone();
-    let res = execute_on_acquired_sandbox_core(
+    let sandbox_id = acquired.sandbox.id.clone();
+    let use_local_lease_refresh = pool.is_none() || req.isolated;
+    let run_fut = execute_on_acquired_sandbox_core(
         provider,
         pool,
         &rig_cfg,
@@ -1151,8 +1153,12 @@ pub async fn execute_run_core_with_timing(
         &mut input_rx,
         timing,
         sink,
-    )
-    .await;
+    );
+    let res = if use_local_lease_refresh {
+        crate::provider::run_with_lease_refresh(provider, &sandbox_id, req.quiet, run_fut).await
+    } else {
+        run_fut.await
+    };
 
     if let Some(iso_id) = cleanup_id {
         let _ =
@@ -3438,22 +3444,29 @@ pub async fn execute_forward_core_with_timing(
         return Err(err);
     }
 
-    let (reason, hold_cap_opt) = tokio::select! {
-        sig = stop_rx.recv() => {
-            match sig {
-                Some(ForwardStopSignal::Interrupted) => ("interrupted", None),
-                Some(ForwardStopSignal::ClientDisconnected) | None => ("client_disconnected", None),
-            }
-        }
-        res = session.await_hold_cap() => {
-            match res {
-                Ok(HoldCapOutcome::Expired { hold_cap_minutes }) => {
-                    ("hold_cap_expired", Some(hold_cap_minutes))
+    let wait_fut = async {
+        tokio::select! {
+            sig = stop_rx.recv() => {
+                match sig {
+                    Some(ForwardStopSignal::Interrupted) => ("interrupted", None),
+                    Some(ForwardStopSignal::ClientDisconnected) | None => ("client_disconnected", None),
                 }
-                Ok(HoldCapOutcome::Released) => ("released", None),
-                Err(_) => ("session_closed", None),
+            }
+            res = session.await_hold_cap() => {
+                match res {
+                    Ok(HoldCapOutcome::Expired { hold_cap_minutes }) => {
+                        ("hold_cap_expired", Some(hold_cap_minutes))
+                    }
+                    Ok(HoldCapOutcome::Released) => ("released", None),
+                    Err(_) => ("session_closed", None),
+                }
             }
         }
+    };
+    let (reason, hold_cap_opt) = if slot.is_none() {
+        crate::provider::run_with_lease_refresh(provider, &sandbox.id, req.json, wait_fut).await
+    } else {
+        wait_fut.await
     };
 
     leases.release().await;

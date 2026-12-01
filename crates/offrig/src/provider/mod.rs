@@ -1,4 +1,5 @@
 pub mod base_image;
+pub mod boat;
 pub mod daytona;
 pub mod docker;
 pub mod fake;
@@ -17,19 +18,22 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
-    DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig, RigProviderConfig,
+    DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig,
+    RigProviderConfig,
 };
 use crate::error::OffrigError;
+use crate::provider::boat::{BoatProvider, BoatProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::ssh::SshDockerTransport;
 pub use crate::provider::ssh::{
-    RemoteSocketProbeResult, check_ssh_binary, check_ssh_connectivity,
+    RemoteSocketProbeResult, check_ssh_binary, check_ssh_connectivity, check_ssh_keygen_binary,
     probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
-    ssh_probe_timeout,
+    resolve_ssh_keygen_bin, ssh_probe_timeout,
 };
 use crate::secrets::{
-    LocalSecretResolver, SecretResolver, SecretValue, effective_daytona_api_key_source,
+    LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
+    effective_daytona_api_key_source,
 };
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
@@ -146,6 +150,7 @@ pub enum ContainerRuntimeKind {
     Docker,
     Podman,
     Daytona,
+    Boat,
     #[default]
     Unknown,
 }
@@ -156,6 +161,7 @@ impl ContainerRuntimeKind {
             Self::Docker => "docker",
             Self::Podman => "podman",
             Self::Daytona => "daytona",
+            Self::Boat => "boat",
             Self::Unknown => "unknown",
         }
     }
@@ -488,6 +494,123 @@ pub trait Provider: Send + Sync {
     fn normalize_resource_spec(&self, spec: &ResourceSpec) -> ResourceSpec {
         spec.clone()
     }
+
+    /// Optional periodic interval at which active-hold owners (**Local daemon** active
+    /// `Run`/tunnel slots, `--no-daemon`/`--isolated` **Runs**, `offrig shell`,
+    /// `offrig sandbox forward`, and Layer-1 **Deps Snapshot** builders) should call
+    /// [`Provider::refresh_lease`] to keep fixed-deadline cloud VMs alive (`ADR-0016`).
+    ///
+    /// Returns `None` by default (`local`, `ssh`, `daytona`) for zero runtime overhead.
+    fn lease_refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Extend an active **Sandbox**'s fixed archival/auto-stop deadline while a **Run**,
+    /// tunnel, or builder is actively using it (`ADR-0016`). Never called on warm idle
+    /// **Local daemon** pooled connections.
+    async fn refresh_lease(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+/// Run `fut` while periodically calling [`Provider::refresh_lease`] on `sandbox_id`
+/// whenever `provider.lease_refresh_interval()` returns `Some(interval)`.
+///
+/// The refresh HTTP call runs concurrently with `fut` so interactive PTY/streaming I/O
+/// never stalls, and drops immediately when `fut` completes. Transient refresh failures
+/// emit a rate-limited warning (unless `quiet`) and never abort `fut`.
+pub async fn run_with_lease_refresh<F, T>(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+    quiet: bool,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(interval) = provider.lease_refresh_interval() else {
+        return fut.await;
+    };
+    let mut fut = Box::pin(fut);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    type LeaseRefreshFut<'a> =
+        Pin<Box<dyn std::future::Future<Output = Result<(), ProviderError>> + Send + 'a>>;
+    let mut in_flight: Option<LeaseRefreshFut<'_>> = None;
+    let mut last_warn: Option<std::time::Instant> = None;
+
+    loop {
+        if let Some(ref mut refresh_fut) = in_flight {
+            tokio::select! {
+                biased;
+                res = &mut fut => return res,
+                refresh_res = refresh_fut.as_mut() => {
+                    in_flight = None;
+                    if let Err(err) = refresh_res
+                        && !quiet
+                        && last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        eprintln!(
+                            "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
+                            sandbox_id.0
+                        );
+                        last_warn = Some(std::time::Instant::now());
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                res = &mut fut => return res,
+                _ = ticker.tick() => {
+                    in_flight = Some(provider.refresh_lease(sandbox_id));
+                }
+            }
+        }
+    }
+}
+
+/// Domain-separated 8-hex-char hash of a canonical `repo_id` used by **Providers** with
+/// tight **Snapshot** name length caps (`BoatProvider`, `ADR-0016`).
+pub fn repo_id_hash8(repo_id: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"offrig-repo-hash-v1\0");
+    hasher.update(repo_id.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    hex[..8].to_string()
+}
+
+/// Compare two `repo_id` values with `"hash:<8hex>"` token support (`ADR-0016`).
+///
+/// - Empty strings never match.
+/// - Exact equality always matches.
+/// - If either side is `"hash:<8hex>"` (8 lowercase ASCII hex chars), matches when the
+///   other side's [`repo_id_hash8`] equals `<8hex>` (or both are equal `"hash:<8hex>"`).
+pub fn repo_id_matches(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let is_lower_hex8 = |s: &str| {
+        s.len() == 8
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+    };
+    if let Some(h) = a.strip_prefix("hash:") {
+        if !is_lower_hex8(h) || b.starts_with("hash:") {
+            return false;
+        }
+        return repo_id_hash8(b) == h;
+    }
+    if let Some(h) = b.strip_prefix("hash:") {
+        if !is_lower_hex8(h) {
+            return false;
+        }
+        return repo_id_hash8(a) == h;
+    }
+    false
 }
 
 /// Minimum lowercase ASCII hex length required for prefix-based hash matching (`ADR-0013`).
@@ -558,6 +681,12 @@ pub struct ProviderRuntimeEnv {
     pub daytona_target_env: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub daytona_api_key: Option<SecretValue>,
+    #[serde(default)]
+    pub boat_api_url_env: Option<String>,
+    #[serde(default)]
+    pub boat_org_env: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub boat_api_key: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -568,6 +697,9 @@ impl ProviderRuntimeEnv {
             daytona_api_url_env: std::env::var(ENV_DAYTONA_API_URL).ok(),
             daytona_target_env: std::env::var(ENV_DAYTONA_TARGET).ok(),
             daytona_api_key: None,
+            boat_api_url_env: std::env::var(ENV_BOAT_API_URL).ok(),
+            boat_org_env: std::env::var(ENV_BOAT_ORG).ok(),
+            boat_api_key: None,
         }
     }
 
@@ -579,18 +711,29 @@ impl ProviderRuntimeEnv {
         }
     }
 
-    /// Snapshot caller env fallbacks and, when `rig` uses `daytona`, resolve its `api_key`
-    /// locally via [`LocalSecretResolver`] so the detached **Local daemon** never depends
-    /// on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`).
+    /// Snapshot caller env fallbacks and, when `rig` uses `daytona` or `boat`, resolve its
+    /// `api_key` locally via [`LocalSecretResolver`] so the detached **Local daemon** never
+    /// depends on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`, `ADR-0016`).
     pub async fn resolve_for_rig(rig: &RigConfig) -> Result<Self, OffrigError> {
         let mut env = Self::from_process_env();
-        if let RigProviderConfig::Daytona { api_key, .. } = &rig.provider {
-            let source = effective_daytona_api_key_source(api_key.as_ref());
-            let resolver = LocalSecretResolver::new();
-            let resolved = resolver
-                .resolve(&format!("rigs.{}.api_key", rig.name), &source)
-                .await?;
-            env.daytona_api_key = Some(resolved);
+        match &rig.provider {
+            RigProviderConfig::Daytona { api_key, .. } => {
+                let source = effective_daytona_api_key_source(api_key.as_ref());
+                let resolver = LocalSecretResolver::new();
+                let resolved = resolver
+                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
+                    .await?;
+                env.daytona_api_key = Some(resolved);
+            }
+            RigProviderConfig::Boat { api_key, .. } => {
+                let source = effective_boat_api_key_source(api_key.as_ref());
+                let resolver = LocalSecretResolver::new();
+                let resolved = resolver
+                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
+                    .await?;
+                env.boat_api_key = Some(resolved);
+            }
+            _ => {}
         }
         Ok(env)
     }
@@ -763,7 +906,62 @@ pub async fn build_provider_for_rig_with_overrides(
             })?;
             Ok(Arc::new(provider))
         }
+        RigProviderConfig::Boat { .. } => {
+            let provider =
+                build_boat_provider_for_rig(rig, runtime_env, ssh_bin, worker_bin).await?;
+            Ok(Arc::new(provider))
+        }
     }
+}
+
+/// Construct a concrete [`BoatProvider`] for a `boat` **Rig** (used both by
+/// [`build_provider_for_rig_with_overrides`] and `offrig rig doctor` account diagnostics).
+pub(crate) async fn build_boat_provider_for_rig(
+    rig: &RigConfig,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: Option<&str>,
+    worker_bin: Option<&std::path::Path>,
+) -> Result<BoatProvider, OffrigError> {
+    let RigProviderConfig::Boat {
+        api_key,
+        api_url,
+        org,
+        machine_type,
+        no_env,
+    } = &rig.provider
+    else {
+        return Err(OffrigError::Config(format!(
+            "Rig `{}` is not a `boat` Rig",
+            rig.name
+        )));
+    };
+    let (eff_url, eff_org) =
+        crate::config::resolve_boat_endpoint(api_url.as_deref(), org.as_deref(), runtime_env)?;
+    let key_source = effective_boat_api_key_source(api_key.as_ref());
+    let resolved_key = match &runtime_env.boat_api_key {
+        Some(k) => k.clone(),
+        None => {
+            let resolver = LocalSecretResolver::new();
+            resolver
+                .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
+                .await?
+        }
+    };
+    let provider = BoatProvider::new(BoatProviderConfig {
+        rig_name: rig.name.clone(),
+        api_url: eff_url,
+        api_key: resolved_key,
+        api_key_descriptor: key_source.descriptor(),
+        org: eff_org,
+        machine_type: machine_type.unwrap_or_default(),
+        idle_minutes: rig.idle_minutes,
+        no_env: *no_env,
+        ssh_bin: ssh_bin.map(str::to_string),
+        ssh_keygen_bin: None,
+        worker_bin: worker_bin.map(PathBuf::from),
+        lease_refresh_override: None,
+    })?;
+    Ok(provider)
 }
 
 #[cfg(test)]
@@ -786,6 +984,28 @@ mod tests {
         assert!(!hash_prefix_matches("a1b2c3d4e5f7", full));
         // Uppercase hex is rejected for prefix mode.
         assert!(!hash_prefix_matches("A1B2C3D4E5F6", full));
+    }
+
+    #[test]
+    fn repo_id_matches_supports_exact_and_hash8_tokens() {
+        assert!(!repo_id_matches("", ""));
+        assert!(!repo_id_matches("repo-1", ""));
+        assert!(repo_id_matches("github-acme-web", "github-acme-web"));
+        assert!(!repo_id_matches("github-acme-web", "github-acme-api"));
+
+        let h = repo_id_hash8("github-acme-web");
+        assert_eq!(h.len(), 8);
+        assert!(
+            h.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        );
+        let tok = format!("hash:{h}");
+        assert!(repo_id_matches(&tok, "github-acme-web"));
+        assert!(repo_id_matches("github-acme-web", &tok));
+        assert!(repo_id_matches(&tok, &tok));
+        assert!(!repo_id_matches(&tok, "github-acme-api"));
+        assert!(!repo_id_matches("hash:short", "github-acme-web"));
+        assert!(!repo_id_matches("hash:ABCDEF12", "github-acme-web"));
     }
 
     #[test]

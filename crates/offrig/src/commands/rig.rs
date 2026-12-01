@@ -10,8 +10,9 @@ use serde::Serialize;
 use crate::cli::{RigCommand, RigProviderArg};
 use crate::config::rig_store::{remove_rig, set_default_rig, upsert_rig};
 use crate::config::{
-    DEFAULT_SSH_DOCKER_SOCKET, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
-    normalize_daytona_api_url, validate_daytona_target, validate_rig_name, validate_socket_path,
+    BoatMachineType, DEFAULT_SSH_DOCKER_SOCKET, MAX_BOAT_IDLE_MINUTES, ResolvedConfig, RigConfig,
+    RigProviderConfig, SecretSource, normalize_boat_api_url, normalize_daytona_api_url,
+    validate_boat_org, validate_daytona_target, validate_rig_name, validate_socket_path,
     validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
@@ -19,9 +20,9 @@ use crate::error::OffrigError;
 use crate::provider::sidecar::{SidecarLocateError, WorkerSidecarLocator};
 use crate::provider::{
     ContainerRuntimeKind, Provider, ProviderRuntimeEnv, SandboxFilter, SnapshotFilter, TargetArch,
-    build_provider_for_rig_with_ssh_bin, check_ssh_binary, check_ssh_connectivity,
-    probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
-    ssh_probe_timeout,
+    build_boat_provider_for_rig, build_provider_for_rig_with_ssh_bin, check_ssh_binary,
+    check_ssh_connectivity, check_ssh_keygen_binary, probe_remote_ssh_socket_candidates,
+    probe_ssh_socket_tunnel, resolve_ssh_bin, resolve_ssh_keygen_bin, ssh_probe_timeout,
 };
 use crate::telemetry::TELEMETRY_SCHEMA_VERSION;
 
@@ -56,6 +57,12 @@ pub struct RigListEntry {
     pub auto_stop_minutes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_archive_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_env: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +254,9 @@ pub async fn run_rig_with_runtime_env(
             target,
             auto_stop_minutes,
             auto_archive_days,
+            org,
+            machine_type,
+            no_env,
             default,
             no_probe,
             force,
@@ -269,6 +279,9 @@ pub async fn run_rig_with_runtime_env(
                     target: target.as_deref(),
                     auto_stop_minutes: *auto_stop_minutes,
                     auto_archive_days: *auto_archive_days,
+                    org: org.as_deref(),
+                    machine_type: machine_type.as_deref(),
+                    no_env: *no_env,
                     set_default: *default,
                     no_probe: *no_probe,
                     force: *force,
@@ -368,23 +381,50 @@ fn run_rig_ls(
     let entries: Vec<RigListEntry> = collect_all_rigs(cfg)
         .into_iter()
         .map(|(rig, implicit)| {
-            let (api_key_source, api_url, target, auto_stop_minutes, auto_archive_days) =
-                match &rig.provider {
-                    RigProviderConfig::Daytona {
-                        api_key,
-                        api_url,
-                        target,
-                        auto_stop_minutes,
-                        auto_archive_days,
-                    } => (
-                        api_key.as_ref().map(SecretSource::descriptor),
-                        api_url.clone(),
-                        target.clone(),
-                        *auto_stop_minutes,
-                        *auto_archive_days,
-                    ),
-                    _ => (None, None, None, None, None),
-                };
+            let (
+                api_key_source,
+                api_url,
+                target,
+                auto_stop_minutes,
+                auto_archive_days,
+                org,
+                machine_type,
+                no_env,
+            ) = match &rig.provider {
+                RigProviderConfig::Daytona {
+                    api_key,
+                    api_url,
+                    target,
+                    auto_stop_minutes,
+                    auto_archive_days,
+                } => (
+                    api_key.as_ref().map(SecretSource::descriptor),
+                    api_url.clone(),
+                    target.clone(),
+                    *auto_stop_minutes,
+                    *auto_archive_days,
+                    None,
+                    None,
+                    None,
+                ),
+                RigProviderConfig::Boat {
+                    api_key,
+                    api_url,
+                    org,
+                    machine_type,
+                    no_env,
+                } => (
+                    api_key.as_ref().map(SecretSource::descriptor),
+                    api_url.clone(),
+                    None,
+                    None,
+                    None,
+                    org.clone(),
+                    machine_type.map(|m| m.as_str().to_string()),
+                    Some(*no_env),
+                ),
+                _ => (None, None, None, None, None, None, None, None),
+            };
             RigListEntry {
                 is_default: rig.name == default_rig,
                 provider: rig.provider_kind().to_string(),
@@ -398,6 +438,9 @@ fn run_rig_ls(
                 target,
                 auto_stop_minutes,
                 auto_archive_days,
+                org,
+                machine_type,
+                no_env,
             }
         })
         .collect();
@@ -429,11 +472,13 @@ fn run_rig_ls(
         } else {
             format!("  {}", e.name)
         };
-        let is_daytona = cfg
-            .rigs
-            .get(&e.name)
-            .is_some_and(|r| matches!(r.provider, RigProviderConfig::Daytona { .. }));
-        let hd = if is_daytona {
+        let is_hosted_cloud = cfg.rigs.get(&e.name).is_some_and(|r| {
+            matches!(
+                r.provider,
+                RigProviderConfig::Daytona { .. } | RigProviderConfig::Boat { .. }
+            )
+        });
+        let hd = if is_hosted_cloud {
             "n/a"
         } else if e.allow_host_docker {
             "allowed"
@@ -464,6 +509,9 @@ struct RigAddParams<'a> {
     target: Option<&'a str>,
     auto_stop_minutes: Option<u64>,
     auto_archive_days: Option<u64>,
+    org: Option<&'a str>,
+    machine_type: Option<&'a str>,
+    no_env: Option<bool>,
     set_default: bool,
     no_probe: bool,
     force: bool,
@@ -498,7 +546,7 @@ async fn run_rig_add(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            reject_daytona_only_flags(&p, "local")?;
+            reject_hosted_only_flags(&p, "local")?;
             if let Some(sock) = p.socket {
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
@@ -525,7 +573,7 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::Ssh => {
-            reject_daytona_only_flags(&p, "ssh")?;
+            reject_hosted_only_flags(&p, "ssh")?;
             let host = p.host.ok_or_else(|| {
                 OffrigError::Cli("`--host <HOST>` is required with `--provider ssh`".to_string())
             })?;
@@ -656,6 +704,7 @@ async fn run_rig_add(
                     "`--allow-host-docker` is not valid with `--provider daytona`".to_string(),
                 ));
             }
+            reject_boat_only_flags(&p, "daytona")?;
             let api_key = if let Some(var) = p.api_key_env {
                 if var.trim().is_empty() {
                     return Err(OffrigError::Cli(
@@ -711,6 +760,92 @@ async fn run_rig_add(
             }
             rig
         }
+        RigProviderArg::Boat => {
+            if p.host.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--host` is only valid with `--provider ssh`".to_string(),
+                ));
+            }
+            if p.socket.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
+                        .to_string(),
+                ));
+            }
+            if p.allow_host_docker {
+                return Err(OffrigError::Cli(
+                    "`--allow-host-docker` is not valid with `--provider boat`".to_string(),
+                ));
+            }
+            reject_daytona_only_flags(&p, "boat")?;
+            if let Some(idle) = p.idle_minutes
+                && idle > MAX_BOAT_IDLE_MINUTES
+            {
+                return Err(OffrigError::Config(format!(
+                    "`--idle-minutes {idle}` exceeds Boat maximum of {MAX_BOAT_IDLE_MINUTES} minutes (30 days; pass `0` to disable auto-stop)"
+                )));
+            }
+            let api_key = if let Some(var) = p.api_key_env {
+                if var.trim().is_empty() {
+                    return Err(OffrigError::Cli(
+                        "`--api-key-env` must not be empty".to_string(),
+                    ));
+                }
+                Some(SecretSource::Env {
+                    var: var.to_string(),
+                })
+            } else if let Some(path) = p.api_key_file {
+                if path.trim().is_empty() {
+                    return Err(OffrigError::Cli(
+                        "`--api-key-file` must not be empty".to_string(),
+                    ));
+                }
+                Some(SecretSource::File {
+                    path: path.to_string(),
+                })
+            } else {
+                None
+            };
+            let api_url = match p.api_url {
+                Some(raw) => Some(normalize_boat_api_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let org = match p.org {
+                Some(raw) => Some(validate_boat_org(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let machine_type = match p.machine_type {
+                Some(raw) => {
+                    Some(BoatMachineType::parse_config_str(raw).map_err(OffrigError::Config)?)
+                }
+                None => None,
+            };
+            let rig = RigConfig {
+                name: p.name.to_string(),
+                provider: RigProviderConfig::Boat {
+                    api_key,
+                    api_url,
+                    org,
+                    machine_type,
+                    no_env: p.no_env.unwrap_or(true),
+                },
+                allow_host_docker: false,
+                idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
+            }
+            rig
+        }
     };
 
     let outcome = upsert_rig(config_path, &rig, p.set_default, p.force)?;
@@ -742,17 +877,23 @@ async fn run_rig_add(
     })
 }
 
-fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+fn reject_hosted_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
     if p.api_key_env.is_some() || p.api_key_file.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, not `{provider}`"
+            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona` or `--provider boat`, not `{provider}`"
         )));
     }
     if p.api_url.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-url` is only valid with `--provider daytona`, not `{provider}`"
+            "`--api-url` is only valid with `--provider daytona` or `--provider boat`, not `{provider}`"
         )));
     }
+    reject_daytona_only_flags(p, provider)?;
+    reject_boat_only_flags(p, provider)?;
+    Ok(())
+}
+
+fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
     if p.target.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--target` is only valid with `--provider daytona`, not `{provider}`"
@@ -766,6 +907,25 @@ fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(),
     if p.auto_archive_days.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--auto-archive-days` is only valid with `--provider daytona`, not `{provider}`"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_boat_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+    if p.org.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--org` is only valid with `--provider boat`, not `{provider}`"
+        )));
+    }
+    if p.machine_type.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--machine-type` is only valid with `--provider boat`, not `{provider}`"
+        )));
+    }
+    if p.no_env.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--no-env` is only valid with `--provider boat`, not `{provider}`"
         )));
     }
     Ok(())
@@ -1168,6 +1328,56 @@ pub async fn diagnose_rig(
                 hint: None,
             });
         }
+        RigProviderConfig::Boat { .. } => {
+            let keygen_bin = resolve_ssh_keygen_bin();
+            match (
+                check_ssh_binary(ssh_bin).await,
+                check_ssh_keygen_binary(&keygen_bin).await,
+            ) {
+                (Ok(ver), Ok(kg)) => checks.push(DoctorCheck {
+                    id: "ssh_binary".to_string(),
+                    status: DoctorCheckStatus::Pass,
+                    detail: format!("{ver} (ssh-keygen: {kg})"),
+                    hint: None,
+                }),
+                (Err(err), _) => {
+                    checks.push(DoctorCheck {
+                        id: "ssh_binary".to_string(),
+                        status: DoctorCheckStatus::Fail,
+                        detail: err,
+                        hint: Some(
+                            "Install OpenSSH client (`ssh`) or set `OFFRIG_SSH_BIN` (required for Boat Worker streams)."
+                                .to_string(),
+                        ),
+                    });
+                }
+                (Ok(_), Err(err)) => {
+                    checks.push(DoctorCheck {
+                        id: "ssh_binary".to_string(),
+                        status: DoctorCheckStatus::Fail,
+                        detail: err,
+                        hint: Some(
+                            "Install `ssh-keygen` or set `OFFRIG_SSH_KEYGEN_BIN` (required to generate Boat's isolated ed25519 keypair)."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not pre-tested for boat (authorizes offrig's managed ed25519 key per Sandbox via POST /sshkey)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail:
+                    "not required for boat Rig (uses REST API v1 + per-Sandbox SSH Worker stream)"
+                        .to_string(),
+                hint: None,
+            });
+        }
         RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
@@ -1192,16 +1402,36 @@ pub async fn diagnose_rig(
 
     // 6. daemon_reachable
     let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
+    let is_boat = matches!(rig.provider, RigProviderConfig::Boat { .. });
+    let mut boat_diag: Option<crate::provider::boat::BoatAccountDiagnostics> = None;
     let caps_res = if ssh_ready {
-        match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
-            Ok(p) => {
-                let t0 = Instant::now();
-                p.probe()
-                    .await
-                    .map(|c| (c, t0.elapsed().as_millis()))
-                    .map_err(|e| e.to_string())
+        if is_boat {
+            match build_boat_provider_for_rig(rig, runtime_env, Some(ssh_bin), None).await {
+                Ok(boat_prov) => {
+                    let t0 = Instant::now();
+                    match boat_prov.diagnose_account().await {
+                        Ok(diag) => {
+                            let ms = t0.elapsed().as_millis();
+                            let caps = diag.capabilities.clone();
+                            boat_diag = Some(diag);
+                            Ok((caps, ms))
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                Err(err) => Err(err.to_string()),
             }
-            Err(err) => Err(err.to_string()),
+        } else {
+            match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
+                Ok(p) => {
+                    let t0 = Instant::now();
+                    p.probe()
+                        .await
+                        .map(|c| (c, t0.elapsed().as_millis()))
+                        .map_err(|e| e.to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            }
         }
     } else {
         Err("skipped because SSH tunnel checks failed".to_string())
@@ -1209,21 +1439,44 @@ pub async fn diagnose_rig(
 
     let caps = match caps_res {
         Ok((c, ms)) => {
-            checks.push(DoctorCheck {
-                id: "daemon_reachable".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: format!(
-                    "{} {} reachable in {ms} ms",
-                    c.runtime_kind.as_str(),
-                    c.runtime_version.as_deref().unwrap_or("unknown")
-                ),
-                hint: None,
-            });
+            if let Some(ref diag) = boat_diag
+                && !diag.can_start
+            {
+                let reason = diag
+                    .start_blocked_reason
+                    .as_deref()
+                    .or(diag.billing_status.as_deref())
+                    .unwrap_or("sandbox starts blocked by account limits/billing");
+                checks.push(DoctorCheck {
+                    id: "daemon_reachable".to_string(),
+                    status: DoctorCheckStatus::Fail,
+                    detail: format!(
+                        "boat API reachable in {ms} ms, but `canStart = false` ({reason})"
+                    ),
+                    hint: Some(
+                        "Check your boat.dev billing/subscription status or organization wallet (`--org` / `BOAT_ORG`)."
+                            .to_string(),
+                    ),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    id: "daemon_reachable".to_string(),
+                    status: DoctorCheckStatus::Pass,
+                    detail: format!(
+                        "{} {} reachable in {ms} ms",
+                        c.runtime_kind.as_str(),
+                        c.runtime_version.as_deref().unwrap_or("unknown")
+                    ),
+                    hint: None,
+                });
+            }
             Some(c)
         }
         Err(err) => {
             let hint = if is_daytona {
                 "Verify your Daytona API key (`DAYTONA_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `target`."
+            } else if is_boat {
+                "Verify your Boat API key (`BOAT_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `org`."
             } else {
                 "Ensure Docker/Podman is running and accessible at the configured endpoint."
             };
@@ -1314,6 +1567,8 @@ pub async fn diagnose_rig(
             parts.push(if !c.supports_host_docker {
                 if c.runtime_kind == ContainerRuntimeKind::Daytona {
                     "host=unsupported (hosted cloud Sandbox)".to_string()
+                } else if c.runtime_kind == ContainerRuntimeKind::Boat {
+                    "host=unsupported (hosted KVM VM; uses VM-native Docker for dind)".to_string()
                 } else {
                     "host=unsupported (non-Unix transport)".to_string()
                 }
@@ -1347,7 +1602,34 @@ pub async fn diagnose_rig(
     // 10. runtime_compatibility
     match &caps {
         Some(c) => {
-            if c.runtime_kind == ContainerRuntimeKind::Daytona {
+            if c.runtime_kind == ContainerRuntimeKind::Boat {
+                if let Some(ref diag) = boat_diag
+                    && diag.zero_data_retention == Some(true)
+                {
+                    checks.push(DoctorCheck {
+                        id: "runtime_compatibility".to_string(),
+                        status: DoctorCheckStatus::Warn,
+                        detail: "boat.dev account has `zeroDataRetention = true` (stopped Sandboxes cannot be resumed; only active Runs and Saved Snapshots persist)".to_string(),
+                        hint: Some(
+                            "Use `--isolated` or disable zero data retention in boat.dev account settings if you want resumable persistent Worktree Sandboxes."
+                                .to_string(),
+                        ),
+                    });
+                } else {
+                    let tiers = boat_diag
+                        .as_ref()
+                        .map(|d| d.available_tiers_summary())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    checks.push(DoctorCheck {
+                        id: "runtime_compatibility".to_string(),
+                        status: DoctorCheckStatus::Pass,
+                        detail: format!(
+                            "boat KVM VM runtime (live_snapshot=yes, resize=yes via stop+resume, available_tiers=[{tiers}])"
+                        ),
+                        hint: None,
+                    });
+                }
+            } else if c.runtime_kind == ContainerRuntimeKind::Daytona {
                 let live_snap = if c.supports_live_snapshot {
                     "yes"
                 } else {
@@ -1528,6 +1810,9 @@ mod tests {
                 target: Some("us".to_string()),
                 auto_stop_minutes: Some(15),
                 auto_archive_days: Some(7),
+                org: None,
+                machine_type: None,
+                no_env: None,
                 default: false,
                 no_probe: true,
                 force: false,
@@ -1786,6 +2071,9 @@ echo "OK:{mock_sock}"
                 target: None,
                 auto_stop_minutes: None,
                 auto_archive_days: None,
+                org: None,
+                machine_type: None,
+                no_env: None,
                 default: false,
                 no_probe: false,
                 force: false,

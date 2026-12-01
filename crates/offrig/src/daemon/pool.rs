@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -93,13 +93,23 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        runtime_env.daytona_api_key.as_ref().map(|k| {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"offrig-daemon-cred-v1\0");
-            hasher.update(&self.cred_salt);
+        if runtime_env.daytona_api_key.is_none() && runtime_env.boat_api_key.is_none() {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"offrig-daemon-cred-v2\0");
+        hasher.update(&self.cred_salt);
+        if let Some(ref k) = runtime_env.daytona_api_key {
+            hasher.update(b"daytona\0");
             hasher.update(k.expose().as_bytes());
-            *hasher.finalize().as_bytes()
-        })
+            hasher.update(b"\0");
+        }
+        if let Some(ref k) = runtime_env.boat_api_key {
+            hasher.update(b"boat\0");
+            hasher.update(k.expose().as_bytes());
+            hasher.update(b"\0");
+        }
+        Some(*hasher.finalize().as_bytes())
     }
 }
 
@@ -207,6 +217,7 @@ struct SlotInner {
     remote_manifest_digest: Option<[u8; 32]>,
     remote_git_digest: Option<[u8; 32]>,
     last_used_at: Instant,
+    last_lease_refresh_at: Instant,
 }
 
 /// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
@@ -222,6 +233,8 @@ pub struct PooledSlot {
     /// Held ONLY across delta push and **Write-back** — NEVER during command execution.
     sync_gate: Mutex<()>,
     active_runs: AtomicUsize,
+    lease_refresh_in_flight: Arc<AtomicBool>,
+    last_lease_warn: Arc<StdMutex<Option<Instant>>>,
     inner: Mutex<SlotInner>,
 }
 
@@ -234,6 +247,7 @@ impl PooledSlot {
         tunnels: Arc<TunnelManager>,
         git_bridge: Arc<DaemonGitCredentialBridge>,
     ) -> Self {
+        let now = Instant::now();
         Self {
             rig,
             endpoint_fingerprint,
@@ -244,11 +258,14 @@ impl PooledSlot {
             connect_lock: Mutex::new(()),
             sync_gate: Mutex::new(()),
             active_runs: AtomicUsize::new(0),
+            lease_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            last_lease_warn: Arc::new(StdMutex::new(None)),
             inner: Mutex::new(SlotInner {
                 session: None,
                 remote_manifest_digest: None,
                 remote_git_digest: None,
-                last_used_at: Instant::now(),
+                last_used_at: now,
+                last_lease_refresh_at: now,
             }),
         }
     }
@@ -457,6 +474,7 @@ impl Drop for ActiveRunGuard {
 pub struct DaemonPool {
     max_watches: usize,
     slots: Mutex<HashMap<(String, String, String), Arc<PooledSlot>>>,
+    rig_providers: Mutex<HashMap<(String, String), Arc<dyn Provider>>>,
     watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
     git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
     tunnels: Arc<TunnelManager>,
@@ -473,6 +491,7 @@ impl DaemonPool {
         Self {
             max_watches: max_watches.max(1),
             slots: Mutex::new(HashMap::new()),
+            rig_providers: Mutex::new(HashMap::new()),
             watches: Mutex::new(HashMap::new()),
             git_caches: Mutex::new(HashMap::new()),
             tunnels: TunnelManager::new(),
@@ -481,6 +500,92 @@ impl DaemonPool {
             active_runs: Arc::new(AtomicUsize::new(0)),
             last_activity_at: StdMutex::new(now),
             started_at: now,
+        }
+    }
+
+    /// Record the active [`Provider`] handle for `(rig, endpoint_fingerprint)` so
+    /// [`Self::refresh_active_leases`] can extend active **Sandbox** leases during
+    /// **Runs** and tunnels (`ADR-0016`).
+    pub async fn register_rig_provider(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        provider: Arc<dyn Provider>,
+    ) {
+        let mut guard = self.rig_providers.lock().await;
+        guard.insert(
+            (rig.to_string(), endpoint_fingerprint.to_string()),
+            provider,
+        );
+    }
+
+    /// Refresh cloud **Sandbox** leases for pooled slots that currently have at least one
+    /// active **Run** or tunnel (`active_runs > 0 || active_tunnels > 0`). Warm idle pooled
+    /// connections never trigger lease refreshes (`ADR-0016`).
+    pub async fn refresh_active_leases(&self) {
+        let active_slots: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard
+                .values()
+                .filter(|s| s.active_runs() > 0 || s.active_tunnels() > 0)
+                .cloned()
+                .collect()
+        };
+        if active_slots.is_empty() {
+            return;
+        }
+        let providers: HashMap<(String, String), Arc<dyn Provider>> = {
+            let guard = self.rig_providers.lock().await;
+            guard.clone()
+        };
+        for slot in active_slots {
+            let Some(provider) = providers
+                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(interval) = provider.lease_refresh_interval() else {
+                continue;
+            };
+            let due = {
+                let guard = slot.inner.lock().await;
+                guard.last_lease_refresh_at.elapsed() >= interval
+            };
+            if !due {
+                continue;
+            }
+            if slot
+                .lease_refresh_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let slot_clone = Arc::clone(&slot);
+            tokio::spawn(async move {
+                let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
+                match provider.refresh_lease(&sandbox_id).await {
+                    Ok(()) => {
+                        let mut guard = slot_clone.inner.lock().await;
+                        guard.last_lease_refresh_at = Instant::now();
+                    }
+                    Err(err) => {
+                        let mut warn_guard =
+                            slot_clone.last_lease_warn.lock().expect("lease warn mutex");
+                        if warn_guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                            eprintln!(
+                                "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
+                                sandbox_id.0
+                            );
+                            *warn_guard = Some(Instant::now());
+                        }
+                    }
+                }
+                slot_clone
+                    .lease_refresh_in_flight
+                    .store(false, Ordering::Release);
+            });
         }
     }
 
@@ -603,6 +708,8 @@ impl DaemonPool {
         for slot in removed {
             slot.shutdown().await;
         }
+        let mut provs = self.rig_providers.lock().await;
+        provs.retain(|(r, fp), _| r != rig || fp == active_fingerprint);
     }
 
     /// Return the live watched index for `layout`, LRU-evicting the oldest **idle**
@@ -695,6 +802,10 @@ impl DaemonPool {
         for slot in removed {
             slot.shutdown().await;
         }
+        if sandbox_id.is_none() && worktree_hash.is_none() {
+            let mut provs = self.rig_providers.lock().await;
+            provs.retain(|(r, _), _| r != rig);
+        }
     }
 
     /// Coalesce idle filesystem watcher events without touching activity timestamps.
@@ -749,6 +860,7 @@ impl DaemonPool {
         for slot in slots {
             slot.shutdown().await;
         }
+        self.rig_providers.lock().await.clear();
         self.watches.lock().await.clear();
     }
 

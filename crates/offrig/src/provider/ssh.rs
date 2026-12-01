@@ -23,6 +23,8 @@ use crate::provider::{DockerTransport, ProviderError};
 
 /// Environment variable overriding the `ssh` binary path (useful for tests or custom OpenSSH).
 pub const ENV_OFFRIG_SSH_BIN: &str = "OFFRIG_SSH_BIN";
+/// Environment variable overriding the `ssh-keygen` binary path (used by `BoatProvider`).
+pub const ENV_OFFRIG_SSH_KEYGEN_BIN: &str = "OFFRIG_SSH_KEYGEN_BIN";
 const SSH_STDERR_RING_LIMIT: usize = 4 * 1024;
 const MAX_XDG_DIR_BYTES: usize = 40;
 const CONTROL_PERSIST_SECS: u64 = 600;
@@ -48,6 +50,16 @@ pub fn resolve_ssh_bin() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ssh".to_string())
+}
+
+/// Resolve the `ssh-keygen` binary to invoke (`OFFRIG_SSH_KEYGEN_BIN` if non-empty,
+/// otherwise `"ssh-keygen"`).
+pub fn resolve_ssh_keygen_bin() -> String {
+    std::env::var(ENV_OFFRIG_SSH_KEYGEN_BIN)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ssh-keygen".to_string())
 }
 
 /// Resolve and verify a short, private (`0700`), user-owned, non-symlink directory for
@@ -697,6 +709,44 @@ pub async fn check_ssh_binary(ssh_bin: &str) -> Result<String, String> {
         })
     } else {
         Err(format!("`{ssh_bin} -V` exited with {}: {line}", out.status))
+    }
+}
+
+/// Check that `ssh-keygen` is executable (`BoatProvider` uses it to lazily generate
+/// its isolated ed25519 keypair under `<cache_dir>/boat_id_ed25519`).
+pub async fn check_ssh_keygen_binary(keygen_bin: &str) -> Result<String, String> {
+    let out = Command::new(keygen_bin)
+        .arg("-?")
+        .env("OFFRIG_SHIM", "off")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| format!("failed executing `{keygen_bin}`: {err}"))?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if matches!(out.status.code(), Some(126) | Some(127)) {
+        return Err(format!(
+            "`{keygen_bin}` is not executable (status {})",
+            out.status
+        ));
+    }
+    if out.status.success() || combined.to_ascii_lowercase().contains("usage:") {
+        Ok(keygen_bin.to_string())
+    } else {
+        let first = combined
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        Err(format!(
+            "`{keygen_bin} -?` exited unexpectedly with status {}: {first}",
+            out.status
+        ))
     }
 }
 

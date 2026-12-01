@@ -1044,6 +1044,7 @@ async fn daytona_probe_regions_auth_redaction_and_rig_cli_doctor() {
         daytona_api_url_env: None,
         daytona_target_env: None,
         daytona_api_key: Some(SecretValue::new(secret.to_string())),
+        ..ProviderRuntimeEnv::default()
     };
     let add = run_rig_with_runtime_env(
         &RigCommand::Add {
@@ -1059,6 +1060,9 @@ async fn daytona_probe_regions_auth_redaction_and_rig_cli_doctor() {
             target: Some("us".to_string()),
             auto_stop_minutes: Some(15),
             auto_archive_days: Some(7),
+            org: None,
+            machine_type: None,
+            no_env: None,
             default: true,
             no_probe: false,
             force: false,

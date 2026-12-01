@@ -15,7 +15,7 @@ use toml::Spanned;
 use crate::cli::resolve_env_flags;
 use crate::error::OffrigError;
 use crate::provider::{ProviderRuntimeEnv, ResourceSpec};
-use crate::secrets::effective_daytona_api_key_source;
+use crate::secrets::{effective_boat_api_key_source, effective_daytona_api_key_source};
 
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
 pub const DEFAULT_GIT_MAX_BYTES: u64 = 104_857_600;
@@ -31,6 +31,11 @@ pub const DEFAULT_SSH_DOCKER_SOCKET: &str = "/var/run/docker.sock";
 pub const DEFAULT_DAYTONA_API_URL: &str = "https://app.daytona.io/api";
 pub const ENV_DAYTONA_API_URL: &str = "DAYTONA_API_URL";
 pub const ENV_DAYTONA_TARGET: &str = "DAYTONA_TARGET";
+pub const DEFAULT_BOAT_API_URL: &str = "https://boat.dev/api/v1";
+pub const ENV_BOAT_API_URL: &str = "BOAT_API_URL";
+pub const ENV_BOAT_ORG: &str = "BOAT_ORG";
+/// Maximum `idle_minutes` accepted by `boat.dev` (`ttlSeconds <= 2_592_000`, 30 days).
+pub const MAX_BOAT_IDLE_MINUTES: u64 = 43_200;
 pub const DEFAULT_SHIM_MAX_LOCAL_CONCURRENT: usize = 2;
 pub const MAX_SHIM_LOCAL_CONCURRENT: usize = 256;
 pub const DEFAULT_SHIM_MAX_LOAD_RATIO: f64 = 0.75;
@@ -106,6 +111,107 @@ pub fn validate_daytona_target(raw: &str) -> Result<String, String> {
         return Err("`target` must not contain control characters, tabs, or newlines".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+/// Validate and normalize a `boat.dev` REST API base URL (same rules as Daytona).
+pub fn normalize_boat_api_url(raw: &str) -> Result<String, String> {
+    normalize_daytona_api_url(raw)
+}
+
+/// Validate a `boat.dev` organization selector (`X-Boat-Org` header value: org id `team_...`,
+/// org name, or `"personal"`).
+pub fn validate_boat_org(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`org` must not be empty".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("`org` must be at most 128 characters".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return Err("`org` must not contain control characters, tabs, or newlines".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Discrete KVM VM machine classes exposed by `boat.dev` Public API v1 (`ADR-0016`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BoatMachineType {
+    Small,
+    #[default]
+    Default,
+    Large,
+    Xlarge,
+}
+
+impl BoatMachineType {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Default, Self::Large, Self::Xlarge];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Default => "default",
+            Self::Large => "large",
+            Self::Xlarge => "xlarge",
+        }
+    }
+
+    pub fn parse_config_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "small" => Ok(Self::Small),
+            "default" => Ok(Self::Default),
+            "large" => Ok(Self::Large),
+            "xlarge" => Ok(Self::Xlarge),
+            other => Err(format!(
+                "invalid Boat `machine_type` `{other}` (expected \"small\", \"default\", \"large\", or \"xlarge\")"
+            )),
+        }
+    }
+
+    pub fn vcpu(self) -> u32 {
+        match self {
+            Self::Small => 2,
+            Self::Default => 4,
+            Self::Large => 8,
+            Self::Xlarge => 16,
+        }
+    }
+
+    pub fn memory_mib(self) -> u64 {
+        match self {
+            Self::Small => 4 * 1024,
+            Self::Default => 8 * 1024,
+            Self::Large => 16 * 1024,
+            Self::Xlarge => 32 * 1024,
+        }
+    }
+
+    pub fn disk_mib(self) -> u64 {
+        match self {
+            Self::Small => 51 * 1024,
+            Self::Default => 51 * 1024,
+            Self::Large => 111 * 1024,
+            Self::Xlarge => 251 * 1024,
+        }
+    }
+
+    pub fn to_resource_spec(self) -> ResourceSpec {
+        ResourceSpec {
+            cpu: Some(self.vcpu()),
+            memory_mib: Some(self.memory_mib()),
+            disk_mib: Some(self.disk_mib()),
+        }
+    }
+}
+
+fn default_boat_no_env() -> bool {
+    true
 }
 
 /// Which of the 3 configuration layers were discovered on disk.
@@ -361,6 +467,17 @@ pub enum RigProviderConfig {
         auto_stop_minutes: Option<u64>,
         auto_archive_days: Option<u64>,
     },
+    Boat {
+        api_key: Option<SecretSource>,
+        #[serde(default)]
+        api_url: Option<String>,
+        #[serde(default)]
+        org: Option<String>,
+        #[serde(default)]
+        machine_type: Option<BoatMachineType>,
+        #[serde(default = "default_boat_no_env")]
+        no_env: bool,
+    },
 }
 
 /// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
@@ -391,6 +508,7 @@ impl RigConfig {
             RigProviderConfig::Local { .. } => "local",
             RigProviderConfig::Ssh { .. } => "ssh",
             RigProviderConfig::Daytona { .. } => "daytona",
+            RigProviderConfig::Boat { .. } => "boat",
         }
     }
 
@@ -403,7 +521,9 @@ impl RigConfig {
     pub fn requires_ssh_client(&self) -> bool {
         matches!(
             self.provider,
-            RigProviderConfig::Ssh { .. } | RigProviderConfig::Daytona { .. }
+            RigProviderConfig::Ssh { .. }
+                | RigProviderConfig::Daytona { .. }
+                | RigProviderConfig::Boat { .. }
         )
     }
 
@@ -429,13 +549,32 @@ impl RigConfig {
                     None => format!("{url} ({key_desc})"),
                 }
             }
+            RigProviderConfig::Boat {
+                api_key,
+                api_url,
+                org,
+                machine_type,
+                ..
+            } => {
+                let url = api_url.as_deref().unwrap_or(DEFAULT_BOAT_API_URL);
+                let key_desc = effective_boat_api_key_source(api_key.as_ref()).descriptor();
+                let mut parts = Vec::new();
+                if let Some(o) = org {
+                    parts.push(format!("org={o}"));
+                }
+                if let Some(mt) = machine_type {
+                    parts.push(format!("type={}", mt.as_str()));
+                }
+                parts.push(key_desc);
+                format!("{url} ({})", parts.join(", "))
+            }
         }
     }
 
     /// Stable non-secret endpoint fingerprint used to key **Local daemon** provider caches
     /// and `DaemonPool` slots so config / `OFFRIG_CONFIG` / `DOCKER_HOST` /
-    /// `DAYTONA_API_URL` / `DAYTONA_TARGET` edits take effect immediately without
-    /// restarting the daemon (never embeds resolved secret values).
+    /// `DAYTONA_API_URL` / `DAYTONA_TARGET` / `BOAT_API_URL` / `BOAT_ORG` edits take effect
+    /// immediately without restarting the daemon (never embeds resolved secret values).
     pub fn endpoint_fingerprint(&self, runtime_env: &ProviderRuntimeEnv) -> String {
         match &self.provider {
             RigProviderConfig::Local { socket: Some(s) } => format!("local:socket:{s}"),
@@ -484,8 +623,80 @@ impl RigConfig {
                 let key_desc = effective_daytona_api_key_source(api_key.as_ref()).descriptor();
                 format!("daytona:{eff_url}:{eff_target_str}:{key_desc}")
             }
+            RigProviderConfig::Boat {
+                api_key,
+                api_url,
+                org,
+                machine_type,
+                no_env,
+            } => {
+                let (eff_url, eff_org) =
+                    resolve_boat_endpoint(api_url.as_deref(), org.as_deref(), runtime_env)
+                        .unwrap_or_else(|_| {
+                            (
+                                api_url
+                                    .as_deref()
+                                    .or(runtime_env.boat_api_url_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(DEFAULT_BOAT_API_URL)
+                                    .to_string(),
+                                org.as_deref()
+                                    .or(runtime_env.boat_org_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                            )
+                        });
+                let eff_org_str = eff_org.as_deref().unwrap_or("personal");
+                let mt = machine_type.unwrap_or_default().as_str();
+                let idle = self
+                    .idle_minutes
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let key_desc = effective_boat_api_key_source(api_key.as_ref()).descriptor();
+                format!("boat:{eff_url}:{eff_org_str}:{mt}:noenv={no_env}:idle={idle}:{key_desc}")
+            }
         }
     }
+}
+
+/// Resolve and validate effective `boat.dev` `(api_url, org)` applying explicit Rig fields,
+/// caller environment fallbacks (`BOAT_API_URL` / `BOAT_ORG`), and defaults.
+pub fn resolve_boat_endpoint(
+    api_url: Option<&str>,
+    org: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<(String, Option<String>), OffrigError> {
+    let eff_url = match api_url {
+        Some(u) => normalize_boat_api_url(u).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .boat_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_boat_api_url(raw)
+                .map_err(|msg| OffrigError::Config(format!("invalid {ENV_BOAT_API_URL}: {msg}")))?,
+            None => DEFAULT_BOAT_API_URL.to_string(),
+        },
+    };
+    let eff_org = match org {
+        Some(o) => Some(validate_boat_org(o).map_err(OffrigError::Config)?),
+        None => match runtime_env
+            .boat_org_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                validate_boat_org(raw)
+                    .map_err(|msg| OffrigError::Config(format!("invalid {ENV_BOAT_ORG}: {msg}")))?,
+            ),
+            None => None,
+        },
+    };
+    Ok((eff_url, eff_org))
 }
 
 /// Resolve and validate effective Daytona `(api_url, target)` applying explicit Rig fields,
@@ -918,9 +1129,13 @@ impl ResolvedConfig {
     pub fn validate_run_activation(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
         let rig = self.resolve_active_rig(effective_rig)?;
         if self.run.docker == DockerMode::Host {
-            if matches!(rig.provider, RigProviderConfig::Daytona { .. }) {
+            if let Some(label) = match rig.provider {
+                RigProviderConfig::Daytona { .. } => Some("Daytona"),
+                RigProviderConfig::Boat { .. } => Some("Boat"),
+                _ => None,
+            } {
                 return Err(OffrigError::Config(format!(
-                    "`run.docker = \"host\"` is not supported on Daytona Rig `{}` \
+                    "`run.docker = \"host\"` is not supported on {label} Rig `{}` \
                      (hosted cloud Sandboxes have no host Docker socket; use `docker = \"dind\"` \
                      or target a `local`/`ssh` Rig)",
                     rig.name
@@ -935,6 +1150,16 @@ impl ResolvedConfig {
                 )));
             }
         }
+        if matches!(rig.provider, RigProviderConfig::Boat { .. }) {
+            let eff_idle = self.effective_idle_minutes(&rig);
+            if eff_idle > MAX_BOAT_IDLE_MINUTES {
+                return Err(OffrigError::Config(format!(
+                    "`idle_minutes = {eff_idle}` exceeds Boat maximum of {MAX_BOAT_IDLE_MINUTES} minutes \
+                     (30 days; adjust `[resources].idle_minutes` or `[rigs.{}].idle_minutes`, or set `0` to disable auto-stop)",
+                    rig.name
+                )));
+            }
+        }
         Ok(rig)
     }
 
@@ -943,9 +1168,9 @@ impl ResolvedConfig {
     pub fn effective_idle_minutes(&self, rig: &RigConfig) -> u64 {
         let default = match rig.provider {
             RigProviderConfig::Local { .. } => DEFAULT_LOCAL_IDLE_MINUTES,
-            RigProviderConfig::Ssh { .. } | RigProviderConfig::Daytona { .. } => {
-                DEFAULT_REMOTE_IDLE_MINUTES
-            }
+            RigProviderConfig::Ssh { .. }
+            | RigProviderConfig::Daytona { .. }
+            | RigProviderConfig::Boat { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
         };
         self.resources
             .idle_minutes
@@ -1121,6 +1346,9 @@ struct RigConfigFile {
     target: Option<Spanned<String>>,
     auto_stop_minutes: Option<Spanned<u64>>,
     auto_archive_days: Option<Spanned<u64>>,
+    org: Option<Spanned<String>>,
+    machine_type: Option<Spanned<String>>,
+    no_env: Option<Spanned<bool>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1506,15 +1734,38 @@ pub(crate) fn validate_user_config_text(path: &Path, src: &str) -> Result<(), Of
     merger.finish().map(|_| ())
 }
 
+fn reject_hosted_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let shared: [(&str, Option<usize>); 2] = [
+        ("api_key", inner.api_key.as_ref().map(|v| v.span().start)),
+        ("api_url", inner.api_url.as_ref().map(|v| v.span().start)),
+    ];
+    for (field, span_start) in shared {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for providers `daytona` and `boat`"),
+            ));
+        }
+    }
+    reject_daytona_only_fields(path, src, name, inner)?;
+    reject_boat_only_fields(path, src, name, inner)?;
+    Ok(())
+}
+
 fn reject_daytona_only_fields(
     path: &Path,
     src: &str,
     name: &str,
     inner: &RigConfigFile,
 ) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 5] = [
-        ("api_key", inner.api_key.as_ref().map(|v| v.span().start)),
-        ("api_url", inner.api_url.as_ref().map(|v| v.span().start)),
+    let checks: [(&str, Option<usize>); 3] = [
         ("target", inner.target.as_ref().map(|v| v.span().start)),
         (
             "auto_stop_minutes",
@@ -1532,6 +1783,33 @@ fn reject_daytona_only_fields(
                 src,
                 pos,
                 format!("`rigs.{name}.{field}` is only valid for provider `daytona`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_boat_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let checks: [(&str, Option<usize>); 3] = [
+        ("org", inner.org.as_ref().map(|v| v.span().start)),
+        (
+            "machine_type",
+            inner.machine_type.as_ref().map(|v| v.span().start),
+        ),
+        ("no_env", inner.no_env.as_ref().map(|v| v.span().start)),
+    ];
+    for (field, span_start) in checks {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for provider `boat`"),
             ));
         }
     }
@@ -1565,7 +1843,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         format!("`rigs.{name}.host` is only valid for provider `ssh`"),
                     ));
                 }
-                reject_daytona_only_fields(path, src, name, inner)?;
+                reject_hosted_only_fields(path, src, name, inner)?;
                 if let Some(socket) = &inner.socket
                     && let Err(msg) = validate_socket_path(socket.get_ref())
                 {
@@ -1608,7 +1886,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         format!("`rigs.{name}`: {msg}"),
                     ));
                 }
-                reject_daytona_only_fields(path, src, name, inner)?;
+                reject_hosted_only_fields(path, src, name, inner)?;
             }
             "daytona" => {
                 if let Some(host) = &inner.host {
@@ -1639,6 +1917,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         ),
                     ));
                 }
+                reject_boat_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -1663,13 +1942,87 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
             }
+            "boat" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!("`rigs.{name}.allow_host_docker` is not valid for provider `boat`"),
+                    ));
+                }
+                reject_daytona_only_fields(path, src, name, inner)?;
+                if let Some(api_key) = &inner.api_key {
+                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
+                }
+                if let Some(api_url) = &inner.api_url
+                    && let Err(msg) = normalize_boat_api_url(api_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(org) = &inner.org
+                    && let Err(msg) = validate_boat_org(org.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        org.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(mt) = &inner.machine_type
+                    && let Err(msg) = BoatMachineType::parse_config_str(mt.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        mt.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(idle) = &inner.idle_minutes
+                    && *idle.get_ref() > MAX_BOAT_IDLE_MINUTES
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        idle.span().start,
+                        format!(
+                            "`rigs.{name}.idle_minutes` exceeds Boat maximum of {MAX_BOAT_IDLE_MINUTES} minutes (30 days; set `0` to disable auto-stop)"
+                        ),
+                    ));
+                }
+            }
             other => {
                 return Err(spanned_error(
                     path,
                     src,
                     inner.provider.span().start,
                     format!(
-                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", or \"daytona\")"
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", or \"boat\")"
                     ),
                 ));
             }
@@ -2004,6 +2357,19 @@ impl ConfigLayerMerger {
                     }),
                     auto_stop_minutes: rig.auto_stop_minutes.map(Spanned::into_inner),
                     auto_archive_days: rig.auto_archive_days.map(Spanned::into_inner),
+                },
+                "boat" => RigProviderConfig::Boat {
+                    api_key: rig.api_key.map(|s| secret_def_to_source(s.into_inner())),
+                    api_url: rig.api_url.map(|s| {
+                        normalize_boat_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    org: rig
+                        .org
+                        .map(|s| validate_boat_org(s.get_ref()).unwrap_or_else(|_| s.into_inner())),
+                    machine_type: rig.machine_type.map(|s| {
+                        BoatMachineType::parse_config_str(s.get_ref()).unwrap_or_default()
+                    }),
+                    no_env: rig.no_env.map(Spanned::into_inner).unwrap_or(true),
                 },
                 other => {
                     return Err(spanned_error(
@@ -3104,15 +3470,31 @@ LOCAL_ONLY = true
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_key = { env = \"K\" }\n",
-            "only valid for provider `daytona`",
+            "only valid for providers `daytona` and `boat`",
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_url = \"https://daytona.example/api\"\n",
-            "only valid for provider `daytona`",
+            "only valid for providers `daytona` and `boat`",
         );
         check_err(
             "[rigs.local]\nprovider = \"local\"\ntarget = \"us\"\n",
             "only valid for provider `daytona`",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\norg = \"personal\"\n",
+            "only valid for provider `boat`",
+        );
+        check_err(
+            "[rigs.boat]\nprovider = \"boat\"\nallow_host_docker = true\n",
+            "not valid for provider `boat`",
+        );
+        check_err(
+            "[rigs.boat]\nprovider = \"boat\"\nmachine_type = \"giant\"\n",
+            "invalid Boat `machine_type`",
+        );
+        check_err(
+            "[rigs.boat]\nprovider = \"boat\"\nidle_minutes = 50000\n",
+            "43200",
         );
         check_err(
             "[rigs.daytona]\nprovider = \"daytona\"\napi_url = \"ftp://daytona.example\"\n",

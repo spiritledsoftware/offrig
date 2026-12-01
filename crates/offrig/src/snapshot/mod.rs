@@ -1000,6 +1000,8 @@ impl<'a> SnapshotStore<'a> {
             Ok(captured)
         };
 
+        let work = crate::provider::run_with_lease_refresh(self.provider, builder_id, quiet, work);
+
         tokio::select! {
             res = work => res,
             _ = sigint.recv() => Err(OffrigError::Cli("Deps Snapshot build interrupted by SIGINT".to_string())),

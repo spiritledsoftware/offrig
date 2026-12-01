@@ -151,6 +151,7 @@ impl BoundDaemonServer {
                 }
                 _ = maintenance_tick.tick() => {
                     pool.coalesce_all_watches().await;
+                    pool.refresh_active_leases().await;
                     pool.evict_idle(watch_ttl).await;
                     if pool.active_runs() == 0
                         && pool.active_tunnels() == 0
@@ -216,7 +217,10 @@ async fn resolve_request_provider(
     let endpoint_fp = rig_cfg.endpoint_fingerprint(runtime_env);
     pool.reconcile_rig_endpoint(&rig_cfg.name, &endpoint_fp)
         .await;
-    factory.provider_for_rig(&rig_cfg, runtime_env).await
+    let provider = factory.provider_for_rig(&rig_cfg, runtime_env).await?;
+    pool.register_rig_provider(&rig_cfg.name, &endpoint_fp, Arc::clone(&provider))
+        .await;
+    Ok(provider)
 }
 
 async fn handle_connection(

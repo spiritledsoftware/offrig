@@ -527,19 +527,20 @@ pub enum SyncCommand {
     },
 }
 
-/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona>`.
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
     Local,
     Ssh,
     Daytona,
+    Boat,
 }
 
 /// Arguments for `offrig rig`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig rig",
-    about = "Manage configured local, SSH, and Daytona Rigs in ~/.config/offrig/config.toml"
+    about = "Manage configured local, SSH, Daytona, and Boat Rigs in ~/.config/offrig/config.toml"
 )]
 pub struct RigCli {
     #[command(subcommand)]
@@ -547,6 +548,7 @@ pub struct RigCli {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum RigCommand {
     /// List configured Rigs (plus implicit `local`) without probing the network.
     Ls {
@@ -558,7 +560,7 @@ pub enum RigCommand {
     Add {
         /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
         name: String,
-        /// Provider kind (`local`, `ssh`, or `daytona`).
+        /// Provider kind (`local`, `ssh`, `daytona`, or `boat`).
         #[arg(long, value_enum)]
         provider: RigProviderArg,
         /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
@@ -570,16 +572,16 @@ pub enum RigCommand {
         /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
         #[arg(long = "allow-host-docker")]
         allow_host_docker: bool,
-        /// Optional Rig-level idle timeout in minutes.
+        /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat; max 43200).
         #[arg(long = "idle-minutes")]
         idle_minutes: Option<u64>,
-        /// Environment variable holding Daytona API key (`--provider daytona`).
+        /// Environment variable holding API key (`--provider daytona` or `--provider boat`).
         #[arg(long = "api-key-env", conflicts_with = "api_key_file")]
         api_key_env: Option<String>,
-        /// File path holding Daytona API key (`--provider daytona`).
+        /// File path holding API key (`--provider daytona` or `--provider boat`).
         #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
         api_key_file: Option<String>,
-        /// Daytona REST API base URL (`--provider daytona`; defaults to `https://app.daytona.io/api`).
+        /// REST API base URL (`--provider daytona` or `--provider boat`).
         #[arg(long = "api-url")]
         api_url: Option<String>,
         /// Daytona region/target identifier (`--provider daytona`, e.g. `us`).
@@ -591,6 +593,15 @@ pub enum RigCommand {
         /// Daytona auto-archive interval in days (`--provider daytona`).
         #[arg(long = "auto-archive-days")]
         auto_archive_days: Option<u64>,
+        /// Boat organization wallet selector (`--provider boat`, sent via `X-Boat-Org`).
+        #[arg(long)]
+        org: Option<String>,
+        /// Default Boat VM machine class (`--provider boat`: `small`, `default`, `large`, `xlarge`).
+        #[arg(long = "machine-type")]
+        machine_type: Option<String>,
+        /// Withhold Boat account secrets/credentials from VMs (`--provider boat`, default `true`).
+        #[arg(long = "no-env", num_args = 0..=1, default_missing_value = "true")]
+        no_env: Option<bool>,
         /// Also set `default_rig` to this Rig.
         #[arg(long)]
         default: bool,
@@ -1228,7 +1239,7 @@ fn render_top_level_help() -> String {
     );
     text.push_str("  sync      Pull remote changes back to the local Worktree (pull)\n");
     text.push_str(
-        "  rig       Manage local, SSH, and Daytona Rigs (ls/add/rm/default/status/doctor)\n",
+        "  rig       Manage local, SSH, Daytona, and Boat Rigs (ls/add/rm/default/status/doctor)\n",
     );
     text.push_str("  daemon    Manage the Local daemon (start/stop/status)\n");
     text.push_str(
