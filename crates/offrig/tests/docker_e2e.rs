@@ -1233,6 +1233,8 @@ echo "OK:{local_sock}"
             idle_minutes: None,
             api_key_env: None,
             api_key_file: None,
+            api_url: None,
+            target: None,
             auto_stop_minutes: None,
             auto_archive_days: None,
             default: false,

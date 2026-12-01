@@ -1,0 +1,2663 @@
+//! Hosted-sandbox `DaytonaProvider` implementing [`Provider`] over Daytona's production
+//! v0/v1 REST API (`https://app.daytona.io/api`, `v0.238.0`) and short-lived OpenSSH
+//! gateway (`docs/research/daytona.md`, `ADR-0013`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use reqwest::{Client, Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use crate::config::{DockerMode, validate_ssh_host};
+use crate::provider::base_image::{DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile};
+use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
+use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
+use crate::provider::ssh::{ensure_ssh_socket_dir, resolve_ssh_bin};
+use crate::provider::{
+    BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
+    Provider, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
+    SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind,
+    SnapshotMeta, SnapshotRef, TargetArch, hash_prefix_matches, parse_optional_timeout_env,
+    validate_resource_spec,
+};
+use crate::secrets::{SecretValue, redact_secrets};
+
+pub const DEFAULT_DAYTONA_CPU: u32 = 2;
+pub const DEFAULT_DAYTONA_MEMORY_GIB: u32 = 4;
+pub const DEFAULT_DAYTONA_DISK_GIB: u32 = 10;
+
+pub const DAYTONA_CLOUD_MAX_CPU: u32 = 16;
+pub const DAYTONA_CLOUD_MAX_MEMORY_MIB: u64 = 32 * 1024;
+pub const DAYTONA_CLOUD_MAX_DISK_MIB: u64 = 256 * 1024;
+
+pub const ENV_DAYTONA_HTTP_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_HTTP_TIMEOUT_SECS";
+pub const ENV_DAYTONA_BUILD_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_BUILD_TIMEOUT_SECS";
+pub const ENV_DAYTONA_SNAPSHOT_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_SNAPSHOT_TIMEOUT_SECS";
+pub const ENV_DAYTONA_SANDBOX_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_SANDBOX_TIMEOUT_SECS";
+pub const ENV_DAYTONA_DELETE_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_DELETE_TIMEOUT_SECS";
+pub const ENV_DAYTONA_SSH_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_SSH_TIMEOUT_SECS";
+pub const ENV_DAYTONA_DIND_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_DIND_TIMEOUT_SECS";
+pub const ENV_DAYTONA_SSH_TOKEN_MINUTES: &str = "OFFRIG_DAYTONA_SSH_TOKEN_MINUTES";
+pub const ENV_DAYTONA_ARCH: &str = "OFFRIG_DAYTONA_ARCH";
+
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 900;
+const DEFAULT_SNAPSHOT_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_SANDBOX_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_DELETE_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_SSH_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_DIND_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_SSH_TOKEN_MINUTES: u64 = 60;
+const MIN_SSH_TOKEN_MINUTES: u64 = 5;
+const MAX_SSH_TOKEN_MINUTES: u64 = 1440;
+
+const MAX_PAGINATION_PAGES: usize = 100;
+const MAX_ERROR_BODY_CHARS: usize = 512;
+const SSH_STDERR_RING_LIMIT: usize = 8 * 1024;
+const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
+const STREAM_GO_SENTINEL: &str = "OFFRIG_STREAM_GO";
+const NEED_SETUP_PREFIX: &str = "OFFRIG_NEED_SETUP:";
+
+const LBL_MANAGED: &str = "dev.offrig.managed";
+const LBL_KIND: &str = "dev.offrig.kind";
+const LBL_ENV_HASH: &str = "dev.offrig.env_hash";
+const LBL_REPO: &str = "dev.offrig.repo";
+const LBL_LOCK_HASH: &str = "dev.offrig.lock_hash";
+const LBL_WORKTREE: &str = "dev.offrig.worktree";
+const LBL_WORKTREE_PATH: &str = "dev.offrig.worktree_path";
+const LBL_ARCH: &str = "dev.offrig.arch";
+const LBL_CREATED_AT: &str = "dev.offrig.created_at";
+const LBL_NAME: &str = "dev.offrig.name";
+const LBL_DOCKER_MODE: &str = "dev.offrig.docker_mode";
+const LBL_RUNTIME_USER: &str = "dev.offrig.runtime_user";
+const LBL_RESOURCES: &str = "dev.offrig.resources";
+
+static SSH_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Configuration & timeouts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct DaytonaProviderConfig {
+    pub rig_name: String,
+    pub api_url: String,
+    pub api_key: SecretValue,
+    pub api_key_descriptor: String,
+    pub target: Option<String>,
+    pub auto_stop_minutes: Option<u64>,
+    pub auto_archive_days: Option<u64>,
+    pub ssh_bin: Option<String>,
+    pub worker_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DaytonaTimeouts {
+    http: Duration,
+    build: Duration,
+    snapshot: Duration,
+    sandbox: Duration,
+    delete: Duration,
+    ssh: Duration,
+    dind: Duration,
+    ssh_token_minutes: u64,
+}
+
+impl DaytonaTimeouts {
+    fn from_env() -> Result<Self, ProviderError> {
+        let http_secs = parse_optional_timeout_env(ENV_DAYTONA_HTTP_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS);
+        let build_secs = match parse_optional_timeout_env(ENV_DAYTONA_BUILD_TIMEOUT_SECS)? {
+            Some(v) => v,
+            None => parse_optional_timeout_env(ENV_BUILD_TIMEOUT_SECS)?
+                .unwrap_or(DEFAULT_BUILD_TIMEOUT_SECS),
+        };
+        let snapshot_secs = parse_optional_timeout_env(ENV_DAYTONA_SNAPSHOT_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_SNAPSHOT_TIMEOUT_SECS);
+        let sandbox_secs = parse_optional_timeout_env(ENV_DAYTONA_SANDBOX_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_SANDBOX_TIMEOUT_SECS);
+        let delete_secs = parse_optional_timeout_env(ENV_DAYTONA_DELETE_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_DELETE_TIMEOUT_SECS);
+        let ssh_secs = parse_optional_timeout_env(ENV_DAYTONA_SSH_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_SSH_TIMEOUT_SECS);
+        let dind_secs = parse_optional_timeout_env(ENV_DAYTONA_DIND_TIMEOUT_SECS)?
+            .unwrap_or(DEFAULT_DIND_TIMEOUT_SECS);
+        let ssh_token_minutes = parse_optional_timeout_env(ENV_DAYTONA_SSH_TOKEN_MINUTES)?
+            .unwrap_or(DEFAULT_SSH_TOKEN_MINUTES);
+        if !(MIN_SSH_TOKEN_MINUTES..=MAX_SSH_TOKEN_MINUTES).contains(&ssh_token_minutes) {
+            return Err(ProviderError::InvalidEnv {
+                env_var: ENV_DAYTONA_SSH_TOKEN_MINUTES,
+                value: ssh_token_minutes.to_string(),
+                reason: format!(
+                    "must be between {MIN_SSH_TOKEN_MINUTES} and {MAX_SSH_TOKEN_MINUTES} minutes"
+                ),
+            });
+        }
+        Ok(Self {
+            http: Duration::from_secs(http_secs),
+            build: Duration::from_secs(build_secs),
+            snapshot: Duration::from_secs(snapshot_secs),
+            sandbox: Duration::from_secs(sandbox_secs),
+            delete: Duration::from_secs(delete_secs),
+            ssh: Duration::from_secs(ssh_secs),
+            dind: Duration::from_secs(dind_secs),
+            ssh_token_minutes,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resource profile & bijective `offrig-` Snapshot naming grammar (`ADR-0013`)
+// ---------------------------------------------------------------------------
+
+/// Integer Daytona resource profile (`cpu`, `memory_gib`, `disk_gib`) baked into
+/// Layer-0 **Base Snapshots** and Layer-1 **Deps Snapshots**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaytonaResourceProfile {
+    pub cpu: u32,
+    pub memory_gib: u32,
+    pub disk_gib: u32,
+}
+
+impl DaytonaResourceProfile {
+    pub fn from_spec(spec: &ResourceSpec) -> Result<Self, ProviderError> {
+        let cpu = spec.cpu.unwrap_or(DEFAULT_DAYTONA_CPU);
+        let memory_gib = match spec.memory_mib {
+            Some(mib) => mib_to_gib_ceil(mib)?,
+            None => DEFAULT_DAYTONA_MEMORY_GIB,
+        };
+        let disk_gib = match spec.disk_mib {
+            Some(mib) => mib_to_gib_ceil(mib)?,
+            None => DEFAULT_DAYTONA_DISK_GIB,
+        };
+        Ok(Self {
+            cpu,
+            memory_gib,
+            disk_gib,
+        })
+    }
+
+    pub fn to_token(self) -> String {
+        format!("c{}m{}d{}", self.cpu, self.memory_gib, self.disk_gib)
+    }
+
+    pub fn parse_token(raw: &str) -> Option<Self> {
+        let rest = raw.strip_prefix('c')?;
+        let (cpu_s, rest) = rest.split_once('m')?;
+        let (mem_s, disk_s) = rest.split_once('d')?;
+        let parse_pos = |s: &str| -> Option<u32> {
+            if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u32>().ok().filter(|&v| v > 0)
+        };
+        Some(Self {
+            cpu: parse_pos(cpu_s)?,
+            memory_gib: parse_pos(mem_s)?,
+            disk_gib: parse_pos(disk_s)?,
+        })
+    }
+
+    pub fn to_resource_spec(self) -> ResourceSpec {
+        ResourceSpec {
+            cpu: Some(self.cpu),
+            memory_mib: Some(u64::from(self.memory_gib).saturating_mul(1024)),
+            disk_mib: Some(u64::from(self.disk_gib).saturating_mul(1024)),
+        }
+    }
+}
+
+pub fn mib_to_gib_ceil(mib: u64) -> Result<u32, ProviderError> {
+    let gib = mib.div_ceil(1024).max(1);
+    u32::try_from(gib).map_err(|_| {
+        ProviderError::InvalidResource(format!("resource size `{mib}` MiB overflows u32 GiB"))
+    })
+}
+
+fn arch_to_daytona_token(arch: TargetArch) -> &'static str {
+    match arch {
+        TargetArch::X86_64 => "amd64",
+        TargetArch::Aarch64 => "arm64",
+    }
+}
+
+fn parse_daytona_arch_token(raw: &str) -> Option<TargetArch> {
+    match raw {
+        "amd64" => Some(TargetArch::X86_64),
+        "arm64" => Some(TargetArch::Aarch64),
+        _ => None,
+    }
+}
+
+fn short12(hash: &str) -> &str {
+    let end = hash.len().min(12);
+    &hash[..end]
+}
+
+fn is_valid_hex12(s: &str) -> bool {
+    s.len() == 12
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Decoded metadata from a reversible `offrig-` Daytona **Snapshot** name (`ADR-0013`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDaytonaSnapshotName {
+    pub kind: SnapshotKind,
+    pub arch: TargetArch,
+    pub env_hash: String,
+    pub lock_hash: Option<String>,
+    pub repo: Option<String>,
+    pub saved_name: Option<String>,
+    pub resources: Option<DaytonaResourceProfile>,
+}
+
+pub fn format_base_snapshot_name(
+    arch: TargetArch,
+    env_hash: &str,
+    resources: DaytonaResourceProfile,
+) -> String {
+    format!(
+        "offrig-base-{}-{}-{}",
+        arch_to_daytona_token(arch),
+        short12(env_hash),
+        resources.to_token()
+    )
+}
+
+pub fn format_deps_snapshot_name(
+    arch: TargetArch,
+    env_hash: &str,
+    lock_hash: &str,
+    resources: DaytonaResourceProfile,
+    repo_id: &str,
+) -> String {
+    format!(
+        "offrig-deps-{}-{}-{}-{}-{}",
+        arch_to_daytona_token(arch),
+        short12(env_hash),
+        short12(lock_hash),
+        resources.to_token(),
+        repo_id
+    )
+}
+
+pub fn format_saved_snapshot_name(
+    arch: TargetArch,
+    env_hash: &str,
+    lock_hash: Option<&str>,
+    repo_id: Option<&str>,
+    saved_name: &str,
+) -> String {
+    let env_part = if env_hash.is_empty() {
+        "none"
+    } else {
+        short12(env_hash)
+    };
+    let lock_part = match lock_hash.filter(|s| !s.is_empty()) {
+        Some(l) => short12(l),
+        None => "none",
+    };
+    let repo_clean = repo_id.unwrap_or("");
+    if repo_clean.is_empty() {
+        format!(
+            "offrig-saved-{}-{}-{}-r0-{}",
+            arch_to_daytona_token(arch),
+            env_part,
+            lock_part,
+            saved_name
+        )
+    } else {
+        format!(
+            "offrig-saved-{}-{}-{}-r{}-{}-{}",
+            arch_to_daytona_token(arch),
+            env_part,
+            lock_part,
+            repo_clean.len(),
+            repo_clean,
+            saved_name
+        )
+    }
+}
+
+pub fn parse_daytona_snapshot_name(raw: &str) -> Option<ParsedDaytonaSnapshotName> {
+    if let Some(rest) = raw.strip_prefix("offrig-base-") {
+        let mut parts = rest.split('-');
+        let arch = parse_daytona_arch_token(parts.next()?)?;
+        let env12 = parts.next()?;
+        let res_tok = parts.next()?;
+        if parts.next().is_some() || !is_valid_hex12(env12) {
+            return None;
+        }
+        let resources = DaytonaResourceProfile::parse_token(res_tok)?;
+        return Some(ParsedDaytonaSnapshotName {
+            kind: SnapshotKind::Base,
+            arch,
+            env_hash: env12.to_string(),
+            lock_hash: None,
+            repo: None,
+            saved_name: None,
+            resources: Some(resources),
+        });
+    }
+
+    if let Some(rest) = raw.strip_prefix("offrig-deps-") {
+        let mut parts = rest.splitn(5, '-');
+        let arch = parse_daytona_arch_token(parts.next()?)?;
+        let env12 = parts.next()?;
+        let lock12 = parts.next()?;
+        let res_tok = parts.next()?;
+        let repo_id = parts.next()?;
+        if !is_valid_hex12(env12) || !is_valid_hex12(lock12) || repo_id.is_empty() {
+            return None;
+        }
+        let resources = DaytonaResourceProfile::parse_token(res_tok)?;
+        return Some(ParsedDaytonaSnapshotName {
+            kind: SnapshotKind::Deps,
+            arch,
+            env_hash: env12.to_string(),
+            lock_hash: Some(lock12.to_string()),
+            repo: Some(repo_id.to_string()),
+            saved_name: None,
+            resources: Some(resources),
+        });
+    }
+
+    if let Some(rest) = raw.strip_prefix("offrig-saved-") {
+        let mut parts = rest.splitn(5, '-');
+        let arch = parse_daytona_arch_token(parts.next()?)?;
+        let env_part = parts.next()?;
+        let lock_part = parts.next()?;
+        let rlen_part = parts.next()?;
+        let tail = parts.next()?;
+
+        let env_hash = if env_part == "none" {
+            String::new()
+        } else if is_valid_hex12(env_part) {
+            env_part.to_string()
+        } else {
+            return None;
+        };
+        let lock_hash = if lock_part == "none" {
+            None
+        } else if is_valid_hex12(lock_part) {
+            Some(lock_part.to_string())
+        } else {
+            return None;
+        };
+
+        let len_digits = rlen_part.strip_prefix('r')?;
+        if len_digits.is_empty() || !len_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let repo_len: usize = len_digits.parse().ok()?;
+        let (repo, saved_name) = if repo_len == 0 {
+            if tail.is_empty() {
+                return None;
+            }
+            (None, tail.to_string())
+        } else {
+            if tail.len() <= repo_len || !tail.is_char_boundary(repo_len) {
+                return None;
+            }
+            let repo_slice = &tail[..repo_len];
+            let after_repo = tail[repo_len..].strip_prefix('-')?;
+            if after_repo.is_empty() {
+                return None;
+            }
+            (Some(repo_slice.to_string()), after_repo.to_string())
+        };
+
+        return Some(ParsedDaytonaSnapshotName {
+            kind: SnapshotKind::Saved,
+            arch,
+            env_hash,
+            lock_hash,
+            repo,
+            saved_name: Some(saved_name),
+            resources: None,
+        });
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Daytona v0/v1 REST DTOs (`https://app.daytona.io/api`, `v0.238.0`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegionDto {
+    id: String,
+    name: String,
+    #[serde(default)]
+    ssh_gateway_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotDto {
+    id: String,
+    name: String,
+    state: String,
+    #[serde(default)]
+    general: Option<bool>,
+    #[serde(default)]
+    cpu: Option<u32>,
+    #[serde(default)]
+    mem: Option<u32>,
+    #[serde(default)]
+    disk: Option<u32>,
+    #[serde(default)]
+    size: Option<f64>,
+    #[serde(default)]
+    error_reason: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    region_ids: Vec<String>,
+    #[serde(default)]
+    source_sandbox_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaginatedSnapshotsDto {
+    #[serde(default)]
+    items: Vec<SnapshotDto>,
+    #[serde(default)]
+    total_pages: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateBuildInfoReq {
+    dockerfile_content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSnapshotReq {
+    name: String,
+    cpu: u32,
+    memory: u32,
+    disk: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region_id: Option<String>,
+    build_info: CreateBuildInfoReq,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSandboxSnapshotReq {
+    name: String,
+    include_memory: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateDaytonaSandboxReq {
+    name: String,
+    snapshot: String,
+    labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_stop_interval: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_archive_interval: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResizeDaytonaSandboxReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxDto {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    state: String,
+    #[serde(default)]
+    snapshot: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    cpu: Option<u32>,
+    #[serde(default)]
+    memory: Option<u32>,
+    #[serde(default)]
+    disk: Option<u32>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    error_reason: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaginatedSandboxesDto {
+    #[serde(default)]
+    items: Vec<SandboxDto>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshAccessDto {
+    token: String,
+    #[serde(default)]
+    ssh_command: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// DaytonaProvider
+// ---------------------------------------------------------------------------
+
+pub struct DaytonaProvider {
+    cfg: DaytonaProviderConfig,
+    timeouts: DaytonaTimeouts,
+    client: Client,
+    ssh_bin: String,
+    cached_region_ssh_gateway: Mutex<Option<String>>,
+}
+
+impl DaytonaProvider {
+    pub fn new(cfg: DaytonaProviderConfig) -> Result<Self, ProviderError> {
+        let timeouts = DaytonaTimeouts::from_env()?;
+        let connect_timeout = timeouts.http.min(Duration::from_secs(10));
+        let client = Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeouts.http)
+            .build()
+            .map_err(|err| {
+                ProviderError::Transport(format!("failed constructing Daytona HTTP client: {err}"))
+            })?;
+        let ssh_bin = cfg
+            .ssh_bin
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(resolve_ssh_bin);
+        Ok(Self {
+            cfg,
+            timeouts,
+            client,
+            ssh_bin,
+            cached_region_ssh_gateway: Mutex::new(None),
+        })
+    }
+
+    fn redact(&self, text: &str, extra_secrets: &[&str]) -> String {
+        let mut list = Vec::with_capacity(1 + extra_secrets.len());
+        list.push(self.cfg.api_key.expose());
+        list.extend_from_slice(extra_secrets);
+        redact_secrets(text, &list)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.cfg.api_url.trim_end_matches('/'), path)
+    }
+
+    fn is_daytona_cloud(&self) -> bool {
+        extract_url_host(&self.cfg.api_url)
+            .is_some_and(|h| h.eq_ignore_ascii_case("app.daytona.io"))
+    }
+
+    fn resolve_target_arch() -> Result<TargetArch, ProviderError> {
+        match std::env::var(ENV_DAYTONA_ARCH) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                TargetArch::parse(&raw).ok_or_else(|| ProviderError::InvalidEnv {
+                    env_var: ENV_DAYTONA_ARCH,
+                    value: raw,
+                    reason: "expected `x86_64`/`amd64` or `aarch64`/`arm64`".to_string(),
+                })
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(TargetArch::X86_64),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ProviderError::InvalidEnv {
+                env_var: ENV_DAYTONA_ARCH,
+                value: "<non-unicode>".to_string(),
+                reason: "value must be valid UTF-8".to_string(),
+            }),
+        }
+    }
+
+    /// Execute one Daytona REST request with bounded retry semantics:
+    /// - `idempotent == true`: retry transport errors and `429`/`500`/`502`/`503`/`504`.
+    /// - `idempotent == false` (create mutations): retry only `429`/`503`.
+    async fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        idempotent: bool,
+    ) -> Result<(StatusCode, Option<String>, String), ProviderError> {
+        let url = self.url(path);
+        const MAX_ATTEMPTS: usize = 3;
+        const BACKOFFS_MS: [u64; 2] = [250, 750];
+
+        let mut attempt = 0usize;
+        while attempt < MAX_ATTEMPTS {
+            let mut req = self
+                .client
+                .request(method.clone(), &url)
+                .bearer_auth(self.cfg.api_key.expose())
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(json_body) = body {
+                req = req.json(json_body);
+            }
+
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let api_ver = resp
+                        .headers()
+                        .get("x-daytona-api-version")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| Duration::from_secs(s.min(10)));
+                    let text = resp.text().await.unwrap_or_default();
+
+                    let retryable_status = if idempotent {
+                        matches!(
+                            status,
+                            StatusCode::TOO_MANY_REQUESTS
+                                | StatusCode::INTERNAL_SERVER_ERROR
+                                | StatusCode::BAD_GATEWAY
+                                | StatusCode::SERVICE_UNAVAILABLE
+                                | StatusCode::GATEWAY_TIMEOUT
+                        )
+                    } else {
+                        matches!(
+                            status,
+                            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                        )
+                    };
+
+                    if retryable_status && attempt + 1 < MAX_ATTEMPTS {
+                        let delay = retry_after
+                            .unwrap_or_else(|| Duration::from_millis(BACKOFFS_MS[attempt]));
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Ok((status, api_ver, text));
+                }
+                Err(err) => {
+                    if err.is_timeout() && (!idempotent || attempt + 1 >= MAX_ATTEMPTS) {
+                        return Err(ProviderError::Timeout {
+                            limit: "daytona_http_timeout",
+                            timeout_secs: self.timeouts.http.as_secs(),
+                            env_var: ENV_DAYTONA_HTTP_TIMEOUT_SECS,
+                        });
+                    }
+                    if idempotent && attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(BACKOFFS_MS[attempt])).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let msg = self.redact(&err.to_string(), &[]);
+                    return Err(ProviderError::Transport(format!(
+                        "Daytona HTTP request `{method} {path}` failed: {msg}"
+                    )));
+                }
+            }
+        }
+        unreachable!("retry loop always returns")
+    }
+
+    fn map_http_error(
+        &self,
+        status: StatusCode,
+        body: &str,
+        context: &str,
+        not_found_kind: NotFoundKind,
+    ) -> ProviderError {
+        let preview = truncate_and_redact(body, MAX_ERROR_BODY_CHARS, |s| self.redact(s, &[]));
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                let msg = format!(
+                    "Daytona API authentication/authorization failed ({status}) on {context} \
+                     using `{}`: {preview}",
+                    self.cfg.api_key_descriptor
+                );
+                if context == "probe" {
+                    ProviderError::DaemonUnreachable(msg)
+                } else {
+                    ProviderError::Transport(msg)
+                }
+            }
+            StatusCode::NOT_FOUND => match not_found_kind {
+                NotFoundKind::Sandbox(id) => ProviderError::SandboxNotFound(id.to_string()),
+                NotFoundKind::Snapshot(id) => ProviderError::SnapshotNotFound(id.to_string()),
+                NotFoundKind::Generic => {
+                    ProviderError::Other(format!("Daytona {context} returned 404: {preview}"))
+                }
+            },
+            StatusCode::CONFLICT => match not_found_kind {
+                NotFoundKind::Snapshot(id) => ProviderError::SnapshotInUse(id.to_string()),
+                _ => ProviderError::Other(format!("Daytona {context} conflict (409): {preview}")),
+            },
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                if context.contains("base_snapshot") {
+                    ProviderError::ImageBuild(format!(
+                        "Daytona {context} rejected ({status}): {preview}"
+                    ))
+                } else if preview.to_ascii_lowercase().contains("resource")
+                    || preview.to_ascii_lowercase().contains("cpu")
+                    || preview.to_ascii_lowercase().contains("memory")
+                    || preview.to_ascii_lowercase().contains("disk")
+                {
+                    ProviderError::InvalidResource(format!(
+                        "Daytona {context} rejected ({status}): {preview}"
+                    ))
+                } else {
+                    ProviderError::Other(format!("Daytona {context} failed ({status}): {preview}"))
+                }
+            }
+            _ => ProviderError::Other(format!("Daytona {context} failed ({status}): {preview}")),
+        }
+    }
+
+    async fn get_snapshot_by_name_or_id(
+        &self,
+        id_or_name: &str,
+    ) -> Result<Option<SnapshotDto>, ProviderError> {
+        let encoded = pct_encode_segment(id_or_name);
+        let path = format!("/snapshots/{encoded}");
+        let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "get_snapshot",
+                NotFoundKind::Snapshot(id_or_name),
+            ));
+        }
+        let dto: SnapshotDto = serde_json::from_str(&body).map_err(|err| {
+            ProviderError::Other(format!("invalid Daytona SnapshotDto JSON: {err}"))
+        })?;
+        Ok(Some(dto))
+    }
+
+    async fn get_sandbox_dto(&self, id: &SandboxId) -> Result<SandboxDto, ProviderError> {
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!("/sandbox/{encoded}");
+        let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "get_sandbox",
+                NotFoundKind::Sandbox(&id.0),
+            ));
+        }
+        serde_json::from_str(&body)
+            .map_err(|err| ProviderError::Other(format!("invalid Daytona SandboxDto JSON: {err}")))
+    }
+
+    async fn wait_snapshot_active(
+        &self,
+        name_or_id: &str,
+        timeout: Duration,
+        limit_name: &'static str,
+        env_var: &'static str,
+        is_base_build: bool,
+    ) -> Result<SnapshotDto, ProviderError> {
+        let started = Instant::now();
+        let mut step = 0usize;
+        loop {
+            if let Some(dto) = self.get_snapshot_by_name_or_id(name_or_id).await? {
+                match dto.state.to_ascii_lowercase().as_str() {
+                    "active" => return Ok(dto),
+                    "error" | "build_failed" | "failed" => {
+                        let reason = dto
+                            .error_reason
+                            .as_deref()
+                            .map(|r| self.redact(r, &[]))
+                            .unwrap_or_else(|| format!("snapshot entered state `{}`", dto.state));
+                        let hint = if reason.to_ascii_lowercase().contains("no space left")
+                            || reason.to_ascii_lowercase().contains("enospc")
+                        {
+                            " (raise `[resources].disk_mib` in `offrig.toml` and rebuild/reset; \
+                             if using `docker = \"dind\"`, prune unused inner images)"
+                        } else {
+                            ""
+                        };
+                        let full = format!(
+                            "Daytona Snapshot `{}` failed (state={}): {reason}{hint}",
+                            dto.name, dto.state
+                        );
+                        return if is_base_build {
+                            Err(ProviderError::ImageBuild(full))
+                        } else {
+                            Err(ProviderError::Other(full))
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            if started.elapsed() >= timeout {
+                return Err(ProviderError::Timeout {
+                    limit: limit_name,
+                    timeout_secs: timeout.as_secs(),
+                    env_var,
+                });
+            }
+            tokio::time::sleep(poll_delay_build(step)).await;
+            step += 1;
+        }
+    }
+
+    async fn delete_snapshot_and_wait(&self, id: &SnapshotId) -> Result<(), ProviderError> {
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!("/snapshots/{encoded}");
+        let (status, _, body) = self.send_request(Method::DELETE, &path, None, true).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "delete_snapshot",
+                NotFoundKind::Snapshot(&id.0),
+            ));
+        }
+
+        let started = Instant::now();
+        let mut step = 0usize;
+        loop {
+            match self.get_snapshot_by_name_or_id(&id.0).await? {
+                None => return Ok(()),
+                Some(dto) => {
+                    let st = dto.state.to_ascii_lowercase();
+                    if st == "deleted" {
+                        return Ok(());
+                    }
+                    if st == "error" {
+                        let reason = dto
+                            .error_reason
+                            .as_deref()
+                            .map(|r| self.redact(r, &[]))
+                            .unwrap_or_else(|| "snapshot delete failed".to_string());
+                        return Err(ProviderError::Other(format!(
+                            "Daytona Snapshot `{}` delete entered error state: {reason}",
+                            id.0
+                        )));
+                    }
+                }
+            }
+            if started.elapsed() >= self.timeouts.delete {
+                return Err(ProviderError::Timeout {
+                    limit: "daytona_delete_timeout",
+                    timeout_secs: self.timeouts.delete.as_secs(),
+                    env_var: ENV_DAYTONA_DELETE_TIMEOUT_SECS,
+                });
+            }
+            tokio::time::sleep(poll_delay_fast(step)).await;
+            step += 1;
+        }
+    }
+
+    async fn wait_sandbox_state(
+        &self,
+        id: &SandboxId,
+        target_states: &[&str],
+    ) -> Result<SandboxDto, ProviderError> {
+        let started = Instant::now();
+        let mut step = 0usize;
+        loop {
+            let dto = self.get_sandbox_dto(id).await?;
+            let state_lower = dto.state.to_ascii_lowercase();
+            if target_states.iter().any(|&s| s == state_lower) {
+                return Ok(dto);
+            }
+            if matches!(
+                state_lower.as_str(),
+                "error" | "build_failed" | "destroyed" | "deleted"
+            ) {
+                let reason = dto
+                    .error_reason
+                    .as_deref()
+                    .map(|r| self.redact(r, &[]))
+                    .unwrap_or_else(|| format!("sandbox entered state `{}`", dto.state));
+                return Err(ProviderError::Other(format!(
+                    "Daytona Sandbox `{}` failed (state={}): {reason}",
+                    id.0, dto.state
+                )));
+            }
+            if started.elapsed() >= self.timeouts.sandbox {
+                return Err(ProviderError::Timeout {
+                    limit: "daytona_sandbox_timeout",
+                    timeout_secs: self.timeouts.sandbox.as_secs(),
+                    env_var: ENV_DAYTONA_SANDBOX_TIMEOUT_SECS,
+                });
+            }
+            tokio::time::sleep(poll_delay_fast(step)).await;
+            step += 1;
+        }
+    }
+
+    fn snapshot_dto_to_info(&self, dto: &SnapshotDto) -> Option<SnapshotInfo> {
+        if dto.general == Some(true) {
+            return None;
+        }
+        let st = dto.state.to_ascii_lowercase();
+        if matches!(st.as_str(), "removing" | "deleted") {
+            return None;
+        }
+        if let Some(ref target) = self.cfg.target
+            && !dto.region_ids.is_empty()
+            && !dto.region_ids.iter().any(|r| r == target)
+        {
+            return None;
+        }
+        let parsed = parse_daytona_snapshot_name(&dto.name)?;
+        let mut labels = BTreeMap::new();
+        labels.insert(LBL_MANAGED.to_string(), "true".to_string());
+        labels.insert(LBL_KIND.to_string(), parsed.kind.as_label().to_string());
+        labels.insert(LBL_ARCH.to_string(), parsed.arch.as_str().to_string());
+        if !parsed.env_hash.is_empty() {
+            labels.insert(LBL_ENV_HASH.to_string(), parsed.env_hash.clone());
+        }
+        if let Some(ref repo) = parsed.repo {
+            labels.insert(LBL_REPO.to_string(), repo.clone());
+        }
+        if let Some(ref lock) = parsed.lock_hash {
+            labels.insert(LBL_LOCK_HASH.to_string(), lock.clone());
+        }
+        if let Some(ref saved) = parsed.saved_name {
+            labels.insert(LBL_NAME.to_string(), saved.clone());
+        }
+        if let Some(res) = parsed.resources {
+            labels.insert(LBL_RESOURCES.to_string(), res.to_token());
+        } else if let (Some(c), Some(m), Some(d)) = (dto.cpu, dto.mem, dto.disk)
+            && c > 0
+            && m > 0
+            && d > 0
+        {
+            labels.insert(
+                LBL_RESOURCES.to_string(),
+                DaytonaResourceProfile {
+                    cpu: c,
+                    memory_gib: m,
+                    disk_gib: d,
+                }
+                .to_token(),
+            );
+        }
+
+        let size_bytes = dto.size.and_then(|gb| {
+            if gb.is_finite() && gb >= 0.0 {
+                Some((gb * 1024.0 * 1024.0 * 1024.0).round() as u64)
+            } else {
+                None
+            }
+        });
+
+        Some(SnapshotInfo {
+            id: SnapshotId(dto.id.clone()),
+            tag: dto.name.clone(),
+            kind: parsed.kind,
+            name: parsed.saved_name,
+            env_hash: parsed.env_hash,
+            parent_env_hash: None,
+            repo: parsed.repo,
+            lock_hash: parsed.lock_hash,
+            arch: Some(parsed.arch),
+            created_at: dto.created_at.clone(),
+            size_bytes,
+            source_sandbox: dto.source_sandbox_id.clone(),
+            labels,
+        })
+    }
+
+    fn sandbox_dto_to_info(&self, dto: &SandboxDto) -> Option<SandboxInfo> {
+        let state_lower = dto.state.to_ascii_lowercase();
+        if matches!(state_lower.as_str(), "destroyed" | "deleted" | "destroying") {
+            return None;
+        }
+        let labels = dto.labels.clone().unwrap_or_default();
+        if labels.get(LBL_MANAGED).map(String::as_str) != Some("true") {
+            return None;
+        }
+        if let Some(ref target) = self.cfg.target
+            && let Some(ref sb_target) = dto.target
+            && !sb_target.is_empty()
+            && sb_target != target
+        {
+            return None;
+        }
+        let kind = labels
+            .get(LBL_KIND)
+            .and_then(|v| SandboxKind::from_label(v))
+            .unwrap_or(SandboxKind::Sandbox);
+        let state = match state_lower.as_str() {
+            "started" => SandboxState::Running,
+            "stopped" => SandboxState::Stopped,
+            "archived" | "archiving" => SandboxState::Archived,
+            "creating" => SandboxState::Created,
+            other => SandboxState::Other(other.to_string()),
+        };
+        let env_hash = labels.get(LBL_ENV_HASH).cloned().unwrap_or_default();
+        let lock_hash = labels.get(LBL_LOCK_HASH).cloned().unwrap_or_default();
+        let worktree_hash = labels.get(LBL_WORKTREE).cloned().unwrap_or_default();
+        let worktree_path = labels.get(LBL_WORKTREE_PATH).cloned();
+        let repo_id = labels.get(LBL_REPO).cloned();
+        let arch = labels.get(LBL_ARCH).and_then(|a| TargetArch::parse(a));
+        let docker_mode = labels
+            .get(LBL_DOCKER_MODE)
+            .and_then(|v| DockerMode::from_label(v))
+            .unwrap_or(DockerMode::Off);
+        let resources = ResourceSpec {
+            cpu: dto.cpu.filter(|&v| v > 0),
+            memory_mib: dto.memory.filter(|&v| v > 0).map(|g| u64::from(g) * 1024),
+            disk_mib: dto.disk.filter(|&v| v > 0).map(|g| u64::from(g) * 1024),
+        };
+        Some(SandboxInfo {
+            id: SandboxId(dto.id.clone()),
+            name: dto.name.clone().unwrap_or_else(|| dto.id.clone()),
+            kind,
+            state,
+            env_hash,
+            lock_hash,
+            applied_lock_hash: None,
+            worktree_hash,
+            worktree_path,
+            repo_id,
+            image: dto.snapshot.clone(),
+            image_id: None,
+            arch,
+            created_at: dto
+                .created_at
+                .clone()
+                .or_else(|| labels.get(LBL_CREATED_AT).cloned()),
+            resources,
+            docker_mode,
+            labels,
+        })
+    }
+
+    async fn mint_ssh_access(&self, id: &SandboxId) -> Result<SshAccessDto, ProviderError> {
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!(
+            "/sandbox/{encoded}/ssh-access?expiresInMinutes={}",
+            self.timeouts.ssh_token_minutes
+        );
+        let (status, _, body) = self.send_request(Method::POST, &path, None, false).await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "ssh_access",
+                NotFoundKind::Sandbox(&id.0),
+            ));
+        }
+        serde_json::from_str(&body)
+            .map_err(|err| ProviderError::Transport(format!("invalid Daytona SshAccessDto: {err}")))
+    }
+
+    fn resolve_ssh_gateway(&self, ssh_dto: &SshAccessDto) -> Result<(String, u16), ProviderError> {
+        if let Some(ref cmd) = ssh_dto.ssh_command
+            && let Some((host, port)) = parse_ssh_command_host_port(cmd)
+        {
+            validate_ssh_host(&host).map_err(|msg| {
+                ProviderError::Transport(format!("invalid Daytona SSH gateway host: {msg}"))
+            })?;
+            return Ok((host, port));
+        }
+        if let Ok(guard) = self.cached_region_ssh_gateway.lock()
+            && let Some(ref gw) = *guard
+            && let Some((host, port)) = parse_host_port_from_url_or_host(gw)
+        {
+            validate_ssh_host(&host).map_err(|msg| {
+                ProviderError::Transport(format!("invalid Daytona region sshGatewayUrl: {msg}"))
+            })?;
+            return Ok((host, port));
+        }
+        let default_host = extract_url_host(&self.cfg.api_url)
+            .map(|h| format!("ssh.{h}"))
+            .unwrap_or_else(|| "ssh.app.daytona.io".to_string());
+        validate_ssh_host(&default_host).map_err(|msg| {
+            ProviderError::Transport(format!("invalid fallback Daytona SSH gateway host: {msg}"))
+        })?;
+        Ok((default_host, 22))
+    }
+
+    async fn run_ssh_command_with_input(
+        &self,
+        cfg_path: &Path,
+        remote_cmd: &str,
+        stdin_bytes: Option<&[u8]>,
+        timeout_policy: TimeoutPolicy,
+        ssh_token: &str,
+    ) -> Result<String, ProviderError> {
+        let mut cmd = Command::new(&self.ssh_bin);
+        cmd.arg("-F")
+            .arg(cfg_path)
+            .arg("-T")
+            .arg("-e")
+            .arg("none")
+            .arg("--")
+            .arg("daytona-gw")
+            .arg(remote_cmd)
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            ProviderError::Transport(format!(
+                "failed spawning `{}` for Daytona SSH gateway: {err}",
+                self.ssh_bin
+            ))
+        })?;
+
+        let child_stdin = child.stdin.take();
+        let write_fut = async {
+            if let Some(bytes) = stdin_bytes
+                && let Some(mut stdin) = child_stdin
+            {
+                stdin.write_all(bytes).await?;
+                stdin.shutdown().await?;
+            }
+            Ok::<(), io::Error>(())
+        };
+
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let mut stderr = child.stderr.take().expect("stderr piped");
+
+        let io_fut = async {
+            let out_fut = async {
+                let mut buf = Vec::new();
+                stdout.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, io::Error>(buf)
+            };
+            let err_fut = async {
+                let mut buf = Vec::new();
+                (&mut stderr)
+                    .take((SSH_STDERR_RING_LIMIT + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .await?;
+                Ok::<Vec<u8>, io::Error>(buf)
+            };
+            let (w_res, out_res, err_res, status_res) =
+                tokio::join!(write_fut, out_fut, err_fut, child.wait());
+            // Ignore EPIPE on stdin if child exited early; report child exit status instead.
+            let _ = w_res;
+            Ok::<_, io::Error>((out_res?, err_res?, status_res?))
+        };
+
+        let (out_bytes, err_bytes, status) =
+            match tokio::time::timeout(timeout_policy.duration, io_fut).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    let msg = self.redact(&err.to_string(), &[ssh_token]);
+                    return Err(ProviderError::Transport(format!(
+                        "Daytona SSH command I/O failed: {msg}"
+                    )));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    return Err(ProviderError::Timeout {
+                        limit: timeout_policy.limit,
+                        timeout_secs: timeout_policy.duration.as_secs(),
+                        env_var: timeout_policy.env_var,
+                    });
+                }
+            };
+
+        let stdout_text = self.redact(&String::from_utf8_lossy(&out_bytes), &[ssh_token]);
+        let stderr_text = self.redact(&String::from_utf8_lossy(&err_bytes), &[ssh_token]);
+
+        if !status.success() {
+            let code = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            let detail = stderr_text.trim();
+            let extra = if detail.is_empty() {
+                stdout_text.trim()
+            } else {
+                detail
+            };
+            return Err(ProviderError::Transport(format!(
+                "Daytona SSH command failed (exit {code}): {extra}"
+            )));
+        }
+
+        Ok(stdout_text)
+    }
+
+    async fn upload_worker_over_ssh(
+        &self,
+        cfg_path: &Path,
+        sidecar: &WorkerSidecar,
+        ssh_token: &str,
+    ) -> Result<(), ProviderError> {
+        let nonce = SSH_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let remote_cmd = format!(
+            "sh -eu -c 'SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
+             TMP=\"/usr/local/lib/offrig/.offrigd.tmp.{nonce}.$$\"; \
+             $SUDO mkdir -p /usr/local/lib/offrig; \
+             if ! $SUDO sh -eu -c \"cat > \\\"$TMP\\\" && chown 0:0 \\\"$TMP\\\" && chmod 0755 \\\"$TMP\\\" && mv -f \\\"$TMP\\\" {WORKER_REMOTE_PATH}\"; then \
+               $SUDO rm -f \"$TMP\" 2>/dev/null || true; exit 1; \
+             fi; \
+             {WORKER_REMOTE_PATH} --fingerprint'"
+        );
+        let out = self
+            .run_ssh_command_with_input(
+                cfg_path,
+                &remote_cmd,
+                Some(&sidecar.bytes),
+                TimeoutPolicy {
+                    duration: self.timeouts.ssh,
+                    limit: "daytona_ssh_timeout",
+                    env_var: ENV_DAYTONA_SSH_TIMEOUT_SECS,
+                },
+                ssh_token,
+            )
+            .await?;
+        let actual = out.lines().last().unwrap_or("").trim();
+        if actual != sidecar.fingerprint {
+            return Err(ProviderError::WorkerSidecar(format!(
+                "uploaded `offrigd` fingerprint mismatch on Daytona Sandbox (expected `{}`, got `{actual}`)",
+                sidecar.fingerprint
+            )));
+        }
+        Ok(())
+    }
+
+    async fn ensure_dind_over_ssh(
+        &self,
+        cfg_path: &Path,
+        ssh_token: &str,
+    ) -> Result<(), ProviderError> {
+        let timeout_secs = self.timeouts.dind.as_secs();
+        let remote_cmd = format!(
+            "sh -eu -c '\
+             SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
+             if [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+               IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+               SOCKET_USER=\"${{_uid:-0}}:${{_gid:-0}}\"; \
+             else \
+               SOCKET_USER=\"$(id -u):$(id -g)\"; \
+             fi; \
+             $SUDO sh -eu -c \"\
+               mkdir -p /run/offrig /var/log; \
+               start_dind() {{ \
+                 if [ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && kill -0 \\\"\\$(cat /var/run/docker.pid)\\\" 2>/dev/null; then \
+                   return 0; \
+                 fi; \
+                 rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
+                 nohup {WORKER_REMOTE_PATH} supervisor --dind --socket-user \\\"$SOCKET_USER\\\" </dev/null >/var/log/offrig-dind-supervisor.log 2>&1 & \
+               }}; \
+               if command -v flock >/dev/null 2>&1; then \
+                 exec 9>/run/offrig/dind-start.lock; flock -x 9; start_dind; \
+               else \
+                 i=0; while ! mkdir /run/offrig/dind-start.lockdir 2>/dev/null; do \
+                   i=\\$((i+1)); [ \\$i -gt 200 ] && break; sleep 0.1; \
+                 done; \
+                 start_dind; rmdir /run/offrig/dind-start.lockdir 2>/dev/null || true; \
+               fi\"; \
+             {WORKER_REMOTE_PATH} wait-ready --ready /run/offrig/dind.ready --failed /run/offrig/dind.failed --timeout-secs {timeout_secs}'"
+        );
+        self.run_ssh_command_with_input(
+            cfg_path,
+            &remote_cmd,
+            None,
+            TimeoutPolicy {
+                duration: self.timeouts.dind + Duration::from_secs(5),
+                limit: "daytona_dind_timeout",
+                env_var: ENV_DAYTONA_DIND_TIMEOUT_SECS,
+            },
+            ssh_token,
+        )
+        .await
+        .map_err(|err| match err {
+            ProviderError::Timeout { .. } => ProviderError::Timeout {
+                limit: "daytona_dind_timeout",
+                timeout_secs,
+                env_var: ENV_DAYTONA_DIND_TIMEOUT_SECS,
+            },
+            other => other,
+        })?;
+        Ok(())
+    }
+
+    async fn spawn_ssh_worker_bootstrap(
+        &self,
+        cfg_guard: TempSshConfigGuard,
+        remote_cmd: &str,
+        ssh_token: &str,
+    ) -> Result<BootstrapAttempt, ProviderError> {
+        let mut cmd = Command::new(&self.ssh_bin);
+        cmd.arg("-F")
+            .arg(&cfg_guard.config_path)
+            .arg("-T")
+            .arg("-e")
+            .arg("none")
+            .arg("--")
+            .arg("daytona-gw")
+            .arg(remote_cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            ProviderError::Transport(format!(
+                "failed spawning `{}` for Daytona Worker stream: {err}",
+                self.ssh_bin
+            ))
+        })?;
+
+        let stdin = child.stdin.take().expect("stdin piped");
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+
+        let secrets_arc = Arc::new(vec![
+            self.cfg.api_key.expose().to_string(),
+            ssh_token.to_string(),
+        ]);
+        let stderr_ring: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let ring_clone = Arc::clone(&stderr_ring);
+        let secrets_clone = Arc::clone(&secrets_arc);
+        let stderr_task = tokio::spawn(async move {
+            let mut r = stderr;
+            let mut chunk = [0u8; 1024];
+            loop {
+                match r.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = String::from_utf8_lossy(&chunk[..n]);
+                        let secret_refs: Vec<&str> =
+                            secrets_clone.iter().map(String::as_str).collect();
+                        let clean = redact_secrets(&s, &secret_refs);
+                        if let Ok(mut guard) = ring_clone.lock() {
+                            guard.extend_from_slice(clean.as_bytes());
+                            if guard.len() > SSH_STDERR_RING_LIMIT {
+                                let drain = guard.len() - SSH_STDERR_RING_LIMIT;
+                                guard.drain(..drain);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Read first `\n`-terminated sentinel line (capped at 128 bytes) bounded by `daytona_ssh_timeout`.
+        let mut line_buf = Vec::with_capacity(128);
+        let mut leftover = Vec::new();
+        let read_fut = async {
+            let mut tmp = [0u8; 128];
+            loop {
+                let n = stdout.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(pos) = tmp[..n].iter().position(|&b| b == b'\n') {
+                    line_buf.extend_from_slice(&tmp[..pos]);
+                    leftover.extend_from_slice(&tmp[pos + 1..n]);
+                    break;
+                }
+                line_buf.extend_from_slice(&tmp[..n]);
+                if line_buf.len() >= 128 {
+                    break;
+                }
+            }
+            Ok::<(), io::Error>(())
+        };
+
+        if let Err(err) = tokio::time::timeout(self.timeouts.ssh, read_fut).await {
+            let _ = child.kill().await;
+            stderr_task.abort();
+            let _ = err;
+            return Err(ProviderError::Timeout {
+                limit: "daytona_ssh_timeout",
+                timeout_secs: self.timeouts.ssh.as_secs(),
+                env_var: ENV_DAYTONA_SSH_TIMEOUT_SECS,
+            });
+        }
+
+        let line = String::from_utf8_lossy(&line_buf)
+            .trim_end_matches('\r')
+            .to_string();
+
+        if line == STREAM_GO_SENTINEL {
+            return Ok(BootstrapAttempt::Ready(Box::pin(DaytonaSshStream {
+                child,
+                stdin,
+                stdout,
+                leftover,
+                leftover_pos: 0,
+                _cfg_guard: cfg_guard,
+                _stderr_task: stderr_task,
+            })));
+        }
+
+        if let Some(flags) = line.strip_prefix(NEED_SETUP_PREFIX) {
+            let _ = child.wait().await;
+            stderr_task.abort();
+            let mut parts = flags.split(':');
+            let need_upload = parts.next() == Some("1");
+            let need_dind = parts.next() == Some("1");
+            return Ok(BootstrapAttempt::NeedSetup {
+                cfg_guard,
+                need_upload,
+                need_dind,
+            });
+        }
+
+        let _ = child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), stderr_task).await;
+        let err_tail = stderr_ring
+            .lock()
+            .map(|g| String::from_utf8_lossy(&g).trim().to_string())
+            .unwrap_or_default();
+        let clean_line = self.redact(&line, &[ssh_token]);
+        Err(ProviderError::Transport(format!(
+            "unexpected Daytona SSH bootstrap output `{clean_line}` (stderr: {err_tail})"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimeoutPolicy {
+    duration: Duration,
+    limit: &'static str,
+    env_var: &'static str,
+}
+
+enum BootstrapAttempt {
+    Ready(BoxedStream),
+    NeedSetup {
+        cfg_guard: TempSshConfigGuard,
+        need_upload: bool,
+        need_dind: bool,
+    },
+}
+
+enum NotFoundKind<'a> {
+    Sandbox(&'a str),
+    Snapshot(&'a str),
+    Generic,
+}
+
+#[async_trait]
+impl Provider for DaytonaProvider {
+    async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
+        let (reg_status, reg_ver, reg_body) = self
+            .send_request(Method::GET, "/regions", None, true)
+            .await?;
+        if !reg_status.is_success() {
+            return Err(self.map_http_error(reg_status, &reg_body, "probe", NotFoundKind::Generic));
+        }
+        let regions: Vec<RegionDto> = serde_json::from_str(&reg_body).map_err(|err| {
+            ProviderError::DaemonUnreachable(format!(
+                "invalid Daytona `/regions` JSON response: {err}"
+            ))
+        })?;
+
+        if let Some(ref target) = self.cfg.target {
+            if let Some(found) = regions
+                .iter()
+                .find(|r| r.id == *target || r.name == *target)
+            {
+                if let Some(ref gw) = found.ssh_gateway_url
+                    && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
+                {
+                    *guard = Some(gw.clone());
+                }
+            } else {
+                let names: Vec<&str> = regions.iter().map(|r| r.id.as_str()).collect();
+                return Err(ProviderError::DaemonUnreachable(format!(
+                    "configured Daytona target `{target}` not found at {}; available regions: {}",
+                    self.cfg.api_url,
+                    if names.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                )));
+            }
+        } else if let Some(first_gw) = regions.iter().find_map(|r| r.ssh_gateway_url.clone())
+            && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
+        {
+            *guard = Some(first_gw);
+        }
+
+        // Verify Sandbox API scope with API key (avoiding JWT-only `/organizations`).
+        let (sb_status, sb_ver, sb_body) = self
+            .send_request(Method::GET, "/sandbox?limit=1", None, true)
+            .await?;
+        if !sb_status.is_success() {
+            return Err(self.map_http_error(sb_status, &sb_body, "probe", NotFoundKind::Generic));
+        }
+
+        let arch = Self::resolve_target_arch()?;
+        let (max_cpu, max_memory_mib, max_disk_mib) = if self.is_daytona_cloud() {
+            (
+                Some(DAYTONA_CLOUD_MAX_CPU),
+                Some(DAYTONA_CLOUD_MAX_MEMORY_MIB),
+                Some(DAYTONA_CLOUD_MAX_DISK_MIB),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        Ok(RigCapabilities {
+            arch,
+            runtime_kind: ContainerRuntimeKind::Daytona,
+            runtime_version: sb_ver.or(reg_ver),
+            rootless: Some(false),
+            supports_dind: true,
+            supports_host_docker: false,
+            supports_resize: false,
+            supports_live_snapshot: true,
+            max_cpu,
+            max_memory_mib,
+            max_disk_mib,
+        })
+    }
+
+    async fn ensure_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<SnapshotRef, ProviderError> {
+        let docker_mode = match &spec.build {
+            BaseSnapshotBuild::CuratedDefault { .. } => DockerMode::Off,
+            BaseSnapshotBuild::CuratedDerived { docker_mode, .. }
+            | BaseSnapshotBuild::CustomImage { docker_mode, .. }
+            | BaseSnapshotBuild::CustomDockerfile { docker_mode, .. } => *docker_mode,
+        };
+        if docker_mode == DockerMode::Host {
+            return Err(ProviderError::Other(
+                "`run.docker = \"host\"` is not supported on DaytonaProvider".to_string(),
+            ));
+        }
+
+        let caps = self.probe().await?;
+        validate_resource_spec("DaytonaProvider", &caps, &spec.resources, false)?;
+        let profile = DaytonaResourceProfile::from_spec(&spec.resources)?;
+        let name = format_base_snapshot_name(spec.arch, &spec.env_hash, profile);
+
+        if let Some(existing) = self.get_snapshot_by_name_or_id(&name).await? {
+            let st = existing.state.to_ascii_lowercase();
+            if !spec.force_rebuild {
+                if st == "active" {
+                    return Ok(SnapshotRef {
+                        id: SnapshotId(existing.id),
+                        tag: existing.name,
+                        env_hash: spec.env_hash.clone(),
+                        arch: spec.arch,
+                    });
+                }
+                if matches!(st.as_str(), "pending" | "building" | "pulling") {
+                    let ready = self
+                        .wait_snapshot_active(
+                            &name,
+                            self.timeouts.build,
+                            "daytona_build_timeout",
+                            ENV_DAYTONA_BUILD_TIMEOUT_SECS,
+                            true,
+                        )
+                        .await?;
+                    return Ok(SnapshotRef {
+                        id: SnapshotId(ready.id),
+                        tag: ready.name,
+                        env_hash: spec.env_hash.clone(),
+                        arch: spec.arch,
+                    });
+                }
+            }
+            // Replace failed/stale snapshot or force rebuild (wait for async `removing -> 404`).
+            self.delete_snapshot_and_wait(&SnapshotId(existing.id))
+                .await?;
+        }
+
+        let dockerfile_content = render_daytona_inline_dockerfile(spec)?;
+        let payload = serde_json::to_value(CreateSnapshotReq {
+            name: name.clone(),
+            cpu: profile.cpu,
+            memory: profile.memory_gib,
+            disk: profile.disk_gib,
+            region_id: self.cfg.target.clone(),
+            build_info: CreateBuildInfoReq { dockerfile_content },
+        })
+        .map_err(|e| ProviderError::Other(format!("failed serializing CreateSnapshotReq: {e}")))?;
+
+        let (status, _, body) = self
+            .send_request(Method::POST, "/snapshots", Some(&payload), false)
+            .await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(status, &body, "base_snapshot", NotFoundKind::Generic));
+        }
+
+        let ready = self
+            .wait_snapshot_active(
+                &name,
+                self.timeouts.build,
+                "daytona_build_timeout",
+                ENV_DAYTONA_BUILD_TIMEOUT_SECS,
+                true,
+            )
+            .await?;
+
+        Ok(SnapshotRef {
+            id: SnapshotId(ready.id),
+            tag: ready.name,
+            env_hash: spec.env_hash.clone(),
+            arch: spec.arch,
+        })
+    }
+
+    async fn capture_snapshot(
+        &self,
+        sandbox_id: &SandboxId,
+        meta: &SnapshotMeta,
+    ) -> Result<SnapshotRef, ProviderError> {
+        let sb_dto = self.get_sandbox_dto(sandbox_id).await?;
+        let profile = DaytonaResourceProfile {
+            cpu: sb_dto.cpu.filter(|&v| v > 0).unwrap_or(DEFAULT_DAYTONA_CPU),
+            memory_gib: sb_dto
+                .memory
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_DAYTONA_MEMORY_GIB),
+            disk_gib: sb_dto
+                .disk
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_DAYTONA_DISK_GIB),
+        };
+
+        let target_name = match meta.kind {
+            SnapshotKind::Deps => {
+                let repo = meta.repo.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Deps Snapshot metadata missing `repo`".to_string())
+                })?;
+                let lock = meta.lock_hash.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Deps Snapshot metadata missing `lock_hash`".to_string())
+                })?;
+                format_deps_snapshot_name(meta.arch, &meta.env_hash, lock, profile, repo)
+            }
+            SnapshotKind::Saved => {
+                let saved_name = meta.name.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Saved Snapshot metadata missing `name`".to_string())
+                })?;
+                format_saved_snapshot_name(
+                    meta.arch,
+                    &meta.env_hash,
+                    meta.lock_hash.as_deref(),
+                    meta.repo.as_deref(),
+                    saved_name,
+                )
+            }
+            other => {
+                return Err(ProviderError::Other(format!(
+                    "DaytonaProvider::capture_snapshot does not support kind `{}`",
+                    other.as_label()
+                )));
+            }
+        };
+
+        // Handle overwrite ordering (`D1.4`):
+        // - Exact-name collision: delete-and-wait first (Daytona enforces unique snapshot names).
+        // - Saved Snapshot with different name (changed hashes): capture first, then delete old.
+        let mut superseded_saved_ids: Vec<SnapshotId> = Vec::new();
+        if meta.kind == SnapshotKind::Saved
+            && let Some(ref saved_name) = meta.name
+        {
+            let existing_saved = self
+                .list_snapshots(&SnapshotFilter {
+                    kind: Some(SnapshotKind::Saved),
+                    ..Default::default()
+                })
+                .await?;
+            for s in existing_saved {
+                if s.name.as_deref() == Some(saved_name.as_str()) {
+                    if s.tag == target_name {
+                        self.delete_snapshot_and_wait(&s.id).await?;
+                    } else {
+                        superseded_saved_ids.push(s.id);
+                    }
+                }
+            }
+        } else if let Some(existing) = self.get_snapshot_by_name_or_id(&target_name).await? {
+            self.delete_snapshot_and_wait(&SnapshotId(existing.id))
+                .await?;
+        }
+
+        let encoded = pct_encode_segment(&sandbox_id.0);
+        let path = format!("/sandbox/{encoded}/snapshot");
+        let payload = serde_json::to_value(CreateSandboxSnapshotReq {
+            name: target_name.clone(),
+            include_memory: false,
+        })
+        .map_err(|e| {
+            ProviderError::Other(format!("failed serializing CreateSandboxSnapshotReq: {e}"))
+        })?;
+
+        let (status, _, body) = self
+            .send_request(Method::POST, &path, Some(&payload), false)
+            .await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "capture_snapshot",
+                NotFoundKind::Sandbox(&sandbox_id.0),
+            ));
+        }
+
+        let ready = self
+            .wait_snapshot_active(
+                &target_name,
+                self.timeouts.snapshot,
+                "daytona_snapshot_timeout",
+                ENV_DAYTONA_SNAPSHOT_TIMEOUT_SECS,
+                false,
+            )
+            .await?;
+
+        // Clean up superseded Saved Snapshot(s) now that the new capture is `active`.
+        for old_id in superseded_saved_ids {
+            let _ = self.delete_snapshot_and_wait(&old_id).await;
+        }
+
+        Ok(SnapshotRef {
+            id: SnapshotId(ready.id),
+            tag: ready.name,
+            env_hash: meta.env_hash.clone(),
+            arch: meta.arch,
+        })
+    }
+
+    async fn list_snapshots(
+        &self,
+        filter: &SnapshotFilter,
+    ) -> Result<Vec<SnapshotInfo>, ProviderError> {
+        let wanted_profile = match &filter.resources {
+            Some(res) => Some(DaytonaResourceProfile::from_spec(res)?),
+            None => None,
+        };
+
+        let mut results = Vec::new();
+        for page in 1..=MAX_PAGINATION_PAGES {
+            let path = format!("/snapshots?name=offrig-&page={page}&limit=200");
+            let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
+            if !status.is_success() {
+                return Err(self.map_http_error(
+                    status,
+                    &body,
+                    "list_snapshots",
+                    NotFoundKind::Generic,
+                ));
+            }
+            let page_dto: PaginatedSnapshotsDto = serde_json::from_str(&body).map_err(|err| {
+                ProviderError::Other(format!("invalid Daytona PaginatedSnapshotsDto JSON: {err}"))
+            })?;
+            let items_empty = page_dto.items.is_empty();
+            for dto in &page_dto.items {
+                let Some(info) = self.snapshot_dto_to_info(dto) else {
+                    continue;
+                };
+                if filter.kind.is_some_and(|k| info.kind != k) {
+                    continue;
+                }
+                if filter
+                    .env_hash
+                    .as_deref()
+                    .is_some_and(|h| !hash_prefix_matches(&info.env_hash, h))
+                {
+                    continue;
+                }
+                if filter
+                    .repo
+                    .as_deref()
+                    .is_some_and(|r| info.repo.as_deref() != Some(r))
+                {
+                    continue;
+                }
+                if filter.lock_hash.as_deref().is_some_and(|l| {
+                    !info
+                        .lock_hash
+                        .as_deref()
+                        .is_some_and(|sl| hash_prefix_matches(sl, l))
+                }) {
+                    continue;
+                }
+                if filter.arch.is_some_and(|a| info.arch != Some(a)) {
+                    continue;
+                }
+                if let Some(wanted) = wanted_profile
+                    && matches!(info.kind, SnapshotKind::Base | SnapshotKind::Deps)
+                    && info.labels.get(LBL_RESOURCES).map(String::as_str)
+                        != Some(wanted.to_token().as_str())
+                {
+                    continue;
+                }
+                results.push(info);
+            }
+            if items_empty || page >= page_dto.total_pages.max(1) {
+                return Ok(results);
+            }
+        }
+        Err(ProviderError::Other(format!(
+            "daytona_pagination_limit exceeded after {MAX_PAGINATION_PAGES} pages while listing \
+             Snapshots; narrow the filter or prune unused Snapshots"
+        )))
+    }
+
+    async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
+        self.delete_snapshot_and_wait(id).await
+    }
+
+    async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
+        let effective_docker_mode = match req.kind {
+            SandboxKind::Builder => DockerMode::Off,
+            SandboxKind::Sandbox | SandboxKind::Isolated => req.docker_mode,
+        };
+        if effective_docker_mode == DockerMode::Host {
+            return Err(ProviderError::Other(
+                "`run.docker = \"host\"` is not supported on DaytonaProvider".to_string(),
+            ));
+        }
+        let caps = self.probe().await?;
+        validate_resource_spec("DaytonaProvider", &caps, &req.resources, false)?;
+
+        let short_wt = short12(&req.worktree_hash);
+        let nonce = SSH_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let sb_name = match req.kind {
+            SandboxKind::Sandbox => format!("offrig-sb-{short_wt}"),
+            SandboxKind::Isolated => format!("offrig-iso-{short_wt}-{nonce}"),
+            SandboxKind::Builder => format!("offrig-bld-{short_wt}-{nonce}"),
+        };
+
+        let created_at = now_rfc3339();
+        let mut labels = BTreeMap::new();
+        labels.insert(LBL_MANAGED.to_string(), "true".to_string());
+        labels.insert(LBL_KIND.to_string(), req.kind.as_label().to_string());
+        labels.insert(LBL_WORKTREE.to_string(), req.worktree_hash.clone());
+        labels.insert(LBL_WORKTREE_PATH.to_string(), req.worktree_path.clone());
+        labels.insert(LBL_REPO.to_string(), req.repo_id.clone());
+        labels.insert(LBL_ENV_HASH.to_string(), req.snapshot.env_hash.clone());
+        labels.insert(LBL_LOCK_HASH.to_string(), req.lock_hash.clone());
+        labels.insert(LBL_ARCH.to_string(), req.snapshot.arch.as_str().to_string());
+        labels.insert(LBL_CREATED_AT.to_string(), created_at);
+        labels.insert(
+            LBL_DOCKER_MODE.to_string(),
+            effective_docker_mode.as_str().to_string(),
+        );
+        labels.insert(LBL_RUNTIME_USER.to_string(), "ubuntu".to_string());
+
+        let auto_archive_interval = self
+            .cfg
+            .auto_archive_days
+            .map(|days| days.saturating_mul(1440));
+        // Daytona rejects `cpu`/`memory`/`disk` alongside `snapshot` (HTTP 400);
+        // compute and disk come from the Layer-0/Layer-1 Snapshot (`ADR-0013`).
+        let payload = serde_json::to_value(CreateDaytonaSandboxReq {
+            name: sb_name,
+            snapshot: req.snapshot.tag.clone(),
+            labels,
+            target: self.cfg.target.clone(),
+            auto_stop_interval: self.cfg.auto_stop_minutes,
+            auto_archive_interval,
+        })
+        .map_err(|e| {
+            ProviderError::Other(format!("failed serializing CreateDaytonaSandboxReq: {e}"))
+        })?;
+
+        let (status, _, body) = self
+            .send_request(Method::POST, "/sandbox", Some(&payload), false)
+            .await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "create_sandbox",
+                NotFoundKind::Generic,
+            ));
+        }
+
+        let created: SandboxDto = serde_json::from_str(&body).map_err(|err| {
+            ProviderError::Other(format!("invalid Daytona create_sandbox JSON: {err}"))
+        })?;
+        let ready = self
+            .wait_sandbox_state(&SandboxId(created.id.clone()), &["started"])
+            .await?;
+
+        self.sandbox_dto_to_info(&ready).ok_or_else(|| {
+            ProviderError::Other(format!(
+                "newly created Daytona Sandbox `{}` missing expected offrig labels",
+                ready.id
+            ))
+        })
+    }
+
+    async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let current = self.get_sandbox_dto(id).await?;
+        if current.state.eq_ignore_ascii_case("started") {
+            return Ok(());
+        }
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!("/sandbox/{encoded}/start");
+        let (status, _, body) = self.send_request(Method::POST, &path, None, true).await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "start_sandbox",
+                NotFoundKind::Sandbox(&id.0),
+            ));
+        }
+        let _ = self.wait_sandbox_state(id, &["started"]).await?;
+        Ok(())
+    }
+
+    async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let current = self.get_sandbox_dto(id).await?;
+        let st = current.state.to_ascii_lowercase();
+        if matches!(st.as_str(), "stopped" | "archived") {
+            return Ok(());
+        }
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!("/sandbox/{encoded}/stop");
+        let (status, _, body) = self.send_request(Method::POST, &path, None, true).await?;
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "stop_sandbox",
+                NotFoundKind::Sandbox(&id.0),
+            ));
+        }
+        let _ = self
+            .wait_sandbox_state(id, &["stopped", "archived"])
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!("/sandbox/{encoded}");
+        let (status, _, body) = self.send_request(Method::DELETE, &path, None, true).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "delete_sandbox",
+                NotFoundKind::Sandbox(&id.0),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn resize_sandbox(
+        &self,
+        id: &SandboxId,
+        resources: &ResourceSpec,
+    ) -> Result<SandboxInfo, ProviderError> {
+        let caps = self.probe().await?;
+        validate_resource_spec("DaytonaProvider", &caps, resources, false)?;
+
+        let payload = serde_json::to_value(ResizeDaytonaSandboxReq {
+            cpu: resources.cpu,
+            memory: resources.memory_mib.map(mib_to_gib_ceil).transpose()?,
+            disk: resources.disk_mib.map(mib_to_gib_ceil).transpose()?,
+        })
+        .map_err(|e| {
+            ProviderError::Other(format!("failed serializing ResizeDaytonaSandboxReq: {e}"))
+        })?;
+
+        let encoded = pct_encode_segment(&id.0);
+        let path = format!("/sandbox/{encoded}/resize");
+        let (status, _, body) = self
+            .send_request(Method::POST, &path, Some(&payload), false)
+            .await?;
+        if matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
+            return Err(ProviderError::Unsupported {
+                provider: "daytona",
+                operation: "resize_sandbox (update `[resources]` in `offrig.toml` and run `offrig sandbox reset` or pass `--recreate`)",
+            });
+        }
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "resize_sandbox",
+                NotFoundKind::Sandbox(&id.0),
+            ));
+        }
+
+        let updated: SandboxDto = serde_json::from_str(&body).map_err(|err| {
+            ProviderError::Other(format!("invalid Daytona resize_sandbox JSON: {err}"))
+        })?;
+        self.sandbox_dto_to_info(&updated).ok_or_else(|| {
+            ProviderError::Other(format!(
+                "resized Daytona Sandbox `{}` missing expected offrig labels",
+                updated.id
+            ))
+        })
+    }
+
+    async fn list_sandboxes(
+        &self,
+        filter: &SandboxFilter,
+    ) -> Result<Vec<SandboxInfo>, ProviderError> {
+        let mut results = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let path = match &cursor {
+                Some(c) => format!("/sandbox?limit=100&cursor={}", pct_encode_segment(c)),
+                None => "/sandbox?limit=100".to_string(),
+            };
+            let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
+            if !status.is_success() {
+                return Err(self.map_http_error(
+                    status,
+                    &body,
+                    "list_sandboxes",
+                    NotFoundKind::Generic,
+                ));
+            }
+            let page: PaginatedSandboxesDto = serde_json::from_str(&body).map_err(|err| {
+                ProviderError::Other(format!("invalid Daytona PaginatedSandboxesDto JSON: {err}"))
+            })?;
+            for dto in &page.items {
+                let Some(info) = self.sandbox_dto_to_info(dto) else {
+                    continue;
+                };
+                if !filter.include_ephemeral
+                    && filter.kind.is_none()
+                    && info.kind != SandboxKind::Sandbox
+                {
+                    continue;
+                }
+                if filter.kind.is_some_and(|k| info.kind != k) {
+                    continue;
+                }
+                if filter
+                    .worktree_hash
+                    .as_deref()
+                    .is_some_and(|wt| info.worktree_hash != wt)
+                {
+                    continue;
+                }
+                if filter
+                    .repo_id
+                    .as_deref()
+                    .is_some_and(|r| info.repo_id.as_deref() != Some(r))
+                {
+                    continue;
+                }
+                results.push(info);
+            }
+            match page.next_cursor.filter(|c| !c.is_empty()) {
+                Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
+                _ => return Ok(results),
+            }
+        }
+
+        Err(ProviderError::Other(format!(
+            "daytona_pagination_limit exceeded after {MAX_PAGINATION_PAGES} pages while listing \
+             Sandboxes"
+        )))
+    }
+
+    async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
+        let dto = self.get_sandbox_dto(id).await?;
+        if !dto.state.eq_ignore_ascii_case("started") {
+            return Err(ProviderError::Transport(format!(
+                "Daytona Sandbox `{}` is in state `{}` (must be `started` before opening Worker stream)",
+                id.0, dto.state
+            )));
+        }
+        let info = self.sandbox_dto_to_info(&dto).ok_or_else(|| {
+            ProviderError::SandboxNotFound(format!("{} (not managed by offrig)", id.0))
+        })?;
+        let arch = info.arch.unwrap_or(Self::resolve_target_arch()?);
+        let sidecar = match &self.cfg.worker_bin {
+            Some(path) => crate::provider::sidecar::load_and_verify_linux_elf(path, arch)?,
+            None => WorkerSidecarLocator.locate(arch)?,
+        };
+
+        let ssh_dto = self.mint_ssh_access(id).await?;
+        let (gw_host, gw_port) = self.resolve_ssh_gateway(&ssh_dto)?;
+        let cfg_guard = TempSshConfigGuard::create(
+            &gw_host,
+            gw_port,
+            &ssh_dto.token,
+            self.timeouts.ssh.as_secs(),
+        )?;
+
+        let check_dind = info.docker_mode == DockerMode::Dind;
+        let bootstrap_cmd = build_bootstrap_shell_cmd(&sidecar.fingerprint, check_dind);
+
+        match self
+            .spawn_ssh_worker_bootstrap(cfg_guard, &bootstrap_cmd, &ssh_dto.token)
+            .await?
+        {
+            BootstrapAttempt::Ready(stream) => Ok(stream),
+            BootstrapAttempt::NeedSetup {
+                cfg_guard,
+                need_upload,
+                need_dind,
+            } => {
+                if need_upload {
+                    self.upload_worker_over_ssh(&cfg_guard.config_path, &sidecar, &ssh_dto.token)
+                        .await?;
+                }
+                if need_dind {
+                    self.ensure_dind_over_ssh(&cfg_guard.config_path, &ssh_dto.token)
+                        .await?;
+                }
+                let exec_cmd = build_exec_worker_shell_cmd();
+                match self
+                    .spawn_ssh_worker_bootstrap(cfg_guard, &exec_cmd, &ssh_dto.token)
+                    .await?
+                {
+                    BootstrapAttempt::Ready(stream) => Ok(stream),
+                    BootstrapAttempt::NeedSetup { .. } => Err(ProviderError::Transport(
+                        "Daytona Worker bootstrap unexpectedly requested setup twice".to_string(),
+                    )),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote SSH bootstrap helpers & guarded stream
+// ---------------------------------------------------------------------------
+
+fn exec_worker_snippet() -> String {
+    format!(
+        "printf '{STREAM_GO_SENTINEL}\\n'; \
+         if [ \"$(id -u)\" -eq 0 ] && [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+           IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+           if [ -n \"$_uid\" ] && [ \"$_uid\" != \"0\" ]; then \
+             if command -v setpriv >/dev/null 2>&1; then \
+               HOME=\"${{_uhome:-$HOME}}\" exec setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups {WORKER_REMOTE_PATH} worker; \
+             elif command -v chroot >/dev/null 2>&1; then \
+               HOME=\"${{_uhome:-$HOME}}\" exec chroot --userspec=\"$_uid:$_gid\" / {WORKER_REMOTE_PATH} worker; \
+             elif [ -n \"$_uname\" ] && command -v su >/dev/null 2>&1; then \
+               exec su -p \"$_uname\" -s /bin/sh -c 'exec {WORKER_REMOTE_PATH} worker'; \
+             else \
+               echo 'offrig: cannot drop privileges to non-root runtime user' >&2; exit 1; \
+             fi; \
+           fi; \
+         fi; \
+         exec {WORKER_REMOTE_PATH} worker"
+    )
+}
+
+fn build_bootstrap_shell_cmd(expected_fingerprint: &str, check_dind: bool) -> String {
+    let dind_check = if check_dind {
+        "if [ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && kill -0 \"$(cat /var/run/docker.pid)\" 2>/dev/null; then need_dind=0; else need_dind=1; fi;"
+    } else {
+        "need_dind=0;"
+    };
+    let exec_part = exec_worker_snippet();
+    format!(
+        "sh -eu -c '\
+         if [ -x {WORKER_REMOTE_PATH} ] && [ \"$({WORKER_REMOTE_PATH} --fingerprint 2>/dev/null || true)\" = \"{expected_fingerprint}\" ]; then need_upload=0; else need_upload=1; fi; \
+         {dind_check} \
+         if [ \"$need_upload\" = 0 ] && [ \"$need_dind\" = 0 ]; then \
+           {exec_part}; \
+         else \
+           printf \"{NEED_SETUP_PREFIX}%s:%s\\n\" \"$need_upload\" \"$need_dind\"; \
+         fi'"
+    )
+}
+
+fn build_exec_worker_shell_cmd() -> String {
+    let exec_part = exec_worker_snippet();
+    format!("sh -eu -c '{exec_part}'")
+}
+
+struct TempSshConfigGuard {
+    dir_path: PathBuf,
+    config_path: PathBuf,
+}
+
+impl TempSshConfigGuard {
+    fn create(
+        host: &str,
+        port: u16,
+        token: &str,
+        connect_timeout_secs: u64,
+    ) -> Result<Self, ProviderError> {
+        let parent = ensure_ssh_socket_dir()?;
+        let uid = rustix::process::getuid().as_raw();
+        let nonce = SSH_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir_path = parent.join(format!("daytona-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir_path).map_err(|err| {
+            ProviderError::Transport(format!(
+                "failed creating private Daytona SSH dir `{}`: {err}",
+                dir_path.display()
+            ))
+        })?;
+        fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            let _ = fs::remove_dir_all(&dir_path);
+            ProviderError::Transport(format!(
+                "failed chmod 0700 on `{}`: {err}",
+                dir_path.display()
+            ))
+        })?;
+        let meta = fs::symlink_metadata(&dir_path).map_err(|err| {
+            let _ = fs::remove_dir_all(&dir_path);
+            ProviderError::Transport(format!("failed stat on `{}`: {err}", dir_path.display()))
+        })?;
+        if meta.file_type().is_symlink() || meta.uid() != uid {
+            let _ = fs::remove_dir_all(&dir_path);
+            return Err(ProviderError::Transport(format!(
+                "refusing unsafe Daytona SSH directory `{}`",
+                dir_path.display()
+            )));
+        }
+
+        let known_hosts = ensure_daytona_known_hosts_path()?;
+        let config_path = dir_path.join("ssh_config");
+        let cfg_body = format!(
+            "Host daytona-gw\n\
+             \x20\x20HostName {host}\n\
+             \x20\x20Port {port}\n\
+             \x20\x20User {token}\n\
+             \x20\x20IdentitiesOnly yes\n\
+             \x20\x20IdentityAgent none\n\
+             \x20\x20PubkeyAuthentication no\n\
+             \x20\x20BatchMode yes\n\
+             \x20\x20ClearAllForwardings yes\n\
+             \x20\x20ControlMaster no\n\
+             \x20\x20ControlPath none\n\
+             \x20\x20StrictHostKeyChecking accept-new\n\
+             \x20\x20UserKnownHostsFile \"{}\"\n\
+             \x20\x20GlobalKnownHostsFile /dev/null\n\
+             \x20\x20ConnectTimeout {connect_timeout_secs}\n\
+             \x20\x20ServerAliveInterval 15\n\
+             \x20\x20ServerAliveCountMax 3\n",
+            known_hosts.display()
+        );
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&config_path)
+            .map_err(|err| {
+                let _ = fs::remove_dir_all(&dir_path);
+                ProviderError::Transport(format!(
+                    "failed creating Daytona SSH config `{}`: {err}",
+                    config_path.display()
+                ))
+            })?;
+        io::Write::write_all(&mut file, cfg_body.as_bytes()).map_err(|err| {
+            let _ = fs::remove_dir_all(&dir_path);
+            ProviderError::Transport(format!(
+                "failed writing Daytona SSH config `{}`: {err}",
+                config_path.display()
+            ))
+        })?;
+        drop(file);
+        Ok(Self {
+            dir_path,
+            config_path,
+        })
+    }
+}
+
+impl Drop for TempSshConfigGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.config_path);
+        let _ = fs::remove_dir_all(&self.dir_path);
+    }
+}
+
+fn ensure_daytona_known_hosts_path() -> Result<PathBuf, ProviderError> {
+    let base = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        PathBuf::from(xdg).join("offrig")
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        PathBuf::from(home).join(".cache/offrig")
+    } else {
+        ensure_ssh_socket_dir()?
+    };
+    fs::create_dir_all(&base).map_err(|err| {
+        ProviderError::Transport(format!(
+            "failed creating cache dir `{}` for Daytona known_hosts: {err}",
+            base.display()
+        ))
+    })?;
+    let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+    let kh = base.join("daytona_known_hosts");
+    if !kh.exists() {
+        let _ = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&kh);
+    }
+    Ok(kh)
+}
+
+/// Bidirectional stream wrapping an active Daytona OpenSSH `offrigd worker` child process,
+/// draining any buffered bytes read after `OFFRIG_STREAM_GO\n` and cleaning up the
+/// temporary `0600` SSH config on drop.
+struct DaytonaSshStream {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    leftover: Vec<u8>,
+    leftover_pos: usize,
+    _cfg_guard: TempSshConfigGuard,
+    _stderr_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DaytonaSshStream {
+    fn drop(&mut self) {
+        self._stderr_task.abort();
+        let _ = self.child.start_kill();
+    }
+}
+
+impl AsyncRead for DaytonaSshStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.leftover_pos < self.leftover.len() {
+            let avail = &self.leftover[self.leftover_pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.leftover_pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DaytonaSshStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+fn pct_encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.starts_with('[') {
+        authority.split_once(']').map(|(h, _)| &h[1..])
+    } else {
+        Some(authority.split(':').next().unwrap_or(authority))
+    }
+}
+
+fn parse_host_port_from_url_or_host(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("ssh://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim());
+    let authority = trimmed.split('/').next()?;
+    if let Some((host, port_s)) = authority.rsplit_once(':')
+        && let Ok(port) = port_s.parse::<u16>()
+        && !host.is_empty()
+    {
+        return Some((host.to_string(), port));
+    }
+    if authority.is_empty() {
+        None
+    } else {
+        Some((authority.to_string(), 22))
+    }
+}
+
+/// Parse `(host, port)` from Daytona's `sshCommand` (for example `"ssh <token>@ssh.app.daytona.io"`
+/// or `"ssh -p 2222 <token>@proxy.app.daytona.io"`).
+pub(crate) fn parse_ssh_command_host_port(ssh_cmd: &str) -> Option<(String, u16)> {
+    let tokens: Vec<&str> = ssh_cmd.split_whitespace().collect();
+    let mut port = 22u16;
+    let mut host: Option<String> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].trim_matches('\'').trim_matches('"');
+        if tok == "-p" && i + 1 < tokens.len() {
+            if let Ok(p) = tokens[i + 1]
+                .trim_matches('\'')
+                .trim_matches('"')
+                .parse::<u16>()
+            {
+                port = p;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((_, h)) = tok.split_once('@')
+            && !h.is_empty()
+        {
+            host = Some(h.to_string());
+        }
+        i += 1;
+    }
+    host.map(|h| (h, port))
+}
+
+fn truncate_and_redact(body: &str, max_chars: usize, redact_fn: impl Fn(&str) -> String) -> String {
+    let clean = redact_fn(body.trim());
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let cut: String = clean.chars().take(max_chars).collect();
+        format!("{cut}...")
+    }
+}
+
+fn jitter_duration(base_ms: u64) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // ±10% jitter derived from subsec nanos (zero extra dependencies).
+    let span = (base_ms / 5).max(1);
+    let offset = nanos % span;
+    let adjusted = base_ms.saturating_sub(span / 2).saturating_add(offset);
+    Duration::from_millis(adjusted.max(50))
+}
+
+fn poll_delay_fast(step: usize) -> Duration {
+    const SCHEDULE_MS: [u64; 4] = [250, 500, 1000, 2000];
+    let base = SCHEDULE_MS[step.min(SCHEDULE_MS.len() - 1)];
+    jitter_duration(base)
+}
+
+fn poll_delay_build(step: usize) -> Duration {
+    const SCHEDULE_MS: [u64; 5] = [500, 1000, 1500, 2250, 3000];
+    let base = SCHEDULE_MS[step.min(SCHEDULE_MS.len() - 1)];
+    jitter_duration(base)
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_profile_defaults_and_gib_ceiling_rounding() {
+        let def = DaytonaResourceProfile::from_spec(&ResourceSpec::default()).unwrap();
+        assert_eq!(
+            def,
+            DaytonaResourceProfile {
+                cpu: 2,
+                memory_gib: 4,
+                disk_gib: 10,
+            }
+        );
+        assert_eq!(def.to_token(), "c2m4d10");
+        assert_eq!(DaytonaResourceProfile::parse_token("c2m4d10"), Some(def));
+        assert_eq!(DaytonaResourceProfile::parse_token("c0m4d10"), None);
+        assert_eq!(DaytonaResourceProfile::parse_token("c02m4d10"), None);
+
+        let rounded = DaytonaResourceProfile::from_spec(&ResourceSpec {
+            cpu: Some(4),
+            memory_mib: Some(1500),
+            disk_mib: Some(20_480),
+        })
+        .unwrap();
+        assert_eq!(rounded.cpu, 4);
+        assert_eq!(rounded.memory_gib, 2);
+        assert_eq!(rounded.disk_gib, 20);
+        assert_eq!(mib_to_gib_ceil(64).unwrap(), 1);
+    }
+
+    #[test]
+    fn snapshot_name_grammar_roundtrips_base_deps_and_saved_with_hyphens() {
+        let env = "a1b2c3d4e5f69999999999999999999999999999999999999999999999999999";
+        let lock = "0123456789ab8888888888888888888888888888888888888888888888888888";
+        let res = DaytonaResourceProfile {
+            cpu: 4,
+            memory_gib: 8,
+            disk_gib: 20,
+        };
+
+        let base = format_base_snapshot_name(TargetArch::X86_64, env, res);
+        assert_eq!(base, "offrig-base-amd64-a1b2c3d4e5f6-c4m8d20");
+        let pb = parse_daytona_snapshot_name(&base).unwrap();
+        assert_eq!(pb.kind, SnapshotKind::Base);
+        assert_eq!(pb.arch, TargetArch::X86_64);
+        assert_eq!(pb.env_hash, "a1b2c3d4e5f6");
+        assert_eq!(pb.resources, Some(res));
+
+        let repo = "my-cool--app-deadbeef1234";
+        let deps = format_deps_snapshot_name(TargetArch::Aarch64, env, lock, res, repo);
+        assert_eq!(
+            deps,
+            "offrig-deps-arm64-a1b2c3d4e5f6-0123456789ab-c4m8d20-my-cool--app-deadbeef1234"
+        );
+        let pd = parse_daytona_snapshot_name(&deps).unwrap();
+        assert_eq!(pd.kind, SnapshotKind::Deps);
+        assert_eq!(pd.arch, TargetArch::Aarch64);
+        assert_eq!(pd.repo.as_deref(), Some(repo));
+        assert_eq!(pd.lock_hash.as_deref(), Some("0123456789ab"));
+        assert_eq!(pd.resources, Some(res));
+
+        let saved = format_saved_snapshot_name(
+            TargetArch::X86_64,
+            env,
+            Some(lock),
+            Some(repo),
+            "Before--Upgrade_1.0",
+        );
+        let ps = parse_daytona_snapshot_name(&saved).unwrap();
+        assert_eq!(ps.kind, SnapshotKind::Saved);
+        assert_eq!(ps.repo.as_deref(), Some(repo));
+        assert_eq!(ps.saved_name.as_deref(), Some("Before--Upgrade_1.0"));
+
+        let saved_no_repo = format_saved_snapshot_name(TargetArch::X86_64, "", None, None, "snap1");
+        let ps2 = parse_daytona_snapshot_name(&saved_no_repo).unwrap();
+        assert_eq!(ps2.env_hash, "");
+        assert_eq!(ps2.lock_hash, None);
+        assert_eq!(ps2.repo, None);
+        assert_eq!(ps2.saved_name.as_deref(), Some("snap1"));
+
+        // Non-offrig and ad-hoc names rejected.
+        assert!(parse_daytona_snapshot_name("daytona-small").is_none());
+        assert!(parse_daytona_snapshot_name("offrig-debug").is_none());
+        assert!(parse_daytona_snapshot_name("offrig-base-amd64-nothex123456-c2m4d10").is_none());
+    }
+
+    #[test]
+    fn parses_ssh_command_host_and_port() {
+        assert_eq!(
+            parse_ssh_command_host_port("ssh tok123@ssh.app.daytona.io"),
+            Some(("ssh.app.daytona.io".to_string(), 22))
+        );
+        assert_eq!(
+            parse_ssh_command_host_port("ssh -p 2222 'tok123@proxy.daytona.local'"),
+            Some(("proxy.daytona.local".to_string(), 2222))
+        );
+    }
+}

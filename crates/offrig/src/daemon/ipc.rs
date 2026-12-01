@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
 use crate::error::OffrigError;
+use crate::provider::ProviderRuntimeEnv;
 use crate::sync::index::WatchedWorktreeStatus;
 use crate::sync::{SyncStats, WorktreeLayout};
 use crate::telemetry::{RunReport, WritebackStats};
@@ -59,10 +60,11 @@ pub struct DaemonRunRequest {
     pub layout: WorktreeLayout,
     pub config: ResolvedConfig,
     pub rig: String,
-    /// Caller's `DOCKER_HOST` environment variable snapshot so the **Local daemon**
-    /// resolves `local` **Rig** endpoints using the caller's environment (`ADR-0011`).
+    /// Caller's provider runtime environment (`DOCKER_HOST`, `DAYTONA_API_URL`,
+    /// `DAYTONA_TARGET`, and CLI-resolved memory-only `daytona_api_key`) so the
+    /// **Local daemon** never depends on ambient env vars (`ADR-0011`, `ADR-0013`).
     #[serde(default)]
-    pub docker_host_env: Option<String>,
+    pub provider_env: ProviderRuntimeEnv,
     pub cmd: Vec<String>,
     pub remote_env: Vec<(String, String)>,
     /// Pre-resolved `[run.env]` (without per-invocation `-e` overrides) evaluated in the
@@ -89,9 +91,10 @@ pub struct DaemonSyncPullRequest {
     pub layout: WorktreeLayout,
     pub config: ResolvedConfig,
     pub rig: String,
-    /// Caller's `DOCKER_HOST` environment variable snapshot.
+    /// Caller's provider runtime environment (`DOCKER_HOST`, Daytona env fallbacks,
+    /// and CLI-resolved memory-only `daytona_api_key`).
     #[serde(default)]
-    pub docker_host_env: Option<String>,
+    pub provider_env: ProviderRuntimeEnv,
     pub pull_globs: Vec<String>,
     pub conflict_policy: SyncConflictPolicy,
     pub quiet: bool,

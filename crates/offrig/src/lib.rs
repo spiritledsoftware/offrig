@@ -6,6 +6,7 @@ pub mod error;
 pub mod loopback;
 pub mod provider;
 pub mod runner;
+pub mod secrets;
 pub mod snapshot;
 pub mod sync;
 pub mod telemetry;
@@ -31,7 +32,7 @@ use crate::daemon::ipc::DaemonSyncPullRequest;
 use crate::daemon::pool::DefaultProviderFactory;
 use crate::daemon::server::BoundDaemonServer;
 use crate::error::OffrigError;
-use crate::provider::{Provider, build_provider_for_rig};
+use crate::provider::{Provider, ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
     RunIoConfig, SyncPullEnvelope, build_daemon_run_request, emit_error_report,
     run_via_daemon_stream, run_with_provider_and_config, shell_args_to_run_args,
@@ -294,7 +295,7 @@ async fn execute_cli_run(
         }
     };
     let effective_rig = cfg.effective_rig(args.rig.as_deref());
-    let daemon_req = match build_daemon_run_request(&cfg, &layout, args, cmd, io_cfg, skip_sync) {
+    let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
         Ok(r) => r,
         Err(err) => {
             emit_error_report(
@@ -306,6 +307,32 @@ async fn execute_cli_run(
             return ExitCode::from(err.exit_code());
         }
     };
+    let provider_env = match ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await {
+        Ok(env) => env,
+        Err(err) => {
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&effective_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let mut daemon_req = match build_daemon_run_request(&cfg, &layout, args, cmd, io_cfg, skip_sync)
+    {
+        Ok(r) => r,
+        Err(err) => {
+            emit_error_report(
+                args.json,
+                args.report_file.as_deref(),
+                early_ctx(&effective_rig),
+                &err,
+            );
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    daemon_req.provider_env = provider_env.clone();
 
     // Route through the Local daemon unless `--no-daemon` was passed.
     if !args.no_daemon {
@@ -356,20 +383,7 @@ async fn execute_cli_run(
     }
 
     // Direct in-process fallback (`--no-daemon` or busy older daemon).
-    let rig_cfg = match cfg.resolve_active_rig(&effective_rig) {
-        Ok(r) => r,
-        Err(err) => {
-            emit_error_report(
-                args.json,
-                args.report_file.as_deref(),
-                early_ctx(&effective_rig),
-                &err,
-            );
-            return ExitCode::from(err.exit_code());
-        }
-    };
-    let docker_host_env = std::env::var("DOCKER_HOST").ok();
-    let provider = match build_provider_for_rig(&rig_cfg, docker_host_env.as_deref()).await {
+    let provider = match build_provider_for_rig(&rig_cfg, &provider_env).await {
         Ok(p) => p,
         Err(err) => {
             emit_error_report(
@@ -525,7 +539,13 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                     return ExitCode::from(err.exit_code());
                 }
             };
-            let docker_host_env = std::env::var("DOCKER_HOST").ok();
+            let provider_env = match ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await {
+                Ok(env) => env,
+                Err(err) => {
+                    emit_management_error(json, &err);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
 
             let conflict_policy = if force {
                 SyncConflictPolicy::Overwrite
@@ -543,7 +563,7 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                                 layout: layout.clone(),
                                 config: cfg.clone(),
                                 rig: effective_rig.clone(),
-                                docker_host_env: docker_host_env.clone(),
+                                provider_env: provider_env.clone(),
                                 pull_globs: pull.clone(),
                                 conflict_policy,
                                 quiet: json,
@@ -569,7 +589,7 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
 
             let result = match pull_result {
                 Some(res) => res,
-                None => match build_provider_for_rig(&rig_cfg, docker_host_env.as_deref()).await {
+                None => match build_provider_for_rig(&rig_cfg, &provider_env).await {
                     Ok(provider) => {
                         sync_pull_with_provider(
                             provider.as_ref(),
@@ -623,6 +643,6 @@ async fn build_provider_for_cwd_rig(
     let cfg = ResolvedConfig::load(&layout.root)?;
     let effective_rig = cfg.effective_rig(cli_rig);
     let rig_cfg = cfg.resolve_active_rig(&effective_rig)?;
-    let docker_host = std::env::var("DOCKER_HOST").ok();
-    build_provider_for_rig(&rig_cfg, docker_host.as_deref()).await
+    let provider_env = ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await?;
+    build_provider_for_rig(&rig_cfg, &provider_env).await
 }

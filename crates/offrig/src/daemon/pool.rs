@@ -2,6 +2,8 @@
 //! injectable `ProviderFactory` seam for the **Local daemon** (`ADR-0011`).
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -13,7 +15,9 @@ use tokio::sync::Mutex;
 use crate::config::RigConfig;
 use crate::daemon::ipc::PooledSessionStatus;
 use crate::error::OffrigError;
-use crate::provider::{Provider, SandboxId, build_provider_for_rig};
+use crate::provider::{
+    Provider, ProviderRuntimeEnv, SandboxId, build_provider_for_rig_with_overrides,
+};
 use crate::sync::WorktreeLayout;
 use crate::sync::git_view::GitObjectHashCache;
 use crate::sync::index::{
@@ -21,13 +25,13 @@ use crate::sync::index::{
 };
 
 /// Injectable `Provider` factory seam allowing `DaemonServer` to serve either real
-/// `DockerProvider` instances (`local`/`ssh`) or `FakeProvider` instances in E2E tests.
+/// `DockerProvider`/`DaytonaProvider` instances or `FakeProvider` instances in E2E tests.
 #[async_trait]
 pub trait ProviderFactory: Send + Sync + 'static {
     async fn provider_for_rig(
         &self,
         rig: &RigConfig,
-        docker_host_env: Option<&str>,
+        runtime_env: &ProviderRuntimeEnv,
     ) -> Result<Arc<dyn Provider>, OffrigError>;
 
     async fn invalidate_rig(&self, _rig_name: &str) {}
@@ -37,20 +41,61 @@ pub trait ProviderFactory: Send + Sync + 'static {
 
 struct CachedProvider {
     endpoint_fingerprint: String,
+    credential_tag: Option<[u8; 32]>,
     provider: Arc<dyn Provider>,
 }
 
 /// Default production `ProviderFactory` caching one `Provider` per **Rig** name keyed
-/// by `endpoint_fingerprint`, keeping `SshDockerTransport` bridges warm across **Runs**
-/// and swapping/dropping stale bridges on endpoint change.
-#[derive(Default)]
+/// by `(endpoint_fingerprint, credential_tag)`, keeping `SshDockerTransport` bridges and
+/// `DaytonaProvider` HTTP pools warm across **Runs** while swapping/dropping stale
+/// instances immediately on endpoint or API-key rotation (`ADR-0013`).
 pub struct DefaultProviderFactory {
+    cred_salt: [u8; 32],
+    ssh_bin: Option<String>,
+    worker_bin: Option<std::path::PathBuf>,
     cache: Mutex<HashMap<String, CachedProvider>>,
+}
+
+impl Default for DefaultProviderFactory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DefaultProviderFactory {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_overrides(None, None)
+    }
+
+    /// Construct a `DefaultProviderFactory` with explicit `ssh` and `offrigd` worker
+    /// binary overrides (for deterministic offline daemon tests).
+    pub fn with_overrides(ssh_bin: Option<String>, worker_bin: Option<std::path::PathBuf>) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"offrig-daemon-salt-v1\0");
+        hasher.update(&std::process::id().to_le_bytes());
+        let s1 = RandomState::new();
+        let s2 = RandomState::new();
+        hasher.update(&s1.build_hasher().finish().to_le_bytes());
+        hasher.update(&s2.build_hasher().finish().to_le_bytes());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.update(&d.as_nanos().to_le_bytes());
+        }
+        Self {
+            cred_salt: *hasher.finalize().as_bytes(),
+            ssh_bin,
+            worker_bin,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
+        runtime_env.daytona_api_key.as_ref().map(|k| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"offrig-daemon-cred-v1\0");
+            hasher.update(&self.cred_salt);
+            hasher.update(k.expose().as_bytes());
+            *hasher.finalize().as_bytes()
+        })
     }
 }
 
@@ -59,22 +104,31 @@ impl ProviderFactory for DefaultProviderFactory {
     async fn provider_for_rig(
         &self,
         rig: &RigConfig,
-        docker_host_env: Option<&str>,
+        runtime_env: &ProviderRuntimeEnv,
     ) -> Result<Arc<dyn Provider>, OffrigError> {
-        let fp = rig.endpoint_fingerprint(docker_host_env);
+        let fp = rig.endpoint_fingerprint(runtime_env);
+        let cred_tag = self.credential_tag(runtime_env);
         {
             let guard = self.cache.lock().await;
             if let Some(entry) = guard.get(&rig.name)
                 && entry.endpoint_fingerprint == fp
+                && entry.credential_tag == cred_tag
             {
                 return Ok(Arc::clone(&entry.provider));
             }
         }
 
-        let built = build_provider_for_rig(rig, docker_host_env).await?;
+        let built = build_provider_for_rig_with_overrides(
+            rig,
+            runtime_env,
+            self.ssh_bin.as_deref(),
+            self.worker_bin.as_deref(),
+        )
+        .await?;
         let mut guard = self.cache.lock().await;
         if let Some(entry) = guard.get(&rig.name)
             && entry.endpoint_fingerprint == fp
+            && entry.credential_tag == cred_tag
         {
             return Ok(Arc::clone(&entry.provider));
         }
@@ -82,6 +136,7 @@ impl ProviderFactory for DefaultProviderFactory {
             rig.name.clone(),
             CachedProvider {
                 endpoint_fingerprint: fp,
+                credential_tag: cred_tag,
                 provider: Arc::clone(&built),
             },
         );
@@ -126,7 +181,7 @@ impl ProviderFactory for StaticProviderFactory {
     async fn provider_for_rig(
         &self,
         rig: &RigConfig,
-        _docker_host_env: Option<&str>,
+        _runtime_env: &ProviderRuntimeEnv,
     ) -> Result<Arc<dyn Provider>, OffrigError> {
         if let Some(p) = self.by_rig.get(&rig.name) {
             return Ok(Arc::clone(p));

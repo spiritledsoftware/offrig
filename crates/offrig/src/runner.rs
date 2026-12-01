@@ -27,8 +27,9 @@ use crate::daemon::ipc::{
 use crate::daemon::pool::{DaemonPool, PooledSlot, connect_worker_session};
 use crate::error::OffrigError;
 use crate::provider::{
-    CreateSandboxReq, Provider, ProviderError, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
-    SandboxState, SnapshotRef,
+    ContainerRuntimeKind, CreateSandboxReq, Provider, ProviderError, ProviderRuntimeEnv,
+    ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
+    SandboxState, SnapshotRef, hash_prefix_matches,
 };
 use crate::snapshot::{
     DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan, run_deps_command_on_session,
@@ -208,7 +209,7 @@ pub fn build_daemon_run_request(
         layout: layout.clone(),
         config: cfg.clone(),
         rig: effective_rig,
-        docker_host_env: std::env::var("DOCKER_HOST").ok(),
+        provider_env: ProviderRuntimeEnv::from_process_env(),
         cmd: cmd.to_vec(),
         remote_env,
         deps_env,
@@ -300,7 +301,7 @@ pub async fn sync_pull_with_provider(
         layout: layout.clone(),
         config: cfg.clone(),
         rig: rig.to_string(),
-        docker_host_env: std::env::var("DOCKER_HOST").ok(),
+        provider_env: ProviderRuntimeEnv::from_process_env(),
         pull_globs,
         conflict_policy,
         quiet,
@@ -677,7 +678,7 @@ pub async fn execute_run_core(
         .config
         .validate_run_activation(&req.rig)
         .map_err(early_err)?;
-    let endpoint_fp = rig_cfg.endpoint_fingerprint(req.docker_host_env.as_deref());
+    let endpoint_fp = rig_cfg.endpoint_fingerprint(&req.provider_env);
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
@@ -707,6 +708,7 @@ pub async fn execute_run_core(
         pool.as_ref(),
         &store,
         &rig_cfg,
+        &caps,
         &endpoint_fp,
         &req.layout,
         &req.config,
@@ -759,7 +761,7 @@ pub async fn execute_sync_pull_core(
     };
 
     let rig_cfg = req.config.resolve_active_rig(&req.rig).map_err(early_err)?;
-    let endpoint_fp = rig_cfg.endpoint_fingerprint(req.docker_host_env.as_deref());
+    let endpoint_fp = rig_cfg.endpoint_fingerprint(&req.provider_env);
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
@@ -784,6 +786,10 @@ pub async fn execute_sync_pull_core(
     };
 
     if sandbox.state != SandboxState::Running {
+        if !req.quiet && sandbox.state == SandboxState::Archived {
+            let notice = format!("offrig: unarchiving Sandbox `{}`...\n", sandbox.name);
+            sink.stderr(notice.as_bytes()).await.map_err(early_err)?;
+        }
         provider
             .start_sandbox(&sandbox.id)
             .await
@@ -920,6 +926,7 @@ async fn acquire_sandbox_for_run(
     pool: Option<&Arc<DaemonPool>>,
     store: &SnapshotStore<'_>,
     rig_cfg: &RigConfig,
+    caps: &RigCapabilities,
     endpoint_fp: &str,
     layout: &WorktreeLayout,
     cfg: &ResolvedConfig,
@@ -1048,7 +1055,7 @@ async fn acquire_sandbox_for_run(
                 cfg.run.docker.as_str()
             )));
         }
-        if !sb.env_hash.is_empty() && sb.env_hash != base_ref.env_hash {
+        if !sb.env_hash.is_empty() && !hash_prefix_matches(&sb.env_hash, &base_ref.env_hash) {
             let msg = match provider.recreate_hint(&sb) {
                 Some(hint) => format!(
                     "Sandbox `{}` was created from an older Base Snapshot; \
@@ -1063,7 +1070,16 @@ async fn acquire_sandbox_for_run(
             };
             sink.warning(msg).await?;
         }
+        if let Some(msg) =
+            detect_resource_drift_warning(&sb, &cfg.resources.to_resource_spec(), caps)
+        {
+            sink.warning(msg).await?;
+        }
         if sb.state != SandboxState::Running {
+            if !quiet && sb.state == SandboxState::Archived {
+                let notice = format!("offrig: unarchiving Sandbox `{}`...\n", sb.name);
+                sink.stderr(notice.as_bytes()).await?;
+            }
             provider.start_sandbox(&sb.id).await?;
         }
         return Ok(AcquiredSandbox {
@@ -1113,6 +1129,83 @@ struct PreRunSetup {
     slot: Option<Arc<PooledSlot>>,
     sync_stats: Option<SyncStats>,
     pre_run_manifest: Option<BTreeMap<String, SyncEntryKind>>,
+}
+
+/// Detect whether any explicitly configured `[resources]` field differs from a persistent
+/// **Sandbox**'s effective resources (`ADR-0013`), normalizing MiB values to GiB ceilings on
+/// Daytona so rounded requests do not emit spurious warnings.
+fn detect_resource_drift_warning(
+    sb: &SandboxInfo,
+    configured: &ResourceSpec,
+    caps: &RigCapabilities,
+) -> Option<String> {
+    let is_daytona = caps.runtime_kind == ContainerRuntimeKind::Daytona;
+    let norm_mib = |mib: u64| -> u64 {
+        if is_daytona {
+            mib.div_ceil(1024).max(1).saturating_mul(1024)
+        } else {
+            mib
+        }
+    };
+
+    let mut actual_parts = Vec::new();
+    let mut wanted_parts = Vec::new();
+
+    if let Some(want_cpu) = configured.cpu
+        && sb.resources.cpu != Some(want_cpu)
+    {
+        actual_parts.push(format!(
+            "cpu={}",
+            sb.resources
+                .cpu
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unset".to_string())
+        ));
+        wanted_parts.push(format!("cpu={want_cpu}"));
+    }
+    if let Some(want_mem) = configured.memory_mib {
+        let eff_want = norm_mib(want_mem);
+        if sb.resources.memory_mib != Some(eff_want) {
+            actual_parts.push(format!(
+                "memory_mib={}",
+                sb.resources
+                    .memory_mib
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unset".to_string())
+            ));
+            wanted_parts.push(format!("memory_mib={eff_want}"));
+        }
+    }
+    if is_daytona && let Some(want_disk) = configured.disk_mib {
+        let eff_want = norm_mib(want_disk);
+        if sb.resources.disk_mib != Some(eff_want) {
+            actual_parts.push(format!(
+                "disk_mib={}",
+                sb.resources
+                    .disk_mib
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unset".to_string())
+            ));
+            wanted_parts.push(format!("disk_mib={eff_want}"));
+        }
+    }
+
+    if wanted_parts.is_empty() {
+        return None;
+    }
+
+    let hint = if caps.supports_resize {
+        "run `offrig sandbox resize ...` or `offrig sandbox reset` to apply"
+    } else {
+        "run `offrig sandbox reset` or pass `--recreate` to apply"
+    };
+    Some(format!(
+        "Sandbox `{}` has resources ({}) differing from configured `[resources]` ({}); \
+         reusing it intact ({hint}).",
+        sb.name,
+        actual_parts.join(", "),
+        wanted_parts.join(", ")
+    ))
 }
 
 async fn build_sync_engine(
@@ -1712,7 +1805,8 @@ async fn run_pre_command_sync_and_deps(
                 .applied_lock_hash
                 .as_deref()
                 .or_else(|| acquired.sandbox.effective_lock_hash());
-            if effective_applied != Some(target_lock_hash.as_str()) {
+            if !effective_applied.is_some_and(|h| hash_prefix_matches(h, target_lock_hash.as_str()))
+            {
                 if req.config.deps.auto_update {
                     if !req.quiet {
                         sink.warning(format!(

@@ -16,6 +16,7 @@ use crate::error::OffrigError;
 use crate::provider::{
     CreateSandboxReq, Provider, ProviderError, ResourceSpec, SandboxFilter, SandboxInfo,
     SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta, TargetArch,
+    hash_prefix_matches,
 };
 use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore, apply_incremental_deps_on_sandbox,
@@ -268,6 +269,7 @@ pub async fn run_status_with_config(
             kind: Some(SnapshotKind::Base),
             env_hash: Some(base_spec.env_hash.clone()),
             arch: Some(caps.arch),
+            resources: Some(cfg.resources.to_resource_spec()),
             ..Default::default()
         })
         .await?;
@@ -286,7 +288,13 @@ pub async fn run_status_with_config(
             ..
         } => {
             let lookup = store
-                .lookup_deps(caps.arch, &base_spec.env_hash, &layout.repo_id, lock_hash)
+                .lookup_deps_for_resources(
+                    caps.arch,
+                    &base_spec.env_hash,
+                    &layout.repo_id,
+                    lock_hash,
+                    Some(cfg.resources.to_resource_spec()),
+                )
                 .await?;
             let (st, tag) = match lookup {
                 DepsSnapshotLookup::Exact(s) => ("exact".to_string(), Some(s.tag)),
@@ -315,11 +323,13 @@ pub async fn run_status_with_config(
         .into_iter()
         .next();
 
-    let env_drifted = sandbox
-        .as_ref()
-        .is_some_and(|sb| !sb.env_hash.is_empty() && sb.env_hash != base_spec.env_hash);
+    let env_drifted = sandbox.as_ref().is_some_and(|sb| {
+        !sb.env_hash.is_empty() && !hash_prefix_matches(&sb.env_hash, &base_spec.env_hash)
+    });
     let lock_drifted = match (&sandbox, &lock_hash) {
-        (Some(sb), Some(target)) => sb.effective_lock_hash() != Some(target.as_str()),
+        (Some(sb), Some(target)) => !sb
+            .effective_lock_hash()
+            .is_some_and(|h| hash_prefix_matches(h, target.as_str())),
         _ => false,
     };
     let docker_drifted = sandbox
@@ -581,11 +591,12 @@ pub async fn run_snap_with_config(
                             None
                         } else {
                             match store
-                                .lookup_deps(
+                                .lookup_deps_for_resources(
                                     caps.arch,
                                     &base_ref.env_hash,
                                     &layout.repo_id,
                                     lock_hash,
+                                    Some(cfg.resources.to_resource_spec()),
                                 )
                                 .await?
                             {
@@ -927,10 +938,12 @@ pub async fn run_sandbox_with_config(
                     let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
                     let deps_plan =
                         resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
-                    let ed = !sb.env_hash.is_empty() && sb.env_hash != base_spec.env_hash;
-                    let ld = deps_plan
-                        .lock_hash()
-                        .is_some_and(|h| sb.effective_lock_hash() != Some(h));
+                    let ed = !sb.env_hash.is_empty()
+                        && !hash_prefix_matches(&sb.env_hash, &base_spec.env_hash);
+                    let ld = deps_plan.lock_hash().is_some_and(|h| {
+                        !sb.effective_lock_hash()
+                            .is_some_and(|applied| hash_prefix_matches(applied, h))
+                    });
                     let dd = sb.docker_mode != cfg.run.docker;
                     (Some(ed), Some(ld), Some(dd))
                 } else {

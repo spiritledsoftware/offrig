@@ -340,6 +340,7 @@ pub fn plan_base_snapshot(
     let packages = cfg.env.packages.clone();
     let setup = cfg.env.setup.clone();
     let docker_mode = cfg.run.docker;
+    let resources = cfg.resources.to_resource_spec();
 
     match &cfg.env.source {
         BaseImageSource::Curated => {
@@ -357,6 +358,7 @@ pub fn plan_base_snapshot(
                     },
                     force_rebuild,
                     no_cache,
+                    resources,
                 })
             } else {
                 let env_hash = compute_env_v2_hash(
@@ -381,6 +383,7 @@ pub fn plan_base_snapshot(
                     },
                     force_rebuild,
                     no_cache,
+                    resources,
                 })
             }
         }
@@ -406,6 +409,7 @@ pub fn plan_base_snapshot(
                 },
                 force_rebuild,
                 no_cache,
+                resources,
             })
         }
         BaseImageSource::Dockerfile { dockerfile } => {
@@ -433,6 +437,7 @@ pub fn plan_base_snapshot(
                 },
                 force_rebuild,
                 no_cache,
+                resources,
             })
         }
     }
@@ -469,13 +474,28 @@ impl<'a> SnapshotStore<'a> {
         Ok(self.provider.ensure_base_snapshot(spec).await?)
     }
 
-    /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)`.
+    /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)` without
+    /// resource filtering (used when resources are provider-independent).
     pub async fn lookup_deps(
         &self,
         arch: TargetArch,
         env_hash: &str,
         repo_id: &str,
         target_lock_hash: &str,
+    ) -> Result<DepsSnapshotLookup, OffrigError> {
+        self.lookup_deps_for_resources(arch, env_hash, repo_id, target_lock_hash, None)
+            .await
+    }
+
+    /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)` with
+    /// optional resource profile filtering (`ADR-0013` for hosted-sandbox **Providers**).
+    pub async fn lookup_deps_for_resources(
+        &self,
+        arch: TargetArch,
+        env_hash: &str,
+        repo_id: &str,
+        target_lock_hash: &str,
+        resources: Option<crate::provider::ResourceSpec>,
     ) -> Result<DepsSnapshotLookup, OffrigError> {
         let mut snaps = self
             .provider
@@ -486,6 +506,7 @@ impl<'a> SnapshotStore<'a> {
                 lock_hash: None,
                 arch: Some(arch),
                 include_intermediate: false,
+                resources,
             })
             .await?;
 
@@ -496,10 +517,11 @@ impl<'a> SnapshotStore<'a> {
                 .then_with(|| b.id.0.cmp(&a.id.0))
         });
 
-        if let Some(exact) = snaps
-            .iter()
-            .find(|s| s.lock_hash.as_deref() == Some(target_lock_hash))
-        {
+        if let Some(exact) = snaps.iter().find(|s| {
+            s.lock_hash
+                .as_deref()
+                .is_some_and(|h| crate::provider::hash_prefix_matches(h, target_lock_hash))
+        }) {
             return Ok(DepsSnapshotLookup::Exact(exact.clone()));
         }
         if let Some(closest) = snaps.into_iter().next() {
@@ -543,11 +565,12 @@ impl<'a> SnapshotStore<'a> {
         };
 
         match self
-            .lookup_deps(
+            .lookup_deps_for_resources(
                 base_ref.arch,
                 &base_ref.env_hash,
                 &layout.repo_id,
                 lock_hash,
+                Some(cfg.resources.to_resource_spec()),
             )
             .await?
         {
@@ -1040,6 +1063,13 @@ pub fn plan_prune(
         }
     }
 
+    let is_env_hash_protected = |env_hash: &str, protected: &BTreeSet<String>| -> bool {
+        !env_hash.is_empty()
+            && protected
+                .iter()
+                .any(|p| crate::provider::hash_prefix_matches(p, env_hash))
+    };
+
     // 2b. Propagate protection from kept/protected Base Snapshots to their parent Base or
     //     BaseIntermediate Snapshots (e.g. CuratedDerived -> CuratedDefault,
     //     CustomDockerfile wrapper -> BaseIntermediate) so parent layers are never pruned
@@ -1049,7 +1079,7 @@ pub fn plan_prune(
         for s in snapshots {
             if s.kind == SnapshotKind::Base {
                 let base_kept = protected_ids.contains(&s.id.0)
-                    || protected_env_hashes.contains(&s.env_hash)
+                    || is_env_hash_protected(&s.env_hash, &protected_env_hashes)
                     || !passes_age_filter(s);
                 if base_kept
                     && let Some(parent_hash) = s.parent_env_hash.as_deref()
@@ -1077,12 +1107,12 @@ pub fn plan_prune(
             SnapshotKind::Deps => protected_ids.contains(&s.id.0) || !passes_age_filter(s),
             SnapshotKind::Base => {
                 protected_ids.contains(&s.id.0)
-                    || protected_env_hashes.contains(&s.env_hash)
+                    || is_env_hash_protected(&s.env_hash, &protected_env_hashes)
                     || !passes_age_filter(s)
             }
             SnapshotKind::BaseIntermediate => {
                 protected_ids.contains(&s.id.0)
-                    || protected_env_hashes.contains(&s.env_hash)
+                    || is_env_hash_protected(&s.env_hash, &protected_env_hashes)
                     || !passes_age_filter(s)
             }
         };
