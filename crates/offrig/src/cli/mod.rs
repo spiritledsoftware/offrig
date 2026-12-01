@@ -1059,6 +1059,18 @@ fn parse_tokens(
                 management_json: false,
             }));
         }
+        if let Some(suggestion) = suggest_reserved_subcommand_typo(first_cmd) {
+            return Err(Box::new(CliParseError {
+                error: OffrigError::Cli(format!(
+                    "`{first_cmd}` looks like a typo for built-in subcommand `{suggestion}`. \
+                     Run `offrig {suggestion} ...`, or use `offrig -- {first_cmd} ...` to offload a remote command named `{first_cmd}`."
+                )),
+                json_mode: run_args.json,
+                report_file: run_args.report_file.clone(),
+                rig: rig_for_err,
+                management_json: false,
+            }));
+        }
     }
 
     // Validate `-t` vs `--json` conflict early so error envelopes stay consistent.
@@ -1078,6 +1090,94 @@ fn parse_tokens(
         args: run_args,
         cmd,
     })
+}
+
+/// Static, zero-dependency typo matcher for built-in subcommands. Never inspects `PATH`.
+fn suggest_reserved_subcommand_typo(first_cmd: &str) -> Option<&'static str> {
+    if first_cmd.contains('/') {
+        return None;
+    }
+
+    let lower = first_cmd.to_ascii_lowercase();
+
+    // 1. Real-binary allowlist (never block).
+    if matches!(lower.as_str(), "jshell" | "rshell" | "spell") {
+        return None;
+    }
+
+    // 2. Case-only mismatch on `RESERVED_SUBCOMMANDS`.
+    if let Some(&canonical) = RESERVED_SUBCOMMANDS
+        .iter()
+        .find(|&&cmd| cmd == lower.as_str())
+    {
+        return (canonical != first_cmd).then_some(canonical);
+    }
+
+    // 3. Curated alias/plural table.
+    let alias = match lower.as_str() {
+        "snapshot" | "snapshots" | "snaps" => Some("snap"),
+        "sandboxes" => Some("sandbox"),
+        "rigs" => Some("rig"),
+        "shims" => Some("shim"),
+        "daemons" => Some("daemon"),
+        "shells" => Some("shell"),
+        "statuses" => Some("status"),
+        "doctors" => Some("doctor"),
+        "versions" => Some("version"),
+        "inits" => Some("init"),
+        "syncs" => Some("sync"),
+        _ => None,
+    };
+    if alias.is_some() {
+        return alias;
+    }
+
+    // 4. Damerau-Levenshtein distance == 1 against `RESERVED_SUBCOMMANDS` of length >= 5.
+    RESERVED_SUBCOMMANDS
+        .iter()
+        .copied()
+        .filter(|cmd| cmd.len() >= 5)
+        .find(|cmd| is_damerau_levenshtein_one(lower.as_str(), cmd))
+}
+
+/// Returns `true` iff ASCII strings `a` and `b` have Damerau-Levenshtein distance == 1
+/// (1 insertion, 1 deletion, 1 substitution, or 1 adjacent transposition).
+fn is_damerau_levenshtein_one(a: &str, b: &str) -> bool {
+    if !a.is_ascii() || !b.is_ascii() {
+        return false;
+    }
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+
+    if a.len() == b.len() {
+        let Some(i) = a.iter().zip(b.iter()).position(|(x, y)| x != y) else {
+            return false;
+        };
+        if a[i + 1..] == b[i + 1..] {
+            return true;
+        }
+        return i + 1 < a.len() && a[i] == b[i + 1] && a[i + 1] == b[i] && a[i + 2..] == b[i + 2..];
+    }
+
+    if a.len() + 1 == b.len() {
+        let i = a
+            .iter()
+            .zip(b.iter())
+            .position(|(x, y)| x != y)
+            .unwrap_or(a.len());
+        return a[i..] == b[i + 1..];
+    }
+
+    if a.len() == b.len() + 1 {
+        let i = a
+            .iter()
+            .zip(b.iter())
+            .position(|(x, y)| x != y)
+            .unwrap_or(b.len());
+        return a[i + 1..] == b[i..];
+    }
+
+    false
 }
 
 struct ErrorContextHint {
@@ -1501,5 +1601,142 @@ mod tests {
             parse_argv(["offrig", "--", "sync"]).unwrap(),
             ParsedCommand::Run { cmd, .. } if cmd == vec!["sync"]
         ));
+    }
+
+    #[test]
+    fn guards_near_miss_subcommand_typos_with_suggestions() {
+        let cases = [
+            (vec!["offrig", "snapshot", "--help"], "snapshot", "snap"),
+            (
+                vec!["offrig", "--rig", "daytona", "snapshot", "ls"],
+                "snapshot",
+                "snap",
+            ),
+            (vec!["offrig", "snaps"], "snaps", "snap"),
+            (vec!["offrig", "snapshots"], "snapshots", "snap"),
+            (vec!["offrig", "sandboxes"], "sandboxes", "sandbox"),
+            (vec!["offrig", "rigs"], "rigs", "rig"),
+            (vec!["offrig", "shims"], "shims", "shim"),
+            (vec!["offrig", "daemons"], "daemons", "daemon"),
+            (vec!["offrig", "shells"], "shells", "shell"),
+            (vec!["offrig", "statuses"], "statuses", "status"),
+            (vec!["offrig", "doctors"], "doctors", "doctor"),
+            (vec!["offrig", "versions"], "versions", "version"),
+            (vec!["offrig", "inits"], "inits", "init"),
+            (vec!["offrig", "syncs"], "syncs", "sync"),
+            (vec!["offrig", "docter"], "docter", "doctor"),
+            (vec!["offrig", "staus"], "staus", "status"),
+            (vec!["offrig", "shlel"], "shlel", "shell"),
+            (vec!["offrig", "sanbox"], "sanbox", "sandbox"),
+            (vec!["offrig", "damon"], "damon", "daemon"),
+            (vec!["offrig", "versoin"], "versoin", "version"),
+            (vec!["offrig", "Snap"], "Snap", "snap"),
+            (vec!["offrig", "STATUS"], "STATUS", "status"),
+        ];
+
+        for (argv, typo, suggestion) in cases {
+            let err = parse_argv(argv.iter().copied()).unwrap_err();
+            assert_eq!(err.error.exit_code(), 125, "argv={argv:?}");
+            assert_eq!(err.error.error_code(), "cli_error", "argv={argv:?}");
+            assert!(!err.management_json, "argv={argv:?}");
+            let expected = format!(
+                "`{typo}` looks like a typo for built-in subcommand `{suggestion}`. \
+                 Run `offrig {suggestion} ...`, or use `offrig -- {typo} ...` to offload a remote command named `{typo}`."
+            );
+            assert_eq!(err.error.to_string(), expected, "argv={argv:?}");
+        }
+
+        let rig_err = parse_argv(["offrig", "--rig", "daytona", "snapshot", "ls"]).unwrap_err();
+        assert_eq!(rig_err.rig, "daytona");
+    }
+
+    #[test]
+    fn subcommand_typo_error_never_echoes_trailing_args_and_preserves_envelope_context() {
+        let secret_err =
+            parse_argv(["offrig", "snapshot", "--token=super-secret-xyz"]).unwrap_err();
+        let msg = secret_err.error.to_string();
+        assert!(
+            !msg.contains("super-secret-xyz") && !msg.contains("--token"),
+            "typo error must never echo trailing arguments: {msg}"
+        );
+        assert_eq!(secret_err.error.exit_code(), 125);
+        assert_eq!(secret_err.error.error_code(), "cli_error");
+
+        let json_err = parse_argv(["offrig", "--json", "snapshot", "ls"]).unwrap_err();
+        assert_eq!(json_err.json_mode, Some(JsonMode::Summary));
+        assert_eq!(json_err.report_file, None);
+        assert_eq!(json_err.rig, "local");
+        assert!(!json_err.management_json);
+        assert_eq!(json_err.error.exit_code(), 125);
+        assert_eq!(json_err.error.error_code(), "cli_error");
+
+        let report_err = parse_argv([
+            "offrig",
+            "--rig",
+            "daytona",
+            "--report-file",
+            "/tmp/r.json",
+            "snapshot",
+            "ls",
+        ])
+        .unwrap_err();
+        assert_eq!(report_err.json_mode, None);
+        assert_eq!(report_err.report_file, Some(PathBuf::from("/tmp/r.json")));
+        assert_eq!(report_err.rig, "daytona");
+        assert!(!report_err.management_json);
+        assert_eq!(report_err.error.exit_code(), 125);
+        assert_eq!(report_err.error.error_code(), "cli_error");
+    }
+
+    #[test]
+    fn subcommand_typo_guard_allows_explicit_bypasses_and_paths() {
+        assert!(matches!(
+            parse_argv(["offrig", "--", "snapshot", "--help"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["snapshot", "--help"]
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "run", "snapshot", "--help"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["snapshot", "--help"]
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "run", "--", "snapshot", "--help"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["snapshot", "--help"]
+        ));
+        assert_eq!(
+            parse_argv(["offrig", "shim", "exec", "snapshot"]).unwrap(),
+            ParsedCommand::Shim(ShimCommand::Exec {
+                command: "snapshot".to_string(),
+                args: Vec::new(),
+            })
+        );
+        assert!(matches!(
+            parse_argv(["offrig", "./snapshot"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["./snapshot"]
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "/usr/bin/snapshot"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["/usr/bin/snapshot"]
+        ));
+    }
+
+    #[test]
+    fn subcommand_typo_guard_never_blocks_real_binaries_or_non_matches() {
+        let safe_cmds = [
+            "jshell", "rshell", "spell", "rg", "dig", "bun", "rpm", "rsync", "nmap", "sb", "sh",
+            "vim", "docker", "stat", "cargo", "pnpm", "git", "python", "help",
+        ];
+
+        for bin in safe_cmds {
+            let parsed = parse_argv(["offrig", bin]).unwrap_or_else(|err| {
+                panic!(
+                    "expected `{bin}` to offload without typo guard error, got: {}",
+                    err.error
+                )
+            });
+            assert!(
+                matches!(parsed, ParsedCommand::Run { ref cmd, .. } if cmd == &[bin]),
+                "unexpected parsed result for `{bin}`: {parsed:?}"
+            );
+        }
     }
 }
