@@ -1,0 +1,322 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, package, smoke-test, and validate formula without publishing a GitHub Release
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/homebrew.yml"
+      - "scripts/homebrew-formula.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/offrig/Cargo.toml"
+      - "crates/offrigd/Cargo.toml"
+      - "crates/offrig-protocol/Cargo.toml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Verify workspace version and release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate workspace crate versions
+        id: meta
+        run: |
+          set -euo pipefail
+          versions="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "offrig" or .name == "offrigd" or .name == "offrig-protocol") | "\(.name)=\(.version)"' \
+            | sort)"
+          echo "${versions}"
+          unique_versions="$(printf '%s\n' "${versions}" | cut -d= -f2 | sort -u)"
+          count="$(printf '%s\n' "${unique_versions}" | wc -l | tr -d ' ')"
+          if [ "${count}" != "1" ]; then
+            echo "::error::Workspace crate versions diverge: ${versions}"
+            exit 1
+          fi
+          version="${unique_versions}"
+          tag="v${version}"
+
+          should_publish="false"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            if [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo workspace version ${version} (expected ${tag})"
+              exit 1
+            fi
+            should_publish="true"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${DRY_RUN}" = "false" ]; then
+            should_publish="true"
+          fi
+
+          is_prerelease="false"
+          case "${version}" in
+            *-*) is_prerelease="true" ;;
+          esac
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${should_publish}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+
+  build-workers:
+    name: Build static offrigd (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-worker-${{ matrix.target }}
+      - name: Install musl-tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Build static offrigd
+        run: cargo build --locked --release -p offrigd --target ${{ matrix.target }}
+      - name: Verify static linkage, < 5 MiB budget, and protocol version
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/offrigd"
+          file_desc="$(file "${bin}")"
+          echo "${file_desc}"
+          if ! echo "${file_desc}" | grep -Eq 'statically linked|static-pie linked'; then
+            echo "::error::${bin} is not statically linked"
+            exit 1
+          fi
+          if readelf -l "${bin}" | grep -q 'INTERP'; then
+            echo "::error::${bin} has a dynamic PT_INTERP header"
+            exit 1
+          fi
+          size_bytes="$(stat -c %s "${bin}")"
+          max_bytes=$((5 * 1024 * 1024))
+          echo "offrigd (${TARGET}) stripped size: ${size_bytes} bytes (limit: ${max_bytes} bytes)"
+          if [ "${size_bytes}" -ge "${max_bytes}" ]; then
+            echo "::error::${bin} exceeds 5 MiB stripped limit"
+            exit 1
+          fi
+          proto_ver="$("${bin}" --protocol-version)"
+          echo "offrigd --protocol-version => ${proto_ver}"
+          test "${proto_ver}" = "1"
+          mkdir -p worker-out
+          cp "${bin}" "worker-out/offrigd-linux-${ARCH}"
+          chmod 0755 "worker-out/offrigd-linux-${ARCH}"
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-linux-${{ matrix.arch }}
+          path: worker-out/offrigd-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  build-cli:
+    name: Build & smoke-test offrig (${{ matrix.target }})
+    needs: [prepare, build-workers]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            os_kind: macos
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            os_kind: macos
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            os_kind: linux
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            os_kind: linux
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-${{ matrix.target }}
+      - name: Install Linux musl build toolchain (aws-lc-sys / zstd-sys)
+        if: matrix.os_kind == 'linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake musl-tools musl-dev
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Build release offrig binary
+        run: cargo build --locked --release -p offrig --target ${{ matrix.target }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-linux-aarch64
+          path: workers
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-linux-x86_64
+          path: workers
+      - name: Stage archive with libexec/ dual-arch sidecars and offrigd.sha256
+        run: |
+          set -euo pipefail
+          pkg="offrig-${TAG}-${TARGET}"
+          stage="stage/${pkg}"
+          mkdir -p "${stage}/bin" "${stage}/libexec" dist
+          cp "target/${TARGET}/release/offrig" "${stage}/bin/offrig"
+          chmod 0755 "${stage}/bin/offrig"
+          cp workers/offrigd-linux-aarch64 "${stage}/libexec/offrigd-linux-aarch64"
+          cp workers/offrigd-linux-x86_64 "${stage}/libexec/offrigd-linux-x86_64"
+          chmod 0755 "${stage}/libexec/offrigd-linux-aarch64" "${stage}/libexec/offrigd-linux-x86_64"
+          (
+            cd "${stage}/libexec"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256
+            else
+              shasum -a 256 offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256
+            fi
+          )
+          cp LICENSE README.md "${stage}/"
+          COPYFILE_DISABLE=1 tar -czf "dist/${pkg}.tar.gz" -C stage "${pkg}"
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+      - name: Smoke-test unpacked archive in isolated temp directory
+        run: |
+          set -euo pipefail
+          pkg="offrig-${TAG}-${TARGET}"
+          smoke_dir="$(mktemp -d)"
+          iso_home="${smoke_dir}/home"
+          mkdir -p "${iso_home}"
+          tar -xzf "dist/${pkg}.tar.gz" -C "${smoke_dir}"
+          unpacked="${smoke_dir}/${pkg}"
+
+          ver_out="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
+            "${unpacked}/bin/offrig" --version)"
+          echo "version => ${ver_out}"
+          echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
+
+          doctor_json="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
+            "${unpacked}/bin/offrig" doctor --offline --json)"
+          echo "${doctor_json}"
+          printf '%s\n' "${doctor_json}" | jq -e '
+            .schema_version == 1
+            and .ok == true
+            and .offline == true
+            and .fail == 0
+            and ((.workstation[] | select(.id == "worker_sidecars") | .status) == "pass")
+          ' >/dev/null
+
+          HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
+            "${unpacked}/bin/offrig" shim env >/dev/null
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/offrig-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, formula validation, attestation, and release
+    needs: [prepare, build-cli]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Generate sorted SHA256SUMS and dry-run Homebrew formula
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C ls -1 offrig-*.tar.gz | sort | xargs sha256sum > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+          sh scripts/homebrew-formula.sh "${VERSION}" dist/SHA256SUMS > /tmp/offrig.rb
+          ruby -c /tmp/offrig.rb
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+      - name: Attest build provenance
+        if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/offrig-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
+        run: |
+          set -euo pipefail
+          prerelease_flag=""
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            prerelease_flag="--prerelease"
+          fi
+          # shellcheck disable=SC2086
+          gh release create "${TAG}" dist/offrig-*.tar.gz dist/SHA256SUMS \
+            --title "${TAG}" \
+            --generate-notes \
+            ${prerelease_flag}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+
+  homebrew:
+    name: Update spiritledsoftware/homebrew-tap
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.is_prerelease == 'false' && github.repository_owner == 'spiritledsoftware'
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    secrets:
+      RELEASE_APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

@@ -1263,7 +1263,8 @@ impl DaytonaProvider {
         ssh_token: &str,
     ) -> Result<String, ProviderError> {
         let mut cmd = Command::new(&self.ssh_bin);
-        cmd.arg("-F")
+        cmd.env("OFFRIG_SHIM", "off")
+            .arg("-F")
             .arg(cfg_path)
             .arg("-T")
             .arg("-e")
@@ -1444,7 +1445,8 @@ impl DaytonaProvider {
         ssh_token: &str,
     ) -> Result<BootstrapAttempt, ProviderError> {
         let mut cmd = Command::new(&self.ssh_bin);
-        cmd.arg("-F")
+        cmd.env("OFFRIG_SHIM", "off")
+            .arg("-F")
             .arg(&cfg_guard.config_path)
             .arg("-T")
             .arg("-e")

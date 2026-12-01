@@ -122,6 +122,14 @@ pub struct RunExecutionResult {
     pub report: RunReport,
 }
 
+/// Failure returned by tracked remote **Run** entrypoints so `offrig shim exec` in `auto`
+/// mode can decide cleanly whether to fall back locally before `RunStarted`.
+#[derive(Debug)]
+pub struct TrackedRunFailure {
+    pub error: OffrigError,
+    pub remote_command_started: bool,
+}
+
 /// `schema_version: 1` JSON envelope emitted by `offrig sync pull --json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncPullEnvelope {
@@ -419,16 +427,64 @@ pub async fn run_prepared_with_provider(
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
 ) -> Result<RunExecutionResult, OffrigError> {
-    let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
-    let cmd = req.cmd.clone();
-    let quiet = req.quiet;
-    let stdin_closed = req.stdin_closed;
     let secret_values: Vec<String> = req
         .secrets
         .iter()
         .map(|(_, v)| v.expose().to_string())
         .collect();
+    let (res, _started) =
+        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider).await?;
+    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    finalize_run_output(args, &effective_rig, res, &secret_refs)
+}
+
+/// Same as [`run_prepared_with_provider`], returning [`TrackedRunFailure`] with
+/// `remote_command_started` before printing any error report (used by `offrig shim exec`
+/// to enforce the pre-`RunStarted` fallback boundary in `auto` mode).
+pub async fn run_prepared_with_provider_tracked(
+    provider: &dyn Provider,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+) -> Result<RunExecutionResult, TrackedRunFailure> {
+    let secret_values: Vec<String> = req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
+    let (res, remote_command_started) =
+        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider)
+            .await
+            .map_err(|error| TrackedRunFailure {
+                error,
+                remote_command_started: false,
+            })?;
+    match res {
+        Ok(exec) => Ok(exec),
+        Err(core_err) => {
+            let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+            Err(TrackedRunFailure {
+                error: core_err.error.redact_with(&secret_refs),
+                remote_command_started,
+            })
+        }
+    }
+}
+
+async fn execute_prepared_with_provider_inner(
+    provider: &dyn Provider,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+) -> Result<(Result<RunExecutionResult, Box<CoreRunError>>, bool), OffrigError> {
+    let use_pty = req.pty.is_some();
+    let effective_rig = req.rig.clone();
+    let cmd = req.cmd.clone();
+    let quiet = req.quiet;
+    let stdin_closed = req.stdin_closed;
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
     let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
@@ -458,9 +514,7 @@ pub async fn run_prepared_with_provider(
     signal_pump.abort();
     drop(_raw_guard);
     sink.finish_streams()?;
-
-    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-    finalize_run_output(args, &effective_rig, res, &secret_refs)
+    Ok((res, sink.remote_command_started))
 }
 
 // ---------------------------------------------------------------------------
@@ -491,17 +545,68 @@ pub async fn run_via_daemon_stream_with_git_provider(
     io_cfg: RunIoConfig,
     git_provider: Arc<dyn GitCredentialProvider>,
 ) -> Result<RunExecutionResult, OffrigError> {
+    let effective_rig = req.rig.clone();
+    let secret_values: Vec<String> = req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
+    let (final_res, _started) =
+        execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider).await?;
+    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    finalize_run_output(args, &effective_rig, final_res, &secret_refs)
+}
+
+/// Same as [`run_via_daemon_stream`], returning [`TrackedRunFailure`] with
+/// `remote_command_started` before emitting any error report (used by `offrig shim exec`).
+pub async fn run_via_daemon_stream_tracked(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+) -> Result<RunExecutionResult, TrackedRunFailure> {
+    let non_interactive = req.quiet || req.pty.is_none();
+    let git_provider: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
+        &req.config.git.credential_hosts,
+        non_interactive,
+    ));
+    let secret_values: Vec<String> = req
+        .secrets
+        .iter()
+        .map(|(_, v)| v.expose().to_string())
+        .collect();
+    let (final_res, remote_command_started) =
+        execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider)
+            .await
+            .map_err(|error| TrackedRunFailure {
+                error,
+                remote_command_started: false,
+            })?;
+    match final_res {
+        Ok(exec) => Ok(exec),
+        Err(core_err) => {
+            let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+            Err(TrackedRunFailure {
+                error: core_err.error.redact_with(&secret_refs),
+                remote_command_started,
+            })
+        }
+    }
+}
+
+async fn execute_daemon_stream_inner(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Arc<dyn GitCredentialProvider>,
+) -> Result<(Result<RunExecutionResult, Box<CoreRunError>>, bool), OffrigError> {
     let limits = ProtocolLimits::from_env().unwrap_or_default();
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
     let cmd = req.cmd.clone();
     let quiet = req.quiet;
     let stdin_closed = req.stdin_closed;
-    let secret_values: Vec<String> = req
-        .secrets
-        .iter()
-        .map(|(_, v)| v.expose().to_string())
-        .collect();
 
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -685,8 +790,7 @@ pub async fn run_via_daemon_stream_with_git_provider(
         }))
     });
 
-    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-    finalize_run_output(args, &effective_rig, final_res, &secret_refs)
+    Ok((final_res, sink.remote_command_started))
 }
 
 /// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream.
@@ -764,6 +868,9 @@ fn reconstruct_ipc_error(
         DaemonErrorKind::Config => OffrigError::Config(message),
         DaemonErrorKind::SandboxNotFound => {
             OffrigError::Provider(ProviderError::SandboxNotFound(message))
+        }
+        DaemonErrorKind::ProviderUnavailable => {
+            OffrigError::Provider(ProviderError::Transport(message))
         }
         DaemonErrorKind::Other => OffrigError::Sync(message),
     }
@@ -2226,6 +2333,7 @@ struct LocalTerminalSink {
     rig: String,
     cmd: Vec<String>,
     quiet: bool,
+    remote_command_started: bool,
     stdout: tokio::io::Stdout,
     stderr: tokio::io::Stderr,
     stdout_carry: Utf8StreamCarry,
@@ -2239,6 +2347,7 @@ impl LocalTerminalSink {
             rig: rig.to_string(),
             cmd: cmd.to_vec(),
             quiet,
+            remote_command_started: false,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
             stdout_carry: Utf8StreamCarry::default(),
@@ -2283,6 +2392,7 @@ impl ExecutionSink for LocalTerminalSink {
     }
 
     async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError> {
+        self.remote_command_started = true;
         if self.json_mode == Some(JsonMode::Stream) {
             emit_ndjson(&StreamEvent::RunStart {
                 schema_version: TELEMETRY_SCHEMA_VERSION,

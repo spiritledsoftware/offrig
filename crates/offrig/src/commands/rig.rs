@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
-use crate::provider::sidecar::WorkerSidecarLocator;
+use crate::provider::sidecar::{SidecarChecksumStatus, SidecarLocateError, WorkerSidecarLocator};
 use crate::provider::{
     ContainerRuntimeKind, Provider, ProviderRuntimeEnv, SandboxFilter, SnapshotFilter, TargetArch,
     build_provider_for_rig_with_ssh_bin, check_ssh_binary, check_ssh_connectivity,
@@ -125,6 +125,19 @@ pub struct DoctorCheck {
     pub hint: Option<String>,
 }
 
+/// Per-**Rig** diagnostic report shared between `offrig rig doctor` and top-level `offrig doctor`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RigDoctorReport {
+    pub rig: String,
+    pub provider: String,
+    pub endpoint: String,
+    pub ok: bool,
+    pub pass: usize,
+    pub warn: usize,
+    pub fail: usize,
+    pub checks: Vec<DoctorCheck>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RigDoctorEnvelope {
     pub schema_version: u32,
@@ -136,6 +149,52 @@ pub struct RigDoctorEnvelope {
     pub warn: usize,
     pub fail: usize,
     pub checks: Vec<DoctorCheck>,
+}
+
+impl RigDoctorReport {
+    pub fn from_checks(
+        rig: String,
+        provider: String,
+        endpoint: String,
+        checks: Vec<DoctorCheck>,
+    ) -> Self {
+        let pass = checks
+            .iter()
+            .filter(|c| c.status == DoctorCheckStatus::Pass)
+            .count();
+        let warn = checks
+            .iter()
+            .filter(|c| c.status == DoctorCheckStatus::Warn)
+            .count();
+        let fail = checks
+            .iter()
+            .filter(|c| c.status == DoctorCheckStatus::Fail)
+            .count();
+        Self {
+            rig,
+            provider,
+            endpoint,
+            ok: fail == 0,
+            pass,
+            warn,
+            fail,
+            checks,
+        }
+    }
+
+    pub fn into_envelope(self) -> RigDoctorEnvelope {
+        RigDoctorEnvelope {
+            schema_version: TELEMETRY_SCHEMA_VERSION,
+            rig: self.rig,
+            provider: self.provider,
+            endpoint: self.endpoint,
+            ok: self.ok,
+            pass: self.pass,
+            warn: self.warn,
+            fail: self.fail,
+            checks: self.checks,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +338,7 @@ fn load_user_config_allowing_missing(config_path: &Path) -> Result<ResolvedConfi
     })
 }
 
-fn collect_all_rigs(cfg: &ResolvedConfig) -> Vec<(RigConfig, bool)> {
+pub(crate) fn collect_all_rigs(cfg: &ResolvedConfig) -> Vec<(RigConfig, bool)> {
     let mut out = Vec::new();
     let has_explicit_local = cfg.rigs.contains_key("local");
     if !has_explicit_local {
@@ -894,6 +953,43 @@ async fn probe_single_rig_status(
     }
 }
 
+/// Produce the 10-check failure report for a dangling `default_rig` reference.
+pub fn diagnose_dangling_default_rig(rig_name: &str) -> RigDoctorReport {
+    let mut checks = Vec::with_capacity(10);
+    checks.push(DoctorCheck {
+        id: "config_valid".to_string(),
+        status: DoctorCheckStatus::Fail,
+        detail: format!("`default_rig = \"{rig_name}\"` points to an unconfigured Rig"),
+        hint: Some(format!(
+            "Run `offrig rig default local` or `offrig rig add {rig_name} ...`."
+        )),
+    });
+    for id in [
+        "provider_supported",
+        "ssh_binary",
+        "ssh_connectivity",
+        "ssh_socket_tunnel",
+        "daemon_reachable",
+        "arch_supported",
+        "worker_sidecar",
+        "docker_modes",
+        "runtime_compatibility",
+    ] {
+        checks.push(DoctorCheck {
+            id: id.to_string(),
+            status: DoctorCheckStatus::Warn,
+            detail: "skipped (default Rig is not configured)".to_string(),
+            hint: None,
+        });
+    }
+    RigDoctorReport::from_checks(
+        rig_name.to_string(),
+        "unknown".to_string(),
+        "-".to_string(),
+        checks,
+    )
+}
+
 async fn run_rig_doctor(
     cfg: &ResolvedConfig,
     name: Option<&str>,
@@ -909,41 +1005,22 @@ async fn run_rig_doctor(
 
     // Keep dangling `default_rig` diagnostic-friendly in `rig doctor` (flagging it in
     // `config_valid` instead of aborting before emitting `RigDoctorEnvelope`).
-    let rig = match cfg.resolve_rig(rig_name) {
-        Ok(r) => r,
-        Err(_) if name.is_none() => {
-            let mut checks = Vec::with_capacity(10);
-            checks.push(DoctorCheck {
-                id: "config_valid".to_string(),
-                status: DoctorCheckStatus::Fail,
-                detail: format!("`default_rig = \"{rig_name}\"` points to an unconfigured Rig"),
-                hint: Some(format!(
-                    "Run `offrig rig default local` or `offrig rig add {rig_name} ...`."
-                )),
-            });
-            for id in [
-                "provider_supported",
-                "ssh_binary",
-                "ssh_connectivity",
-                "ssh_socket_tunnel",
-                "daemon_reachable",
-                "arch_supported",
-                "worker_sidecar",
-                "docker_modes",
-                "runtime_compatibility",
-            ] {
-                checks.push(DoctorCheck {
-                    id: id.to_string(),
-                    status: DoctorCheckStatus::Warn,
-                    detail: "skipped (default Rig is not configured)".to_string(),
-                    hint: None,
-                });
-            }
-            return finish_doctor_raw(rig_name, "unknown", "-", checks, json);
-        }
+    let report = match cfg.resolve_rig(rig_name) {
+        Ok(rig) => diagnose_rig(cfg, &rig, runtime_env, ssh_bin).await?,
+        Err(_) if name.is_none() => diagnose_dangling_default_rig(rig_name),
         Err(err) => return Err(err),
     };
+    finish_doctor_report(report, json)
+}
 
+/// Run the canonical 10-check diagnostic suite for a single **Rig** (shared between
+/// `offrig rig doctor` and top-level `offrig doctor`).
+pub async fn diagnose_rig(
+    cfg: &ResolvedConfig,
+    rig: &RigConfig,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: &str,
+) -> Result<RigDoctorReport, OffrigError> {
     let probe_timeout = ssh_probe_timeout()?;
     let mut checks: Vec<DoctorCheck> = Vec::with_capacity(10);
 
@@ -1116,7 +1193,7 @@ async fn run_rig_doctor(
     // 6. daemon_reachable
     let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
     let caps_res = if ssh_ready {
-        match build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await {
+        match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
             Ok(p) => {
                 let t0 = Instant::now();
                 p.probe()
@@ -1178,21 +1255,46 @@ async fn run_rig_doctor(
 
     // 8. worker_sidecar
     match &caps {
-        Some(c) => match WorkerSidecarLocator.locate(c.arch) {
-            Ok(sc) => checks.push(DoctorCheck {
+        Some(c) => match WorkerSidecarLocator.locate_detailed(c.arch) {
+            Ok(sc) => {
+                let status_label = match sc.checksum_status {
+                    SidecarChecksumStatus::Verified => "sha256 verified",
+                    SidecarChecksumStatus::Unverified => "unverified",
+                };
+                checks.push(DoctorCheck {
+                    id: "worker_sidecar".to_string(),
+                    status: DoctorCheckStatus::Pass,
+                    detail: format!(
+                        "found offrigd for {} ({} bytes, {}, {status_label})",
+                        c.arch.musl_triple(),
+                        sc.bytes.len(),
+                        sc.origin.as_str()
+                    ),
+                    hint: None,
+                });
+            }
+            Err(err @ SidecarLocateError::ChecksumFailure(_)) => checks.push(DoctorCheck {
                 id: "worker_sidecar".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: format!(
-                    "found offrigd for {} ({} bytes)",
-                    c.arch.musl_triple(),
-                    sc.bytes.len()
+                status: DoctorCheckStatus::Fail,
+                detail: err.to_string(),
+                hint: Some(
+                    "Reinstall `offrig` or regenerate `offrigd.sha256` beside the sidecar binary."
+                        .to_string(),
                 ),
-                hint: None,
             }),
-            Err(err) => checks.push(DoctorCheck {
+            Err(err @ SidecarLocateError::InvalidBinary(_)) => checks.push(DoctorCheck {
+                id: "worker_sidecar".to_string(),
+                status: DoctorCheckStatus::Fail,
+                detail: err.to_string(),
+                hint: Some(format!(
+                    "Ensure `OFFRIG_WORKER_BIN` points to a valid Linux {} `offrigd` binary.",
+                    c.arch.as_str()
+                )),
+            }),
+            Err(SidecarLocateError::Missing(msg)) => checks.push(DoctorCheck {
                 id: "worker_sidecar".to_string(),
                 status: DoctorCheckStatus::Warn,
-                detail: err.to_string(),
+                detail: msg,
                 hint: Some(format!(
                     "Build `cargo build --release -p offrigd --target {}` or set `OFFRIG_WORKER_BIN`.",
                     c.arch.musl_triple()
@@ -1305,67 +1407,21 @@ async fn run_rig_doctor(
         }),
     }
 
-    finish_doctor(&rig, checks, json)
-}
-
-fn finish_doctor(
-    rig: &RigConfig,
-    checks: Vec<DoctorCheck>,
-    json: bool,
-) -> Result<RigCommandOutcome, OffrigError> {
-    finish_doctor_raw(
-        &rig.name,
-        rig.provider_kind(),
-        &rig.endpoint_summary(),
+    Ok(RigDoctorReport::from_checks(
+        rig.name.clone(),
+        rig.provider_kind().to_string(),
+        rig.endpoint_summary(),
         checks,
-        json,
-    )
+    ))
 }
 
-fn finish_doctor_raw(
-    rig_name: &str,
-    provider_kind: &str,
-    endpoint: &str,
-    checks: Vec<DoctorCheck>,
-    json: bool,
-) -> Result<RigCommandOutcome, OffrigError> {
-    let pass = checks
-        .iter()
-        .filter(|c| c.status == DoctorCheckStatus::Pass)
-        .count();
-    let warn = checks
-        .iter()
-        .filter(|c| c.status == DoctorCheckStatus::Warn)
-        .count();
-    let fail = checks
-        .iter()
-        .filter(|c| c.status == DoctorCheckStatus::Fail)
-        .count();
-    let ok = fail == 0;
-    let exit_code = if ok { 0 } else { 125 };
-
-    if json {
-        let env = RigDoctorEnvelope {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            rig: rig_name.to_string(),
-            provider: provider_kind.to_string(),
-            endpoint: endpoint.to_string(),
-            ok,
-            pass,
-            warn,
-            fail,
-            checks,
-        };
-        let text = serde_json::to_string_pretty(&env)
-            .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
-        return Ok(RigCommandOutcome {
-            output: format!("{text}\n"),
-            exit_code,
-        });
-    }
-
-    let mut out = format!("Rig doctor: {rig_name} ({provider_kind}, {endpoint})\n");
-    for c in &checks {
+/// Format a [`RigDoctorReport`] section identically for `offrig rig doctor` and `offrig doctor`.
+pub fn format_rig_doctor_section(report: &RigDoctorReport) -> String {
+    let mut out = format!(
+        "Rig doctor: {} ({}, {})\n",
+        report.rig, report.provider, report.endpoint
+    );
+    for c in &report.checks {
         let badge = match c.status {
             DoctorCheckStatus::Pass => "PASS",
             DoctorCheckStatus::Warn => "WARN",
@@ -1376,7 +1432,30 @@ fn finish_doctor_raw(
             out.push_str(&format!("         hint: {hint}\n"));
         }
     }
-    out.push_str(&format!("Summary: {pass} pass, {warn} warn, {fail} fail\n"));
+    out
+}
+
+fn finish_doctor_report(
+    report: RigDoctorReport,
+    json: bool,
+) -> Result<RigCommandOutcome, OffrigError> {
+    let exit_code = if report.ok { 0 } else { 125 };
+
+    if json {
+        let env = report.into_envelope();
+        let text = serde_json::to_string_pretty(&env)
+            .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
+        return Ok(RigCommandOutcome {
+            output: format!("{text}\n"),
+            exit_code,
+        });
+    }
+
+    let mut out = format_rig_doctor_section(&report);
+    out.push_str(&format!(
+        "Summary: {} pass, {} warn, {} fail\n",
+        report.pass, report.warn, report.fail
+    ));
     Ok(RigCommandOutcome {
         output: out,
         exit_code,

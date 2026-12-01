@@ -31,6 +31,13 @@ pub const DEFAULT_SSH_DOCKER_SOCKET: &str = "/var/run/docker.sock";
 pub const DEFAULT_DAYTONA_API_URL: &str = "https://app.daytona.io/api";
 pub const ENV_DAYTONA_API_URL: &str = "DAYTONA_API_URL";
 pub const ENV_DAYTONA_TARGET: &str = "DAYTONA_TARGET";
+pub const DEFAULT_SHIM_MAX_LOCAL_CONCURRENT: usize = 2;
+pub const MAX_SHIM_LOCAL_CONCURRENT: usize = 256;
+pub const DEFAULT_SHIM_MAX_LOAD_RATIO: f64 = 0.75;
+pub const MAX_SHIM_LOAD_RATIO: f64 = 100.0;
+pub const DEFAULT_SHIM_MIN_FREE_MEMORY_PERCENT: u8 = 20;
+pub const MAX_SHIM_MIN_FREE_MEMORY_PERCENT: u8 = 99;
+pub const FORBIDDEN_SHIM_COMMANDS: &[&str] = &["offrig", "offrigd", "sh", "ssh", "git"];
 
 /// Validate and normalize a Daytona REST API base URL (`http://` or `https://`,
 /// non-empty host, no whitespace/control chars, no embedded `user:pass@` userinfo,
@@ -537,6 +544,137 @@ pub struct ResolvedGitConfig {
     pub credential_hosts: Vec<String>,
 }
 
+/// Routing policy for opt-in **Shims** (`ADR-0015`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShimMode {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
+impl ShimMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse_config_str(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid shim mode `{other}` (expected \"auto\", \"always\", or \"off\")"
+            )),
+        }
+    }
+}
+
+/// Validated finite positive CPU load ratio (`(0.0, 100.0]`) supporting `Eq` for
+/// `ResolvedConfig` comparisons and round-trip serialization.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LoadRatio(f64);
+
+impl LoadRatio {
+    pub fn new(raw: f64) -> Result<Self, String> {
+        if !raw.is_finite() || raw <= 0.0 || raw > MAX_SHIM_LOAD_RATIO {
+            return Err(format!(
+                "`shim.routing.max_load_ratio` ({raw}) must be finite and in (0.0, {MAX_SHIM_LOAD_RATIO}]"
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
+impl Default for LoadRatio {
+    fn default() -> Self {
+        Self(DEFAULT_SHIM_MAX_LOAD_RATIO)
+    }
+}
+
+impl PartialEq for LoadRatio {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for LoadRatio {}
+
+/// Load-aware spillover thresholds under `[shim.routing]` (`ADR-0015`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimRoutingConfig {
+    pub max_local_concurrent: usize,
+    pub max_load_ratio: LoadRatio,
+    pub min_free_memory_percent: u8,
+}
+
+impl Default for ShimRoutingConfig {
+    fn default() -> Self {
+        Self {
+            max_local_concurrent: DEFAULT_SHIM_MAX_LOCAL_CONCURRENT,
+            max_load_ratio: LoadRatio::default(),
+            min_free_memory_percent: DEFAULT_SHIM_MIN_FREE_MEMORY_PERCENT,
+        }
+    }
+}
+
+/// Per-command override under `[shim.commands.<cmd>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimCommandConfig {
+    pub mode: ShimMode,
+}
+
+/// Resolved local-only `[shim]` section after merging `~/.config/offrig/config.toml` and
+/// `offrig.local.toml` (`ADR-0005`, `ADR-0015`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimConfig {
+    pub mode: ShimMode,
+    pub quiet: bool,
+    pub routing: ShimRoutingConfig,
+    pub commands: BTreeMap<String, ShimCommandConfig>,
+}
+
+/// Validate a **Shim** command name (`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`) and reject
+/// forbidden infrastructure commands (`offrig`, `offrigd`, `sh`, `ssh`, `git`).
+pub fn validate_shim_command_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(format!(
+            "invalid shim command name `{name}` (must be 1..=64 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9._+-]*`)"
+        ));
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!(
+            "invalid shim command name `{name}` (must start with an ASCII letter or digit)"
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(format!(
+            "invalid shim command name `{name}` (only ASCII letters, digits, `.`, `_`, `+`, and `-` are allowed)"
+        ));
+    }
+    if FORBIDDEN_SHIM_COMMANDS.contains(&name) {
+        return Err(format!(
+            "refusing to shim forbidden command `{name}` (protected commands: {})",
+            FORBIDDEN_SHIM_COMMANDS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// Normalize a `[git].credential_hosts` hostname (lowercase, strip default `:443` / `:80`).
 pub fn normalize_credential_host(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -582,6 +720,8 @@ pub struct ResolvedConfig {
     pub secrets: BTreeMap<String, SecretSource>,
     #[serde(default)]
     pub git: ResolvedGitConfig,
+    #[serde(default)]
+    pub shim: ShimConfig,
     pub env: ResolvedEnvConfig,
     pub deps: ResolvedDepsConfig,
     pub sync: ResolvedSyncConfig,
@@ -900,6 +1040,30 @@ struct UserConfigFile {
     #[serde(default)]
     secrets: BTreeMap<String, Spanned<SecretDefFile>>,
     git: Option<GitConfigFile>,
+    shim: Option<ShimSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShimSection {
+    mode: Option<Spanned<String>>,
+    quiet: Option<Spanned<bool>>,
+    routing: Option<ShimRoutingSection>,
+    commands: Option<BTreeMap<String, Spanned<ShimCommandSection>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShimRoutingSection {
+    max_local_concurrent: Option<Spanned<usize>>,
+    max_load_ratio: Option<Spanned<f64>>,
+    min_free_memory_percent: Option<Spanned<u8>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShimCommandSection {
+    mode: Spanned<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -956,6 +1120,7 @@ struct RepoConfigFile {
     secrets: Option<Spanned<toml::Value>>,
     rigs: Option<Spanned<toml::Value>>,
     git: Option<Spanned<toml::Value>>,
+    shim: Option<Spanned<toml::Value>>,
     allow_host_docker: Option<Spanned<toml::Value>>,
 }
 
@@ -971,6 +1136,7 @@ struct LocalRepoConfigFile {
     #[serde(default)]
     secrets: BTreeMap<String, Spanned<SecretDefFile>>,
     git: Option<GitConfigFile>,
+    shim: Option<ShimSection>,
     // Sentinel: `[rigs.*]` belongs only in user-global config.toml
     rigs: Option<Spanned<toml::Value>>,
 }
@@ -1513,6 +1679,15 @@ fn validate_repo_config(path: &Path, src: &str, cfg: &RepoConfigFile) -> Result<
              configure `[git] credential_hosts` in `~/.config/offrig/config.toml` or `offrig.local.toml`",
         ));
     }
+    if let Some(sh) = &cfg.shim {
+        return Err(spanned_error(
+            path,
+            src,
+            sh.span().start,
+            "`[shim]` configuration is forbidden in checked-in `offrig.toml` (ADR-0005); \
+             configure `[shim]` in `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`",
+        ));
+    }
     if let Some(a) = &cfg.allow_host_docker {
         return Err(spanned_error(
             path,
@@ -1734,6 +1909,7 @@ struct ConfigLayerMerger {
     rigs: BTreeMap<String, RigConfig>,
     secrets: BTreeMap<String, SecretSource>,
     git_credential_hosts: Vec<String>,
+    shim: ShimConfig,
     env_source: BaseImageSource,
     packages: Vec<String>,
     setup: Option<String>,
@@ -1818,6 +1994,9 @@ impl ConfigLayerMerger {
         if let Some(git) = cfg.git {
             self.apply_git(path, src, git)?;
         }
+        if let Some(shim) = cfg.shim {
+            self.apply_shim(path, src, shim)?;
+        }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
                 path,
@@ -1885,6 +2064,9 @@ impl ConfigLayerMerger {
         }
         if let Some(git) = cfg.git {
             self.apply_git(path, src, git)?;
+        }
+        if let Some(shim) = cfg.shim {
+            self.apply_shim(path, src, shim)?;
         }
         self.apply_sections(
             path,
@@ -2100,6 +2282,66 @@ impl ConfigLayerMerger {
                 self.git_credential_hosts.retain(|h| h != &normalized);
             } else if !self.git_credential_hosts.iter().any(|h| h == &normalized) {
                 self.git_credential_hosts.push(normalized);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_shim(&mut self, path: &Path, src: &str, shim: ShimSection) -> Result<(), OffrigError> {
+        if let Some(mode) = shim.mode {
+            let parsed = ShimMode::parse_config_str(mode.get_ref())
+                .map_err(|msg| spanned_error(path, src, mode.span().start, msg))?;
+            self.shim.mode = parsed;
+        }
+        if let Some(quiet) = shim.quiet {
+            self.shim.quiet = *quiet.get_ref();
+        }
+        if let Some(routing) = shim.routing {
+            if let Some(max_conc) = routing.max_local_concurrent {
+                let v = *max_conc.get_ref();
+                if !(1..=MAX_SHIM_LOCAL_CONCURRENT).contains(&v) {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        max_conc.span().start,
+                        format!(
+                            "`shim.routing.max_local_concurrent` ({v}) must be in 1..={MAX_SHIM_LOCAL_CONCURRENT}"
+                        ),
+                    ));
+                }
+                self.shim.routing.max_local_concurrent = v;
+            }
+            if let Some(ratio) = routing.max_load_ratio {
+                let validated = LoadRatio::new(*ratio.get_ref())
+                    .map_err(|msg| spanned_error(path, src, ratio.span().start, msg))?;
+                self.shim.routing.max_load_ratio = validated;
+            }
+            if let Some(min_mem) = routing.min_free_memory_percent {
+                let v = *min_mem.get_ref();
+                if v > MAX_SHIM_MIN_FREE_MEMORY_PERCENT {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        min_mem.span().start,
+                        format!(
+                            "`shim.routing.min_free_memory_percent` ({v}) must be in 0..={MAX_SHIM_MIN_FREE_MEMORY_PERCENT}"
+                        ),
+                    ));
+                }
+                self.shim.routing.min_free_memory_percent = v;
+            }
+        }
+        if let Some(commands) = shim.commands {
+            for (cmd_name, entry) in commands {
+                if let Err(msg) = validate_shim_command_name(&cmd_name) {
+                    return Err(spanned_error(path, src, entry.span().start, msg));
+                }
+                let inner = entry.into_inner();
+                let parsed = ShimMode::parse_config_str(inner.mode.get_ref())
+                    .map_err(|msg| spanned_error(path, src, inner.mode.span().start, msg))?;
+                self.shim
+                    .commands
+                    .insert(cmd_name, ShimCommandConfig { mode: parsed });
             }
         }
         Ok(())
@@ -2347,6 +2589,7 @@ impl ConfigLayerMerger {
             git: ResolvedGitConfig {
                 credential_hosts: self.git_credential_hosts,
             },
+            shim: self.shim,
             env: ResolvedEnvConfig {
                 source: self.env_source,
                 packages: self.packages,
@@ -2928,5 +3171,105 @@ auto_stop_minutes = 15
         let encoded = rmp_serde::to_vec_named(&cfg).unwrap();
         let decoded: ResolvedConfig = rmp_serde::from_slice(&encoded).unwrap();
         assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn shim_config_merges_user_and_local_and_rejects_checked_in_repo_file() {
+        let tmp = TempDir::new("shim-config");
+        let user_cfg = tmp.path.join("config.toml");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        fs::write(
+            &user_cfg,
+            r#"
+[shim]
+mode = "auto"
+quiet = false
+
+[shim.routing]
+max_local_concurrent = 3
+max_load_ratio = 0.85
+min_free_memory_percent = 15
+
+[shim.commands.cargo]
+mode = "always"
+
+[shim.commands.pnpm]
+mode = "auto"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("offrig.local.toml"),
+            r#"
+[shim]
+quiet = true
+
+[shim.routing]
+max_local_concurrent = 1
+
+[shim.commands.pnpm]
+mode = "off"
+"#,
+        )
+        .unwrap();
+
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, user_cfg.to_string_lossy().into_owned())]);
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert_eq!(cfg.shim.mode, ShimMode::Auto);
+        assert!(cfg.shim.quiet);
+        assert_eq!(cfg.shim.routing.max_local_concurrent, 1);
+        assert_eq!(cfg.shim.routing.max_load_ratio.value(), 0.85);
+        assert_eq!(cfg.shim.routing.min_free_memory_percent, 15);
+        assert_eq!(cfg.shim.commands["cargo"].mode, ShimMode::Always);
+        assert_eq!(cfg.shim.commands["pnpm"].mode, ShimMode::Off);
+
+        // rmp_serde round-trip succeeds with LoadRatio and ShimConfig.
+        let encoded = rmp_serde::to_vec_named(&cfg).unwrap();
+        let decoded: ResolvedConfig = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, cfg);
+
+        // Checked-in `offrig.toml` containing `[shim]` must fail with file:line:col + ADR-0005.
+        fs::write(
+            repo.join("offrig.toml"),
+            "[env]\npackages = []\n\n[shim]\nmode = \"always\"\n",
+        )
+        .unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ADR-0005"), "expected ADR-0005: {msg}");
+        assert!(msg.contains("offrig.toml:4:"), "expected line 4: {msg}");
+
+        // Out-of-range thresholds and forbidden command names fail validation.
+        fs::remove_file(repo.join("offrig.toml")).unwrap();
+        fs::write(
+            repo.join("offrig.local.toml"),
+            "[shim.routing]\nmax_local_concurrent = 0\n",
+        )
+        .unwrap();
+        assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
+
+        fs::write(
+            repo.join("offrig.local.toml"),
+            "[shim.routing]\nmax_load_ratio = 0.0\n",
+        )
+        .unwrap();
+        assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
+
+        fs::write(
+            repo.join("offrig.local.toml"),
+            "[shim.routing]\nmin_free_memory_percent = 100\n",
+        )
+        .unwrap();
+        assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
+
+        fs::write(
+            repo.join("offrig.local.toml"),
+            "[shim.commands.git]\nmode = \"always\"\n",
+        )
+        .unwrap();
+        let git_err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        assert!(git_err.to_string().contains("forbidden command `git`"));
     }
 }

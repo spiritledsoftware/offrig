@@ -207,6 +207,7 @@ pub enum DaemonErrorKind {
     Cli,
     Config,
     SandboxNotFound,
+    ProviderUnavailable,
     #[default]
     Other,
 }
@@ -223,11 +224,24 @@ impl DaemonErrorKind {
                 code: offrig_protocol::ErrorCode::CommandNotExecutable,
                 ..
             }) => Self::CommandNotExecutable,
+            OffrigError::Protocol(
+                offrig_protocol::ProtocolError::Io(_)
+                | offrig_protocol::ProtocolError::SessionClosed
+                | offrig_protocol::ProtocolError::Transport(_)
+                | offrig_protocol::ProtocolError::ProtocolMismatch { .. },
+            ) => Self::ProviderUnavailable,
             OffrigError::Cli(_) => Self::Cli,
             OffrigError::Config(_) => Self::Config,
             OffrigError::Provider(crate::provider::ProviderError::SandboxNotFound(_)) => {
                 Self::SandboxNotFound
             }
+            OffrigError::Provider(
+                crate::provider::ProviderError::DaemonUnreachable(_)
+                | crate::provider::ProviderError::Transport(_)
+                | crate::provider::ProviderError::Timeout { .. }
+                | crate::provider::ProviderError::WorkerSidecar(_),
+            ) => Self::ProviderUnavailable,
+            OffrigError::Io(_) => Self::ProviderUnavailable,
             _ => Self::Other,
         }
     }

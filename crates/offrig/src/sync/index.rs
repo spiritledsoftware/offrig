@@ -345,6 +345,7 @@ fn run_git_ls_files_cached(worktree_root: &Path) -> BTreeSet<String> {
         .arg(worktree_root)
         .args(["ls-files", "-z", "--cached"])
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("OFFRIG_SHIM", "off")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

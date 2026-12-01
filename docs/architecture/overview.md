@@ -15,6 +15,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`../research/m2-runtime-and-crates.md`](../research/m2-runtime-and-crates.md) | `toml` 1.x span diagnostics, `mise` trust/shims in `/workspace`, BuildKit `.dockerignore`, Docker `/commit` merge & `/update` swap invariants |
 | [`../research/m3-daemon-and-sync-crates.md`](../research/m3-daemon-and-sync-crates.md) | `rustix` `flock` portability, `notify` 8.2.x MSRV/APIs, `ignore::gitignore` top-down matching gotchas, Git `repositoryformatversion` / `[extensions]` rules |
 | [`../research/m4a-ssh-rig-and-nested-docker.md`](../research/m4a-ssh-rig-and-nested-docker.md) | `toml_edit` 0.25 MSRV, OpenSSH `-W` / `ControlPath` 104-byte cap, `bollard` 0.21.1 version negotiation & Podman compat, Docker APT packages, DinD/host-socket bridging |
+| [`../research/m6-shims-doctor-and-release.md`](../research/m6-shims-doctor-and-release.md) | `sysinfo` 0.38 / `sha2` 0.11 MSRV (`1.88`), `aws-lc-sys` Linux `musl` build deps, `spiritledsoftware` release & `homebrew-tap` conventions |
 
 ## Scope
 
@@ -107,7 +108,8 @@ Management subcommands:
 - `offrig sync pull [--force | --conflict <fail|overwrite|keep-local>] [--pull <glob>]` — pull remote **Sandbox** changes back to the local **Worktree** (for recovery after exit `124` or abnormal termination)
 - `offrig rig <ls | add | rm | default | status | doctor>` — configure and verify **Rigs**
 - `offrig daemon <start | stop | status>` — control the **Local daemon**
-- `offrig shim <install | remove | ls | env>` — manage opt-in PATH **Shims**
+- `offrig doctor [--rig <name> | --all] [--offline] [--json]` — read-only workstation, `libexec/` sidecar SHA-256, and **Rig** diagnostics
+- `offrig shim <install | remove | ls | env>` — manage opt-in load-aware PATH **Shims**
 - `offrig init` — scaffold `offrig.toml` from detected `mise.toml` and lockfiles
 
 ### Exit Codes

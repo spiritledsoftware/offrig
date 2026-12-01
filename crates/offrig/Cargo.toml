@@ -25,6 +25,8 @@ rmp-serde.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 time.workspace = true

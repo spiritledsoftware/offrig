@@ -435,6 +435,7 @@ async fn proxy_ssh_connection(
 ) {
     let mut cmd = Command::new(ssh_bin);
     cmd.args(args)
+        .env("OFFRIG_SHIM", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -624,6 +625,7 @@ pub async fn probe_remote_ssh_socket_candidates(
         timeout,
         Command::new(ssh_bin)
             .args(&args)
+            .env("OFFRIG_SHIM", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -669,6 +671,7 @@ pub async fn probe_remote_ssh_socket_candidates(
 pub async fn check_ssh_binary(ssh_bin: &str) -> Result<String, String> {
     let out = Command::new(ssh_bin)
         .arg("-V")
+        .env("OFFRIG_SHIM", "off")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -710,6 +713,7 @@ pub async fn check_ssh_connectivity(
         timeout,
         Command::new(ssh_bin)
             .args(&args)
+            .env("OFFRIG_SHIM", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -750,6 +754,7 @@ pub async fn probe_ssh_socket_tunnel(
     let probe_fut = async {
         let mut child = Command::new(ssh_bin)
             .args(&args)
+            .env("OFFRIG_SHIM", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
