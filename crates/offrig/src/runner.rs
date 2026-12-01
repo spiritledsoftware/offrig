@@ -1434,6 +1434,17 @@ async fn acquire_sandbox_for_run(
         {
             sink.warning(msg).await?;
         }
+        if let Some(stop_warn) = sb
+            .labels
+            .get(crate::provider::LBL_LAST_STOP_WARNING)
+            .filter(|w| !w.trim().is_empty())
+        {
+            sink.warning(format!(
+                "Sandbox `{}` reported a warning from its previous stop: {stop_warn}",
+                sb.name
+            ))
+            .await?;
+        }
         if sb.state != SandboxState::Running {
             if !quiet && sb.state == SandboxState::Archived {
                 let notice = format!("offrig: unarchiving Sandbox `{}`...\n", sb.name);

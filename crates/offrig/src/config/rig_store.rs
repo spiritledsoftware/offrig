@@ -249,6 +249,33 @@ fn build_rig_table(rig: &RigConfig) -> Table {
                     value(i64::try_from(*auto_archive).unwrap_or(i64::MAX));
             }
         }
+        RigProviderConfig::Cloudflare {
+            url,
+            token,
+            cf_access_client_id,
+            cf_access_client_secret,
+            default_disk_mib,
+        } => {
+            table["provider"] = value("cloudflare");
+            table["url"] = value(url.as_str());
+            if let Some(tok) = token {
+                table["token"] = Item::Value(Value::InlineTable(secret_source_inline_table(tok)));
+            }
+            if let Some(id) = cf_access_client_id {
+                table["cf_access_client_id"] =
+                    Item::Value(Value::InlineTable(secret_source_inline_table(id)));
+            }
+            if let Some(sec) = cf_access_client_secret {
+                table["cf_access_client_secret"] =
+                    Item::Value(Value::InlineTable(secret_source_inline_table(sec)));
+            }
+            if let Some(disk) = default_disk_mib {
+                table["default_disk_mib"] = value(i64::try_from(*disk).unwrap_or(i64::MAX));
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
     }
     table
 }

@@ -1,4 +1,5 @@
 pub mod base_image;
+pub mod cloudflare;
 pub mod daytona;
 pub mod docker;
 pub mod fake;
@@ -17,9 +18,11 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
-    DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig, RigProviderConfig,
+    DEFAULT_CLOUDFLARE_DISK_MIB, DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig,
+    RigProviderConfig,
 };
 use crate::error::OffrigError;
+use crate::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::ssh::SshDockerTransport;
@@ -29,8 +32,13 @@ pub use crate::provider::ssh::{
     ssh_probe_timeout,
 };
 use crate::secrets::{
-    LocalSecretResolver, SecretResolver, SecretValue, effective_daytona_api_key_source,
+    LocalSecretResolver, SecretResolver, SecretValue, effective_cloudflare_token_source,
+    effective_daytona_api_key_source,
 };
+
+/// Sticky Sandbox label populated when an auto-snapshot on idle stop was skipped
+/// (for example due to a pre-snapshot secret leak or scan timeout; `ADR-0017`).
+pub const LBL_LAST_STOP_WARNING: &str = "dev.offrig.last_stop_warning";
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -146,6 +154,7 @@ pub enum ContainerRuntimeKind {
     Docker,
     Podman,
     Daytona,
+    Cloudflare,
     #[default]
     Unknown,
 }
@@ -156,6 +165,7 @@ impl ContainerRuntimeKind {
             Self::Docker => "docker",
             Self::Podman => "podman",
             Self::Daytona => "daytona",
+            Self::Cloudflare => "cloudflare",
             Self::Unknown => "unknown",
         }
     }
@@ -548,6 +558,12 @@ pub struct ProviderRuntimeEnv {
     pub daytona_target_env: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub daytona_api_key: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub cloudflare_token: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub cloudflare_cf_access_client_id: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub cloudflare_cf_access_client_secret: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -558,6 +574,9 @@ impl ProviderRuntimeEnv {
             daytona_api_url_env: std::env::var(ENV_DAYTONA_API_URL).ok(),
             daytona_target_env: std::env::var(ENV_DAYTONA_TARGET).ok(),
             daytona_api_key: None,
+            cloudflare_token: None,
+            cloudflare_cf_access_client_id: None,
+            cloudflare_cf_access_client_secret: None,
         }
     }
 
@@ -569,18 +588,48 @@ impl ProviderRuntimeEnv {
         }
     }
 
-    /// Snapshot caller env fallbacks and, when `rig` uses `daytona`, resolve its `api_key`
-    /// locally via [`LocalSecretResolver`] so the detached **Local daemon** never depends
-    /// on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`).
+    /// Snapshot caller env fallbacks and, when `rig` uses `daytona` or `cloudflare`, resolve its
+    /// local credentials via [`LocalSecretResolver`] so the detached **Local daemon** never
+    /// depends on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`, `ADR-0017`).
     pub async fn resolve_for_rig(rig: &RigConfig) -> Result<Self, OffrigError> {
         let mut env = Self::from_process_env();
-        if let RigProviderConfig::Daytona { api_key, .. } = &rig.provider {
-            let source = effective_daytona_api_key_source(api_key.as_ref());
-            let resolver = LocalSecretResolver::new();
-            let resolved = resolver
-                .resolve(&format!("rigs.{}.api_key", rig.name), &source)
-                .await?;
-            env.daytona_api_key = Some(resolved);
+        let resolver = LocalSecretResolver::new();
+        match &rig.provider {
+            RigProviderConfig::Daytona { api_key, .. } => {
+                let source = effective_daytona_api_key_source(api_key.as_ref());
+                let resolved = resolver
+                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
+                    .await?;
+                env.daytona_api_key = Some(resolved);
+            }
+            RigProviderConfig::Cloudflare {
+                token,
+                cf_access_client_id,
+                cf_access_client_secret,
+                ..
+            } => {
+                let tok_source = effective_cloudflare_token_source(token.as_ref());
+                let resolved_tok = resolver
+                    .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                    .await?;
+                env.cloudflare_token = Some(resolved_tok);
+                if let (Some(id_src), Some(sec_src)) =
+                    (cf_access_client_id, cf_access_client_secret)
+                {
+                    let resolved_id = resolver
+                        .resolve(&format!("rigs.{}.cf_access_client_id", rig.name), id_src)
+                        .await?;
+                    let resolved_sec = resolver
+                        .resolve(
+                            &format!("rigs.{}.cf_access_client_secret", rig.name),
+                            sec_src,
+                        )
+                        .await?;
+                    env.cloudflare_cf_access_client_id = Some(resolved_id);
+                    env.cloudflare_cf_access_client_secret = Some(resolved_sec);
+                }
+            }
+            RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
         Ok(env)
     }
@@ -749,6 +798,61 @@ pub async fn build_provider_for_rig_with_overrides(
                 auto_stop_minutes: auto_stop_minutes.or(rig.idle_minutes),
                 auto_archive_days: *auto_archive_days,
                 ssh_bin: ssh_bin.map(str::to_string),
+                worker_bin: worker_bin.map(PathBuf::from),
+            })?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::Cloudflare {
+            url,
+            token,
+            cf_access_client_id,
+            cf_access_client_secret,
+            default_disk_mib,
+        } => {
+            let tok_source = effective_cloudflare_token_source(token.as_ref());
+            let resolver = LocalSecretResolver::new();
+            let resolved_tok = match &runtime_env.cloudflare_token {
+                Some(t) => t.clone(),
+                None => {
+                    resolver
+                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                        .await?
+                }
+            };
+            let resolved_cf_id = match (
+                &runtime_env.cloudflare_cf_access_client_id,
+                cf_access_client_id,
+            ) {
+                (Some(v), _) => Some(v.clone()),
+                (None, Some(src)) => Some(
+                    resolver
+                        .resolve(&format!("rigs.{}.cf_access_client_id", rig.name), src)
+                        .await?,
+                ),
+                (None, None) => None,
+            };
+            let resolved_cf_sec = match (
+                &runtime_env.cloudflare_cf_access_client_secret,
+                cf_access_client_secret,
+            ) {
+                (Some(v), _) => Some(v.clone()),
+                (None, Some(src)) => Some(
+                    resolver
+                        .resolve(&format!("rigs.{}.cf_access_client_secret", rig.name), src)
+                        .await?,
+                ),
+                (None, None) => None,
+            };
+            let provider = CloudflareProvider::new(CloudflareProviderConfig {
+                rig_name: rig.name.clone(),
+                url: url.clone(),
+                token: resolved_tok,
+                token_descriptor: tok_source.descriptor(),
+                cf_access_client_id: resolved_cf_id,
+                cf_access_client_secret: resolved_cf_sec,
+                default_disk_mib: default_disk_mib.unwrap_or(DEFAULT_CLOUDFLARE_DISK_MIB),
+                idle_minutes: rig.idle_minutes,
+                hold_cap_minutes: rig.hold_cap_minutes,
                 worker_bin: worker_bin.map(PathBuf::from),
             })?;
             Ok(Arc::new(provider))

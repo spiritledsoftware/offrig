@@ -11,8 +11,8 @@ use crate::cli::{RigCommand, RigProviderArg};
 use crate::config::rig_store::{remove_rig, set_default_rig, upsert_rig};
 use crate::config::{
     DEFAULT_SSH_DOCKER_SOCKET, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
-    normalize_daytona_api_url, validate_daytona_target, validate_rig_name, validate_socket_path,
-    validate_ssh_host,
+    normalize_cloudflare_url, normalize_daytona_api_url, validate_cloudflare_default_disk_mib,
+    validate_daytona_target, validate_rig_name, validate_socket_path, validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
@@ -56,6 +56,12 @@ pub struct RigListEntry {
     pub auto_stop_minutes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_archive_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_disk_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +253,14 @@ pub async fn run_rig_with_runtime_env(
             target,
             auto_stop_minutes,
             auto_archive_days,
+            url,
+            token_env,
+            token_file,
+            cf_access_client_id_env,
+            cf_access_client_id_file,
+            cf_access_client_secret_env,
+            cf_access_client_secret_file,
+            default_disk_mib,
             default,
             no_probe,
             force,
@@ -269,6 +283,14 @@ pub async fn run_rig_with_runtime_env(
                     target: target.as_deref(),
                     auto_stop_minutes: *auto_stop_minutes,
                     auto_archive_days: *auto_archive_days,
+                    url: url.as_deref(),
+                    token_env: token_env.as_deref(),
+                    token_file: token_file.as_deref(),
+                    cf_access_client_id_env: cf_access_client_id_env.as_deref(),
+                    cf_access_client_id_file: cf_access_client_id_file.as_deref(),
+                    cf_access_client_secret_env: cf_access_client_secret_env.as_deref(),
+                    cf_access_client_secret_file: cf_access_client_secret_file.as_deref(),
+                    default_disk_mib: *default_disk_mib,
                     set_default: *default,
                     no_probe: *no_probe,
                     force: *force,
@@ -368,23 +390,49 @@ fn run_rig_ls(
     let entries: Vec<RigListEntry> = collect_all_rigs(cfg)
         .into_iter()
         .map(|(rig, implicit)| {
-            let (api_key_source, api_url, target, auto_stop_minutes, auto_archive_days) =
-                match &rig.provider {
-                    RigProviderConfig::Daytona {
-                        api_key,
-                        api_url,
-                        target,
-                        auto_stop_minutes,
-                        auto_archive_days,
-                    } => (
-                        api_key.as_ref().map(SecretSource::descriptor),
-                        api_url.clone(),
-                        target.clone(),
-                        *auto_stop_minutes,
-                        *auto_archive_days,
-                    ),
-                    _ => (None, None, None, None, None),
-                };
+            let (
+                api_key_source,
+                api_url,
+                target,
+                auto_stop_minutes,
+                auto_archive_days,
+                url,
+                token_source,
+                default_disk_mib,
+            ) = match &rig.provider {
+                RigProviderConfig::Daytona {
+                    api_key,
+                    api_url,
+                    target,
+                    auto_stop_minutes,
+                    auto_archive_days,
+                } => (
+                    api_key.as_ref().map(SecretSource::descriptor),
+                    api_url.clone(),
+                    target.clone(),
+                    *auto_stop_minutes,
+                    *auto_archive_days,
+                    None,
+                    None,
+                    None,
+                ),
+                RigProviderConfig::Cloudflare {
+                    url,
+                    token,
+                    default_disk_mib,
+                    ..
+                } => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(url.clone()),
+                    token.as_ref().map(SecretSource::descriptor),
+                    *default_disk_mib,
+                ),
+                _ => (None, None, None, None, None, None, None, None),
+            };
             RigListEntry {
                 is_default: rig.name == default_rig,
                 provider: rig.provider_kind().to_string(),
@@ -398,6 +446,9 @@ fn run_rig_ls(
                 target,
                 auto_stop_minutes,
                 auto_archive_days,
+                url,
+                token_source,
+                default_disk_mib,
             }
         })
         .collect();
@@ -429,11 +480,13 @@ fn run_rig_ls(
         } else {
             format!("  {}", e.name)
         };
-        let is_daytona = cfg
-            .rigs
-            .get(&e.name)
-            .is_some_and(|r| matches!(r.provider, RigProviderConfig::Daytona { .. }));
-        let hd = if is_daytona {
+        let is_hosted_cloud = cfg.rigs.get(&e.name).is_some_and(|r| {
+            matches!(
+                r.provider,
+                RigProviderConfig::Daytona { .. } | RigProviderConfig::Cloudflare { .. }
+            )
+        });
+        let hd = if is_hosted_cloud {
             "n/a"
         } else if e.allow_host_docker {
             "allowed"
@@ -464,6 +517,14 @@ struct RigAddParams<'a> {
     target: Option<&'a str>,
     auto_stop_minutes: Option<u64>,
     auto_archive_days: Option<u64>,
+    url: Option<&'a str>,
+    token_env: Option<&'a str>,
+    token_file: Option<&'a str>,
+    cf_access_client_id_env: Option<&'a str>,
+    cf_access_client_id_file: Option<&'a str>,
+    cf_access_client_secret_env: Option<&'a str>,
+    cf_access_client_secret_file: Option<&'a str>,
+    default_disk_mib: Option<u64>,
     set_default: bool,
     no_probe: bool,
     force: bool,
@@ -499,6 +560,7 @@ async fn run_rig_add(
                 ));
             }
             reject_daytona_only_flags(&p, "local")?;
+            reject_cloudflare_only_flags(&p, "local")?;
             if let Some(sock) = p.socket {
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
@@ -526,6 +588,7 @@ async fn run_rig_add(
         }
         RigProviderArg::Ssh => {
             reject_daytona_only_flags(&p, "ssh")?;
+            reject_cloudflare_only_flags(&p, "ssh")?;
             let host = p.host.ok_or_else(|| {
                 OffrigError::Cli("`--host <HOST>` is required with `--provider ssh`".to_string())
             })?;
@@ -640,6 +703,7 @@ async fn run_rig_add(
             }
         }
         RigProviderArg::Daytona => {
+            reject_cloudflare_only_flags(&p, "daytona")?;
             if p.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
@@ -711,6 +775,82 @@ async fn run_rig_add(
             }
             rig
         }
+        RigProviderArg::Cloudflare => {
+            if p.host.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--host` is only valid with `--provider ssh`".to_string(),
+                ));
+            }
+            if p.socket.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
+                        .to_string(),
+                ));
+            }
+            if p.allow_host_docker {
+                return Err(OffrigError::Cli(
+                    "`--allow-host-docker` is not valid with `--provider cloudflare`".to_string(),
+                ));
+            }
+            reject_daytona_only_flags(&p, "cloudflare")?;
+            let raw_url = p.url.ok_or_else(|| {
+                OffrigError::Cli(
+                    "`--url <URL>` is required with `--provider cloudflare`".to_string(),
+                )
+            })?;
+            let url = normalize_cloudflare_url(raw_url).map_err(OffrigError::Config)?;
+            let token = parse_optional_secret_flag(
+                p.token_env,
+                p.token_file,
+                "--token-env",
+                "--token-file",
+            )?;
+            let cf_access_client_id = parse_optional_secret_flag(
+                p.cf_access_client_id_env,
+                p.cf_access_client_id_file,
+                "--cf-access-client-id-env",
+                "--cf-access-client-id-file",
+            )?;
+            let cf_access_client_secret = parse_optional_secret_flag(
+                p.cf_access_client_secret_env,
+                p.cf_access_client_secret_file,
+                "--cf-access-client-secret-env",
+                "--cf-access-client-secret-file",
+            )?;
+            if cf_access_client_id.is_some() != cf_access_client_secret.is_some() {
+                return Err(OffrigError::Config(
+                    "Cloudflare Access requires both `--cf-access-client-id-{env|file}` and `--cf-access-client-secret-{env|file}`".to_string(),
+                ));
+            }
+            if let Some(disk) = p.default_disk_mib {
+                validate_cloudflare_default_disk_mib(disk).map_err(OffrigError::Config)?;
+            }
+            let rig = RigConfig {
+                name: p.name.to_string(),
+                provider: RigProviderConfig::Cloudflare {
+                    url,
+                    token,
+                    cf_access_client_id,
+                    cf_access_client_secret,
+                    default_disk_mib: p.default_disk_mib,
+                },
+                allow_host_docker: false,
+                idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
+            }
+            rig
+        }
     };
 
     let outcome = upsert_rig(config_path, &rig, p.set_default, p.force)?;
@@ -740,6 +880,59 @@ async fn run_rig_add(
         output: out,
         exit_code: 0,
     })
+}
+
+fn parse_optional_secret_flag(
+    env_var: Option<&str>,
+    file_path: Option<&str>,
+    env_flag: &str,
+    file_flag: &str,
+) -> Result<Option<SecretSource>, OffrigError> {
+    if let Some(var) = env_var {
+        if var.trim().is_empty() {
+            return Err(OffrigError::Cli(format!("`{env_flag}` must not be empty")));
+        }
+        Ok(Some(SecretSource::Env {
+            var: var.to_string(),
+        }))
+    } else if let Some(path) = file_path {
+        if path.trim().is_empty() {
+            return Err(OffrigError::Cli(format!("`{file_flag}` must not be empty")));
+        }
+        Ok(Some(SecretSource::File {
+            path: path.to_string(),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+    if p.url.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--url` is only valid with `--provider cloudflare`, not `{provider}`"
+        )));
+    }
+    if p.token_env.is_some() || p.token_file.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--token-env` / `--token-file` are only valid with `--provider cloudflare`, not `{provider}`"
+        )));
+    }
+    if p.cf_access_client_id_env.is_some()
+        || p.cf_access_client_id_file.is_some()
+        || p.cf_access_client_secret_env.is_some()
+        || p.cf_access_client_secret_file.is_some()
+    {
+        return Err(OffrigError::Cli(format!(
+            "`--cf-access-client-*` flags are only valid with `--provider cloudflare`, not `{provider}`"
+        )));
+    }
+    if p.default_disk_mib.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--default-disk-mib` is only valid with `--provider cloudflare`, not `{provider}`"
+        )));
+    }
+    Ok(())
 }
 
 fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
@@ -1168,6 +1361,26 @@ pub async fn diagnose_rig(
                 hint: None,
             });
         }
+        RigProviderConfig::Cloudflare { .. } => {
+            checks.push(DoctorCheck {
+                id: "ssh_binary".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for cloudflare Rig (uses HTTPS REST + WebSocket)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for cloudflare Rig (uses HTTPS REST + WebSocket)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for cloudflare Rig (uses HTTPS REST + WebSocket)".to_string(),
+                hint: None,
+            });
+        }
         RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
@@ -1192,6 +1405,7 @@ pub async fn diagnose_rig(
 
     // 6. daemon_reachable
     let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
+    let is_cloudflare = matches!(rig.provider, RigProviderConfig::Cloudflare { .. });
     let caps_res = if ssh_ready {
         match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
             Ok(p) => {
@@ -1224,6 +1438,8 @@ pub async fn diagnose_rig(
         Err(err) => {
             let hint = if is_daytona {
                 "Verify your Daytona API key (`DAYTONA_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `target`."
+            } else if is_cloudflare {
+                "Verify your Cloudflare Gateway `url`, bearer token (`OFFRIG_CLOUDFLARE_TOKEN` or `[rigs.<name>].token`), and optional Cloudflare Access credentials."
             } else {
                 "Ensure Docker/Podman is running and accessible at the configured endpoint."
             };
@@ -1312,7 +1528,10 @@ pub async fn diagnose_rig(
                 "dind=unsupported (rootless)".to_string()
             });
             parts.push(if !c.supports_host_docker {
-                if c.runtime_kind == ContainerRuntimeKind::Daytona {
+                if matches!(
+                    c.runtime_kind,
+                    ContainerRuntimeKind::Daytona | ContainerRuntimeKind::Cloudflare
+                ) {
                     "host=unsupported (hosted cloud Sandbox)".to_string()
                 } else {
                     "host=unsupported (non-Unix transport)".to_string()
@@ -1347,7 +1566,9 @@ pub async fn diagnose_rig(
     // 10. runtime_compatibility
     match &caps {
         Some(c) => {
-            if c.runtime_kind == ContainerRuntimeKind::Daytona {
+            if c.runtime_kind == ContainerRuntimeKind::Daytona
+                || c.runtime_kind == ContainerRuntimeKind::Cloudflare
+            {
                 let live_snap = if c.supports_live_snapshot {
                     "yes"
                 } else {
@@ -1363,7 +1584,8 @@ pub async fn diagnose_rig(
                     id: "runtime_compatibility".to_string(),
                     status: DoctorCheckStatus::Pass,
                     detail: format!(
-                        "daytona hosted container runtime (live_snapshot={live_snap}, resize={resize}{resize_note})"
+                        "{} hosted container runtime (live_snapshot={live_snap}, resize={resize}{resize_note})",
+                        c.runtime_kind.as_str()
                     ),
                     hint: None,
                 });
@@ -1528,6 +1750,14 @@ mod tests {
                 target: Some("us".to_string()),
                 auto_stop_minutes: Some(15),
                 auto_archive_days: Some(7),
+                url: None,
+                token_env: None,
+                token_file: None,
+                cf_access_client_id_env: None,
+                cf_access_client_id_file: None,
+                cf_access_client_secret_env: None,
+                cf_access_client_secret_file: None,
+                default_disk_mib: None,
                 default: false,
                 no_probe: true,
                 force: false,
@@ -1786,6 +2016,14 @@ echo "OK:{mock_sock}"
                 target: None,
                 auto_stop_minutes: None,
                 auto_archive_days: None,
+                url: None,
+                token_env: None,
+                token_file: None,
+                cf_access_client_id_env: None,
+                cf_access_client_id_file: None,
+                cf_access_client_secret_env: None,
+                cf_access_client_secret_file: None,
+                default_disk_mib: None,
                 default: false,
                 no_probe: false,
                 force: false,

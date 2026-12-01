@@ -648,3 +648,323 @@ async fn concurrent_workers_same_run_id_rotated_secrets_and_background_hold_cap_
     bg_sup.kill().await.unwrap();
     let _ = bg_sup.wait().await;
 }
+
+#[tokio::test]
+async fn probe_supervisor_json_reports_lifecycle_tunnels_and_ram_only_had_run_since_boot() {
+    let tmp = TempDir::new("probe-json");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    let ws = scan_root.join("workspace");
+    let state = scan_root.join("state");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let sock = rt_dir.join("supervisor.sock");
+
+    // Bad CLI args -> exit 2.
+    let bad_args = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(bad_args.status.code(), Some(2));
+
+    let mut sup = spawn_supervisor(
+        &rt_dir,
+        &scan_root,
+        &[
+            "--background",
+            "--idle-minutes",
+            "2",
+            "--hold-cap-minutes",
+            "45",
+        ],
+        60_000,
+    )
+    .await;
+
+    // 1. Fresh supervisor -> idle, had_run_since_boot=false.
+    let out1 = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .args(["--json", "--timeout-secs", "2"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json1 = String::from_utf8(out1.stdout).unwrap();
+    assert!(
+        json1.contains("\"lifecycle_state\":\"idle\""),
+        "json1={json1}"
+    );
+    assert!(
+        json1.contains("\"had_run_since_boot\":false"),
+        "json1={json1}"
+    );
+    assert!(json1.contains("\"active_runs\":0"), "json1={json1}");
+    assert!(json1.contains("\"forward_tunnels\":0"), "json1={json1}");
+    assert!(json1.contains("\"reverse_tunnels\":0"), "json1={json1}");
+    assert!(json1.contains("\"idle_minutes\":2"), "json1={json1}");
+    assert!(json1.contains("\"hold_cap_minutes\":45"), "json1={json1}");
+
+    // 2. Connect worker and hold a forward tunnel -> tunnel_held, had_run_since_boot still false.
+    let handler = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker, session) = spawn_worker_with_handler(&ws, &state, &rt_dir, handler).await;
+    session.set_forward_tunnel_count(2).await.unwrap();
+
+    let out2 = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    let json2 = String::from_utf8(out2.stdout).unwrap();
+    assert!(
+        json2.contains("\"lifecycle_state\":\"tunnel_held\""),
+        "json2={json2}"
+    );
+    assert!(json2.contains("\"forward_tunnels\":2"), "json2={json2}");
+    assert!(
+        json2.contains("\"had_run_since_boot\":false"),
+        "json2={json2}"
+    );
+
+    // 3. Start an active Run -> run_held, active_runs=1, had_run_since_boot=true.
+    let run = session
+        .start_run(RunStart {
+            run_id: 1,
+            argv: vec!["sh".into(), "-c".into(), "sleep 0.4; echo done".into()],
+            cwd: None,
+            env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let out3 = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(0));
+    let json3 = String::from_utf8(out3.stdout).unwrap();
+    assert!(
+        json3.contains("\"lifecycle_state\":\"run_held\""),
+        "json3={json3}"
+    );
+    assert!(json3.contains("\"active_runs\":1"), "json3={json3}");
+    assert!(
+        json3.contains("\"had_run_since_boot\":true"),
+        "json3={json3}"
+    );
+
+    let run_out = run.wait_with_output().await.unwrap();
+    assert_eq!(run_out.complete.exit_code, 0);
+    session.set_forward_tunnel_count(0).await.unwrap();
+
+    // 4. After Run + tunnels drop -> idle, had_run_since_boot remains true.
+    let out4 = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out4.status.code(), Some(0));
+    let json4 = String::from_utf8(out4.stdout).unwrap();
+    assert!(
+        json4.contains("\"lifecycle_state\":\"idle\""),
+        "json4={json4}"
+    );
+    assert!(json4.contains("\"active_runs\":0"), "json4={json4}");
+    assert!(
+        json4.contains("\"had_run_since_boot\":true"),
+        "json4={json4}"
+    );
+
+    let _ = session.close().await;
+    let _ = worker.wait().await;
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+
+    // 5. Restarting supervisor on same runtime_dir resets RAM-only had_run_since_boot to false.
+    let mut sup2 = spawn_supervisor(&rt_dir, &scan_root, &["--background"], 60_000).await;
+    let out5 = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out5.status.code(), Some(0));
+    let json5 = String::from_utf8(out5.stdout).unwrap();
+    assert!(
+        json5.contains("\"had_run_since_boot\":false"),
+        "restarted supervisor must reset RAM-only had_run_since_boot: {json5}"
+    );
+    sup2.kill().await.unwrap();
+    let _ = sup2.wait().await;
+}
+
+#[tokio::test]
+async fn secret_scan_cli_exit_codes_clean_leak_error_and_never_prints_values() {
+    let tmp = TempDir::new("scan-cli");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    let ws = scan_root.join("workspace");
+    let state = scan_root.join("state");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let sock = rt_dir.join("supervisor.sock");
+
+    // Bad CLI args -> exit 2.
+    let bad = Command::new(offrigd_bin())
+        .args(["secret-scan", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // Unreachable socket -> exit 1.
+    let missing = Command::new(offrigd_bin())
+        .args(["secret-scan", "--socket"])
+        .arg(&sock)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+
+    let mut sup = spawn_supervisor(&rt_dir, &scan_root, &["--background"], 60_000).await;
+
+    // Clean scan -> exit 0.
+    let clean = Command::new(offrigd_bin())
+        .args(["secret-scan", "--socket"])
+        .arg(&sock)
+        .args(["--json", "--timeout-secs", "10"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let clean_json = String::from_utf8(clean.stdout).unwrap();
+    assert!(clean_json.contains("\"clean\":true"), "clean={clean_json}");
+    assert!(clean_json.contains("\"matches\":[]"), "clean={clean_json}");
+
+    // Leak a secret via a real Run -> exit 10, JSON has path+secret_name and NEVER secret value!
+    let secret_val = "cf_super_secret_token_never_echo_998877";
+    let handler = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker, session) = spawn_worker_with_handler(&ws, &state, &rt_dir, handler).await;
+    let leak_file = ws.join("leaked.txt");
+    let run = session
+        .start_run(RunStart {
+            run_id: 1,
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"$CF_TEST_SECRET\" > '{}'",
+                    leak_file.display()
+                ),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            secrets: vec![("CF_TEST_SECRET".into(), secret_val.into())],
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+    let run_out = run.wait_with_output().await.unwrap();
+    assert_eq!(run_out.complete.exit_code, 0);
+
+    let leaked = Command::new(offrigd_bin())
+        .args(["secret-scan", "--socket"])
+        .arg(&sock)
+        .args(["--json", "--force-full", "--timeout-secs", "10"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        leaked.status.code(),
+        Some(10),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&leaked.stdout),
+        String::from_utf8_lossy(&leaked.stderr)
+    );
+    let leaked_stdout = String::from_utf8(leaked.stdout).unwrap();
+    let leaked_stderr = String::from_utf8(leaked.stderr).unwrap();
+    assert!(
+        leaked_stdout.contains("\"clean\":false"),
+        "stdout={leaked_stdout}"
+    );
+    assert!(
+        leaked_stdout.contains("\"/workspace/leaked.txt\""),
+        "stdout={leaked_stdout}"
+    );
+    assert!(
+        leaked_stdout.contains("\"secret_name\":\"CF_TEST_SECRET\""),
+        "stdout={leaked_stdout}"
+    );
+    assert!(
+        !leaked_stdout.contains(secret_val) && !leaked_stderr.contains(secret_val),
+        "secret value MUST NEVER appear in output"
+    );
+
+    // Timeout path -> bind a dummy Unix socket that accepts and never replies -> exit 11!
+    let slow_sock = rt_dir.join("slow.sock");
+    let slow_listener = tokio::net::UnixListener::bind(&slow_sock).unwrap();
+    let slow_task = tokio::spawn(async move {
+        let _accepted = slow_listener.accept().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let timed_out = Command::new(offrigd_bin())
+        .args(["secret-scan", "--socket"])
+        .arg(&slow_sock)
+        .args(["--json", "--timeout-secs", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        timed_out.status.code(),
+        Some(11),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&timed_out.stdout),
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+    let to_stdout = String::from_utf8(timed_out.stdout).unwrap();
+    assert!(
+        to_stdout.contains("\"error\":\"timeout\""),
+        "to={to_stdout}"
+    );
+    slow_task.abort();
+
+    let _ = session.close().await;
+    let _ = worker.wait().await;
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+}

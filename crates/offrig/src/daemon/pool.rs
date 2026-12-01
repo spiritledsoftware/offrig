@@ -93,13 +93,32 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        runtime_env.daytona_api_key.as_ref().map(|k| {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"offrig-daemon-cred-v1\0");
-            hasher.update(&self.cred_salt);
-            hasher.update(k.expose().as_bytes());
-            *hasher.finalize().as_bytes()
-        })
+        let slots: [Option<&crate::secrets::SecretValue>; 4] = [
+            runtime_env.daytona_api_key.as_ref(),
+            runtime_env.cloudflare_token.as_ref(),
+            runtime_env.cloudflare_cf_access_client_id.as_ref(),
+            runtime_env.cloudflare_cf_access_client_secret.as_ref(),
+        ];
+        if slots.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"offrig-daemon-cred-v2\0");
+        hasher.update(&self.cred_salt);
+        for slot in slots {
+            match slot {
+                Some(secret) => {
+                    let bytes = secret.expose().as_bytes();
+                    hasher.update(&[1u8]);
+                    hasher.update(&(bytes.len() as u64).to_le_bytes());
+                    hasher.update(bytes);
+                }
+                None => {
+                    hasher.update(&[0u8]);
+                }
+            }
+        }
+        Some(*hasher.finalize().as_bytes())
     }
 }
 

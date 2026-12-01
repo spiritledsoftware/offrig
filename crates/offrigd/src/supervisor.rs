@@ -21,9 +21,9 @@ use crate::memory_guard::{LinuxMemoryPlatform, MemoryGuard, MemoryGuardContext};
 use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
 use crate::supervisor_ipc::{
     SUPERVISOR_LOCK_NAME, SUPERVISOR_SOCK_NAME, SupervisorEnvelope, SupervisorFrame,
-    SupervisorPush, SupervisorRequest, SupervisorResponse, create_started_marker,
+    SupervisorPush, SupervisorRequest, SupervisorResponse, SyncIpcError, create_started_marker,
     discover_supervisor_socket, probe_supervisor_sync, read_ipc_frame, resolve_runtime_dir,
-    write_ipc_frame,
+    send_supervisor_request_sync, write_ipc_frame,
 };
 
 pub(crate) const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
@@ -96,6 +96,7 @@ pub(crate) enum LifecycleAction {
 #[derive(Debug, Clone)]
 pub(crate) struct LifecycleTracker {
     phase: LifecyclePhase,
+    phase_since: Instant,
     background: bool,
     minute_unit: Duration,
     hold_cap_fired_for_phase: bool,
@@ -105,6 +106,7 @@ impl LifecycleTracker {
     pub(crate) fn new(now: Instant, background: bool, minute_unit: Duration) -> Self {
         Self {
             phase: LifecyclePhase::Idle { since: now },
+            phase_since: now,
             background,
             minute_unit,
             hold_cap_fired_for_phase: false,
@@ -116,18 +118,33 @@ impl LifecycleTracker {
         self.phase
     }
 
+    pub(crate) fn status_snapshot(&self, now: Instant) -> (&'static str, u64) {
+        let name = match self.phase {
+            LifecyclePhase::Idle { .. } => "idle",
+            LifecyclePhase::RunHeld => "run_held",
+            LifecyclePhase::TunnelHeld { .. } => "tunnel_held",
+        };
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.phase_since).as_millis())
+            .unwrap_or(u64::MAX);
+        (name, elapsed_ms)
+    }
+
     /// Recompute phase whenever active Run count or total tunnel count changes.
     ///
     /// Note: warm idle `yamux` connections (0 Runs, 0 tunnels) keep `Idle` without resetting
     /// the idle clock; `RunHeld -> TunnelHeld` starts a fresh **Hold cap** clock.
     pub(crate) fn update_counts(&mut self, now: Instant, active_runs: usize, total_tunnels: u64) {
         let next = if active_runs > 0 {
+            if !matches!(self.phase, LifecyclePhase::RunHeld) {
+                self.phase_since = now;
+            }
             LifecyclePhase::RunHeld
         } else if total_tunnels > 0 {
             match self.phase {
                 LifecyclePhase::TunnelHeld { since } => LifecyclePhase::TunnelHeld { since },
                 LifecyclePhase::Idle { .. } | LifecyclePhase::RunHeld => {
                     self.hold_cap_fired_for_phase = false;
+                    self.phase_since = now;
                     LifecyclePhase::TunnelHeld { since: now }
                 }
             }
@@ -136,6 +153,7 @@ impl LifecycleTracker {
                 LifecyclePhase::Idle { since } => LifecyclePhase::Idle { since },
                 LifecyclePhase::RunHeld | LifecyclePhase::TunnelHeld { .. } => {
                     self.hold_cap_fired_for_phase = false;
+                    self.phase_since = now;
                     LifecyclePhase::Idle { since: now }
                 }
             }
@@ -221,6 +239,8 @@ struct SharedState {
     /// Keyed by `(worker_conn_id, run_id)` so concurrent `--no-daemon` workers starting at
     /// `run_id = 1` never overwrite each other's active Run metadata (`ADR-0014`).
     active_runs: HashMap<(u64, u64), ActiveRunMeta>,
+    /// RAM-only flag set once any Run starts during this Sandbox boot (`ADR-0017`).
+    had_run_since_boot: bool,
     secrets: SecretRegistry,
     oom_buffer: VecDeque<(Instant, Option<u64>, OomEvent)>,
     dockerd_pid: Option<u32>,
@@ -418,6 +438,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
         lifecycle: LifecycleTracker::new(now, config.background, Duration::from_millis(minute_ms)),
         workers: HashMap::new(),
         active_runs: HashMap::new(),
+        had_run_since_boot: false,
         secrets: SecretRegistry::new(),
         oom_buffer: VecDeque::new(),
         dockerd_pid: None,
@@ -629,12 +650,32 @@ async fn dispatch_supervisor_request(
     match req {
         SupervisorRequest::Ping { .. } => {
             let st = state.lock().unwrap();
+            let now = Instant::now();
+            let (lifecycle_state, phase_elapsed_ms) = st.lifecycle.status_snapshot(now);
+            let forward_tunnels: u64 = st
+                .workers
+                .values()
+                .map(|w| u64::from(w.forward_tunnels))
+                .sum();
+            let reverse_tunnels: u64 = st
+                .workers
+                .values()
+                .map(|w| u64::from(w.reverse_tunnels))
+                .sum();
             SupervisorResponse::Pong {
                 pid: std::process::id(),
                 started_marker_ns: st.started_marker_ns,
                 dind_ready: st.dind_ready,
                 dind_failed: st.dind_failed.clone(),
                 runtime_dir: st.runtime_dir.to_string_lossy().into_owned(),
+                lifecycle_state: lifecycle_state.to_string(),
+                phase_elapsed_ms,
+                active_runs: u64::try_from(st.active_runs.len()).unwrap_or(u64::MAX),
+                forward_tunnels,
+                reverse_tunnels,
+                had_run_since_boot: st.had_run_since_boot,
+                idle_minutes: st.policy.idle_minutes,
+                hold_cap_minutes: st.policy.hold_cap_minutes,
             }
         }
         SupervisorRequest::WorkerHello { worker_pid } => {
@@ -651,6 +692,7 @@ async fn dispatch_supervisor_request(
         } => {
             let mut st = state.lock().unwrap();
             let now = Instant::now();
+            st.had_run_since_boot = true;
             for (k, v) in secrets {
                 st.secrets.register(k, v);
             }
@@ -1101,17 +1143,80 @@ async fn run_dind_loop(
     ExitCode::SUCCESS
 }
 
-/// Fast synchronous liveness probe (`offrigd probe-supervisor --socket <path> [--require-dind]`).
+fn format_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_json_opt_string(opt: Option<&str>) -> String {
+    match opt {
+        Some(s) => format_json_string(s),
+        None => "null".to_string(),
+    }
+}
+
+/// Fast synchronous liveness and lifecycle probe
+/// (`offrigd probe-supervisor --socket <path> [--require-dind] [--json] [--timeout-secs <n>]`).
 ///
-/// Replaces `/proc/$pid` checks on Daytona and `wait-ready` so stale runtime files baked into
-/// **Saved Snapshots** can never cause PID-reuse false positives.
-pub(crate) fn run_probe_supervisor(socket_path: &Path, require_dind: bool) -> ExitCode {
-    match probe_supervisor_sync(socket_path, require_dind, Duration::from_secs(2)) {
+/// Replaces `/proc/$pid` checks on Daytona/Cloudflare and `wait-ready` so stale runtime files
+/// baked into **Saved Snapshots** can never cause PID-reuse false positives.
+pub(crate) fn run_probe_supervisor(
+    socket_path: &Path,
+    require_dind: bool,
+    json: bool,
+    timeout_secs: u64,
+) -> ExitCode {
+    match probe_supervisor_sync(
+        socket_path,
+        require_dind,
+        Duration::from_secs(timeout_secs.max(1)),
+    ) {
         Ok(SupervisorResponse::Pong {
+            pid,
+            started_marker_ns,
             dind_ready,
             dind_failed,
-            ..
+            runtime_dir,
+            lifecycle_state,
+            phase_elapsed_ms,
+            active_runs,
+            forward_tunnels,
+            reverse_tunnels,
+            had_run_since_boot,
+            idle_minutes,
+            hold_cap_minutes,
         }) => {
+            if json {
+                let lc = if lifecycle_state.is_empty() {
+                    "idle"
+                } else {
+                    lifecycle_state.as_str()
+                };
+                println!(
+                    "{{\"pid\":{pid},\"started_marker_ns\":{started_marker_ns},\"dind_ready\":{dind_ready},\"dind_failed\":{},\"runtime_dir\":{},\"lifecycle_state\":{},\"phase_elapsed_ms\":{phase_elapsed_ms},\"active_runs\":{active_runs},\"forward_tunnels\":{forward_tunnels},\"reverse_tunnels\":{reverse_tunnels},\"had_run_since_boot\":{had_run_since_boot},\"idle_minutes\":{idle_minutes},\"hold_cap_minutes\":{hold_cap_minutes}}}",
+                    format_json_opt_string(dind_failed.as_deref()),
+                    format_json_string(&runtime_dir),
+                    format_json_string(lc),
+                );
+            }
             if !require_dind {
                 return ExitCode::SUCCESS;
             }
@@ -1120,7 +1225,7 @@ pub(crate) fn run_probe_supervisor(socket_path: &Path, require_dind: bool) -> Ex
             }
             if let Some(msg) = dind_failed {
                 let trimmed = msg.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !json {
                     eprintln!("{trimmed}");
                 }
                 return ExitCode::from(2);
@@ -1128,6 +1233,120 @@ pub(crate) fn run_probe_supervisor(socket_path: &Path, require_dind: bool) -> Ex
             ExitCode::from(1)
         }
         Ok(_) | Err(_) => ExitCode::from(1),
+    }
+}
+
+/// Standalone pre-snapshot secret scan CLI wrapping `supervisor.sock` IPC
+/// (`offrigd secret-scan --socket <path> [--force-full] [--timeout-secs <n>] [--json]`).
+///
+/// Exit codes (`ADR-0017`):
+/// - `0`: clean (zero matches)
+/// - `10`: leak detected (paths + secret names only; never secret values)
+/// - `11`: scan or IPC timeout
+/// - `1`: supervisor unreachable or internal error
+pub(crate) fn run_secret_scan_cli(
+    socket_path: &Path,
+    force_full: bool,
+    timeout_secs: u64,
+    json: bool,
+) -> ExitCode {
+    let effective_timeout = timeout_secs.max(1);
+    let req = SupervisorRequest::SecretScan(SecretScanRequest {
+        force_full_scan: force_full,
+        extra_secrets: Vec::new(),
+    });
+    match send_supervisor_request_sync(socket_path, req, Duration::from_secs(effective_timeout)) {
+        Ok(SupervisorResponse::SecretScan(resp)) => {
+            let clean = resp.matches.is_empty();
+            if json {
+                let mut matches_json = String::from("[");
+                for (idx, m) in resp.matches.iter().enumerate() {
+                    if idx > 0 {
+                        matches_json.push(',');
+                    }
+                    matches_json.push_str("{\"path\":");
+                    matches_json.push_str(&format_json_string(&m.path));
+                    matches_json.push_str(",\"secret_name\":");
+                    matches_json.push_str(&format_json_string(&m.secret_name));
+                    matches_json.push('}');
+                }
+                matches_json.push(']');
+                println!(
+                    "{{\"clean\":{clean},\"matches\":{matches_json},\"files_scanned\":{},\"files_skipped_large\":{},\"full_scan\":{}}}",
+                    resp.files_scanned, resp.files_skipped_large, resp.full_scan
+                );
+            } else if clean {
+                println!(
+                    "secret-scan clean ({} files scanned, full_scan={})",
+                    resp.files_scanned, resp.full_scan
+                );
+            } else {
+                for m in &resp.matches {
+                    eprintln!("secret leak detected: {} ({})", m.path, m.secret_name);
+                }
+            }
+            if clean {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(10)
+            }
+        }
+        Ok(SupervisorResponse::Error(err)) if err.code == ErrorCode::LimitExceeded => {
+            if json {
+                println!(
+                    "{{\"clean\":false,\"error\":\"timeout\",\"message\":{}}}",
+                    format_json_string(&err.message)
+                );
+            } else {
+                eprintln!("offrigd secret-scan: timeout: {}", err.message);
+            }
+            ExitCode::from(11)
+        }
+        Ok(SupervisorResponse::Error(err)) => {
+            if json {
+                println!(
+                    "{{\"clean\":false,\"error\":\"supervisor_error\",\"message\":{}}}",
+                    format_json_string(&err.message)
+                );
+            } else {
+                eprintln!("offrigd secret-scan: {}", err.message);
+            }
+            ExitCode::from(1)
+        }
+        Ok(_) => {
+            let msg = "unexpected supervisor response to secret-scan";
+            if json {
+                println!(
+                    "{{\"clean\":false,\"error\":\"supervisor_error\",\"message\":{}}}",
+                    format_json_string(msg)
+                );
+            } else {
+                eprintln!("offrigd secret-scan: {msg}");
+            }
+            ExitCode::from(1)
+        }
+        Err(SyncIpcError::Timeout(msg)) => {
+            if json {
+                println!(
+                    "{{\"clean\":false,\"error\":\"timeout\",\"message\":{}}}",
+                    format_json_string(&msg)
+                );
+            } else {
+                eprintln!("offrigd secret-scan: timeout: {msg}");
+            }
+            ExitCode::from(11)
+        }
+        Err(SyncIpcError::Other(msg)) => {
+            if json {
+                println!(
+                    "{{\"clean\":false,\"error\":\"supervisor_error\",\"message\":{}}}",
+                    format_json_string(&msg)
+                );
+            } else {
+                eprintln!("offrigd secret-scan: {msg}");
+            }
+            ExitCode::from(1)
+        }
     }
 }
 
