@@ -1945,11 +1945,11 @@ impl Provider for DaytonaProvider {
         validate_resource_spec("DaytonaProvider", &caps, &req.resources, false)?;
 
         let short_wt = short12(&req.worktree_hash);
-        let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let ephem_tag = unique_ephemeral_tag();
         let sb_name = match req.kind {
             SandboxKind::Sandbox => format!("offrig-sb-{short_wt}"),
-            SandboxKind::Isolated => format!("offrig-iso-{short_wt}-{nonce}"),
-            SandboxKind::Builder => format!("offrig-bld-{short_wt}-{nonce}"),
+            SandboxKind::Isolated => format!("offrig-iso-{short_wt}-{ephem_tag}"),
+            SandboxKind::Builder => format!("offrig-bld-{short_wt}-{ephem_tag}"),
         };
 
         let created_at = now_rfc3339();
@@ -2289,23 +2289,40 @@ fn build_upload_worker_shell_cmd(nonce: u64) -> String {
     format!("sh -eu -c {}", shell_single_quote(&body))
 }
 
+fn unique_ephemeral_tag() -> String {
+    let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let digest = blake3::hash(format!("{}-{nanos}-{nonce}", std::process::id()).as_bytes())
+        .to_hex()
+        .to_string();
+    digest[..8].to_string()
+}
+
 fn build_ensure_dind_shell_cmd(timeout_secs: u64) -> String {
+    // Hold the lock across both supervisor launch AND `wait-ready` so concurrent cold
+    // starts serialize until `dind.ready` is written (avoiding competing `dockerd` daemons),
+    // while `9>&-` ensures the detached supervisor does not inherit the flock descriptor.
     let inner_root = format!(
         "mkdir -p /run/offrig /var/log; \
-         start_dind() {{ \
+         start_and_wait_dind() {{ \
            if {DIND_READY_CHECK_EXPR}; then \
              return 0; \
            fi; \
            rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
            nohup {WORKER_REMOTE_PATH} supervisor --dind --socket-user \"$1\" </dev/null >/var/log/offrig-dind-supervisor.log 2>&1 9>&- & \
+           {WORKER_REMOTE_PATH} wait-ready --ready /run/offrig/dind.ready --failed /run/offrig/dind.failed --timeout-secs {timeout_secs}; \
          }}; \
          if command -v flock >/dev/null 2>&1; then \
-           exec 9>/run/offrig/dind-start.lock; flock -x 9; start_dind \"$1\"; \
+           exec 9>/run/offrig/dind-start.lock; flock -x 9; start_and_wait_dind \"$1\"; \
          else \
            i=0; while ! mkdir /run/offrig/dind-start.lockdir 2>/dev/null; do \
              i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.1; \
            done; \
-           start_dind \"$1\"; rmdir /run/offrig/dind-start.lockdir 2>/dev/null || true; \
+           trap 'rmdir /run/offrig/dind-start.lockdir 2>/dev/null || true' EXIT INT TERM; \
+           start_and_wait_dind \"$1\"; \
          fi"
     );
     let inner_root_q = shell_single_quote(&inner_root);
@@ -2317,8 +2334,7 @@ fn build_ensure_dind_shell_cmd(timeout_secs: u64) -> String {
          else \
            SOCKET_USER=\"$(id -u):$(id -g)\"; \
          fi; \
-         $SUDO sh -eu -c {inner_root_q} _ \"$SOCKET_USER\"; \
-         {WORKER_REMOTE_PATH} wait-ready --ready /run/offrig/dind.ready --failed /run/offrig/dind.failed --timeout-secs {timeout_secs}"
+         $SUDO sh -eu -c {inner_root_q} _ \"$SOCKET_USER\""
     );
     format!("sh -eu -c {}", shell_single_quote(&outer_body))
 }
@@ -2799,10 +2815,16 @@ mod tests {
                 String::from_utf8_lossy(&inner.stderr)
             );
         }
-        // Verify DinD warm check uses world-readable `/proc` (no `kill -0` EPERM) and closes FD 9.
+        // Verify DinD warm check uses world-readable `/proc` (no `kill -0` EPERM), closes
+        // FD 9 on detached supervisor, and runs `wait-ready` inside the locked helper.
         let dind_cmd = build_ensure_dind_shell_cmd(60);
         assert!(dind_cmd.contains("/proc/$_dpid"), "dind_cmd={dind_cmd}");
         assert!(!dind_cmd.contains("kill -0"), "dind_cmd={dind_cmd}");
         assert!(dind_cmd.contains("9>&-"), "dind_cmd={dind_cmd}");
+        assert!(
+            dind_cmd.find("wait-ready").unwrap() < dind_cmd.find("flock -x 9").unwrap(),
+            "wait-ready must live inside the locked start_and_wait_dind helper: {dind_cmd}"
+        );
+        assert!(dind_cmd.contains("trap "), "dind_cmd={dind_cmd}");
     }
 }

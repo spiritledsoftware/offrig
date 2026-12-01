@@ -198,9 +198,16 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
         assert!(!caps.supports_host_docker);
         assert!(caps.supports_live_snapshot);
 
-        // 2. Build Base Snapshot (Layer 0)
+        // 2. Build Base Snapshot (Layer 0) — pre-register env_hash & worktree_hash so even
+        //    a mid-poll timeout or error still cleans up all remote resources.
         let suffix = unique_hex12();
         let env_hash = format!("{suffix}0000000000000000000000000000000000000000000000000000");
+        let live_wt_hash = format!("livewt{suffix}");
+        {
+            let mut g = t.lock().unwrap();
+            g.track_env_hash(env_hash.clone());
+            g.track_worktree_hash(live_wt_hash.clone());
+        }
         let base = p
             .ensure_base_snapshot(&BaseSnapshotSpec {
                 arch: TargetArch::X86_64,
@@ -225,7 +232,7 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
             .create_sandbox(&CreateSandboxReq {
                 kind: SandboxKind::Sandbox,
                 snapshot: base.clone(),
-                worktree_hash: format!("livewt{suffix}"),
+                worktree_hash: live_wt_hash.clone(),
                 worktree_path: "/tmp/offrig-live".to_string(),
                 repo_id: format!("live-repo-{suffix}"),
                 repo_slug: "live-repo".to_string(),
