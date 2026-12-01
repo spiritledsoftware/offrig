@@ -305,7 +305,7 @@ async fn live_boat_end_to_end_run_writeback_snapshot_resize_and_lease() {
                 &sb.id,
                 &SnapshotMeta {
                     kind: SnapshotKind::Saved,
-                    name: Some("live-checkpoint".to_string()),
+                    name: Some("live-saved".to_string()),
                     env_hash: sb.env_hash.clone(),
                     repo: Some(layout.repo_id.clone()),
                     lock_hash: None,

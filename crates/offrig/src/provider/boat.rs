@@ -2,7 +2,7 @@
 //! (`https://boat.dev/api/v1`) and isolated per-Sandbox OpenSSH streams
 //! (`docs/research/boat-dev.md`, `ADR-0016`).
 
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
@@ -659,8 +659,8 @@ struct SandboxDto {
     memory_gb: Option<u64>,
     #[serde(default)]
     created_at: Option<String>,
-    #[serde(default)]
-    ttl_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
+    ttl_seconds: Option<Option<u64>>,
     #[serde(default)]
     access: Option<String>,
     #[serde(default)]
@@ -702,11 +702,38 @@ struct RunCommandBody {
     detached: bool,
 }
 
+fn deserialize_optional_nullable_u64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ProcessIdDto {
+    Int(u64),
+    Str(String),
+}
+
+impl ProcessIdDto {
+    fn into_path_segment(self) -> Option<String> {
+        match self {
+            Self::Int(n) if n > 0 => Some(n.to_string()),
+            Self::Int(_) => None,
+            Self::Str(s) if !s.is_empty() => Some(s),
+            Self::Str(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommandStartedDto {
     #[serde(default)]
-    process_id: Option<String>,
+    process_id: Option<ProcessIdDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -850,16 +877,35 @@ impl BoatProvider {
         }
     }
 
-    fn record_observed_sandbox_ttl(&self, sandbox_id: &str, ttl: Option<u64>) {
+    fn record_observed_sandbox_ttl(&self, sandbox_id: &str, ttl: Option<Option<u64>>) {
+        let Some(observed) = ttl else {
+            // `ttlSeconds` was omitted from the JSON payload; preserve fallback to Rig TTL.
+            return;
+        };
         if let Ok(mut map) = self.sandbox_ttls.lock()
-            && !map.contains_key(sandbox_id)
+            && let Entry::Vacant(entry) = map.entry(sandbox_id.to_string())
         {
-            map.insert(sandbox_id.to_string(), ttl);
-            if let Some(secs) = ttl
+            entry.insert(observed);
+            if let Some(secs) = observed
                 && secs > 0
             {
                 self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
             }
+        }
+    }
+
+    fn forget_sandbox_ttl(&self, sandbox_id: &str) {
+        if let Ok(mut map) = self.sandbox_ttls.lock()
+            && map.remove(sandbox_id).is_some()
+        {
+            let next_min = map
+                .values()
+                .flatten()
+                .copied()
+                .filter(|&secs| secs > 0)
+                .min()
+                .unwrap_or(u64::MAX);
+            self.min_active_ttl_secs.store(next_min, Ordering::Relaxed);
         }
     }
 
@@ -952,12 +998,11 @@ impl BoatProvider {
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    let retry_after = resp
+                    let retry_after_secs = resp
                         .headers()
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|s| Duration::from_secs(s.min(10)));
+                        .and_then(|s| s.trim().parse::<u64>().ok());
                     let text = resp.text().await.unwrap_or_default();
 
                     let env = parse_error_envelope(&text);
@@ -965,18 +1010,24 @@ impl BoatProvider {
 
                     let retryable = match policy {
                         RetryPolicy::NoRetry => false,
-                        RetryPolicy::Idempotent => is_retryable_status(status, err_code),
+                        RetryPolicy::Idempotent => {
+                            is_retryable_status(status, err_code, retry_after_secs)
+                        }
                         RetryPolicy::IdempotencyKey => {
-                            is_retryable_status(status, err_code)
+                            is_retryable_status(status, err_code, retry_after_secs)
                                 || (status == StatusCode::CONFLICT
                                     && err_code == Some("idempotency_in_progress"))
                         }
                     };
 
                     if retryable && attempt + 1 < max_attempts {
-                        let delay = retry_after.unwrap_or_else(|| {
-                            Duration::from_millis(BACKOFFS_MS[attempt.min(BACKOFFS_MS.len() - 1)])
-                        });
+                        let delay = retry_after_secs
+                            .map(|s| Duration::from_secs(s.min(MAX_RETRYABLE_RETRY_AFTER_SECS)))
+                            .unwrap_or_else(|| {
+                                Duration::from_millis(
+                                    BACKOFFS_MS[attempt.min(BACKOFFS_MS.len() - 1)],
+                                )
+                            });
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -1401,7 +1452,10 @@ impl BoatProvider {
         let started_dto: CommandStartedDto = serde_json::from_str(&body).map_err(|err| {
             ProviderError::ImageBuild(format!("invalid Boat POST /commands JSON: {err}"))
         })?;
-        let Some(process_id) = started_dto.process_id.filter(|s| !s.is_empty()) else {
+        let Some(process_id) = started_dto
+            .process_id
+            .and_then(ProcessIdDto::into_path_segment)
+        else {
             return Err(ProviderError::ImageBuild(
                 "Boat detached POST /commands response missing `processId`".to_string(),
             ));
@@ -2600,6 +2654,7 @@ impl Provider for BoatProvider {
             )
             .await?;
         if status == StatusCode::NOT_FOUND || status.is_success() {
+            self.forget_sandbox_ttl(&id.0);
             return Ok(());
         }
         Err(self.map_http_error(
@@ -3735,20 +3790,35 @@ fn parse_error_envelope(body: &str) -> Option<BoatErrorEnvelope> {
     serde_json::from_str::<BoatErrorEnvelope>(body).ok()
 }
 
-fn is_retryable_status(status: StatusCode, err_code: Option<&str>) -> bool {
+const MAX_RETRYABLE_RETRY_AFTER_SECS: u64 = 10;
+
+fn is_retryable_status(
+    status: StatusCode,
+    err_code: Option<&str>,
+    retry_after_secs: Option<u64>,
+) -> bool {
     if status == StatusCode::TOO_MANY_REQUESTS {
-        // Never retry hard quota/concurrency caps.
+        // Never retry hard quota/concurrency caps or long-window `Retry-After` (> 10s,
+        // e.g. 30s concurrency caps or 3600s trial compute caps).
         let hard_quota = matches!(
             err_code,
             Some(
-                "active_sandbox_limit"
+                "limit_reached"
+                    | "member_limit_reached"
+                    | "active_sandbox_limit"
                     | "concurrency_limit"
                     | "daily_creation_limit"
                     | "quota_exceeded"
                     | "sandbox_limit_reached"
             )
         );
-        return !hard_quota;
+        if hard_quota {
+            return false;
+        }
+        if retry_after_secs.is_some_and(|secs| secs > MAX_RETRYABLE_RETRY_AFTER_SECS) {
+            return false;
+        }
+        return true;
     }
     matches!(
         status,
@@ -4272,5 +4342,72 @@ mod tests {
         assert_ne!(u1, u2);
         assert_eq!(&u1[14..15], "4");
         assert!(matches!(&u1[19..20], "8" | "9" | "a" | "b"));
+    }
+
+    #[test]
+    fn boat_dto_parses_integer_process_id_and_three_state_ttl_seconds() {
+        let started: CommandStartedDto =
+            serde_json::from_str(r#"{"ok":true,"success":true,"processId":42,"pid":1001}"#)
+                .unwrap();
+        assert_eq!(
+            started
+                .process_id
+                .and_then(ProcessIdDto::into_path_segment)
+                .as_deref(),
+            Some("42")
+        );
+        let zero_pid: CommandStartedDto =
+            serde_json::from_str(r#"{"ok":true,"processId":0}"#).unwrap();
+        assert!(
+            zero_pid
+                .process_id
+                .and_then(ProcessIdDto::into_path_segment)
+                .is_none()
+        );
+
+        let omitted: SandboxDto = serde_json::from_str(r#"{"id":"sb_1","state":"ready"}"#).unwrap();
+        assert_eq!(omitted.ttl_seconds, None);
+
+        let explicit_null: SandboxDto =
+            serde_json::from_str(r#"{"id":"sb_2","state":"ready","ttlSeconds":null}"#).unwrap();
+        assert_eq!(explicit_null.ttl_seconds, Some(None));
+
+        let explicit_secs: SandboxDto =
+            serde_json::from_str(r#"{"id":"sb_3","state":"ready","ttlSeconds":180}"#).unwrap();
+        assert_eq!(explicit_secs.ttl_seconds, Some(Some(180)));
+    }
+
+    #[test]
+    fn boat_retry_policy_rejects_hard_429_caps_and_long_retry_after() {
+        assert!(!is_retryable_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("limit_reached"),
+            Some(2)
+        ));
+        assert!(!is_retryable_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("member_limit_reached"),
+            Some(2)
+        ));
+        assert!(!is_retryable_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("rate_limited"),
+            Some(3600)
+        ));
+        assert!(!is_retryable_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("rate_limited"),
+            Some(30)
+        ));
+        assert!(is_retryable_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("rate_limited"),
+            Some(2)
+        ));
+        assert!(is_retryable_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            None,
+            None
+        ));
     }
 }

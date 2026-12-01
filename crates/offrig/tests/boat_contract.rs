@@ -266,7 +266,7 @@ struct MockSnapshot {
 
 #[derive(Clone, Debug)]
 struct MockCommand {
-    process_id: String,
+    process_id: u64,
     polls_left: usize,
     exit_code: i32,
     stderr: String,
@@ -900,12 +900,13 @@ fn handle_mock_boat_request(
             let stdin = json_body["stdin"].as_str().unwrap_or("").to_string();
             st.command_stdins.push(stdin);
             st.next_cmd_id += 1;
-            let pid = format!("proc_{}", st.next_cmd_id);
+            let pid_num = st.next_cmd_id;
+            let pid_key = pid_num.to_string();
             let exit_code = st.fail_next_command_exit.take().unwrap_or(0);
             st.commands.insert(
-                pid.clone(),
+                pid_key,
                 MockCommand {
-                    process_id: pid.clone(),
+                    process_id: pid_num,
                     polls_left: 1,
                     exit_code,
                     stderr: if exit_code == 0 {
@@ -915,7 +916,10 @@ fn handle_mock_boat_request(
                     },
                 },
             );
-            return (200, json!({ "ok": true, "processId": pid }));
+            return (
+                200,
+                json!({ "ok": true, "success": true, "processId": pid_num, "pid": pid_num + 1000 }),
+            );
         }
 
         if method == "GET"
@@ -1899,6 +1903,29 @@ async fn boat_idempotency_key_org_header_and_redaction() {
             "X-Boat-Org must be sent on every request"
         );
     }
+
+    // Hard concurrency cap (`429 limit_reached`) fails fast on 1 attempt with zero retries.
+    {
+        let mut st = state.lock().unwrap();
+        st.seen_idempotency_keys.clear();
+        st.create_failures_left = vec![(
+            429,
+            json!({ "ok": false, "code": "limit_reached", "message": "concurrent sandbox cap reached" }),
+        )];
+    }
+    let cap_err = provider.create_sandbox(&req).await.unwrap_err();
+    assert!(
+        cap_err.to_string().contains("429")
+            && cap_err
+                .to_string()
+                .contains("concurrent sandbox cap reached"),
+        "{cap_err}"
+    );
+    assert_eq!(
+        state.lock().unwrap().seen_idempotency_keys.len(),
+        1,
+        "429 limit_reached must not be retried"
+    );
 
     // Ambiguous org surfaces actionable error.
     state.lock().unwrap().ambiguous_org = Some("team_acme".to_string());
