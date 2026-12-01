@@ -70,6 +70,64 @@ pub(crate) mod ipc_option_serde {
     }
 }
 
+/// Crate-private serde adapter used exclusively for passing CLI-resolved named secrets
+/// (`[run].secrets` + `--secret`) across the `0600` **Local daemon** Unix socket.
+///
+/// Leaves [`SecretValue`] un-`Serialize`able globally so accidental serialization into
+/// JSON reports, status envelopes, or logs fails to compile (`ADR-0005`, `ADR-0014`).
+pub(crate) mod ipc_secret_vec_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::SecretValue;
+
+    pub fn serialize<S>(vals: &[(String, SecretValue)], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let pairs: Vec<(&str, &str)> = vals.iter().map(|(k, v)| (k.as_str(), v.expose())).collect();
+        pairs.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<(String, SecretValue)>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Vec::<(String, String)>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|(k, v)| (k, SecretValue::new(v)))
+            .collect())
+    }
+}
+
+/// Resolve each distinct requested secret name **once** in the CLI process using `resolver`.
+///
+/// Fails fast naming the missing secret and both user-local config files if any requested
+/// secret has no resolver definition in `[secrets.*]`.
+pub async fn resolve_named_secrets(
+    resolver: &dyn SecretResolver,
+    defs: &BTreeMap<String, SecretSource>,
+    names: &[String],
+) -> Result<Vec<(String, SecretValue)>, OffrigError> {
+    let mut resolved = Vec::with_capacity(names.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        let Some(source) = defs.get(name) else {
+            return Err(OffrigError::Config(format!(
+                "secret `{name}` is requested but has no local resolver definition; \
+                 define `[secrets.{name}]` (with `env`, `file`, or `cmd`) in \
+                 `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`"
+            )));
+        };
+        let value = resolver.resolve(name, source).await?;
+        resolved.push((name.clone(), value));
+    }
+    Ok(resolved)
+}
+
 impl SecretValue {
     pub fn new(value: String) -> Self {
         Self(value)

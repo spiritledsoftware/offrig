@@ -78,6 +78,10 @@ fn base_run_args() -> RunArgs {
     RunArgs {
         rig: Some("local".to_string()),
         env: Vec::new(),
+        secret: Vec::new(),
+        port: Vec::new(),
+        reverse_port: Vec::new(),
+        no_ports: false,
         json: None,
         report_file: None,
         tty: false,
@@ -907,6 +911,10 @@ disk_mib = 10240
         &ShellArgs {
             rig: Some("local".to_string()),
             env: Vec::new(),
+            secret: Vec::new(),
+            port: Vec::new(),
+            reverse_port: Vec::new(),
+            no_ports: false,
             tty: false,
             isolated: false,
             recreate: false,

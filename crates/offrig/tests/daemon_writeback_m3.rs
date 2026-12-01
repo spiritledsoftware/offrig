@@ -82,6 +82,10 @@ fn base_run_args() -> RunArgs {
     RunArgs {
         rig: Some("local".to_string()),
         env: Vec::new(),
+        secret: Vec::new(),
+        port: Vec::new(),
+        reverse_port: Vec::new(),
+        no_ports: false,
         json: Some(JsonMode::Summary),
         report_file: None,
         tty: false,

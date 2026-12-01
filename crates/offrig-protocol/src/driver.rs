@@ -133,7 +133,7 @@ impl Drop for ClosedGuard {
 pub(crate) struct YamuxHandle {
     open_tx: mpsc::Sender<oneshot::Sender<Result<YamuxStream, ProtocolError>>>,
     close_tx: mpsc::Sender<oneshot::Sender<Result<(), ProtocolError>>>,
-    active_outbound: Arc<AtomicUsize>,
+    active_streams: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     limits: ProtocolLimits,
 }
@@ -143,8 +143,12 @@ impl YamuxHandle {
         self.closed.load(Ordering::Acquire) || self.open_tx.is_closed()
     }
 
+    pub(crate) fn active_streams(&self) -> &Arc<AtomicUsize> {
+        &self.active_streams
+    }
+
     pub(crate) async fn open_stream(&self) -> Result<Substream, ProtocolError> {
-        let permit = StreamPermit::try_acquire(&self.active_outbound, &self.limits)?;
+        let permit = StreamPermit::try_acquire(&self.active_streams, &self.limits)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.open_tx
             .send(reply_tx)
@@ -185,14 +189,14 @@ where
     let (open_tx, mut open_rx) =
         mpsc::channel::<oneshot::Sender<Result<YamuxStream, ProtocolError>>>(64);
     let (close_tx, mut close_rx) = mpsc::channel::<oneshot::Sender<Result<(), ProtocolError>>>(4);
-    let active_outbound = Arc::new(AtomicUsize::new(0));
+    let active_streams = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicBool::new(false));
 
     let driver_limits = limits.clone();
     let driver_closed = Arc::clone(&closed);
     let join = tokio::spawn(async move {
         let _closed_guard = ClosedGuard {
-            closed: driver_closed,
+            closed: Arc::clone(&driver_closed),
         };
         let mut pending_open: Option<oneshot::Sender<Result<YamuxStream, ProtocolError>>> = None;
         let mut close_waiter: Option<oneshot::Sender<Result<(), ProtocolError>>> = None;
@@ -203,6 +207,7 @@ where
             loop {
                 // Always check close requests first so Close can never deadlock behind pending_open.
                 if !closing && let Poll::Ready(Some(tx)) = close_rx.poll_recv(cx) {
+                    driver_closed.store(true, Ordering::Release);
                     if let Some(open_waiter) = pending_open.take() {
                         let _ = open_waiter.send(Err(ProtocolError::SessionClosed));
                     }
@@ -214,6 +219,7 @@ where
                     match connection.poll_close(cx) {
                         Poll::Ready(res) => {
                             let mapped = res.map_err(|e| map_yamux_error(e, &driver_limits));
+                            driver_closed.store(true, Ordering::Release);
                             if let Some(tx) = close_waiter.take() {
                                 let _ = tx.send(match &mapped {
                                     Ok(()) => Ok(()),
@@ -245,7 +251,7 @@ where
                         }
                         Poll::Ready(None) => {
                             open_closed = true;
-                            if inbound_tx.is_none() {
+                            if mode == Mode::Client || inbound_tx.is_none() {
                                 closing = true;
                                 continue;
                             }
@@ -280,6 +286,7 @@ where
                         progressed = true;
                     }
                     Poll::Ready(Some(Err(err))) => {
+                        driver_closed.store(true, Ordering::Release);
                         if let Some(tx) = pending_open.take() {
                             let _ = tx.send(Err(ProtocolError::SessionClosed));
                         }
@@ -289,6 +296,7 @@ where
                         return Poll::Ready(Err(map_yamux_error(err, &driver_limits)));
                     }
                     Poll::Ready(None) => {
+                        driver_closed.store(true, Ordering::Release);
                         if let Some(tx) = pending_open.take() {
                             let _ = tx.send(Err(ProtocolError::SessionClosed));
                         }
@@ -309,7 +317,7 @@ where
         YamuxHandle {
             open_tx,
             close_tx,
-            active_outbound,
+            active_streams,
             closed,
             limits,
         },

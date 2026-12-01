@@ -92,6 +92,8 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
             ],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: false,
             pty: None,
         })
@@ -108,6 +110,7 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
         match ev {
             offrig_protocol::RunEvent::Stdout(b) => stdout.extend_from_slice(&b),
             offrig_protocol::RunEvent::Stderr(b) => stderr.extend_from_slice(&b),
+            offrig_protocol::RunEvent::OomEvent(_) => {}
             offrig_protocol::RunEvent::Complete(c) => exit_code = Some(c.exit_code),
         }
     }
@@ -126,6 +129,8 @@ async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
             ],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -173,6 +178,8 @@ async fn silent_child_is_killed_when_worker_session_closes() {
             argv: vec!["sleep".to_string(), "30".to_string()],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })

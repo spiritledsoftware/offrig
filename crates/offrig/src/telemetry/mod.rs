@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use offrig_protocol::{OomEvent, OomTrigger};
 use serde::{Deserialize, Serialize};
 
 use crate::error::OffrigError;
@@ -19,7 +20,7 @@ pub struct ReportError {
     pub message: String,
 }
 
-/// Resource & OOM telemetry block (`oom_events` populated in M5; `estimated_cost_usd`
+/// Resource & OOM telemetry block (`oom_events` populated by M5 memory guard; `estimated_cost_usd`
 /// populated by priced cloud Providers).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunTelemetry {
@@ -29,15 +30,36 @@ pub struct RunTelemetry {
     pub estimated_cost_usd: Option<f64>,
 }
 
-/// Structured OOM intervention record (empty in M1; populated by M5 memory guard).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OomEvent {
-    pub pid: u32,
-    pub comm: String,
-    pub rss_bytes: u64,
-    pub limit_bytes: u64,
-    pub signal: i32,
-    pub timestamp: String,
+/// Format an actionable single-line stderr diagnostic for an OOM intervention, naming the
+/// killed process, RSS, limit, triggering `[resources]` threshold key, concurrency hint,
+/// and `offrig sandbox resize`.
+pub fn format_oom_diagnostic(ev: &OomEvent) -> String {
+    let rss_mib = ev.rss_bytes / (1024 * 1024);
+    let limit_mib = ev.limit_bytes / (1024 * 1024);
+    let used_mib = ev.used_bytes / (1024 * 1024);
+    let sig_name = match ev.signal {
+        9 => "SIGKILL",
+        15 => "SIGTERM",
+        other => {
+            return format!(
+                "offrig: memory guard sent signal {other} to `{}` (pid {}, rss {} MiB, working set {} / {} MiB, triggered `{}`); reduce concurrency or run `offrig sandbox resize --memory <MiB>`",
+                ev.comm, ev.pid, rss_mib, used_mib, limit_mib, ev.threshold_key
+            );
+        }
+    };
+    let level = match ev.trigger {
+        OomTrigger::Soft => "soft",
+        OomTrigger::Hard => "hard",
+    };
+    let key = if ev.threshold_key.is_empty() {
+        "resources.memory_guard"
+    } else {
+        ev.threshold_key.as_str()
+    };
+    format!(
+        "offrig: memory guard ({level} threshold `{key}`) sent {sig_name} to `{}` (pid {}, rss {} MiB, working set {} / {} MiB); reduce concurrency (e.g. `-j`/`--max-workers`) or run `offrig sandbox resize --memory <MiB>`",
+        ev.comm, ev.pid, rss_mib, used_mib, limit_mib
+    )
 }
 
 /// Smart **Write-back** telemetry block (`schema_version: 1`, additive in M3).
@@ -160,6 +182,12 @@ pub enum StreamEvent {
     },
     Stderr {
         data: String,
+    },
+    OomEvent {
+        schema_version: u32,
+        rig: String,
+        sandbox: String,
+        event: OomEvent,
     },
     WritebackComplete {
         schema_version: u32,

@@ -450,6 +450,7 @@ async fn run_rig_add(
                 },
                 allow_host_docker: p.allow_host_docker,
                 idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
             };
             if !p.no_probe {
                 let prov =
@@ -486,6 +487,7 @@ async fn run_rig_add(
                         },
                         allow_host_docker: p.allow_host_docker,
                         idle_minutes: p.idle_minutes,
+                        hold_cap_minutes: None,
                     };
                     let prov =
                         build_provider_for_rig_with_ssh_bin(&probe_rig, runtime_env, Some(ssh_bin))
@@ -511,6 +513,7 @@ async fn run_rig_add(
                             },
                             allow_host_docker: p.allow_host_docker,
                             idle_minutes: p.idle_minutes,
+                            hold_cap_minutes: None,
                         };
                         let prov = build_provider_for_rig_with_ssh_bin(
                             &probe_rig,
@@ -574,6 +577,7 @@ async fn run_rig_add(
                 },
                 allow_host_docker: p.allow_host_docker,
                 idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
             }
         }
         RigProviderArg::Daytona => {
@@ -633,6 +637,7 @@ async fn run_rig_add(
                 },
                 allow_host_docker: false,
                 idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
             };
             if !p.no_probe {
                 let prov =

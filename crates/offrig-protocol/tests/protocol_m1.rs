@@ -355,6 +355,7 @@ impl WorkerHandler for M1TestHandler {
                     signal: None,
                     peak_memory_bytes: Some(12_345_678),
                     cpu_ms: Some(42),
+                    oom_events: Vec::new(),
                 })
                 .await;
         })
@@ -466,6 +467,8 @@ async fn m1_sync_plan_sync_blob_signal_resize_and_pty_telemetry_roundtrip() {
             argv: vec!["true".to_string()],
             cwd: Some("crates/offrig".to_string()),
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: false,
             pty: Some(PtySpec {
                 cols: 120,

@@ -115,6 +115,7 @@ fn attach_live_rig(cfg: &mut ResolvedConfig, api_url: String, target: Option<Str
             },
             allow_host_docker: false,
             idle_minutes: Some(5),
+            hold_cap_minutes: None,
         },
     );
 }
@@ -241,6 +242,7 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
                 docker_mode: DockerMode::Off,
                 allow_host_docker: false,
                 quiet_warnings: false,
+                runtime_policy: None,
             })
             .await
             .expect("create_sandbox");
@@ -390,6 +392,10 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
         let args = RunArgs {
             rig: Some("daytona-live".to_string()),
             env: Vec::new(),
+            secret: Vec::new(),
+            port: Vec::new(),
+            reverse_port: Vec::new(),
+            no_ports: false,
             json: Some(JsonMode::Summary),
             report_file: None,
             tty: false,
@@ -483,6 +489,10 @@ async fn live_daytona_dind_smoke() {
         let args = RunArgs {
             rig: Some("daytona-live".to_string()),
             env: Vec::new(),
+            secret: Vec::new(),
+            port: Vec::new(),
+            reverse_port: Vec::new(),
+            no_ports: false,
             json: Some(JsonMode::Summary),
             report_file: None,
             tty: false,

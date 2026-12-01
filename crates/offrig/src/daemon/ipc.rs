@@ -8,16 +8,21 @@
 //! - `0x03`: Raw remote `stdout` bytes (`<= 64 KiB`)
 //! - `0x04`: Raw remote `stderr` bytes (`<= 64 KiB`)
 
-use offrig_protocol::{MAX_STDIO_CHUNK_BYTES, ProtocolLimits, PtySpec, RunSignalKind};
+use offrig_protocol::{
+    GitCredentialRequest, GitCredentialResponse, MAX_STDIO_CHUNK_BYTES, OomEvent, ProtocolLimits,
+    PtySpec, RunSignalKind,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
 use crate::error::OffrigError;
 use crate::provider::ProviderRuntimeEnv;
+use crate::secrets::SecretValue;
 use crate::sync::index::WatchedWorktreeStatus;
 use crate::sync::{SyncStats, WorktreeLayout};
 use crate::telemetry::{RunReport, WritebackStats};
+use crate::tunnels::{ForwardPortSpec, ReversePortSpec};
 
 pub const DAEMON_IPC_VERSION: u32 = 1;
 
@@ -72,6 +77,19 @@ pub struct DaemonRunRequest {
     /// Layer-1/Layer-2 `[deps]` commands (`ADR-0011`).
     #[serde(default)]
     pub deps_env: Vec<(String, String)>,
+    /// CLI-resolved memory-only secrets (`[run].secrets` ∪ `--secret`), serialized strictly
+    /// across the `0600` `daemon.sock` (`ADR-0005`, `ADR-0014`).
+    #[serde(default, with = "crate::secrets::ipc_secret_vec_serde")]
+    pub secrets: Vec<(String, SecretValue)>,
+    /// CLI-resolved memory-only `[run].secrets` for Layer-1/Layer-2 `[deps]` commands.
+    #[serde(default, with = "crate::secrets::ipc_secret_vec_serde")]
+    pub deps_secrets: Vec<(String, SecretValue)>,
+    /// Resolved forward TCP port mappings (`[run].ports` ∪ `-p`, unless `--no-ports`).
+    #[serde(default)]
+    pub forward_ports: Vec<ForwardPortSpec>,
+    /// Resolved reverse TCP port mappings (`-R`).
+    #[serde(default)]
+    pub reverse_ports: Vec<ReversePortSpec>,
     pub pty: Option<PtySpec>,
     pub stdin_closed: bool,
     pub isolated: bool,
@@ -83,6 +101,19 @@ pub struct DaemonRunRequest {
     pub quiet: bool,
     pub capture_streams: bool,
     pub emit_stream_events: bool,
+}
+
+/// Request payload for foreground `offrig sandbox forward` (`ADR-0014`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonForwardRequest {
+    pub layout: WorktreeLayout,
+    pub config: ResolvedConfig,
+    pub rig: String,
+    #[serde(default)]
+    pub provider_env: ProviderRuntimeEnv,
+    pub forward_ports: Vec<ForwardPortSpec>,
+    pub reverse_ports: Vec<ReversePortSpec>,
+    pub json: bool,
 }
 
 /// Request payload for `offrig sync pull`.
@@ -106,6 +137,7 @@ pub struct DaemonSyncPullRequest {
 pub enum DaemonRequest {
     Run(Box<DaemonRunRequest>),
     SyncPull(Box<DaemonSyncPullRequest>),
+    Forward(Box<DaemonForwardRequest>),
     InvalidateSandbox {
         rig: String,
         sandbox_id: Option<String>,
@@ -115,7 +147,7 @@ pub enum DaemonRequest {
     Stop,
 }
 
-/// Out-of-band control frames sent by the CLI on `0x01` while a `Run` is active.
+/// Out-of-band control frames sent by the CLI on `0x01` while a `Run` or `Forward` is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "ctl", rename_all = "snake_case")]
 pub enum DaemonClientControl {
@@ -130,6 +162,11 @@ pub enum DaemonClientControl {
         cols: u16,
         rows: u16,
     },
+    GitCredentialReply {
+        callback_id: u64,
+        response: GitCredentialResponse,
+    },
+    StopForward,
 }
 
 /// Summary of one warm pooled `WorkerSession` slot reported by `offrig daemon status`.
@@ -211,6 +248,14 @@ pub enum DaemonEvent {
         run_id: u64,
         sandbox: String,
     },
+    OomEvent {
+        sandbox: String,
+        oom: OomEvent,
+    },
+    GitCredentialRequest {
+        callback_id: u64,
+        request: GitCredentialRequest,
+    },
     WritebackComplete {
         sandbox: String,
         writeback: WritebackStats,
@@ -218,6 +263,17 @@ pub enum DaemonEvent {
     RunFinished {
         exit_code: u8,
         report: Box<RunReport>,
+    },
+    ForwardReady {
+        sandbox: String,
+        hold_cap_minutes: u64,
+        forwards: Vec<ForwardPortSpec>,
+        reverses: Vec<ReversePortSpec>,
+    },
+    ForwardClosed {
+        sandbox: String,
+        reason: String,
+        hold_cap_minutes: Option<u64>,
     },
     SyncPullFinished {
         sandbox: String,

@@ -20,11 +20,12 @@ pub use limits::{
 };
 pub use remote_only::{GlobRuleSet, RemoteOnlyMatch, RemoteOnlyRules};
 pub use server::{
-    RunResponder, RunStdinReader, SyncBlobReader, SyncBlobResponder, WorkerHandler, WorkerServer,
+    RunResponder, RunStdinReader, SyncBlobReader, SyncBlobResponder, TcpTunnelResponder,
+    WorkerHandler, WorkerOutbound, WorkerServer,
 };
 pub use session::{
-    RunEvent, RunHandle, RunOutput, RunOutputSummary, RunStdin, SyncBlobPullEvent,
-    SyncBlobPullReader, SyncBlobWriter, WorkerSession,
+    ClientInboundHandler, RunEvent, RunHandle, RunOutput, RunOutputSummary, RunStdin,
+    SyncBlobPullEvent, SyncBlobPullReader, SyncBlobWriter, WorkerSession,
 };
 pub use sync::{
     BlobFileHeader, SnapshotPrepSummary, SyncBlobAck, SyncBlobDirection, SyncBlobStart,
@@ -36,6 +37,9 @@ pub use sync::{
     validate_safe_relative_path, validate_safe_symlink_target,
 };
 pub use wire::{
-    ClientHello, ControlRequest, ControlResponse, MAGIC_BANNER, MAX_STDIO_CHUNK_BYTES,
-    PROTOCOL_VERSION, PtySpec, RunComplete, RunSignalKind, RunStart, ServerHello, StreamTag,
+    ClientHello, ControlRequest, ControlResponse, GitCredentialRequest, GitCredentialResponse,
+    HoldCapOutcome, MAGIC_BANNER, MAX_STDIO_CHUNK_BYTES, MemoryGuardConfig, OomEvent, OomTrigger,
+    PROTOCOL_VERSION, PtySpec, RunComplete, RunSignalKind, RunStart, RuntimePolicy, SecretMatch,
+    SecretScanRequest, SecretScanResponse, ServerHello, StreamTag, TcpForwardOpen, TcpReverseOpen,
+    TcpStreamAck,
 };

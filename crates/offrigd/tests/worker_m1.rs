@@ -175,6 +175,8 @@ async fn pty_run_allocates_tty_resizes_and_drains_output() {
             ],
             cwd: None,
             env: vec![("TERM".to_string(), "xterm-256color".to_string())],
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: false,
             pty: Some(PtySpec { cols: 90, rows: 30 }),
         })
@@ -199,7 +201,7 @@ async fn pty_run_allocates_tty_resizes_and_drains_output() {
                     stdin.write(b"ok\n").await.unwrap();
                 }
             }
-            RunEvent::Stderr(_) => {}
+            RunEvent::Stderr(_) | RunEvent::OomEvent(_) => {}
             RunEvent::Complete(c) => {
                 assert_eq!(c.exit_code, 0);
                 break;
@@ -238,6 +240,8 @@ async fn run_signal_terminates_entire_process_group_including_grandchildren() {
             ],
             cwd: None,
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -313,6 +317,8 @@ async fn relative_cwd_is_jailed_inside_workspace() {
             argv: vec!["pwd".to_string()],
             cwd: Some("sub".to_string()),
             env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
             stdin_closed: true,
             pty: None,
         })
@@ -334,6 +340,8 @@ async fn relative_cwd_is_jailed_inside_workspace() {
                 argv: vec!["pwd".to_string()],
                 cwd: Some(bad.to_string()),
                 env: Vec::new(),
+                secrets: Vec::new(),
+                git_credentials_enabled: false,
                 stdin_closed: true,
                 pty: None,
             })

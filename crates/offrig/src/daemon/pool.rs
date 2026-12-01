@@ -4,17 +4,20 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, WorkerSession};
+use offrig_protocol::{
+    ClientHello, ClientInboundHandler, PROTOCOL_VERSION, ProtocolLimits, WorkerSession,
+};
 use tokio::sync::Mutex;
 
 use crate::config::RigConfig;
 use crate::daemon::ipc::PooledSessionStatus;
 use crate::error::OffrigError;
+use crate::git_cred::DaemonGitCredentialBridge;
 use crate::provider::{
     Provider, ProviderRuntimeEnv, SandboxId, build_provider_for_rig_with_overrides,
 };
@@ -23,6 +26,7 @@ use crate::sync::git_view::GitObjectHashCache;
 use crate::sync::index::{
     WatchedWorktreeIndex, WatchedWorktreeStatus, git_cache_path, index_cache_path,
 };
+use crate::tunnels::{SessionClientInboundHandler, TunnelManager};
 
 /// Injectable `Provider` factory seam allowing `DaemonServer` to serve either real
 /// `DockerProvider`/`DaytonaProvider` instances or `FakeProvider` instances in E2E tests.
@@ -211,6 +215,8 @@ pub struct PooledSlot {
     pub endpoint_fingerprint: String,
     pub sandbox_id: String,
     pub worktree_hash: String,
+    tunnels: Arc<TunnelManager>,
+    git_bridge: Arc<DaemonGitCredentialBridge>,
     /// Serializes establishing/reconnecting the underlying `WorkerSession`.
     connect_lock: Mutex<()>,
     /// Held ONLY across delta push and **Write-back** — NEVER during command execution.
@@ -225,12 +231,16 @@ impl PooledSlot {
         endpoint_fingerprint: String,
         sandbox_id: String,
         worktree_hash: String,
+        tunnels: Arc<TunnelManager>,
+        git_bridge: Arc<DaemonGitCredentialBridge>,
     ) -> Self {
         Self {
             rig,
             endpoint_fingerprint,
             sandbox_id,
             worktree_hash,
+            tunnels,
+            git_bridge,
             connect_lock: Mutex::new(()),
             sync_gate: Mutex::new(()),
             active_runs: AtomicUsize::new(0),
@@ -243,8 +253,27 @@ impl PooledSlot {
         }
     }
 
+    pub fn sandbox_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.rig, self.endpoint_fingerprint, self.sandbox_id
+        )
+    }
+
     pub fn active_runs(&self) -> usize {
         self.active_runs.load(Ordering::Acquire)
+    }
+
+    pub fn active_tunnels(&self) -> usize {
+        self.tunnels.active_tunnels_for_sandbox(&self.sandbox_key())
+    }
+
+    fn inbound_handler(&self) -> Arc<dyn ClientInboundHandler> {
+        SessionClientInboundHandler::new(
+            self.sandbox_key(),
+            Arc::clone(&self.git_bridge) as Arc<dyn crate::git_cred::GitCredentialProvider>,
+            Arc::clone(&self.tunnels),
+        )
     }
 
     /// Acquire the per-Sandbox `sync_gate` guard (held only across push and Write-back).
@@ -269,15 +298,25 @@ impl PooledSlot {
 
         let _conn_guard = self.connect_lock.lock().await;
         // Double-check after acquiring connect_lock in case a peer just connected.
-        {
+        let stale_old = {
             let mut guard = self.inner.lock().await;
             if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
                 guard.last_used_at = Instant::now();
                 return Ok((session, true));
             }
+            guard.remote_manifest_digest = None;
+            guard.remote_git_digest = None;
+            guard.session.take()
+        };
+        if let Some(old) = stale_old {
+            let _ = old.shutdown().await;
         }
+        // Evict any tunnels bound to a previous dead/closed session before connecting a fresh one.
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
 
-        let session = connect_worker_session(provider, sandbox_id).await?;
+        let session =
+            connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
+                .await?;
         let manifest_digest = session.server_hello().manifest_digest;
         let git_digest = session.server_hello().git_manifest_digest;
         let mut guard = self.inner.lock().await;
@@ -296,7 +335,7 @@ impl PooledSlot {
         failed_session: &Arc<WorkerSession>,
     ) -> Result<Arc<WorkerSession>, OffrigError> {
         let _conn_guard = self.connect_lock.lock().await;
-        {
+        let old = {
             let mut guard = self.inner.lock().await;
             if let Some(cur) = guard
                 .session
@@ -307,15 +346,23 @@ impl PooledSlot {
                 guard.last_used_at = Instant::now();
                 return Ok(cur);
             }
-            if let Some(old) = guard.session.take() {
-                let _ = old.shutdown().await;
-            }
             guard.remote_manifest_digest = None;
             guard.remote_git_digest = None;
+            guard.session.take()
+        };
+        if let Some(old) = old {
+            let _ = old.shutdown().await;
+        } else {
+            let _ = failed_session.shutdown().await;
         }
+        // Drop any tunnel listeners/reverse bindings attached to the dead WorkerSession
+        // so stale listeners are never left orphaned after reconnect.
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
 
         let _ = provider.start_sandbox(sandbox_id).await;
-        let session = connect_worker_session(provider, sandbox_id).await?;
+        let session =
+            connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
+                .await?;
         let manifest_digest = session.server_hello().manifest_digest;
         let git_digest = session.server_hello().git_manifest_digest;
         let mut guard = self.inner.lock().await;
@@ -350,9 +397,13 @@ impl PooledSlot {
             guard.remote_git_digest = None;
             guard.session.take()
         };
+        // Shut down the WorkerSession BEFORE acquiring `bind_gate` in `drop_sandbox_tunnels`
+        // so any in-flight tunnel RPC on a wedged session aborts immediately and cannot re-insert
+        // bindings after the sweep completes.
         if let Some(session) = old {
             let _ = session.shutdown().await;
         }
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
     }
 
     async fn status(&self) -> PooledSessionStatus {
@@ -368,7 +419,7 @@ impl PooledSlot {
     }
 
     async fn is_idle_past(&self, ttl: Duration) -> bool {
-        if self.active_runs() > 0 {
+        if self.active_runs() > 0 || self.active_tunnels() > 0 {
             return false;
         }
         let guard = self.inner.lock().await;
@@ -392,14 +443,16 @@ impl Drop for ActiveRunGuard {
 }
 
 /// Shared daemon state holding warm `WorkerSession` slots, watched `WorktreeIndex` LRU,
-/// git object hash caches, and activity counters.
+/// git object hash caches, shared tunnel manager, git credential bridge, and activity counters.
 pub struct DaemonPool {
     max_watches: usize,
     slots: Mutex<HashMap<(String, String, String), Arc<PooledSlot>>>,
     watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
     git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
+    tunnels: Arc<TunnelManager>,
+    git_bridge: Arc<DaemonGitCredentialBridge>,
+    next_run_id: AtomicU64,
     active_runs: Arc<AtomicUsize>,
-    active_tunnels: Arc<AtomicUsize>,
     last_activity_at: StdMutex<Instant>,
     started_at: Instant,
 }
@@ -412,11 +465,25 @@ impl DaemonPool {
             slots: Mutex::new(HashMap::new()),
             watches: Mutex::new(HashMap::new()),
             git_caches: Mutex::new(HashMap::new()),
+            tunnels: TunnelManager::new(),
+            git_bridge: DaemonGitCredentialBridge::new(),
+            next_run_id: AtomicU64::new(1),
             active_runs: Arc::new(AtomicUsize::new(0)),
-            active_tunnels: Arc::new(AtomicUsize::new(0)),
             last_activity_at: StdMutex::new(now),
             started_at: now,
         }
+    }
+
+    pub fn allocate_run_id(&self) -> u64 {
+        self.next_run_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn tunnels(&self) -> Arc<TunnelManager> {
+        Arc::clone(&self.tunnels)
+    }
+
+    pub fn git_bridge(&self) -> Arc<DaemonGitCredentialBridge> {
+        Arc::clone(&self.git_bridge)
     }
 
     /// Record real client activity (`Run`, `SyncPull`, or tunnel).
@@ -441,7 +508,7 @@ impl DaemonPool {
     }
 
     pub fn active_tunnels(&self) -> usize {
-        self.active_tunnels.load(Ordering::Acquire)
+        self.tunnels.active_tunnels_total()
     }
 
     pub fn begin_run(&self, slot: Option<Arc<PooledSlot>>) -> ActiveRunGuard {
@@ -496,6 +563,8 @@ impl DaemonPool {
             endpoint_fingerprint.to_string(),
             sandbox_id.to_string(),
             worktree_hash.to_string(),
+            Arc::clone(&self.tunnels),
+            Arc::clone(&self.git_bridge),
         ));
         guard.insert(key, Arc::clone(&slot));
         slot
@@ -509,7 +578,10 @@ impl DaemonPool {
             let stale_keys: Vec<(String, String, String)> = guard
                 .iter()
                 .filter(|((slot_rig, slot_fp, _), slot)| {
-                    slot_rig == rig && slot_fp != active_fingerprint && slot.active_runs() == 0
+                    slot_rig == rig
+                        && slot_fp != active_fingerprint
+                        && slot.active_runs() == 0
+                        && slot.active_tunnels() == 0
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -532,7 +604,7 @@ impl DaemonPool {
             let slots = self.slots.lock().await;
             slots
                 .values()
-                .filter(|s| s.active_runs() > 0)
+                .filter(|s| s.active_runs() > 0 || s.active_tunnels() > 0)
                 .map(|s| s.worktree_hash.clone())
                 .collect()
         };
@@ -649,7 +721,7 @@ impl DaemonPool {
             let slots = self.slots.lock().await;
             slots
                 .values()
-                .filter(|s| s.active_runs() > 0)
+                .filter(|s| s.active_runs() > 0 || s.active_tunnels() > 0)
                 .map(|s| s.worktree_hash.clone())
                 .collect()
         };
@@ -706,6 +778,26 @@ pub async fn connect_worker_session(
             client_version: env!("CARGO_PKG_VERSION").to_string(),
         },
         limits,
+    )
+    .await?;
+    Ok(Arc::new(session))
+}
+
+pub async fn connect_worker_session_with_handler(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+    handler: Arc<dyn ClientInboundHandler>,
+) -> Result<Arc<WorkerSession>, OffrigError> {
+    let stream = provider.open_worker_stream(sandbox_id).await?;
+    let limits = ProtocolLimits::from_env()?;
+    let session = WorkerSession::connect_with_handler(
+        stream,
+        ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        limits,
+        handler,
     )
     .await?;
     Ok(Arc::new(session))

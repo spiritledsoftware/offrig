@@ -20,6 +20,13 @@ use crate::secrets::effective_daytona_api_key_source;
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
 pub const DEFAULT_GIT_MAX_BYTES: u64 = 104_857_600;
 pub const MIN_MEMORY_MIB: u64 = 64;
+pub const DEFAULT_LOCAL_IDLE_MINUTES: u64 = 30;
+pub const DEFAULT_REMOTE_IDLE_MINUTES: u64 = 15;
+pub const DEFAULT_HOLD_CAP_MINUTES: u64 = 60;
+pub const DEFAULT_MEMORY_GUARD_SOFT_PCT: u8 = 90;
+pub const DEFAULT_MEMORY_GUARD_HARD_PCT: u8 = 95;
+pub const DEFAULT_MEMORY_GUARD_SOFT_MIN_MIB: u64 = 512;
+pub const DEFAULT_MEMORY_GUARD_HARD_MIN_MIB: u64 = 256;
 pub const DEFAULT_SSH_DOCKER_SOCKET: &str = "/var/run/docker.sock";
 pub const DEFAULT_DAYTONA_API_URL: &str = "https://app.daytona.io/api";
 pub const ENV_DAYTONA_API_URL: &str = "DAYTONA_API_URL";
@@ -197,13 +204,62 @@ impl Default for ResolvedSyncConfig {
     }
 }
 
+fn default_memory_guard_enabled() -> bool {
+    true
+}
+
+fn default_memory_guard_soft_pct() -> u8 {
+    DEFAULT_MEMORY_GUARD_SOFT_PCT
+}
+
+fn default_memory_guard_hard_pct() -> u8 {
+    DEFAULT_MEMORY_GUARD_HARD_PCT
+}
+
+fn default_memory_guard_soft_min_mib() -> u64 {
+    DEFAULT_MEMORY_GUARD_SOFT_MIN_MIB
+}
+
+fn default_memory_guard_hard_min_mib() -> u64 {
+    DEFAULT_MEMORY_GUARD_HARD_MIN_MIB
+}
+
 /// Resolved `[resources]` section after merging all layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedResourcesConfig {
     pub cpu: Option<u32>,
     pub memory_mib: Option<u64>,
     pub disk_mib: Option<u64>,
     pub idle_minutes: Option<u64>,
+    #[serde(default)]
+    pub hold_cap_minutes: Option<u64>,
+    #[serde(default = "default_memory_guard_enabled")]
+    pub memory_guard: bool,
+    #[serde(default = "default_memory_guard_soft_pct")]
+    pub memory_guard_soft_pct: u8,
+    #[serde(default = "default_memory_guard_hard_pct")]
+    pub memory_guard_hard_pct: u8,
+    #[serde(default = "default_memory_guard_soft_min_mib")]
+    pub memory_guard_soft_min_mib: u64,
+    #[serde(default = "default_memory_guard_hard_min_mib")]
+    pub memory_guard_hard_min_mib: u64,
+}
+
+impl Default for ResolvedResourcesConfig {
+    fn default() -> Self {
+        Self {
+            cpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            idle_minutes: None,
+            hold_cap_minutes: None,
+            memory_guard: true,
+            memory_guard_soft_pct: DEFAULT_MEMORY_GUARD_SOFT_PCT,
+            memory_guard_hard_pct: DEFAULT_MEMORY_GUARD_HARD_PCT,
+            memory_guard_soft_min_mib: DEFAULT_MEMORY_GUARD_SOFT_MIN_MIB,
+            memory_guard_hard_min_mib: DEFAULT_MEMORY_GUARD_HARD_MIN_MIB,
+        }
+    }
 }
 
 impl ResolvedResourcesConfig {
@@ -212,6 +268,16 @@ impl ResolvedResourcesConfig {
             cpu: self.cpu,
             memory_mib: self.memory_mib,
             disk_mib: self.disk_mib,
+        }
+    }
+
+    pub fn to_memory_guard_config(&self) -> offrig_protocol::MemoryGuardConfig {
+        offrig_protocol::MemoryGuardConfig {
+            enabled: self.memory_guard,
+            soft_pct: self.memory_guard_soft_pct,
+            hard_pct: self.memory_guard_hard_pct,
+            soft_min_mib: self.memory_guard_soft_min_mib,
+            hard_min_mib: self.memory_guard_hard_min_mib,
         }
     }
 }
@@ -297,6 +363,8 @@ pub struct RigConfig {
     pub provider: RigProviderConfig,
     pub allow_host_docker: bool,
     pub idle_minutes: Option<u64>,
+    #[serde(default)]
+    pub hold_cap_minutes: Option<u64>,
 }
 
 impl RigConfig {
@@ -307,6 +375,7 @@ impl RigConfig {
             provider: RigProviderConfig::Local { socket: None },
             allow_host_docker: false,
             idle_minutes: None,
+            hold_cap_minutes: None,
         }
     }
 
@@ -461,6 +530,45 @@ pub struct ResolvedRunConfig {
     pub env: BTreeMap<String, EnvDirective>,
 }
 
+/// Resolved local-only `[git]` section after merging `~/.config/offrig/config.toml` and
+/// `offrig.local.toml` (`ADR-0005`, `ADR-0014`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedGitConfig {
+    pub credential_hosts: Vec<String>,
+}
+
+/// Normalize a `[git].credential_hosts` hostname (lowercase, strip default `:443` / `:80`).
+pub fn normalize_credential_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`git.credential_hosts` entry must not be empty".to_string());
+    }
+    if trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('@') {
+        return Err(format!(
+            "invalid `git.credential_hosts` entry `{trimmed}`: specify a hostname (optional `:port`), not a URL or path"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid `git.credential_hosts` entry `{trimmed}`: must not contain whitespace or control characters"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = if let Some(host) = lower.strip_suffix(":443") {
+        host.to_string()
+    } else if let Some(host) = lower.strip_suffix(":80") {
+        host.to_string()
+    } else {
+        lower
+    };
+    if normalized.is_empty() || normalized.starts_with(':') {
+        return Err(format!(
+            "invalid `git.credential_hosts` entry `{trimmed}`: missing hostname"
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Fully merged and validated configuration for a **Worktree**.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
@@ -470,6 +578,10 @@ pub struct ResolvedConfig {
     pub local_rig: Option<String>,
     #[serde(default)]
     pub rigs: BTreeMap<String, RigConfig>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretSource>,
+    #[serde(default)]
+    pub git: ResolvedGitConfig,
     pub env: ResolvedEnvConfig,
     pub deps: ResolvedDepsConfig,
     pub sync: ResolvedSyncConfig,
@@ -619,25 +731,11 @@ impl ResolvedConfig {
         self.resolve_rig(effective_rig)
     }
 
-    /// Enforce M4–M5 activation and ADR-0005 trust-boundary guards for every
+    /// Enforce activation and ADR-0005 trust-boundary guards for every
     /// build/create/run entrypoint (`run`, `shell`, `snap build`, `sandbox reset`,
-    /// `snap rollback`).
+    /// `snap rollback`, `sandbox forward`).
     pub fn validate_run_activation(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
         let rig = self.resolve_active_rig(effective_rig)?;
-        if !self.run.secrets.is_empty() {
-            return Err(OffrigError::Config(
-                "`run.secrets` is configured in this repository but secret injection is not \
-                 implemented yet (planned in M5)"
-                    .to_string(),
-            ));
-        }
-        if !self.run.ports.is_empty() {
-            return Err(OffrigError::Config(
-                "`run.ports` is configured in this repository but port forwarding is not \
-                 implemented yet (planned in M5)"
-                    .to_string(),
-            ));
-        }
         if self.run.docker == DockerMode::Host {
             if matches!(rig.provider, RigProviderConfig::Daytona { .. }) {
                 return Err(OffrigError::Config(format!(
@@ -657,6 +755,60 @@ impl ResolvedConfig {
             }
         }
         Ok(rig)
+    }
+
+    /// Compute effective `idle_minutes` following ADR-0014 precedence:
+    /// `[resources].idle_minutes` → `[rigs.<name>].idle_minutes` → Rig default (`30` local / `15` remote).
+    pub fn effective_idle_minutes(&self, rig: &RigConfig) -> u64 {
+        let default = match rig.provider {
+            RigProviderConfig::Local { .. } => DEFAULT_LOCAL_IDLE_MINUTES,
+            RigProviderConfig::Ssh { .. } | RigProviderConfig::Daytona { .. } => {
+                DEFAULT_REMOTE_IDLE_MINUTES
+            }
+        };
+        self.resources
+            .idle_minutes
+            .or(rig.idle_minutes)
+            .unwrap_or(default)
+    }
+
+    /// Compute effective **Hold cap** minutes (`[resources].hold_cap_minutes` →
+    /// `[rigs.<name>].hold_cap_minutes` → default `60`; `0` inherits `idle_minutes`).
+    pub fn effective_hold_cap_minutes(&self, rig: &RigConfig) -> u64 {
+        let raw = self
+            .resources
+            .hold_cap_minutes
+            .or(rig.hold_cap_minutes)
+            .unwrap_or(DEFAULT_HOLD_CAP_MINUTES);
+        if raw == 0 {
+            self.effective_idle_minutes(rig)
+        } else {
+            raw
+        }
+    }
+
+    /// Compute the [`offrig_protocol::RuntimePolicy`] pushed to `offrigd supervisor`.
+    pub fn effective_runtime_policy(&self, rig: &RigConfig) -> offrig_protocol::RuntimePolicy {
+        offrig_protocol::RuntimePolicy {
+            idle_minutes: self.effective_idle_minutes(rig),
+            hold_cap_minutes: self.effective_hold_cap_minutes(rig),
+            memory_guard: self.resources.to_memory_guard_config(),
+        }
+    }
+
+    /// Merge `[run].secrets` with repeatable CLI `--secret <NAME>` flags, validating name-only syntax.
+    pub fn effective_secret_names(
+        &self,
+        cli_secrets: &[String],
+    ) -> Result<Vec<String>, OffrigError> {
+        let mut names = self.run.secrets.clone();
+        for raw in cli_secrets {
+            validate_cli_secret_name(raw)?;
+            if !names.iter().any(|n| n == raw) {
+                names.push(raw.clone());
+            }
+        }
+        Ok(names)
     }
 
     /// Resolve the final remote environment variables from `[run.env]` overlaid by CLI `-e` flags.
@@ -691,6 +843,49 @@ impl ResolvedConfig {
     }
 }
 
+/// Validate a CLI `--secret <NAME>` argument (strictly name-only, rejecting `NAME=VALUE`).
+pub fn validate_cli_secret_name(name: &str) -> Result<(), OffrigError> {
+    if name.is_empty() {
+        return Err(OffrigError::Cli(
+            "`--secret` requires a non-empty secret name".to_string(),
+        ));
+    }
+    if name.contains('=') {
+        return Err(OffrigError::Cli(
+            "`--secret` accepts a secret name only (never `NAME=VALUE`, which would expose \
+             secrets in process arguments and shell history); define `[secrets.<NAME>]` in \
+             `~/.config/offrig/config.toml` or `offrig.local.toml` and pass `--secret <NAME>`"
+                .to_string(),
+        ));
+    }
+    if name.contains('\0')
+        || name.contains('!')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(OffrigError::Cli(format!(
+            "invalid secret name `{name}` for `--secret` (must not contain whitespace, `!`, or control characters)"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject any environment variable key that collides with an injected secret name so a
+/// plain `[run.env]` / `-e` value cannot silently shadow or be shadowed by a secret.
+pub fn validate_env_secret_collisions(
+    env: &[(String, String)],
+    secret_names: &[String],
+) -> Result<(), OffrigError> {
+    for secret in secret_names {
+        if env.iter().any(|(k, _)| k == secret) {
+            return Err(OffrigError::Config(format!(
+                "variable `{secret}` is configured as both an environment variable (`[run.env]` / `-e`) \
+                 and a secret (`[run].secrets` / `--secret`); remove it from one of them"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Raw per-layer Serde structs (`#[serde(deny_unknown_fields)]` everywhere)
 // ---------------------------------------------------------------------------
@@ -715,6 +910,7 @@ struct RigConfigFile {
     host: Option<Spanned<String>>,
     socket: Option<Spanned<String>>,
     idle_minutes: Option<Spanned<u64>>,
+    hold_cap_minutes: Option<Spanned<u64>>,
     api_key: Option<Spanned<SecretDefFile>>,
     api_url: Option<Spanned<String>>,
     target: Option<Spanned<String>>,
@@ -814,6 +1010,12 @@ struct ResourcesSection {
     memory_mib: Option<Spanned<u64>>,
     disk_mib: Option<Spanned<u64>>,
     idle_minutes: Option<Spanned<u64>>,
+    hold_cap_minutes: Option<Spanned<u64>>,
+    memory_guard: Option<Spanned<bool>>,
+    memory_guard_soft_pct: Option<Spanned<u8>>,
+    memory_guard_hard_pct: Option<Spanned<u8>>,
+    memory_guard_soft_min_mib: Option<Spanned<u64>>,
+    memory_guard_hard_min_mib: Option<Spanned<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1272,13 +1474,10 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
     }
     if let Some(git) = &cfg.git {
         for host in &git.credential_hosts {
-            if host.get_ref().trim().is_empty() {
-                return Err(spanned_error(
-                    path,
-                    src,
-                    host.span().start,
-                    "`git.credential_hosts` entries must not be empty",
-                ));
+            let raw = host.get_ref().as_str();
+            let body = raw.strip_prefix('!').unwrap_or(raw);
+            if let Err(msg) = normalize_credential_host(body) {
+                return Err(spanned_error(path, src, host.span().start, msg));
             }
         }
     }
@@ -1357,13 +1556,10 @@ fn validate_local_repo_config(
     }
     if let Some(git) = &cfg.git {
         for host in &git.credential_hosts {
-            if host.get_ref().trim().is_empty() {
-                return Err(spanned_error(
-                    path,
-                    src,
-                    host.span().start,
-                    "`git.credential_hosts` entries must not be empty",
-                ));
+            let raw = host.get_ref().as_str();
+            let body = raw.strip_prefix('!').unwrap_or(raw);
+            if let Err(msg) = normalize_credential_host(body) {
+                return Err(spanned_error(path, src, host.span().start, msg));
             }
         }
     }
@@ -1536,6 +1732,8 @@ struct ConfigLayerMerger {
     repo_rig: Option<String>,
     local_rig: Option<String>,
     rigs: BTreeMap<String, RigConfig>,
+    secrets: BTreeMap<String, SecretSource>,
+    git_credential_hosts: Vec<String>,
     env_source: BaseImageSource,
     packages: Vec<String>,
     setup: Option<String>,
@@ -1609,8 +1807,16 @@ impl ConfigLayerMerger {
                         .map(Spanned::into_inner)
                         .unwrap_or(false),
                     idle_minutes: rig.idle_minutes.map(Spanned::into_inner),
+                    hold_cap_minutes: rig.hold_cap_minutes.map(Spanned::into_inner),
                 },
             );
+        }
+        for (name, def) in cfg.secrets {
+            self.secrets
+                .insert(name, secret_def_to_source(def.into_inner()));
+        }
+        if let Some(git) = cfg.git {
+            self.apply_git(path, src, git)?;
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
@@ -1672,6 +1878,13 @@ impl ConfigLayerMerger {
                 ));
             }
             self.local_rig = Some(val.to_string());
+        }
+        for (name, def) in cfg.secrets {
+            self.secrets
+                .insert(name, secret_def_to_source(def.into_inner()));
+        }
+        if let Some(git) = cfg.git {
+            self.apply_git(path, src, git)?;
         }
         self.apply_sections(
             path,
@@ -1874,6 +2087,24 @@ impl ConfigLayerMerger {
         Ok(())
     }
 
+    fn apply_git(&mut self, path: &Path, src: &str, git: GitConfigFile) -> Result<(), OffrigError> {
+        for item in git.credential_hosts {
+            let raw = item.get_ref().as_str();
+            let (negated, body) = match raw.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, raw),
+            };
+            let normalized = normalize_credential_host(body)
+                .map_err(|msg| spanned_error(path, src, item.span().start, msg))?;
+            if negated {
+                self.git_credential_hosts.retain(|h| h != &normalized);
+            } else if !self.git_credential_hosts.iter().any(|h| h == &normalized) {
+                self.git_credential_hosts.push(normalized);
+            }
+        }
+        Ok(())
+    }
+
     fn apply_resources(
         &mut self,
         path: &Path,
@@ -1915,6 +2146,42 @@ impl ConfigLayerMerger {
         }
         if let Some(idle) = resources.idle_minutes {
             self.resources.idle_minutes = Some(*idle.get_ref());
+        }
+        if let Some(hold_cap) = resources.hold_cap_minutes {
+            self.resources.hold_cap_minutes = Some(*hold_cap.get_ref());
+        }
+        if let Some(mg) = resources.memory_guard {
+            self.resources.memory_guard = *mg.get_ref();
+        }
+        if let Some(soft_pct) = resources.memory_guard_soft_pct {
+            let v = *soft_pct.get_ref();
+            if !(1..=100).contains(&v) {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    soft_pct.span().start,
+                    "`resources.memory_guard_soft_pct` must be in 1..=100",
+                ));
+            }
+            self.resources.memory_guard_soft_pct = v;
+        }
+        if let Some(hard_pct) = resources.memory_guard_hard_pct {
+            let v = *hard_pct.get_ref();
+            if !(1..=100).contains(&v) {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    hard_pct.span().start,
+                    "`resources.memory_guard_hard_pct` must be in 1..=100",
+                ));
+            }
+            self.resources.memory_guard_hard_pct = v;
+        }
+        if let Some(soft_min) = resources.memory_guard_soft_min_mib {
+            self.resources.memory_guard_soft_min_mib = *soft_min.get_ref();
+        }
+        if let Some(hard_min) = resources.memory_guard_hard_min_mib {
+            self.resources.memory_guard_hard_min_mib = *hard_min.get_ref();
         }
         Ok(())
     }
@@ -2054,12 +2321,32 @@ impl ConfigLayerMerger {
             None => None,
         };
 
+        if self.resources.memory_guard_soft_pct == 0
+            || self.resources.memory_guard_hard_pct > 100
+            || self.resources.memory_guard_soft_pct >= self.resources.memory_guard_hard_pct
+        {
+            return Err(OffrigError::Config(format!(
+                "invalid memory guard thresholds: `resources.memory_guard_soft_pct` ({}) must be strictly less than `resources.memory_guard_hard_pct` ({}) within 1..=100",
+                self.resources.memory_guard_soft_pct, self.resources.memory_guard_hard_pct
+            )));
+        }
+        if self.resources.memory_guard_hard_min_mib > self.resources.memory_guard_soft_min_mib {
+            return Err(OffrigError::Config(format!(
+                "invalid memory guard thresholds: `resources.memory_guard_hard_min_mib` ({}) must be <= `resources.memory_guard_soft_min_mib` ({})",
+                self.resources.memory_guard_hard_min_mib, self.resources.memory_guard_soft_min_mib
+            )));
+        }
+
         Ok(ResolvedConfig {
             layers: self.layers,
             default_rig: self.default_rig,
             repo_rig: self.repo_rig,
             local_rig: self.local_rig,
             rigs: self.rigs,
+            secrets: self.secrets,
+            git: ResolvedGitConfig {
+                credential_hosts: self.git_credential_hosts,
+            },
             env: ResolvedEnvConfig {
                 source: self.env_source,
                 packages: self.packages,

@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use offrig_protocol::{
-    ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunEvent, RunStart, WorkerSession,
+    ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunEvent, RunStart, SecretMatch,
+    SecretScanRequest, WorkerSession,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -16,16 +18,19 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::{BaseImageSource, DockerMode, ResolvedConfig, ResolvedDepsConfig};
 use crate::error::OffrigError;
+use crate::git_cred::{GitCredentialProvider, LocalGitCredentialProvider};
 use crate::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, compute_base_env_hash, compute_custom_dockerfile_hash,
     compute_env_v2_hash,
 };
 use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, CreateSandboxReq, Provider, SandboxFilter, SandboxId,
-    SandboxInfo, SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta,
-    SnapshotRef, TargetArch,
+    SandboxInfo, SandboxKind, SandboxState, SnapshotFilter, SnapshotInfo, SnapshotKind,
+    SnapshotMeta, SnapshotRef, TargetArch,
 };
+use crate::secrets::{LocalSecretResolver, SecretValue, redact_secrets, resolve_named_secrets};
 use crate::sync::{SyncEngine, WorktreeLayout};
+use crate::tunnels::{SessionClientInboundHandler, TunnelManager};
 
 const DEPS_HASH_DOMAIN_PREFIX: &[u8] = b"offrig-deps-v1\0";
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -465,6 +470,38 @@ pub struct SnapshotStore<'a> {
     provider: &'a dyn Provider,
 }
 
+/// Resolve CLI-local `[run].secrets` and `LocalGitCredentialProvider` for Deps Snapshot
+/// builds or Layer-2 incremental deps updates triggered directly by the CLI (e.g. `snap build`
+/// or `sandbox reset`). Never call from the **Local daemon**.
+pub async fn resolve_local_deps_auth(
+    cfg: &ResolvedConfig,
+    quiet: bool,
+) -> Result<
+    (
+        Vec<(String, SecretValue)>,
+        Option<Arc<dyn GitCredentialProvider>>,
+    ),
+    OffrigError,
+> {
+    let resolved_secrets = if cfg.run.secrets.is_empty() {
+        Vec::new()
+    } else {
+        let resolver = LocalSecretResolver::new();
+        resolve_named_secrets(&resolver, &cfg.secrets, &cfg.run.secrets).await?
+    };
+    let git_provider: Option<Arc<dyn GitCredentialProvider>> =
+        if cfg.git.credential_hosts.is_empty() {
+            None
+        } else {
+            let non_interactive = quiet || !std::io::IsTerminal::is_terminal(&std::io::stdin());
+            Some(Arc::new(LocalGitCredentialProvider::new(
+                &cfg.git.credential_hosts,
+                non_interactive,
+            )))
+        };
+    Ok((resolved_secrets, git_provider))
+}
+
 impl<'a> SnapshotStore<'a> {
     pub fn new(provider: &'a dyn Provider) -> Self {
         Self { provider }
@@ -541,8 +578,22 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<NewSandboxParent, OffrigError> {
-        self.resolve_parent_for_new_sandbox_with_env(layout, cfg, base_ref, deps_plan, None, quiet)
-            .await
+        let (resolved_secrets, git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
+            resolve_local_deps_auth(cfg, quiet).await?
+        } else {
+            (Vec::new(), None)
+        };
+        self.resolve_parent_for_new_sandbox_full(
+            layout,
+            cfg,
+            base_ref,
+            deps_plan,
+            None,
+            Some(&resolved_secrets),
+            git_provider,
+            quiet,
+        )
+        .await
     }
 
     /// Like [`Self::resolve_parent_for_new_sandbox`], using pre-resolved `deps_env`
@@ -554,6 +605,26 @@ impl<'a> SnapshotStore<'a> {
         base_ref: &SnapshotRef,
         deps_plan: &DepsPlan,
         deps_env: Option<&[(String, String)]>,
+        quiet: bool,
+    ) -> Result<NewSandboxParent, OffrigError> {
+        self.resolve_parent_for_new_sandbox_full(
+            layout, cfg, base_ref, deps_plan, deps_env, None, None, quiet,
+        )
+        .await
+    }
+
+    /// Full Layer-1 parent resolution carrying CLI-resolved `deps_secrets` and an optional
+    /// `GitCredentialProvider` (e.g. CLI-proxied over `daemon.sock` for private deps).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_parent_for_new_sandbox_full(
+        &self,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        deps_plan: &DepsPlan,
+        deps_env: Option<&[(String, String)]>,
+        deps_secrets: Option<&[(String, SecretValue)]>,
+        git_provider: Option<Arc<dyn GitCredentialProvider>>,
         quiet: bool,
     ) -> Result<NewSandboxParent, OffrigError> {
         let DepsPlan::Active { lock_hash, .. } = deps_plan else {
@@ -595,7 +666,16 @@ impl<'a> SnapshotStore<'a> {
             }
             DepsSnapshotLookup::Missing => {
                 let built = self
-                    .build_deps_snapshot_with_env(layout, cfg, base_ref, deps_plan, deps_env, quiet)
+                    .build_deps_snapshot_full(
+                        layout,
+                        cfg,
+                        base_ref,
+                        deps_plan,
+                        deps_env,
+                        deps_secrets,
+                        git_provider,
+                        quiet,
+                    )
                     .await?;
                 Ok(NewSandboxParent {
                     snapshot: built,
@@ -607,8 +687,8 @@ impl<'a> SnapshotStore<'a> {
     }
 
     /// Spin up an ephemeral `SandboxKind::Builder`, sync the normal **Worktree**,
-    /// execute `[deps].command`, invoke `0x01` `SnapshotPrep`, commit the Layer-1
-    /// **Deps Snapshot**, and unconditionally delete the builder (including on error/signal).
+    /// execute `[deps].command`, invoke `0x01` `SnapshotPrep` + `SecretScan` (no bypass),
+    /// commit the Layer-1 **Deps Snapshot**, and unconditionally delete the builder.
     pub async fn build_deps_snapshot(
         &self,
         layout: &WorktreeLayout,
@@ -617,17 +697,30 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
-        self.build_deps_snapshot_with_env(layout, cfg, base_ref, deps_plan, None, quiet)
-            .await
+        let (resolved_secrets, git_provider) = resolve_local_deps_auth(cfg, quiet).await?;
+        self.build_deps_snapshot_full(
+            layout,
+            cfg,
+            base_ref,
+            deps_plan,
+            None,
+            Some(&resolved_secrets),
+            git_provider,
+            quiet,
+        )
+        .await
     }
 
-    async fn build_deps_snapshot_with_env(
+    #[allow(clippy::too_many_arguments)]
+    async fn build_deps_snapshot_full(
         &self,
         layout: &WorktreeLayout,
         cfg: &ResolvedConfig,
         base_ref: &SnapshotRef,
         deps_plan: &DepsPlan,
         deps_env: Option<&[(String, String)]>,
+        deps_secrets: Option<&[(String, SecretValue)]>,
+        git_provider: Option<Arc<dyn GitCredentialProvider>>,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
         let DepsPlan::Active {
@@ -662,6 +755,7 @@ impl<'a> SnapshotStore<'a> {
                 docker_mode: DockerMode::Off,
                 allow_host_docker: false,
                 quiet_warnings: quiet,
+                runtime_policy: None,
             })
             .await?;
 
@@ -675,6 +769,8 @@ impl<'a> SnapshotStore<'a> {
                 command,
                 lock_hash,
                 deps_env,
+                deps_secrets,
+                git_provider,
                 quiet,
             )
             .await;
@@ -696,6 +792,8 @@ impl<'a> SnapshotStore<'a> {
         command: &str,
         lock_hash: &str,
         deps_env: Option<&[(String, String)]>,
+        deps_secrets: Option<&[(String, SecretValue)]>,
+        git_provider: Option<Arc<dyn GitCredentialProvider>>,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
         let mut sigint = signal(SignalKind::interrupt())?;
@@ -705,15 +803,20 @@ impl<'a> SnapshotStore<'a> {
             self.provider.start_sandbox(builder_id).await?;
             let stream = self.provider.open_worker_stream(builder_id).await?;
             let limits = ProtocolLimits::from_env()?;
-            let session = WorkerSession::connect(
-                stream,
-                ClientHello {
-                    protocol_version: PROTOCOL_VERSION,
-                    client_version: env!("CARGO_PKG_VERSION").to_string(),
-                },
-                limits,
-            )
-            .await?;
+            let client_hello = ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            let session = if let Some(git_prov) = git_provider {
+                let handler = SessionClientInboundHandler::new(
+                    format!("builder:{}", builder_id.0),
+                    git_prov,
+                    TunnelManager::new(),
+                );
+                WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
+            } else {
+                WorkerSession::connect(stream, client_hello, limits).await?
+            };
 
             let sync_engine = SyncEngine::from_sync_config(
                 cfg.sync.remote_only.clone(),
@@ -725,11 +828,43 @@ impl<'a> SnapshotStore<'a> {
                 Some(resolved) => resolved.to_vec(),
                 None => cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?,
             };
-            run_deps_command_on_session(&session, command, env, quiet).await?;
+            let secrets_wire: Vec<(String, String)> = deps_secrets
+                .unwrap_or(&[])
+                .iter()
+                .map(|(k, v)| (k.clone(), v.expose().to_string()))
+                .collect();
+            let git_enabled = !cfg.git.credential_hosts.is_empty();
+            run_deps_command_on_session_with_secrets(
+                &session,
+                command,
+                env,
+                secrets_wire.clone(),
+                git_enabled,
+                quiet,
+            )
+            .await?;
 
+            // Run SnapshotPrep first (preserving `<runtime_dir>`), then mandatory pre-snapshot SecretScan.
             let _prep = session
                 .snapshot_prep_with_include(cfg.sync.remote_only.clone(), cfg.sync.include.clone())
                 .await?;
+            let scan = session
+                .secret_scan(SecretScanRequest {
+                    force_full_scan: false,
+                    extra_secrets: secrets_wire,
+                })
+                .await?;
+            if scan.files_skipped_large > 0 && !quiet {
+                eprintln!(
+                    "offrig: warning: pre-snapshot secret scan skipped {} file(s) exceeding max file size \
+                     (adjust via `OFFRIG_SECRET_SCAN_MAX_FILE_BYTES`)",
+                    scan.files_skipped_large
+                );
+            }
+            if !scan.matches.is_empty() {
+                let _ = session.close().await;
+                return Err(format_secret_scan_error(&scan.matches, false));
+            }
             let _ = session.close().await;
 
             let captured = self
@@ -758,6 +893,118 @@ impl<'a> SnapshotStore<'a> {
     }
 }
 
+/// Format a pre-snapshot secret scan rejection naming ONLY `{ path, secret_name }` (never values).
+pub fn format_secret_scan_error(matches: &[SecretMatch], is_saved_snap: bool) -> OffrigError {
+    let mut sorted: Vec<&SecretMatch> = matches.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut lines = Vec::with_capacity(sorted.len() + 2);
+    lines.push(format!(
+        "pre-snapshot secret scan blocked Snapshot capture ({} match(es) detected):",
+        sorted.len()
+    ));
+    for m in sorted {
+        lines.push(format!("  {} (secret: {})", m.path, m.secret_name));
+    }
+    if is_saved_snap {
+        lines.push(
+            "remove the leaked file(s) inside the Sandbox or pass `--allow-secrets` to override."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "remove the leaked file(s) or fix `[deps].command` (Deps Snapshots cannot bypass secret scanning)."
+                .to_string(),
+        );
+    }
+    OffrigError::Config(lines.join("\n"))
+}
+
+/// Run pre-snapshot secret scan on a persistent **Sandbox** before `offrig snap save`.
+///
+/// Returns `Ok(true)` if a stopped/Archived Sandbox was woken solely for scanning and
+/// should be re-stopped after `capture_snapshot` completes.
+pub async fn scan_sandbox_before_save(
+    provider: &dyn Provider,
+    sb: &SandboxInfo,
+    cfg: &ResolvedConfig,
+    allow_secrets: bool,
+    quiet: bool,
+) -> Result<bool, OffrigError> {
+    if allow_secrets {
+        if !quiet {
+            eprintln!(
+                "offrig: warning: `--allow-secrets` passed; skipping pre-snapshot secret scan"
+            );
+        }
+        return Ok(false);
+    }
+
+    let extra_secrets: Vec<(String, String)> = if cfg.run.secrets.is_empty() {
+        Vec::new()
+    } else {
+        let resolver = LocalSecretResolver::new();
+        resolve_named_secrets(&resolver, &cfg.secrets, &cfg.run.secrets)
+            .await?
+            .into_iter()
+            .map(|(k, v)| (k, v.expose().to_string()))
+            .collect()
+    };
+
+    let initially_running = sb.state == SandboxState::Running;
+    if !initially_running {
+        provider.start_sandbox(&sb.id).await?;
+    }
+
+    let scan_res = async {
+        let stream = provider.open_worker_stream(&sb.id).await?;
+        let session = WorkerSession::connect(
+            stream,
+            ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            ProtocolLimits::from_env()?,
+        )
+        .await?;
+        let resp = session
+            .secret_scan(SecretScanRequest {
+                force_full_scan: !initially_running,
+                extra_secrets,
+            })
+            .await?;
+        let _ = session.close().await;
+        Ok::<_, OffrigError>(resp)
+    }
+    .await;
+
+    let scan = match scan_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            if !initially_running {
+                let _ = provider.stop_sandbox(&sb.id).await;
+            }
+            return Err(err);
+        }
+    };
+
+    if scan.files_skipped_large > 0 && !quiet {
+        eprintln!(
+            "offrig: warning: pre-snapshot secret scan skipped {} file(s) exceeding max file size \
+             (adjust via `OFFRIG_SECRET_SCAN_MAX_FILE_BYTES`)",
+            scan.files_skipped_large
+        );
+    }
+    if !scan.matches.is_empty() {
+        if !initially_running {
+            let _ = provider.stop_sandbox(&sb.id).await;
+        }
+        return Err(format_secret_scan_error(&scan.matches, true));
+    }
+
+    Ok(!initially_running)
+}
+
 /// Run `[deps].command` inside an already-open `WorkerSession` (used by both Layer-1
 /// builders and Layer-2 incremental updates), failing fast if exit code != 0.
 pub async fn run_deps_command_on_session(
@@ -766,12 +1013,47 @@ pub async fn run_deps_command_on_session(
     env: Vec<(String, String)>,
     quiet: bool,
 ) -> Result<(), OffrigError> {
+    run_deps_command_on_session_with_secrets(session, command, env, Vec::new(), false, quiet).await
+}
+
+pub async fn run_deps_command_on_session_with_secrets(
+    session: &WorkerSession,
+    command: &str,
+    env: Vec<(String, String)>,
+    secrets: Vec<(String, String)>,
+    git_credentials_enabled: bool,
+    quiet: bool,
+) -> Result<(), OffrigError> {
+    run_deps_command_on_session_with_run_id(
+        session,
+        0,
+        command,
+        env,
+        secrets,
+        git_credentials_enabled,
+        quiet,
+    )
+    .await
+}
+
+pub async fn run_deps_command_on_session_with_run_id(
+    session: &WorkerSession,
+    run_id: u64,
+    command: &str,
+    env: Vec<(String, String)>,
+    secrets: Vec<(String, String)>,
+    git_credentials_enabled: bool,
+    quiet: bool,
+) -> Result<(), OffrigError> {
+    let secret_vals: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
     let handle = session
         .start_run(RunStart {
-            run_id: 0,
+            run_id,
             argv: vec!["sh".to_string(), "-c".to_string(), command.to_string()],
             cwd: None,
             env,
+            secrets,
+            git_credentials_enabled,
             stdin_closed: true,
             pty: None,
         })
@@ -795,6 +1077,11 @@ pub async fn run_deps_command_on_session(
                 }
                 captured_err.extend_from_slice(&bytes);
             }
+            RunEvent::OomEvent(oom) => {
+                if !quiet {
+                    eprintln!("{}", crate::telemetry::format_oom_diagnostic(&oom));
+                }
+            }
             RunEvent::Complete(c) => {
                 complete = Some(c);
                 break;
@@ -817,13 +1104,15 @@ pub async fn run_deps_command_on_session(
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
+        let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+        let clean_snippet = redact_secrets(&snippet, &refs);
         return Err(OffrigError::Config(format!(
             "`[deps].command` (`{command}`) failed with exit code {}{}",
             c.exit_code,
-            if snippet.is_empty() {
+            if clean_snippet.is_empty() {
                 String::new()
             } else {
-                format!(":\n{snippet}")
+                format!(":\n{clean_snippet}")
             }
         )));
     }
@@ -1136,8 +1425,10 @@ pub fn plan_prune(
     PrunePlan { to_delete, kept }
 }
 
-/// Open a `WorkerSession`, sync the Worktree, run `[deps].command`, and record `applied-lock-hash`
-/// on a newly forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+/// Open a `WorkerSession`, sync the Worktree, run `[deps].command` (forwarding CLI-resolved
+/// `[run].secrets` and git credential callbacks), and record `applied-lock-hash` on a newly
+/// forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_incremental_deps_on_sandbox(
     provider: &dyn Provider,
     sandbox_id: &SandboxId,
@@ -1145,23 +1436,45 @@ pub async fn apply_incremental_deps_on_sandbox(
     cfg: &ResolvedConfig,
     command: &str,
     lock_hash: &str,
+    deps_secrets: Option<&[(String, SecretValue)]>,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
     quiet: bool,
 ) -> Result<(), OffrigError> {
     let stream = provider.open_worker_stream(sandbox_id).await?;
-    let session = WorkerSession::connect(
-        stream,
-        ClientHello {
-            protocol_version: PROTOCOL_VERSION,
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
-        },
-        ProtocolLimits::from_env()?,
-    )
-    .await?;
+    let limits = ProtocolLimits::from_env()?;
+    let client_hello = ClientHello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let session = if let Some(git_prov) = git_provider {
+        let handler = SessionClientInboundHandler::new(
+            format!("incremental:{}", sandbox_id.0),
+            git_prov,
+            TunnelManager::new(),
+        );
+        WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
+    } else {
+        WorkerSession::connect(stream, client_hello, limits).await?
+    };
     let sync_engine =
         SyncEngine::from_sync_config(cfg.sync.remote_only.clone(), cfg.sync.include.clone())?;
     let _ = sync_engine.push(&session, &layout.root).await?;
     let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-    run_deps_command_on_session(&session, command, env, quiet).await?;
+    let secrets_wire: Vec<(String, String)> = deps_secrets
+        .unwrap_or(&[])
+        .iter()
+        .map(|(k, v)| (k.clone(), v.expose().to_string()))
+        .collect();
+    let git_enabled = !cfg.git.credential_hosts.is_empty();
+    run_deps_command_on_session_with_secrets(
+        &session,
+        command,
+        env,
+        secrets_wire,
+        git_enabled,
+        quiet,
+    )
+    .await?;
     session.record_lock_hash(lock_hash.to_string()).await?;
     let _ = session.close().await;
     Ok(())

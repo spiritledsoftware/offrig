@@ -1,22 +1,59 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 use yamux::Mode;
 
-use crate::driver::{Substream, YamuxHandle, spawn_yamux_driver};
+use crate::driver::{StreamPermit, Substream, YamuxHandle, YamuxStream, spawn_yamux_driver};
 use crate::handshake::client_handshake;
+use crate::server::TcpTunnelResponder;
 use crate::wire::{
     ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK,
-    SYNC_WORKER_PULL_DATA, read_envelope, read_msgpack_frame, write_chunked_envelope,
-    write_envelope, write_msgpack_frame,
+    RUN_WORKER_OOM, RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK,
+    SYNC_WORKER_PULL_DATA, TcpStreamAck, read_envelope, read_msgpack_frame, write_chunked_envelope,
+    write_envelope, write_msgpack_frame, write_substream_error,
 };
 use crate::{
-    ClientHello, ErrorFrame, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
-    ServerHello, SnapshotPrepSummary, StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest,
-    SyncPlanResponse, WritebackCommitRequest, WritebackCommitResponse, WritebackHashEntry,
+    ClientHello, ErrorCode, ErrorFrame, GitCredentialRequest, GitCredentialResponse,
+    HoldCapOutcome, OomEvent, ProtocolError, ProtocolLimits, RunComplete, RunSignalKind, RunStart,
+    RuntimePolicy, SecretScanRequest, SecretScanResponse, ServerHello, SnapshotPrepSummary,
+    StreamTag, SyncBlobAck, SyncBlobStart, SyncPlanRequest, SyncPlanResponse, TcpForwardOpen,
+    TcpReverseOpen, WritebackCommitRequest, WritebackCommitResponse, WritebackHashEntry,
     WritebackPlanRequest, WritebackPlanResponse,
 };
+
+/// Client-side handler for Worker-initiated inbound substreams (`0x04` `GitCredential`
+/// and `0x06` `TcpReverse`).
+pub trait ClientInboundHandler: Send + Sync + 'static {
+    fn handle_git_credential(
+        &self,
+        _req: GitCredentialRequest,
+    ) -> Pin<Box<dyn Future<Output = GitCredentialResponse> + Send + '_>> {
+        Box::pin(async {
+            GitCredentialResponse::Error {
+                message: "git credential callback is not supported by this client".to_string(),
+            }
+        })
+    }
+
+    fn handle_tcp_reverse(
+        &self,
+        _req: TcpReverseOpen,
+        responder: TcpTunnelResponder,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = responder
+                .reject(ErrorFrame::new(
+                    ErrorCode::UnsupportedSubstream,
+                    "reverse TCP forwarding is not supported by this client",
+                ))
+                .await;
+        })
+    }
+}
 
 /// Client-side multiplexed session to an `offrigd` **Worker** over any byte stream.
 pub struct WorkerSession {
@@ -25,6 +62,7 @@ pub struct WorkerSession {
     handle: YamuxHandle,
     next_run_id: AtomicU64,
     driver: Option<tokio::task::JoinHandle<Result<(), ProtocolError>>>,
+    inbound_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl WorkerSession {
@@ -46,6 +84,56 @@ impl WorkerSession {
             handle,
             next_run_id: AtomicU64::new(1),
             driver: Some(driver),
+            inbound_task: None,
+        })
+    }
+
+    /// Connect a bidirectional `WorkerSession` capable of serving Worker-initiated
+    /// `0x04` `GitCredential` and `0x06` `TcpReverse` substreams.
+    pub async fn connect_with_handler<T, H>(
+        io: T,
+        client_hello: ClientHello,
+        limits: ProtocolLimits,
+        handler: Arc<H>,
+    ) -> Result<Self, ProtocolError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        H: ClientInboundHandler + ?Sized,
+    {
+        let (prefixed, server_hello) = client_handshake(io, &client_hello, &limits).await?;
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+        let (handle, driver) =
+            spawn_yamux_driver(prefixed, Mode::Client, limits.clone(), Some(inbound_tx));
+        let active_streams = Arc::clone(handle.active_streams());
+        let inbound_limits = limits.clone();
+        let inbound_task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Some(stream) = inbound_rx.recv().await {
+                while tasks.try_join_next().is_some() {}
+                let permit = StreamPermit::try_acquire(&active_streams, &inbound_limits);
+                let handler = Arc::clone(&handler);
+                let limits = inbound_limits.clone();
+                tasks.spawn(async move {
+                    match permit {
+                        Ok(permit) => {
+                            dispatch_client_inbound(stream, handler, limits, permit).await
+                        }
+                        Err(limit_err) => {
+                            reject_client_over_limit(stream, limit_err, &limits).await
+                        }
+                    }
+                });
+            }
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        });
+        Ok(Self {
+            server_hello,
+            limits,
+            handle,
+            next_run_id: AtomicU64::new(1),
+            driver: Some(driver),
+            inbound_task: Some(inbound_task),
         })
     }
 
@@ -235,6 +323,116 @@ impl WorkerSession {
         }
     }
 
+    /// Push dynamic idle/**Hold cap**/memory-guard policy updates to the resident `supervisor`.
+    pub async fn configure_runtime(&self, policy: RuntimePolicy) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::ConfigureRuntime(policy))
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for ConfigureRuntime: {other:?}"
+            ))),
+        }
+    }
+
+    /// Run a pre-snapshot secret scan inside the **Sandbox** `supervisor`.
+    pub async fn secret_scan(
+        &self,
+        req: SecretScanRequest,
+    ) -> Result<SecretScanResponse, ProtocolError> {
+        match self.control_rpc(&ControlRequest::SecretScan(req)).await? {
+            ControlResponse::SecretScan(resp) => Ok(resp),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for SecretScan: {other:?}"
+            ))),
+        }
+    }
+
+    /// Bind a reverse TCP listener on `127.0.0.1:<remote_port>` inside the **Sandbox**
+    /// associated with the client-assigned `bind_id`.
+    pub async fn reverse_forward_bind(
+        &self,
+        bind_id: u64,
+        remote_port: u16,
+    ) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::ReverseForwardBind {
+                bind_id,
+                remote_port,
+            })
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for ReverseForwardBind: {other:?}"
+            ))),
+        }
+    }
+
+    /// Unbind a previously registered reverse TCP listener inside the **Sandbox**.
+    pub async fn reverse_forward_unbind(&self, bind_id: u64) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::ReverseForwardUnbind { bind_id })
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for ReverseForwardUnbind: {other:?}"
+            ))),
+        }
+    }
+
+    /// Report the active forward tunnel binding count on this session to `supervisor`
+    /// so `TunnelHeld` lifecycle and **Hold cap** tracking stay exact.
+    pub async fn set_forward_tunnel_count(&self, count: u32) -> Result<(), ProtocolError> {
+        match self
+            .control_rpc(&ControlRequest::SetForwardTunnelCount { count })
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for SetForwardTunnelCount: {other:?}"
+            ))),
+        }
+    }
+
+    /// Wait until `supervisor` signals **Hold cap** expiry or release.
+    ///
+    /// Keeps the underlying `yamux` substream in `State::Open` until the response arrives so
+    /// dropping this future immediately emits a `RST` frame and cancels the server task without
+    /// leaking permits.
+    pub async fn await_hold_cap(&self) -> Result<HoldCapOutcome, ProtocolError> {
+        let mut stream = self.open_substream(StreamTag::Control).await?;
+        write_msgpack_frame(&mut stream, &ControlRequest::AwaitHoldCap, &self.limits).await?;
+        let response: ControlResponse = read_msgpack_frame(&mut stream, &self.limits).await?;
+        let _ = stream.shutdown().await;
+        match response {
+            ControlResponse::HoldCap(outcome) => Ok(outcome),
+            ControlResponse::Error(err) => Err(err.into()),
+            other => Err(ProtocolError::InvalidFrame(format!(
+                "unexpected ControlResponse for AwaitHoldCap: {other:?}"
+            ))),
+        }
+    }
+
+    /// Open a client-initiated `0x05` `TcpForward` substream to `127.0.0.1:<remote_port>`
+    /// inside the **Sandbox**.
+    pub async fn open_tcp_forward(&self, remote_port: u16) -> Result<Substream, ProtocolError> {
+        let mut stream = self.open_substream(StreamTag::TcpForward).await?;
+        let open = TcpForwardOpen { remote_port };
+        write_msgpack_frame(&mut stream, &open, &self.limits).await?;
+        match read_msgpack_frame::<_, TcpStreamAck>(&mut stream, &self.limits).await? {
+            TcpStreamAck::Ok => Ok(stream),
+            TcpStreamAck::Error(err) => Err(err.into()),
+        }
+    }
+
     /// Open a `0x02` `SyncBlob` substream for pushing compressed blobs to the **Worker**.
     pub async fn open_sync_blob(
         &self,
@@ -306,7 +504,115 @@ impl WorkerSession {
         if let Some(driver) = self.driver.take() {
             let _ = driver.await;
         }
+        if let Some(inbound) = self.inbound_task.take() {
+            let _ = inbound.await;
+        }
         Ok(())
+    }
+}
+
+async fn reject_client_over_limit(
+    mut stream: YamuxStream,
+    limit_err: ProtocolError,
+    limits: &ProtocolLimits,
+) {
+    let mut tag_buf = [0u8; 1];
+    if stream.read_exact(&mut tag_buf).await.is_err() {
+        return;
+    }
+    let frame = limit_err.to_error_frame();
+    match StreamTag::from_byte(tag_buf[0]) {
+        Some(StreamTag::GitCredential) => {
+            let resp = GitCredentialResponse::Error {
+                message: frame.message,
+            };
+            let _ = write_msgpack_frame(&mut stream, &resp, limits).await;
+        }
+        Some(StreamTag::TcpReverse) => {
+            let _ = write_msgpack_frame(&mut stream, &TcpStreamAck::Error(frame), limits).await;
+        }
+        _ => {
+            let _ = write_substream_error(&mut stream, &frame, limits).await;
+        }
+    }
+    let _ = stream.shutdown().await;
+}
+
+async fn dispatch_client_inbound<H: ClientInboundHandler + ?Sized>(
+    mut stream: YamuxStream,
+    handler: Arc<H>,
+    limits: ProtocolLimits,
+    permit: StreamPermit,
+) {
+    let mut tag_buf = [0u8; 1];
+    if stream.read_exact(&mut tag_buf).await.is_err() {
+        return;
+    }
+
+    match StreamTag::from_byte(tag_buf[0]) {
+        Some(StreamTag::GitCredential) => {
+            let _permit = permit;
+            let resp =
+                match read_msgpack_frame::<_, GitCredentialRequest>(&mut stream, &limits).await {
+                    Ok(req) => match req.validate() {
+                        Ok(()) => {
+                            let resp = handler.handle_git_credential(req).await;
+                            match resp.validate() {
+                                Ok(()) => resp,
+                                Err(err) => GitCredentialResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            }
+                        }
+                        Err(err) => GitCredentialResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => GitCredentialResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
+            let _ = write_msgpack_frame(&mut stream, &resp, &limits).await;
+            let _ = stream.shutdown().await;
+        }
+        Some(StreamTag::TcpReverse) => {
+            let req: TcpReverseOpen = match read_msgpack_frame(&mut stream, &limits).await {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = write_msgpack_frame(
+                        &mut stream,
+                        &TcpStreamAck::Error(err.to_error_frame()),
+                        &limits,
+                    )
+                    .await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            };
+            let responder = TcpTunnelResponder::new(stream, limits, permit);
+            handler.handle_tcp_reverse(req, responder).await;
+        }
+        Some(other_tag) => {
+            let _permit = permit;
+            let err = ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                format!(
+                    "substream tag 0x{:02x} ({other_tag:?}) is not supported on client inbound",
+                    other_tag.as_byte()
+                ),
+            );
+            let _ = write_substream_error(&mut stream, &err, &limits).await;
+            let _ = stream.shutdown().await;
+        }
+        None => {
+            let _permit = permit;
+            let err = ErrorFrame::new(
+                ErrorCode::UnsupportedSubstream,
+                format!("unknown substream tag 0x{:02x}", tag_buf[0]),
+            );
+            let _ = write_substream_error(&mut stream, &err, &limits).await;
+            let _ = stream.shutdown().await;
+        }
     }
 }
 
@@ -315,6 +621,7 @@ impl WorkerSession {
 pub enum RunEvent {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    OomEvent(OomEvent),
     Complete(RunComplete),
 }
 
@@ -353,6 +660,7 @@ impl RunHandle {
             match event {
                 RunEvent::Stdout(chunk) => stdout.extend_from_slice(&chunk),
                 RunEvent::Stderr(chunk) => stderr.extend_from_slice(&chunk),
+                RunEvent::OomEvent(_) => {}
                 RunEvent::Complete(complete) => {
                     return Ok(RunOutputSummary {
                         stdout,
@@ -414,6 +722,10 @@ impl RunOutput {
         match kind {
             RUN_WORKER_STDOUT => Ok(Some(RunEvent::Stdout(payload))),
             RUN_WORKER_STDERR => Ok(Some(RunEvent::Stderr(payload))),
+            RUN_WORKER_OOM => {
+                let event: OomEvent = rmp_serde::from_slice(&payload)?;
+                Ok(Some(RunEvent::OomEvent(event)))
+            }
             RUN_WORKER_COMPLETE => {
                 self.finished = true;
                 let complete: RunComplete = rmp_serde::from_slice(&payload)?;

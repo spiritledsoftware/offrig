@@ -3,7 +3,10 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static FAKE_RT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -36,11 +39,44 @@ struct FakeSnapshot {
     data_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
 struct FakeSandbox {
     info: SandboxInfo,
+    base_dir: PathBuf,
     workspace_dir: PathBuf,
     state_dir: PathBuf,
+    runtime_dir: PathBuf,
+    supervisor: Option<std::process::Child>,
+    worker_stop_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for FakeSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeSandbox")
+            .field("info", &self.info)
+            .field("base_dir", &self.base_dir)
+            .field("workspace_dir", &self.workspace_dir)
+            .field("state_dir", &self.state_dir)
+            .field("runtime_dir", &self.runtime_dir)
+            .finish()
+    }
+}
+
+impl FakeSandbox {
+    fn stop_supervisor(&mut self) {
+        let _ = self.worker_stop_tx.send(true);
+        self.worker_stop_tx = tokio::sync::watch::channel(false).0;
+        if let Some(mut child) = self.supervisor.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.runtime_dir);
+    }
+}
+
+impl Drop for FakeSandbox {
+    fn drop(&mut self) {
+        self.stop_supervisor();
+    }
 }
 
 /// In-memory + directory-backed `Provider` adapter backed by a local `offrigd`
@@ -72,6 +108,13 @@ impl FakeProvider {
             .lock()
             .ok()
             .and_then(|s| s.sandboxes.get(&id.0).map(|sb| sb.workspace_dir.clone()))
+    }
+
+    pub fn sandbox_root_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.sandboxes.get(&id.0).map(|sb| sb.base_dir.clone()))
     }
 
     pub fn base_build_count(&self) -> u64 {
@@ -252,11 +295,13 @@ impl Provider for FakeProvider {
         meta: &SnapshotMeta,
     ) -> Result<SnapshotRef, ProviderError> {
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
-        let sb = guard
-            .sandboxes
-            .get(&sandbox_id.0)
-            .ok_or_else(|| ProviderError::SandboxNotFound(sandbox_id.0.clone()))?
-            .clone();
+        let (sb_workspace_dir, sb_state_dir) = {
+            let sb = guard
+                .sandboxes
+                .get(&sandbox_id.0)
+                .ok_or_else(|| ProviderError::SandboxNotFound(sandbox_id.0.clone()))?;
+            (sb.workspace_dir.clone(), sb.state_dir.clone())
+        };
 
         let tag = match meta.kind {
             SnapshotKind::Deps => {
@@ -292,9 +337,9 @@ impl Provider for FakeProvider {
         let _ = fs::remove_dir_all(&snap_dir);
         fs::create_dir_all(&snap_ws).map_err(|e| ProviderError::Other(e.to_string()))?;
         fs::create_dir_all(&snap_st).map_err(|e| ProviderError::Other(e.to_string()))?;
-        copy_dir_recursive(&sb.workspace_dir, &snap_ws)
+        copy_dir_recursive(&sb_workspace_dir, &snap_ws)
             .map_err(|e| ProviderError::Other(e.to_string()))?;
-        copy_dir_recursive(&sb.state_dir, &snap_st)
+        copy_dir_recursive(&sb_state_dir, &snap_st)
             .map_err(|e| ProviderError::Other(e.to_string()))?;
 
         let created_at = now_rfc3339();
@@ -541,24 +586,79 @@ impl Provider for FakeProvider {
             labels,
         };
 
+        let rt_seq = FAKE_RT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let runtime_dir = PathBuf::from(format!("/tmp/offrig-fk-{}-{rt_seq}", std::process::id()));
         guard.sandboxes.insert(
             id_str,
             FakeSandbox {
                 info: info.clone(),
+                base_dir,
                 workspace_dir,
                 state_dir,
+                runtime_dir,
+                supervisor: None,
+                worker_stop_tx: tokio::sync::watch::channel(false).0,
             },
         );
         Ok(info)
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        let mut guard = self.state.lock().expect("fake provider mutex poisoned");
-        let sb = guard
-            .sandboxes
-            .get_mut(&id.0)
-            .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-        sb.info.state = SandboxState::Running;
+        let (base_dir, runtime_dir, needs_spawn) = {
+            let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+            let sb = guard
+                .sandboxes
+                .get_mut(&id.0)
+                .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
+            sb.info.state = SandboxState::Running;
+            let alive = sb
+                .supervisor
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            (sb.base_dir.clone(), sb.runtime_dir.clone(), !alive)
+        };
+
+        if needs_spawn {
+            let _ = fs::create_dir_all(&runtime_dir);
+            let child = std::process::Command::new(&self.worker_bin)
+                .arg("supervisor")
+                .arg("--background")
+                .arg("--runtime-dir")
+                .arg(&runtime_dir)
+                .arg("--scan-root")
+                .arg(&base_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| {
+                    ProviderError::WorkerSidecar(format!(
+                        "failed spawning fake supervisor `{}`: {err}",
+                        self.worker_bin.display()
+                    ))
+                })?;
+
+            {
+                let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+                if let Some(sb) = guard.sandboxes.get_mut(&id.0) {
+                    sb.supervisor = Some(child);
+                }
+            }
+
+            let sock = runtime_dir.join("supervisor.sock");
+            let status = Command::new(&self.worker_bin)
+                .args(["wait-ready", "--socket"])
+                .arg(&sock)
+                .args(["--timeout-secs", "5"])
+                .status()
+                .await
+                .map_err(|err| ProviderError::WorkerSidecar(err.to_string()))?;
+            if !status.success() {
+                return Err(ProviderError::WorkerSidecar(
+                    "fake supervisor failed to become ready".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -568,17 +668,19 @@ impl Provider for FakeProvider {
             .sandboxes
             .get_mut(&id.0)
             .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
+        sb.stop_supervisor();
         sb.info.state = SandboxState::Stopped;
         Ok(())
     }
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
-        let sb = guard
+        let mut sb = guard
             .sandboxes
             .remove(&id.0)
             .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-        let _ = fs::remove_dir_all(sb.workspace_dir.parent().unwrap_or(&sb.workspace_dir));
+        sb.stop_supervisor();
+        let _ = fs::remove_dir_all(&sb.base_dir);
         Ok(())
     }
 
@@ -646,13 +748,19 @@ impl Provider for FakeProvider {
     }
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
-        let (workspace_dir, state_dir) = {
+        let (base_dir, workspace_dir, state_dir, runtime_dir, mut stop_rx) = {
             let guard = self.state.lock().expect("fake provider mutex poisoned");
             let sb = guard
                 .sandboxes
                 .get(&id.0)
                 .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-            (sb.workspace_dir.clone(), sb.state_dir.clone())
+            (
+                sb.base_dir.clone(),
+                sb.workspace_dir.clone(),
+                sb.state_dir.clone(),
+                sb.runtime_dir.clone(),
+                sb.worker_stop_tx.subscribe(),
+            )
         };
 
         let mut child = Command::new(&self.worker_bin)
@@ -662,6 +770,10 @@ impl Provider for FakeProvider {
                 workspace_dir.to_str().unwrap_or("/workspace"),
                 "--state-dir",
                 state_dir.to_str().unwrap_or("/tmp/offrig-state"),
+                "--runtime-dir",
+                runtime_dir.to_str().unwrap_or("/tmp/offrig-rt"),
+                "--scan-root",
+                base_dir.to_str().unwrap_or("/"),
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -677,9 +789,30 @@ impl Provider for FakeProvider {
 
         let stdout = child.stdout.take().expect("worker stdout was piped");
         let stdin = child.stdin.take().expect("worker stdin was piped");
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let stop_fut = async {
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = drop_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                _ = stop_fut => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                _ = child.wait() => {}
+            }
+        });
         Ok(Box::pin(ChildStdioStream {
             io: tokio::io::join(stdout, stdin),
-            _child: child,
+            _drop_tx: drop_tx,
         }))
     }
 }
@@ -744,7 +877,7 @@ fn now_rfc3339() -> String {
 
 struct ChildStdioStream {
     io: tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>,
-    _child: tokio::process::Child,
+    _drop_tx: tokio::sync::oneshot::Sender<()>,
 }
 
 impl tokio::io::AsyncRead for ChildStdioStream {

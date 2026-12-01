@@ -1144,6 +1144,7 @@ dependencies = [
 name = "offrigd"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "blake3",
  "offrig-protocol",
  "pty-process",

@@ -21,8 +21,9 @@ use crate::provider::{
 use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore, apply_incremental_deps_on_sandbox,
     detect_mise_files, detect_root_lockfiles, ensure_snapshot_not_in_use, parse_older_than,
-    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_snapshot_target,
-    snapshot_info_to_ref, validate_saved_snapshot_name,
+    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_local_deps_auth,
+    resolve_snapshot_target, scan_sandbox_before_save, snapshot_info_to_ref,
+    validate_saved_snapshot_name,
 };
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
@@ -631,7 +632,12 @@ pub async fn run_snap_with_config(
             Ok(out)
         }
 
-        SnapCommand::Save { name, force, .. } => {
+        SnapCommand::Save {
+            name,
+            force,
+            allow_secrets,
+            ..
+        } => {
             validate_saved_snapshot_name(name)?;
             let existing = provider
                 .list_snapshots(&SnapshotFilter {
@@ -650,18 +656,33 @@ pub async fn run_snap_with_config(
             }
 
             let sb = find_current_worktree_sandbox(provider, layout).await?;
-            let caps = provider.probe().await?;
-            let arch = sb.arch.unwrap_or(caps.arch);
-            let meta = SnapshotMeta {
-                kind: SnapshotKind::Saved,
-                name: Some(name.clone()),
-                env_hash: sb.env_hash.clone(),
-                repo: sb.repo_id.clone().or_else(|| Some(layout.repo_id.clone())),
-                lock_hash: sb.effective_lock_hash().map(str::to_owned),
-                arch,
-                source_sandbox: Some(sb.name.clone()),
-            };
-            let captured = provider.capture_snapshot(&sb.id, &meta).await?;
+            let woke_for_scan =
+                scan_sandbox_before_save(provider, &sb, cfg, *allow_secrets, false).await?;
+
+            let capture_res = async {
+                let caps = provider.probe().await?;
+                let arch = sb.arch.unwrap_or(caps.arch);
+                let meta = SnapshotMeta {
+                    kind: SnapshotKind::Saved,
+                    name: Some(name.clone()),
+                    env_hash: sb.env_hash.clone(),
+                    repo: sb.repo_id.clone().or_else(|| Some(layout.repo_id.clone())),
+                    lock_hash: sb.effective_lock_hash().map(str::to_owned),
+                    arch,
+                    source_sandbox: Some(sb.name.clone()),
+                };
+                provider
+                    .capture_snapshot(&sb.id, &meta)
+                    .await
+                    .map_err(OffrigError::from)
+            }
+            .await;
+
+            if woke_for_scan {
+                let _ = provider.stop_sandbox(&sb.id).await;
+            }
+
+            let captured = capture_res?;
             Ok(format!(
                 "Saved Snapshot `{}` ({})\n",
                 captured.tag,
@@ -764,6 +785,7 @@ pub async fn run_snap_with_config(
                     docker_mode: cfg.run.docker,
                     allow_host_docker: rig_cfg.allow_host_docker,
                     quiet_warnings: false,
+                    runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
                 })
                 .await?;
             provider.start_sandbox(&created.id).await?;
@@ -1056,9 +1078,25 @@ pub async fn run_sandbox_with_config(
                 eprintln!("offrig: warning: {w}");
             }
 
+            let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. })
+            {
+                resolve_local_deps_auth(cfg, false).await?
+            } else {
+                (Vec::new(), None)
+            };
+
             // Build/ensure target Snapshots BEFORE deleting the old persistent Sandbox.
             let parent = store
-                .resolve_parent_for_new_sandbox(layout, cfg, &base_ref, &deps_plan, false)
+                .resolve_parent_for_new_sandbox_full(
+                    layout,
+                    cfg,
+                    &base_ref,
+                    &deps_plan,
+                    None,
+                    Some(&deps_secrets),
+                    deps_git_provider.clone(),
+                    false,
+                )
                 .await?;
 
             let existing = provider
@@ -1089,6 +1127,7 @@ pub async fn run_sandbox_with_config(
                     docker_mode: cfg.run.docker,
                     allow_host_docker: rig_cfg.allow_host_docker,
                     quiet_warnings: false,
+                    runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
                 })
                 .await?;
             provider.start_sandbox(&created.id).await?;
@@ -1106,6 +1145,8 @@ pub async fn run_sandbox_with_config(
                     cfg,
                     command,
                     lock_hash,
+                    Some(&deps_secrets),
+                    deps_git_provider,
                     false,
                 )
                 .await?;
@@ -1154,6 +1195,27 @@ pub async fn run_sandbox_with_config(
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| "-".to_string()),
             ))
+        }
+
+        SandboxCommand::Forward {
+            port,
+            reverse_port,
+            no_ports,
+            json,
+            ..
+        } => {
+            crate::runner::forward_with_provider(
+                provider,
+                cfg,
+                layout,
+                &rig,
+                port,
+                reverse_port,
+                *no_ports,
+                *json,
+            )
+            .await?;
+            Ok(String::new())
         }
     }
 }
