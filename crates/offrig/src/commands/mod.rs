@@ -684,6 +684,7 @@ pub async fn run_snap_with_progress(
             ..
         } => {
             validate_saved_snapshot_name(name)?;
+            provider.validate_saved_snapshot_name(name)?;
             let existing = provider
                 .list_snapshots(&SnapshotFilter {
                     kind: Some(SnapshotKind::Saved),
@@ -1293,6 +1294,7 @@ pub async fn run_sandbox_with_progress(
                     },
                 )
                 .await?;
+            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
             Ok(format!(
                 "Resized Sandbox `{}` (cpu={}, memory_mib={})\n",
                 updated.name,

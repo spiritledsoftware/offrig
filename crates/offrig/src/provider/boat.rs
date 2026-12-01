@@ -3,7 +3,7 @@
 //! (`docs/research/boat-dev.md`, `ADR-0016`).
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -32,14 +32,14 @@ use crate::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, DOCKER_APT_GPG_FINGERPRINT, base64_encode, shell_single_quote,
 };
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
-use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
+use crate::provider::sidecar::{ENV_CACHE_DIR, WorkerSidecar, WorkerSidecarLocator};
 use crate::provider::ssh::{ensure_ssh_socket_dir, resolve_ssh_bin, resolve_ssh_keygen_bin};
 use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
-    Provider, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
-    SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind,
-    SnapshotMeta, SnapshotRef, TargetArch, hash_prefix_matches, parse_optional_timeout_env,
-    repo_id_hash8, repo_id_matches,
+    Provider, ProviderDiagnostics, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter,
+    SandboxId, SandboxInfo, SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo,
+    SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch, hash_prefix_matches,
+    parse_optional_timeout_env, repo_id_hash8, repo_id_matches,
 };
 use crate::secrets::{SecretValue, redact_secrets};
 
@@ -114,31 +114,23 @@ pub struct BoatProviderConfig {
     pub ssh_bin: Option<String>,
     pub ssh_keygen_bin: Option<String>,
     pub worker_bin: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
     pub lease_refresh_override: Option<Duration>,
 }
 
-/// Account-level diagnostics returned by [`BoatProvider::diagnose_account`] for
-/// `offrig rig doctor` / `offrig doctor`.
-#[derive(Debug, Clone)]
-pub struct BoatAccountDiagnostics {
-    pub capabilities: RigCapabilities,
-    pub can_start: bool,
-    pub start_blocked_reason: Option<String>,
-    pub billing_status: Option<String>,
-    pub available_tiers: Vec<BoatMachineType>,
-    pub zero_data_retention: Option<bool>,
+#[derive(Debug, Clone, Copy)]
+struct TimeoutBudget {
+    duration: Duration,
+    limit_name: &'static str,
+    env_var: &'static str,
 }
 
-impl BoatAccountDiagnostics {
-    pub fn available_tiers_summary(&self) -> String {
-        if self.available_tiers.is_empty() {
-            "none".to_string()
-        } else {
-            self.available_tiers
-                .iter()
-                .map(|t| t.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+impl TimeoutBudget {
+    fn to_error(self) -> ProviderError {
+        ProviderError::Timeout {
+            limit: self.limit_name,
+            timeout_secs: self.duration.as_secs(),
+            env_var: self.env_var,
         }
     }
 }
@@ -234,7 +226,8 @@ pub fn select_boat_machine_type(
     let max = BoatMachineType::Xlarge;
     Err(ProviderError::InvalidResource(format!(
         "requested resources (cpu={:?}, memory_mib={:?}, disk_mib={:?}) exceed Boat maximum \
-         `xlarge` machine tier ({} vCPU, {} MiB RAM, {} MiB disk)",
+         `xlarge` machine tier ({} vCPU, {} MiB RAM, {} MiB disk); lower `[resources]` in \
+         `offrig.toml` / `~/.config/offrig/config.toml` or `[rigs.<name>].machine_type`",
         spec.cpu,
         spec.memory_mib,
         spec.disk_mib,
@@ -667,6 +660,8 @@ struct SandboxDto {
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
     access: Option<String>,
     #[serde(default)]
     stop: Option<StopOperationDto>,
@@ -807,6 +802,12 @@ pub struct BoatProvider {
     cfg: BoatProviderConfig,
     client: Client,
     timeouts: BoatRuntimeLimits,
+    /// Per-Sandbox effective `ttlSeconds` (honoring `[resources].idle_minutes` via
+    /// `CreateSandboxReq::runtime_policy`, or Boat's reported `ttlSeconds`).
+    sandbox_ttls: Mutex<HashMap<String, Option<u64>>>,
+    /// Minimum positive `ttlSeconds` observed across active Sandboxes (or `u64::MAX` if none)
+    /// so `lease_refresh_interval` never lags behind a shorter `[resources].idle_minutes`.
+    min_active_ttl_secs: AtomicU64,
 }
 
 impl BoatProvider {
@@ -815,7 +816,9 @@ impl BoatProvider {
             && idle > MAX_BOAT_IDLE_MINUTES
         {
             return Err(ProviderError::InvalidResource(format!(
-                "`idle_minutes = {idle}` exceeds Boat maximum of {MAX_BOAT_IDLE_MINUTES} minutes (30 days; set `0` to disable auto-stop)"
+                "`idle_minutes = {idle}` exceeds Boat maximum of {MAX_BOAT_IDLE_MINUTES} minutes \
+                 (30 days; adjust `[rigs.{rig}].idle_minutes` or `[resources].idle_minutes`, or set `0` to disable auto-stop)",
+                rig = cfg.rig_name
             )));
         }
         let timeouts = BoatRuntimeLimits::from_env()?;
@@ -831,7 +834,29 @@ impl BoatProvider {
             cfg,
             client,
             timeouts,
+            sandbox_ttls: Mutex::new(HashMap::new()),
+            min_active_ttl_secs: AtomicU64::new(u64::MAX),
         })
+    }
+
+    fn record_sandbox_ttl(&self, sandbox_id: &str, ttl: Option<u64>) {
+        if let Ok(mut map) = self.sandbox_ttls.lock() {
+            map.insert(sandbox_id.to_string(), ttl);
+        }
+        if let Some(secs) = ttl
+            && secs > 0
+        {
+            self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
+        }
+    }
+
+    fn effective_ttl_for_sandbox(&self, sandbox_id: &str) -> Option<u64> {
+        if let Ok(map) = self.sandbox_ttls.lock()
+            && let Some(recorded) = map.get(sandbox_id)
+        {
+            return *recorded;
+        }
+        self.ttl_seconds()
     }
 
     fn effective_ssh_bin(&self) -> String {
@@ -1123,22 +1148,6 @@ impl BoatProvider {
         (caps, available_tiers)
     }
 
-    /// Run account diagnostics (`GET /limits` + `GET /me`) for `offrig rig doctor`.
-    pub async fn diagnose_account(&self) -> Result<BoatAccountDiagnostics, ProviderError> {
-        let limits = self.fetch_limits("probe").await?;
-        let (capabilities, available_tiers) = Self::capabilities_from_limits(&limits);
-        let me = self.fetch_me().await.ok();
-        let zero_data_retention = me.and_then(|m| m.user).and_then(|u| u.zero_data_retention);
-        Ok(BoatAccountDiagnostics {
-            capabilities,
-            can_start: limits.can_start,
-            start_blocked_reason: limits.start_blocked_reason.or(limits.blocked_reason),
-            billing_status: limits.billing_status,
-            available_tiers,
-            zero_data_retention,
-        })
-    }
-
     async fn check_can_start_and_tier(
         &self,
         tier: Option<BoatMachineType>,
@@ -1196,6 +1205,16 @@ impl BoatProvider {
         }
         let env: SandboxEnvelopeDto = serde_json::from_str(&body)
             .map_err(|err| ProviderError::Other(format!("invalid Boat Sandbox JSON: {err}")))?;
+        if let Ok(mut map) = self.sandbox_ttls.lock()
+            && !map.contains_key(&env.sandbox.id)
+        {
+            map.insert(env.sandbox.id.clone(), env.sandbox.ttl_seconds);
+            if let Some(secs) = env.sandbox.ttl_seconds
+                && secs > 0
+            {
+                self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
+            }
+        }
         Ok(env.sandbox)
     }
 
@@ -1228,9 +1247,7 @@ impl BoatProvider {
     async fn wait_saved_snapshot_ready(
         &self,
         name: &str,
-        timeout: Duration,
-        limit_name: &'static str,
-        env_var: &'static str,
+        budget: TimeoutBudget,
         is_base_build: bool,
     ) -> Result<SavedSnapshotDto, ProviderError> {
         let started = Instant::now();
@@ -1255,12 +1272,8 @@ impl BoatProvider {
                     _ => {}
                 }
             }
-            if started.elapsed() >= timeout {
-                return Err(ProviderError::Timeout {
-                    limit: limit_name,
-                    timeout_secs: timeout.as_secs(),
-                    env_var,
-                });
+            if started.elapsed() >= budget.duration {
+                return Err(budget.to_error());
             }
             tokio::time::sleep(poll_delay(step)).await;
             step += 1;
@@ -1350,7 +1363,8 @@ impl BoatProvider {
     ) -> Result<(), ProviderError> {
         if script.len() > MAX_BOAT_COMMAND_STDIN_BYTES {
             return Err(ProviderError::ImageBuild(format!(
-                "Boat setup script ({} bytes) exceeds boat_command_stdin_limit ({MAX_BOAT_COMMAND_STDIN_BYTES} bytes)",
+                "Boat setup script ({} bytes) exceeds boat_command_stdin_limit ({MAX_BOAT_COMMAND_STDIN_BYTES} bytes, \
+                 Boat `POST /commands` API cap); reduce `[env].setup` or `mise` config files in `offrig.toml`",
                 script.len()
             )));
         }
@@ -1487,20 +1501,20 @@ impl BoatProvider {
                 NotFoundKind::Sandbox(&sandbox_id.0),
             ));
         }
-        let (timeout, limit_name, env_var) = if is_base_build {
-            (
-                self.timeouts.build,
-                "boat_build_timeout",
-                ENV_BOAT_BUILD_TIMEOUT_SECS,
-            )
+        let budget = if is_base_build {
+            TimeoutBudget {
+                duration: self.timeouts.build,
+                limit_name: "boat_build_timeout",
+                env_var: ENV_BOAT_BUILD_TIMEOUT_SECS,
+            }
         } else {
-            (
-                self.timeouts.snapshot,
-                "boat_snapshot_timeout",
-                ENV_BOAT_SNAPSHOT_TIMEOUT_SECS,
-            )
+            TimeoutBudget {
+                duration: self.timeouts.snapshot,
+                limit_name: "boat_snapshot_timeout",
+                env_var: ENV_BOAT_SNAPSHOT_TIMEOUT_SECS,
+            }
         };
-        self.wait_saved_snapshot_ready(snap_name, timeout, limit_name, env_var, is_base_build)
+        self.wait_saved_snapshot_ready(snap_name, budget, is_base_build)
             .await
     }
 
@@ -1513,7 +1527,7 @@ impl BoatProvider {
         let path = format!("/sandboxes/{encoded}/resume");
         let payload = serde_json::to_value(ResumeSandboxBody {
             machine_type: machine_type.map(BoatMachineType::as_str),
-            ttl_seconds: self.ttl_seconds(),
+            ttl_seconds: self.effective_ttl_for_sandbox(&id.0),
         })
         .map_err(|err| ProviderError::Other(format!("failed serializing resume body: {err}")))?;
 
@@ -1914,14 +1928,12 @@ impl BoatProvider {
         &self,
         ssh_config: &Path,
         cmd: &str,
-        timeout: Duration,
-        limit_name: &'static str,
-        env_var: &'static str,
+        budget: TimeoutBudget,
         context: &str,
     ) -> Result<(), ProviderError> {
         let ssh_bin = self.effective_ssh_bin();
         let out = tokio::time::timeout(
-            timeout,
+            budget.duration,
             Command::new(&ssh_bin)
                 .arg("-F")
                 .arg(ssh_config)
@@ -1934,11 +1946,7 @@ impl BoatProvider {
                 .output(),
         )
         .await
-        .map_err(|_| ProviderError::Timeout {
-            limit: limit_name,
-            timeout_secs: timeout.as_secs(),
-            env_var,
-        })?
+        .map_err(|_| budget.to_error())?
         .map_err(|err| {
             ProviderError::Transport(format!("failed running Boat {context} over SSH: {err}"))
         })?;
@@ -2026,9 +2034,11 @@ impl Provider for BoatProvider {
                     let ready = self
                         .wait_saved_snapshot_ready(
                             &target_name,
-                            self.timeouts.build,
-                            "boat_build_timeout",
-                            ENV_BOAT_BUILD_TIMEOUT_SECS,
+                            TimeoutBudget {
+                                duration: self.timeouts.build,
+                                limit_name: "boat_build_timeout",
+                                env_var: ENV_BOAT_BUILD_TIMEOUT_SECS,
+                            },
                             true,
                         )
                         .await?;
@@ -2071,9 +2081,11 @@ impl Provider for BoatProvider {
                             if let Ok(ready_parent) = self
                                 .wait_saved_snapshot_ready(
                                     &parent_name,
-                                    self.timeouts.build,
-                                    "boat_build_timeout",
-                                    ENV_BOAT_BUILD_TIMEOUT_SECS,
+                                    TimeoutBudget {
+                                        duration: self.timeouts.build,
+                                        limit_name: "boat_build_timeout",
+                                        env_var: ENV_BOAT_BUILD_TIMEOUT_SECS,
+                                    },
                                     true,
                                 )
                                 .await
@@ -2225,6 +2237,27 @@ impl Provider for BoatProvider {
         let saved = self
             .trigger_saved_snapshot(sandbox_id, &snap_name, false)
             .await?;
+
+        // When `--force` overwrites a Saved Snapshot whose `env_hash`/`lock_hash` changed,
+        // the new Boat name has a different `<meta25>` prefix. Clean up any superseded
+        // Saved Snapshot carrying the same logical user name so `rollback` stays unambiguous.
+        if meta.kind == SnapshotKind::Saved
+            && let Some(logical_name) = meta.name.as_deref()
+            && let Ok(existing) = self
+                .list_snapshots(&SnapshotFilter {
+                    kind: Some(SnapshotKind::Saved),
+                    repo: meta.repo.clone(),
+                    ..Default::default()
+                })
+                .await
+        {
+            for old in existing {
+                if old.id.0 != saved.name && old.name.as_deref() == Some(logical_name) {
+                    let _ = self.delete_snapshot(&old.id).await;
+                }
+            }
+        }
+
         Ok(SnapshotRef {
             id: SnapshotId(saved.name.clone()),
             tag: saved.name,
@@ -2423,10 +2456,30 @@ impl Provider for BoatProvider {
             truncate_utf8_bytes(&req.snapshot.tag, MAX_BOAT_LABEL_VALUE_BYTES).to_string(),
         );
 
+        let effective_idle = req
+            .runtime_policy
+            .as_ref()
+            .map(|p| p.idle_minutes)
+            .or(self.cfg.idle_minutes);
+        if let Some(idle) = effective_idle
+            && idle > MAX_BOAT_IDLE_MINUTES
+        {
+            return Err(ProviderError::InvalidResource(format!(
+                "`idle_minutes = {idle}` exceeds Boat maximum of {MAX_BOAT_IDLE_MINUTES} minutes \
+                 (30 days; adjust `[resources].idle_minutes` or `[rigs.{rig}].idle_minutes`, or set `0` to disable auto-stop)",
+                rig = self.cfg.rig_name
+            )));
+        }
+        let ttl_seconds = match effective_idle {
+            Some(0) => None,
+            Some(mins) => Some(mins.saturating_mul(60)),
+            None => Some(DEFAULT_REMOTE_IDLE_MINUTES.saturating_mul(60)),
+        };
+
         let payload = serde_json::to_value(CreateSandboxBody {
             machine_type: tier.as_str(),
             from: Some(req.snapshot.id.0.clone()),
-            ttl_seconds: self.ttl_seconds(),
+            ttl_seconds,
             no_env: self.cfg.no_env,
             name: sandbox_name,
             labels,
@@ -2456,6 +2509,7 @@ impl Provider for BoatProvider {
             ProviderError::Other(format!("invalid Boat create_sandbox JSON: {err}"))
         })?;
         let sandbox_id = SandboxId(created_env.sandbox.id);
+        self.record_sandbox_ttl(&sandbox_id.0, ttl_seconds);
         let ready = self.wait_sandbox_ready_and_hydrated(&sandbox_id).await?;
         self.sandbox_dto_to_info(&ready).ok_or_else(|| {
             ProviderError::Other(format!(
@@ -2471,13 +2525,7 @@ impl Provider for BoatProvider {
         if st == "cancelled" {
             return Err(ProviderError::SandboxNotFound(id.0.clone()));
         }
-        if dto.data_expired_at.is_some() {
-            return Err(ProviderError::Other(format!(
-                "Boat Sandbox `{}` disk data expired after 14 days of archival (`dataExpiredAt` is set). \
-                 Recreate it with `offrig sandbox reset` or pass `--recreate`.",
-                id.0
-            )));
-        }
+        check_sandbox_not_expired(&dto)?;
         if matches!(st.as_str(), "ready" | "idle" | "running") {
             if dto.hydrated == Some(false) {
                 self.wait_sandbox_ready_and_hydrated(id).await?;
@@ -2493,13 +2541,7 @@ impl Provider for BoatProvider {
         }
         if st == "archiving" {
             let archived = self.wait_sandbox_archived(id).await?;
-            if archived.data_expired_at.is_some() {
-                return Err(ProviderError::Other(format!(
-                    "Boat Sandbox `{}` disk data expired after 14 days of archival (`dataExpiredAt` is set). \
-                     Recreate it with `offrig sandbox reset` or pass `--recreate`.",
-                    id.0
-                )));
-            }
+            check_sandbox_not_expired(&archived)?;
         }
         self.check_can_start_and_tier(None, "start_sandbox").await?;
         self.resume_sandbox_with_retry(id, None).await?;
@@ -2578,13 +2620,7 @@ impl Provider for BoatProvider {
         if st == "cancelled" {
             return Err(ProviderError::SandboxNotFound(id.0.clone()));
         }
-        if dto.data_expired_at.is_some() {
-            return Err(ProviderError::Other(format!(
-                "Boat Sandbox `{}` disk data expired after 14 days of archival (`dataExpiredAt` is set). \
-                 Recreate it with `offrig sandbox reset` or pass `--recreate`.",
-                id.0
-            )));
-        }
+        check_sandbox_not_expired(&dto)?;
         if matches!(
             st.as_str(),
             "ready" | "idle" | "running" | "init" | "provisioning" | "provisioned" | "cloning"
@@ -2707,7 +2743,8 @@ impl Provider for BoatProvider {
         };
 
         let keygen_bin = self.effective_ssh_keygen_bin();
-        let (priv_key_path, pub_key_line) = ensure_managed_boat_ssh_keypair(&keygen_bin).await?;
+        let (priv_key_path, pub_key_line) =
+            ensure_managed_boat_ssh_keypair(&keygen_bin, self.cfg.cache_dir.as_deref()).await?;
 
         let ssh_resp = self.authorize_ssh_key(id, &pub_key_line).await?;
         let (host, port) = resolve_boat_ssh_endpoint(&ssh_resp)?;
@@ -2755,27 +2792,34 @@ impl Provider for BoatProvider {
                     self.upload_worker_over_ssh(&cfg_guard.config_path, &sidecar)
                         .await?;
                 }
-                if need_supervisor {
-                    let sup_cmd = build_boat_ensure_supervisor_cmd(self.timeouts.ssh.as_secs());
+                if need_supervisor || (enable_dind && need_docker) {
+                    let sup_docker_cmd = build_boat_ensure_supervisor_and_docker_cmd(
+                        enable_dind && need_docker,
+                        self.timeouts.ssh.as_secs(),
+                        self.timeouts.dind.as_secs(),
+                    );
+                    let budget = if enable_dind && need_docker {
+                        TimeoutBudget {
+                            duration: self.timeouts.dind.saturating_add(Duration::from_secs(10)),
+                            limit_name: "boat_dind_timeout",
+                            env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
+                        }
+                    } else {
+                        TimeoutBudget {
+                            duration: self.timeouts.ssh.max(Duration::from_secs(30)),
+                            limit_name: "boat_ssh_timeout",
+                            env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
+                        }
+                    };
                     self.run_ssh_setup_step(
                         &cfg_guard.config_path,
-                        &sup_cmd,
-                        self.timeouts.ssh.max(Duration::from_secs(30)),
-                        "boat_ssh_timeout",
-                        ENV_BOAT_SSH_TIMEOUT_SECS,
-                        "supervisor bootstrap",
-                    )
-                    .await?;
-                }
-                if enable_dind && need_docker {
-                    let docker_cmd = build_boat_ensure_vm_docker_cmd(self.timeouts.dind.as_secs());
-                    self.run_ssh_setup_step(
-                        &cfg_guard.config_path,
-                        &docker_cmd,
-                        self.timeouts.dind.saturating_add(Duration::from_secs(10)),
-                        "boat_dind_timeout",
-                        ENV_BOAT_DIND_TIMEOUT_SECS,
-                        "VM-native Docker startup",
+                        &sup_docker_cmd,
+                        budget,
+                        if enable_dind && need_docker {
+                            "supervisor + VM-native Docker startup"
+                        } else {
+                            "supervisor bootstrap"
+                        },
                     )
                     .await?;
                 }
@@ -2807,12 +2851,19 @@ impl Provider for BoatProvider {
         if let Some(ov) = self.cfg.lease_refresh_override {
             return Some(ov);
         }
-        self.ttl_seconds()
-            .map(|ttl| Duration::from_secs((ttl / 3).clamp(30, 300)))
+        let configured = self.ttl_seconds();
+        let observed = self.min_active_ttl_secs.load(Ordering::Relaxed);
+        let effective_ttl = match (configured, observed != u64::MAX) {
+            (Some(c), true) => Some(c.min(observed)),
+            (Some(c), false) => Some(c),
+            (None, true) => Some(observed),
+            (None, false) => None,
+        };
+        effective_ttl.map(|ttl| Duration::from_secs((ttl / 3).clamp(30, 300)))
     }
 
     async fn refresh_lease(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        let Some(ttl) = self.ttl_seconds() else {
+        let Some(ttl) = self.effective_ttl_for_sandbox(&id.0) else {
             return Ok(());
         };
         let encoded = pct_encode_segment(&id.0);
@@ -2833,6 +2884,68 @@ impl Provider for BoatProvider {
             return Ok(());
         }
         Err(self.map_http_error(status, &body, "refresh_lease", NotFoundKind::Sandbox(&id.0)))
+    }
+
+    async fn diagnose_runtime(&self) -> Result<ProviderDiagnostics, ProviderError> {
+        let limits = self.fetch_limits("probe").await?;
+        let (_, available_tiers) = Self::capabilities_from_limits(&limits);
+        let me = self.fetch_me().await.ok();
+        let zero_data_retention = me.and_then(|m| m.user).and_then(|u| u.zero_data_retention);
+
+        let start_blocked = if !limits.can_start {
+            let reason = limits
+                .start_blocked_reason
+                .as_deref()
+                .or(limits.blocked_reason.as_deref())
+                .or(limits.billing_status.as_deref())
+                .unwrap_or("sandbox starts blocked by account limits/billing");
+            Some((
+                format!("`canStart = false` ({reason})"),
+                Some(
+                    "Check your boat.dev billing/subscription status or organization wallet (`--org` / `BOAT_ORG`)."
+                        .to_string(),
+                ),
+            ))
+        } else {
+            None
+        };
+
+        let compatibility_note = if zero_data_retention == Some(true) {
+            Some((
+                true,
+                "boat.dev account has `zeroDataRetention = true` (stopped Sandboxes cannot be resumed; only active Runs and Saved Snapshots persist)".to_string(),
+                Some(
+                    "Use `--isolated` or disable zero data retention in boat.dev account settings if you want resumable persistent Worktree Sandboxes."
+                        .to_string(),
+                ),
+            ))
+        } else {
+            let tiers = if available_tiers.is_empty() {
+                "none".to_string()
+            } else {
+                available_tiers
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            Some((
+                false,
+                format!(
+                    "boat KVM VM runtime (live_snapshot=yes, resize=yes via stop+resume, available_tiers=[{tiers}])"
+                ),
+                None,
+            ))
+        };
+
+        Ok(ProviderDiagnostics {
+            start_blocked,
+            compatibility_note,
+        })
+    }
+
+    fn validate_saved_snapshot_name(&self, name: &str) -> Result<(), ProviderError> {
+        validate_boat_saved_user_name(name)
     }
 }
 
@@ -3019,9 +3132,15 @@ pub fn render_boat_derived_script(
 // Managed ed25519 keypair, per-stream `known_hosts`, & SSH bootstrap helpers
 // ---------------------------------------------------------------------------
 
-fn ensure_boat_cache_dir() -> Result<PathBuf, ProviderError> {
+fn ensure_boat_cache_dir(cache_dir_override: Option<&Path>) -> Result<PathBuf, ProviderError> {
     let uid = rustix::process::getuid().as_raw();
-    let base = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+    let base = if let Some(explicit) = cache_dir_override {
+        explicit.to_path_buf()
+    } else if let Ok(explicit) = std::env::var(ENV_CACHE_DIR)
+        && !explicit.trim().is_empty()
+    {
+        PathBuf::from(explicit)
+    } else if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.trim().is_empty()
     {
         PathBuf::from(xdg).join("offrig")
@@ -3057,17 +3176,22 @@ fn ensure_boat_cache_dir() -> Result<PathBuf, ProviderError> {
 /// `<cache_dir>/boat_id_ed25519` under an exclusive `flock` (`ADR-0016`).
 async fn ensure_managed_boat_ssh_keypair(
     keygen_bin: &str,
+    cache_dir_override: Option<&Path>,
 ) -> Result<(PathBuf, String), ProviderError> {
     let keygen = keygen_bin.to_string();
-    tokio::task::spawn_blocking(move || ensure_managed_boat_ssh_keypair_blocking(&keygen))
-        .await
-        .map_err(|err| ProviderError::Transport(format!("SSH keygen task failed: {err}")))?
+    let cache_dir = cache_dir_override.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        ensure_managed_boat_ssh_keypair_blocking(&keygen, cache_dir.as_deref())
+    })
+    .await
+    .map_err(|err| ProviderError::Transport(format!("SSH keygen task failed: {err}")))?
 }
 
 fn ensure_managed_boat_ssh_keypair_blocking(
     keygen_bin: &str,
+    cache_dir_override: Option<&Path>,
 ) -> Result<(PathBuf, String), ProviderError> {
-    let dir = ensure_boat_cache_dir()?;
+    let dir = ensure_boat_cache_dir(cache_dir_override)?;
     let uid = rustix::process::getuid().as_raw();
     let lock_path = dir.join("boat_id_ed25519.lock");
     let lock_file = OpenOptions::new()
@@ -3383,29 +3507,94 @@ fn build_boat_upload_worker_cmd(nonce: u64) -> String {
     format!("sh -eu -c {}", shell_single_quote(&body))
 }
 
-fn build_boat_ensure_supervisor_cmd(timeout_secs: u64) -> String {
-    // Runs `offrigd supervisor --background` WITHOUT `--dind` so Boat's VM-native Docker
-    // stays untouched while `supervisor` owns memory guard, RAM-only SecretScan, and Hold cap (`ADR-0016`).
+/// Ensure `offrigd supervisor --background` is running AND, when `ensure_docker` is true,
+/// prefer Boat's VM-native Docker daemon (`systemctl`/`service`), falling back to
+/// `offrigd supervisor --background --dind` ONLY when neither service manager owns Docker
+/// (without launching a competing non-`--dind` supervisor first; `ADR-0016`).
+fn build_boat_ensure_supervisor_and_docker_cmd(
+    ensure_docker: bool,
+    ssh_timeout_secs: u64,
+    dind_timeout_secs: u64,
+) -> String {
     let worker_snippet = resolve_worker_bin_snippet();
-    let inner = format!(
-        "mkdir -p /run/offrig /var/log; \
-         start_sup() {{ \
-           if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
-             return 0; \
-           fi; \
-           nohup \"$2\" supervisor --background --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
-           \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --timeout-secs {timeout_secs}; \
-         }}; \
-         if command -v flock >/dev/null 2>&1; then \
-           exec 9>/run/offrig/supervisor-start.lock; flock -x 9; start_sup \"$1\" \"$2\"; \
-         else \
-           i=0; while ! mkdir /run/offrig/supervisor-start.lockdir 2>/dev/null; do \
-             i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.1; \
-           done; \
-           trap 'rmdir /run/offrig/supervisor-start.lockdir 2>/dev/null || true' EXIT INT TERM; \
-           start_sup \"$1\" \"$2\"; \
-         fi"
-    );
+    let inner = if ensure_docker {
+        format!(
+            "mkdir -p /run/offrig /var/log; \
+             start_sup_only() {{ \
+               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
+                 return 0; \
+               fi; \
+               nohup \"$2\" supervisor --background --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
+               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --timeout-secs {ssh_timeout_secs}; \
+             }}; \
+             start_sup_dind() {{ \
+               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind >/dev/null 2>&1; then \
+                 return 0; \
+               fi; \
+               rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
+               nohup \"$2\" supervisor --background --dind --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
+               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --timeout-secs {dind_timeout_secs}; \
+             }}; \
+             run_boot() {{ \
+               MANAGED=0; \
+               if docker info >/dev/null 2>&1; then \
+                 MANAGED=1; \
+               elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service 2>/dev/null | grep -q docker.service; then \
+                 MANAGED=1; \
+                 systemctl start docker || true; \
+               elif command -v service >/dev/null 2>&1 && [ -x /etc/init.d/docker ]; then \
+                 MANAGED=1; \
+                 service docker start || true; \
+               fi; \
+               if [ \"$MANAGED\" = 1 ]; then \
+                 i=0; max=$(( {dind_timeout_secs} * 2 )); \
+                 ready=0; \
+                 while [ $i -lt $max ]; do \
+                   if [ -S /var/run/docker.sock ]; then \
+                     chmod 0666 /var/run/docker.sock 2>/dev/null || true; \
+                   fi; \
+                   if docker info >/dev/null 2>&1; then ready=1; break; fi; \
+                   i=$((i+1)); sleep 0.5; \
+                 done; \
+                 if [ \"$ready\" != 1 ]; then \
+                   echo 'Boat VM-native Docker daemon did not become ready in time' >&2; return 1; \
+                 fi; \
+                 start_sup_only \"$1\" \"$2\"; \
+               else \
+                 start_sup_dind \"$1\" \"$2\"; \
+               fi; \
+             }}; \
+             if command -v flock >/dev/null 2>&1; then \
+               exec 9>/run/offrig/supervisor-start.lock; flock -x 9; run_boot \"$1\" \"$2\"; \
+             else \
+               i=0; while ! mkdir /run/offrig/supervisor-start.lockdir 2>/dev/null; do \
+                 i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.1; \
+               done; \
+               trap 'rmdir /run/offrig/supervisor-start.lockdir 2>/dev/null || true' EXIT INT TERM; \
+               run_boot \"$1\" \"$2\"; \
+             fi"
+        )
+    } else {
+        format!(
+            "mkdir -p /run/offrig /var/log; \
+             start_sup_only() {{ \
+               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
+                 return 0; \
+               fi; \
+               nohup \"$2\" supervisor --background --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
+               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --timeout-secs {ssh_timeout_secs}; \
+             }}; \
+             if command -v flock >/dev/null 2>&1; then \
+               exec 9>/run/offrig/supervisor-start.lock; flock -x 9; start_sup_only \"$1\" \"$2\"; \
+             else \
+               i=0; while ! mkdir /run/offrig/supervisor-start.lockdir 2>/dev/null; do \
+                 i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.1; \
+               done; \
+               trap 'rmdir /run/offrig/supervisor-start.lockdir 2>/dev/null || true' EXIT INT TERM; \
+               start_sup_only \"$1\" \"$2\"; \
+             fi"
+        )
+    };
     let inner_q = shell_single_quote(&inner);
     let outer = format!(
         "{worker_snippet}; \
@@ -3414,39 +3603,6 @@ fn build_boat_ensure_supervisor_cmd(timeout_secs: u64) -> String {
          $SUDO sh -eu -c {inner_q} _ \"$SOCKET_USER\" \"$WORKER_BIN\""
     );
     format!("sh -eu -c {}", shell_single_quote(&outer))
-}
-
-fn build_boat_ensure_vm_docker_cmd(timeout_secs: u64) -> String {
-    // Prefer VM-native Docker managed by systemd/service; fall back to `supervisor --dind`
-    // only when neither `systemctl` nor `service` manages a Docker daemon (`ADR-0016`).
-    let worker_snippet = resolve_worker_bin_snippet();
-    let body = format!(
-        "{worker_snippet}; \
-         if docker info >/dev/null 2>&1; then exit 0; fi; \
-         SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
-         MANAGED=0; \
-         if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service 2>/dev/null | grep -q docker.service; then \
-           MANAGED=1; \
-           $SUDO systemctl start docker || true; \
-         elif command -v service >/dev/null 2>&1 && [ -x /etc/init.d/docker ]; then \
-           MANAGED=1; \
-           $SUDO service docker start || true; \
-         fi; \
-         if [ \"$MANAGED\" = 1 ]; then \
-           i=0; max=$(( {timeout_secs} * 2 )); \
-           while [ $i -lt $max ]; do \
-             if [ -S /var/run/docker.sock ] && ! [ -w /var/run/docker.sock ]; then \
-               $SUDO chmod 0666 /var/run/docker.sock 2>/dev/null || true; \
-             fi; \
-             if docker info >/dev/null 2>&1; then exit 0; fi; \
-             i=$((i+1)); sleep 0.5; \
-           done; \
-           echo 'Boat VM-native Docker daemon did not become ready in time' >&2; exit 1; \
-         fi; \
-         SOCKET_USER=\"$(id -u):$(id -g)\"; \
-         $SUDO sh -eu -c \"mkdir -p /run/offrig /var/log; nohup \\\"$1\\\" supervisor --background --dind --socket-user \\\"$2\\\" </dev/null >/var/log/offrig-supervisor.log 2>&1 & \\\"$1\\\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --timeout-secs {timeout_secs}\" _ \"$WORKER_BIN\" \"$SOCKET_USER\""
-    );
-    format!("sh -eu -c {}", shell_single_quote(&body))
 }
 
 fn build_boat_exec_worker_cmd() -> String {
@@ -3547,6 +3703,17 @@ impl AsyncWrite for BoatSshStream {
 // Pure helpers (redaction, UUID v4, polling, error parsing, UTF-8 truncation)
 // ---------------------------------------------------------------------------
 
+fn check_sandbox_not_expired(dto: &SandboxDto) -> Result<(), ProviderError> {
+    if dto.data_expired_at.is_some() {
+        return Err(ProviderError::Other(format!(
+            "Boat Sandbox `{}` disk data expired after 14 days of archival (`dataExpiredAt` is set). \
+             Recreate it with `offrig sandbox reset` or pass `--recreate`.",
+            dto.id
+        )));
+    }
+    Ok(())
+}
+
 fn map_boat_sandbox_state(state_lower: &str, data_expired: bool) -> SandboxState {
     if data_expired && matches!(state_lower, "archived" | "archiving") {
         return SandboxState::Other("expired".to_string());
@@ -3599,6 +3766,7 @@ pub fn redact_boat_text(text: &str, api_key: &str, extra: &[&str]) -> String {
     out = redact_prefixed_tokens(&out, "boat_");
     out = redact_query_token(&out, "_token=");
     out = redact_json_field_value(&out, "desktopUrl");
+    out = redact_kv_field_value(&out, "desktopUrl");
     out
 }
 
@@ -3686,6 +3854,63 @@ fn redact_json_field_value(input: &str, field: &str) -> String {
                 if j < bytes.len() && bytes[j] == b'"' {
                     out.push_str("<redacted>\"");
                     rest = &after_key[j + 1..];
+                    continue;
+                }
+            }
+        }
+        rest = after_key;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Redact non-JSON `field="value"`, `field='value'`, `field=value`, and `field: value`
+/// occurrences (for example `desktopUrl="https://..."` in plain error text).
+fn redact_kv_field_value(input: &str, field: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(field) {
+        out.push_str(&rest[..idx + field.len()]);
+        let after_key = &rest[idx + field.len()..];
+        let bytes = after_key.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b'=' || bytes[i] == b':') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                out.push_str(&after_key[..=i]);
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == quote {
+                    out.push_str("<redacted>");
+                    out.push(quote as char);
+                    rest = &after_key[j + 1..];
+                    continue;
+                }
+            } else if i < bytes.len() {
+                let val_len = bytes[i..]
+                    .iter()
+                    .take_while(|b| {
+                        !b.is_ascii_whitespace()
+                            && !matches!(**b, b',' | b')' | b']' | b'}' | b'>' | b'"' | b'\'')
+                    })
+                    .count();
+                if val_len > 0 {
+                    out.push_str(&after_key[..i]);
+                    out.push_str("<redacted>");
+                    rest = &after_key[i + val_len..];
                     continue;
                 }
             }
@@ -3947,12 +4172,56 @@ mod tests {
 
     #[test]
     fn boat_redaction_scrubs_keys_desktop_url_and_query_tokens() {
-        let raw = r#"err with boat_live_secret12345 and "desktopUrl": "https://d.boat.dev/v?_token=tok_abc999&x=1" and ?_token=other_tok_888"#;
+        let raw = r#"err with boat_live_secret12345 and "desktopUrl": "https://d.boat.dev/v?_token=tok_abc999&x=1" and desktopUrl="https://plain.boat.dev/d" and desktopUrl=https://bare.boat.dev/x and ?_token=other_tok_888"#;
         let scrubbed = redact_boat_text(raw, "custom-api-key-999", &[]);
         assert!(!scrubbed.contains("boat_live_secret12345"), "{scrubbed}");
         assert!(!scrubbed.contains("tok_abc999"), "{scrubbed}");
         assert!(!scrubbed.contains("other_tok_888"), "{scrubbed}");
         assert!(!scrubbed.contains("https://d.boat.dev"), "{scrubbed}");
+        assert!(!scrubbed.contains("https://plain.boat.dev"), "{scrubbed}");
+        assert!(!scrubbed.contains("https://bare.boat.dev"), "{scrubbed}");
+    }
+
+    #[test]
+    fn generated_boat_shell_commands_pass_posix_sh_syntax_check() {
+        let scripts = [
+            ("curated_base", render_boat_curated_base_script()),
+            (
+                "curated_derived",
+                render_boat_derived_script(
+                    DockerMode::Dind,
+                    &["jq".to_string()],
+                    &[(
+                        "mise.toml".to_string(),
+                        b"[tools]\nnode = \"22\"\n".to_vec(),
+                    )],
+                    Some("echo hi"),
+                ),
+            ),
+            ("upload_worker", build_boat_upload_worker_cmd(1)),
+            ("bootstrap_off", build_boat_bootstrap_cmd("1:abc", false)),
+            ("bootstrap_dind", build_boat_bootstrap_cmd("1:abc", true)),
+            (
+                "sup_only",
+                build_boat_ensure_supervisor_and_docker_cmd(false, 30, 60),
+            ),
+            (
+                "sup_and_docker",
+                build_boat_ensure_supervisor_and_docker_cmd(true, 30, 60),
+            ),
+            ("exec_worker", build_boat_exec_worker_cmd()),
+        ];
+        for (name, script) in scripts {
+            let out = std::process::Command::new("sh")
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("run sh -n");
+            assert!(
+                out.status.success(),
+                "script `{name}` failed `sh -n`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

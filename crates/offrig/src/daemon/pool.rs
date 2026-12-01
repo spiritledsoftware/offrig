@@ -19,7 +19,7 @@ use crate::daemon::ipc::PooledSessionStatus;
 use crate::error::OffrigError;
 use crate::git_cred::DaemonGitCredentialBridge;
 use crate::provider::{
-    Provider, ProviderRuntimeEnv, SandboxId, build_provider_for_rig_with_overrides,
+    Provider, ProviderRuntimeEnv, SandboxId, build_provider_for_rig_with_test_overrides,
 };
 use crate::sync::WorktreeLayout;
 use crate::sync::git_view::GitObjectHashCache;
@@ -56,7 +56,9 @@ struct CachedProvider {
 pub struct DefaultProviderFactory {
     cred_salt: [u8; 32],
     ssh_bin: Option<String>,
+    ssh_keygen_bin: Option<String>,
     worker_bin: Option<std::path::PathBuf>,
+    cache_dir: Option<std::path::PathBuf>,
     cache: Mutex<HashMap<String, CachedProvider>>,
 }
 
@@ -74,6 +76,17 @@ impl DefaultProviderFactory {
     /// Construct a `DefaultProviderFactory` with explicit `ssh` and `offrigd` worker
     /// binary overrides (for deterministic offline daemon tests).
     pub fn with_overrides(ssh_bin: Option<String>, worker_bin: Option<std::path::PathBuf>) -> Self {
+        Self::with_test_overrides(ssh_bin, None, worker_bin, None)
+    }
+
+    /// Construct a `DefaultProviderFactory` with explicit `ssh`, `ssh-keygen`, `offrigd`,
+    /// and isolated cache-directory overrides for offline daemon tests.
+    pub fn with_test_overrides(
+        ssh_bin: Option<String>,
+        ssh_keygen_bin: Option<String>,
+        worker_bin: Option<std::path::PathBuf>,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"offrig-daemon-salt-v1\0");
         hasher.update(&std::process::id().to_le_bytes());
@@ -87,7 +100,9 @@ impl DefaultProviderFactory {
         Self {
             cred_salt: *hasher.finalize().as_bytes(),
             ssh_bin,
+            ssh_keygen_bin,
             worker_bin,
+            cache_dir,
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -132,11 +147,13 @@ impl ProviderFactory for DefaultProviderFactory {
             }
         }
 
-        let built = build_provider_for_rig_with_overrides(
+        let built = build_provider_for_rig_with_test_overrides(
             rig,
             runtime_env,
             self.ssh_bin.as_deref(),
+            self.ssh_keygen_bin.as_deref(),
             self.worker_bin.as_deref(),
+            self.cache_dir.as_deref(),
         )
         .await?;
         let mut guard = self.cache.lock().await;
@@ -218,6 +235,7 @@ struct SlotInner {
     remote_git_digest: Option<[u8; 32]>,
     last_used_at: Instant,
     last_lease_refresh_at: Instant,
+    lease_backoff_until: Option<Instant>,
 }
 
 /// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
@@ -266,6 +284,7 @@ impl PooledSlot {
                 remote_git_digest: None,
                 last_used_at: now,
                 last_lease_refresh_at: now,
+                lease_backoff_until: None,
             }),
         }
     }
@@ -551,6 +570,9 @@ impl DaemonPool {
             let due = {
                 let guard = slot.inner.lock().await;
                 guard.last_lease_refresh_at.elapsed() >= interval
+                    && guard
+                        .lease_backoff_until
+                        .is_none_or(|until| Instant::now() >= until)
             };
             if !due {
                 continue;
@@ -563,14 +585,20 @@ impl DaemonPool {
                 continue;
             }
             let slot_clone = Arc::clone(&slot);
+            let retry_backoff = interval.min(Duration::from_secs(15));
             tokio::spawn(async move {
                 let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
                 match provider.refresh_lease(&sandbox_id).await {
                     Ok(()) => {
                         let mut guard = slot_clone.inner.lock().await;
                         guard.last_lease_refresh_at = Instant::now();
+                        guard.lease_backoff_until = None;
                     }
                     Err(err) => {
+                        {
+                            let mut guard = slot_clone.inner.lock().await;
+                            guard.lease_backoff_until = Some(Instant::now() + retry_backoff);
+                        }
                         let mut warn_guard =
                             slot_clone.last_lease_warn.lock().expect("lease warn mutex");
                         if warn_guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {

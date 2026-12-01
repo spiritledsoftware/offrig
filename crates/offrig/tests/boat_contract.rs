@@ -202,9 +202,10 @@ elif printf '%s' "$REMOTE_CMD" | grep -q '\.offrigd\.tmp\.'; then
 elif printf '%s' "$REMOTE_CMD" | grep -q 'supervisor --background'; then
   if printf '%s' "$REMOTE_CMD" | grep -q 'systemctl list-unit-files'; then
     touch "$REMOTE_ROOT/docker.ready"
+    touch "$REMOTE_ROOT/sup.ready"
     exit 0
   fi
-  # Assert Boat supervisor bootstrap NEVER passes `--dind` on normal supervisor launch.
+  # Assert Boat supervisor bootstrap NEVER passes `--dind` on non-DinD supervisor launch.
   if printf '%s' "$REMOTE_CMD" | grep -q -- '--dind'; then
     echo "UNEXPECTED_DIND_FLAG_ON_SUPERVISOR" >&2
     exit 98
@@ -293,6 +294,7 @@ struct MockBoatState {
     fail_resize_type_too_small: bool,
     fail_resume_expired_409: bool,
     fail_delete_snapshot_in_progress: bool,
+    fail_lease_patches: bool,
     page_size: usize,
     ssh_endpoint: String,
     machine_ip: String,
@@ -812,6 +814,12 @@ fn handle_mock_boat_request(
 
         if method == "PATCH" && sub.is_empty() {
             st.lease_patches.push((sb_id.clone(), json_body.clone()));
+            if st.fail_lease_patches {
+                return (
+                    500,
+                    json!({ "ok": false, "code": "internal_error", "message": "transient error" }),
+                );
+            }
             if let Some(sb) = st.sandboxes.get_mut(&sb_id) {
                 sb.ttl_seconds = json_body["ttlSeconds"].as_u64();
                 let resp = MockBoatState::sandbox_json(sb);
@@ -1005,6 +1013,7 @@ fn make_provider(
     ssh_bin: Option<String>,
     ssh_keygen_bin: Option<String>,
     worker_bin: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     lease_refresh_override: Option<Duration>,
 ) -> BoatProvider {
     BoatProvider::new(BoatProviderConfig {
@@ -1019,6 +1028,7 @@ fn make_provider(
         ssh_bin,
         ssh_keygen_bin,
         worker_bin,
+        cache_dir,
         lease_refresh_override,
     })
     .unwrap()
@@ -1038,6 +1048,7 @@ async fn boat_curated_base_snapshot_build_cleanup_and_custom_oci_rejection() {
         None,
         BoatMachineType::Default,
         Some(15),
+        None,
         None,
         None,
         None,
@@ -1227,6 +1238,7 @@ async fn boat_tiers_limits_resize_and_409_type_too_small() {
         None,
         None,
         None,
+        None,
     );
 
     // 1-RTT probe succeeds even when `canStart == false` so `status`/`snap prune` remain usable.
@@ -1353,6 +1365,7 @@ async fn boat_snapshot_inventory_63_char_grammar_snap_ls_and_prune() {
         None,
         None,
         None,
+        None,
     );
 
     let tmp = TempDir::new("snap-ls");
@@ -1453,7 +1466,7 @@ async fn boat_snapshot_inventory_63_char_grammar_snap_ls_and_prune() {
         .await
         .unwrap();
 
-    // 28-char Saved name rejected upfront naming Boat's 63-char limit.
+    // 28-char Saved name rejected upfront naming Boat's 63-char limit AND without waking stopped Sandboxes!
     let too_long = provider
         .capture_snapshot(
             &SandboxId("sb_src".to_string()),
@@ -1470,6 +1483,58 @@ async fn boat_snapshot_inventory_63_char_grammar_snap_ls_and_prune() {
         .await
         .unwrap_err();
     assert!(too_long.to_string().contains("63"), "{too_long}");
+
+    // Upfront CLI validation in `offrig snap save` rejects invalid Boat names BEFORE waking stopped VM.
+    let mut cfg_save = ResolvedConfig::default();
+    cfg_save.deps.enabled = false;
+    let save_err = run_snap_with_config(
+        &provider,
+        &cfg_save,
+        &layout,
+        &SnapCommand::Save {
+            name: "a".repeat(28),
+            force: false,
+            allow_secrets: false,
+            rig: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(save_err.to_string().contains("63"), "{save_err}");
+
+    // Overwriting `--force` Saved Snapshot under a changed `lock_hash` deletes the superseded
+    // Boat snapshot so `rollback` sees only 1 entry for logical name `"before-refactor"`.
+    let replaced_ref = provider
+        .capture_snapshot(
+            &SandboxId("sb_src".to_string()),
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                name: Some("before-refactor".to_string()),
+                env_hash: env_hash.to_string(),
+                repo: Some(layout.repo_id.clone()),
+                lock_hash: Some("00000000000011112222333344445555".to_string()),
+                arch: TargetArch::X86_64,
+                source_sandbox: Some("sb_src".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(replaced_ref.id, saved_ref.id);
+    let saved_after_replace = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            repo: Some(layout.repo_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_after_replace.len(),
+        1,
+        "superseded Saved Snapshot must be deleted on overwrite: {saved_after_replace:?}"
+    );
+    assert_eq!(saved_after_replace[0].id, replaced_ref.id);
+    let saved_ref = replaced_ref;
 
     // `list_snapshots` filters out non-offrig and non-ready snapshots and matches repo_id via hash8.
     let repo_snaps = provider
@@ -1532,8 +1597,14 @@ async fn boat_snapshot_inventory_63_char_grammar_snap_ls_and_prune() {
     provider.delete_snapshot(&saved_ref.id).await.unwrap();
     {
         let st = state.lock().unwrap();
-        assert_eq!(st.delete_snapshot_headers.len(), 1);
-        assert_eq!(st.delete_snapshot_headers[0].1, None);
+        assert!(
+            !st.delete_snapshot_headers.is_empty(),
+            "expected at least one snapshot delete"
+        );
+        assert!(
+            st.delete_snapshot_headers.iter().all(|(_, h)| h.is_none()),
+            "DELETE /saved-snapshots must NEVER send X-Ascii-Confirm-Delete"
+        );
     }
 
     // 409 save_in_progress maps to SnapshotInUse.
@@ -1647,6 +1718,7 @@ async fn boat_sandbox_inventory_owner_filter_hydration_expiry_stop_safety_and_de
         None,
         None,
         None,
+        None,
     );
 
     let listed = provider
@@ -1751,6 +1823,7 @@ async fn boat_idempotency_key_org_header_and_redaction() {
         None,
         None,
         None,
+        None,
     );
 
     let req = CreateSandboxReq {
@@ -1809,6 +1882,7 @@ async fn boat_idempotency_key_org_header_and_redaction() {
         None,
         None,
         None,
+        None,
     );
     let auth_err = bad_prov.probe().await.unwrap_err().to_string();
     assert!(!auth_err.contains("boat_bad_secret_xyz"), "{auth_err}");
@@ -1848,6 +1922,7 @@ async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refus
         );
     }
 
+    let cache_dir = tmp.path.join("cache");
     let (base_url, srv) = start_mock_boat_server(Arc::clone(&state)).await;
     let provider = make_provider(
         &base_url,
@@ -1858,6 +1933,7 @@ async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refus
         Some(stub_ssh.to_string_lossy().into_owned()),
         Some(stub_keygen.to_string_lossy().into_owned()),
         Some(fake_elf),
+        Some(cache_dir.clone()),
         Some(Duration::from_millis(80)),
     );
 
@@ -1897,8 +1973,10 @@ async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refus
         "{host_err}"
     );
 
-    // Run with `docker = "dind"`, sleeping 220ms to trigger active-hold lease refresh!
+    // Run with `docker = "dind"` and `[resources].idle_minutes = 3` (180s), sleeping 220ms
+    // to verify `[resources].idle_minutes` flows into both `POST /sandboxes` and `PATCH /sandboxes/{id}`!
     cfg.run.docker = DockerMode::Dind;
+    cfg.resources.idle_minutes = Some(3);
     let args = default_run_args("boat-test", true);
 
     let out = run_with_provider_and_config(
@@ -1941,10 +2019,14 @@ async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refus
             "expected managed ed25519 public key"
         );
         assert!(
+            cache_dir.join("boat_id_ed25519").is_file(),
+            "managed keypair must live in isolated cache_dir"
+        );
+        assert!(
             !st.lease_patches.is_empty(),
             "active --no-daemon Run must refresh lease via PATCH /sandboxes/{{id}}"
         );
-        assert_eq!(st.lease_patches[0].1["ttlSeconds"], 900);
+        assert_eq!(st.lease_patches[0].1["ttlSeconds"], 180);
     }
 
     // Verify VM-native Docker startup was invoked (not supervisor --dind).
@@ -2029,9 +2111,11 @@ async fn boat_daemon_idle_emits_zero_patches_and_rotates_key_without_restart() {
         start_timeout: Duration::from_secs(10),
         max_watches: 4,
     };
-    let factory = Arc::new(DefaultProviderFactory::with_overrides(
+    let factory = Arc::new(DefaultProviderFactory::with_test_overrides(
         Some(stub_ssh.to_string_lossy().into_owned()),
+        Some(stub_keygen.to_string_lossy().into_owned()),
         Some(fake_elf),
+        Some(tmp.path.join("cache")),
     ));
     let server = BoundDaemonServer::bind(dcfg.clone(), factory)
         .unwrap()
@@ -2395,6 +2479,7 @@ async fn boat_daemon_active_run_refreshes_lease_then_stops_when_idle() {
         Some(stub_ssh.to_string_lossy().into_owned()),
         Some(stub_keygen.to_string_lossy().into_owned()),
         Some(fake_elf),
+        Some(tmp.path.join("cache")),
         Some(Duration::from_millis(80)),
     ));
 

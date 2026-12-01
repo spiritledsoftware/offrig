@@ -44,10 +44,10 @@ pub const DEFAULT_SHIM_MIN_FREE_MEMORY_PERCENT: u8 = 20;
 pub const MAX_SHIM_MIN_FREE_MEMORY_PERCENT: u8 = 99;
 pub const FORBIDDEN_SHIM_COMMANDS: &[&str] = &["offrig", "offrigd", "sh", "ssh", "git"];
 
-/// Validate and normalize a Daytona REST API base URL (`http://` or `https://`,
+/// Validate and normalize a hosted **Provider** REST API base URL (`http://` or `https://`,
 /// non-empty host, no whitespace/control chars, no embedded `user:pass@` userinfo,
 /// trailing `/` trimmed).
-pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
+pub fn normalize_api_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("`api_url` must not be empty".to_string());
@@ -93,6 +93,11 @@ pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
+/// Validate and normalize a Daytona REST API base URL.
+pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
+    normalize_api_url(raw)
+}
+
 /// Validate a Daytona region/target identifier or display name (non-empty, printable,
 /// no control characters or newlines; internal spaces are allowed for region names such
 /// as `"Europe West"`).
@@ -113,9 +118,9 @@ pub fn validate_daytona_target(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Validate and normalize a `boat.dev` REST API base URL (same rules as Daytona).
+/// Validate and normalize a `boat.dev` REST API base URL.
 pub fn normalize_boat_api_url(raw: &str) -> Result<String, String> {
-    normalize_daytona_api_url(raw)
+    normalize_api_url(raw)
 }
 
 /// Validate a `boat.dev` organization selector (`X-Boat-Org` header value: org id `team_...`,

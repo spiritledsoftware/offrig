@@ -511,6 +511,28 @@ pub trait Provider: Send + Sync {
     async fn refresh_lease(&self, _id: &SandboxId) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Optional provider-specific account/runtime diagnostics surfaced by `offrig rig doctor`
+    /// and `offrig doctor` without leaking concrete provider types into callers (`AGENTS.md`).
+    async fn diagnose_runtime(&self) -> Result<ProviderDiagnostics, ProviderError> {
+        Ok(ProviderDiagnostics::default())
+    }
+
+    /// Optional provider-specific validation for user-chosen `offrig snap save <name>` names,
+    /// run upfront before waking a stopped **Sandbox** for `SecretScan` (`ADR-0016`).
+    fn validate_saved_snapshot_name(&self, _name: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+/// Optional provider-specific diagnostic findings returned by [`Provider::diagnose_runtime`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderDiagnostics {
+    /// When set, marks `daemon_reachable` as `Fail` even though `probe()` succeeded
+    /// (for example, `boat.dev` `canStart == false` billing/plan blocks): `(detail, hint)`.
+    pub start_blocked: Option<(String, Option<String>)>,
+    /// Optional provider-specific `runtime_compatibility` entry: `(is_warn, detail, hint)`.
+    pub compatibility_note: Option<(bool, String, Option<String>)>,
 }
 
 /// Run `fut` while periodically calling [`Provider::refresh_lease`] on `sandbox_id`
@@ -846,6 +868,20 @@ pub async fn build_provider_for_rig_with_overrides(
     ssh_bin: Option<&str>,
     worker_bin: Option<&std::path::Path>,
 ) -> Result<Arc<dyn Provider>, OffrigError> {
+    build_provider_for_rig_with_test_overrides(rig, runtime_env, ssh_bin, None, worker_bin, None)
+        .await
+}
+
+/// Extended test-override variant accepting `ssh`, `ssh-keygen`, `offrigd` worker, and
+/// isolated cache-directory overrides so offline tests never touch host `~/.cache/offrig`.
+pub async fn build_provider_for_rig_with_test_overrides(
+    rig: &RigConfig,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: Option<&str>,
+    ssh_keygen_bin: Option<&str>,
+    worker_bin: Option<&std::path::Path>,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<Arc<dyn Provider>, OffrigError> {
     match &rig.provider {
         RigProviderConfig::Local { socket } => {
             let transport = Arc::new(
@@ -906,62 +942,46 @@ pub async fn build_provider_for_rig_with_overrides(
             })?;
             Ok(Arc::new(provider))
         }
-        RigProviderConfig::Boat { .. } => {
-            let provider =
-                build_boat_provider_for_rig(rig, runtime_env, ssh_bin, worker_bin).await?;
+        RigProviderConfig::Boat {
+            api_key,
+            api_url,
+            org,
+            machine_type,
+            no_env,
+        } => {
+            let (eff_url, eff_org) = crate::config::resolve_boat_endpoint(
+                api_url.as_deref(),
+                org.as_deref(),
+                runtime_env,
+            )?;
+            let key_source = effective_boat_api_key_source(api_key.as_ref());
+            let resolved_key = match &runtime_env.boat_api_key {
+                Some(k) => k.clone(),
+                None => {
+                    let resolver = LocalSecretResolver::new();
+                    resolver
+                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
+                        .await?
+                }
+            };
+            let provider = BoatProvider::new(BoatProviderConfig {
+                rig_name: rig.name.clone(),
+                api_url: eff_url,
+                api_key: resolved_key,
+                api_key_descriptor: key_source.descriptor(),
+                org: eff_org,
+                machine_type: machine_type.unwrap_or_default(),
+                idle_minutes: rig.idle_minutes,
+                no_env: *no_env,
+                ssh_bin: ssh_bin.map(str::to_string),
+                ssh_keygen_bin: ssh_keygen_bin.map(str::to_string),
+                worker_bin: worker_bin.map(PathBuf::from),
+                cache_dir: cache_dir.map(PathBuf::from),
+                lease_refresh_override: None,
+            })?;
             Ok(Arc::new(provider))
         }
     }
-}
-
-/// Construct a concrete [`BoatProvider`] for a `boat` **Rig** (used both by
-/// [`build_provider_for_rig_with_overrides`] and `offrig rig doctor` account diagnostics).
-pub(crate) async fn build_boat_provider_for_rig(
-    rig: &RigConfig,
-    runtime_env: &ProviderRuntimeEnv,
-    ssh_bin: Option<&str>,
-    worker_bin: Option<&std::path::Path>,
-) -> Result<BoatProvider, OffrigError> {
-    let RigProviderConfig::Boat {
-        api_key,
-        api_url,
-        org,
-        machine_type,
-        no_env,
-    } = &rig.provider
-    else {
-        return Err(OffrigError::Config(format!(
-            "Rig `{}` is not a `boat` Rig",
-            rig.name
-        )));
-    };
-    let (eff_url, eff_org) =
-        crate::config::resolve_boat_endpoint(api_url.as_deref(), org.as_deref(), runtime_env)?;
-    let key_source = effective_boat_api_key_source(api_key.as_ref());
-    let resolved_key = match &runtime_env.boat_api_key {
-        Some(k) => k.clone(),
-        None => {
-            let resolver = LocalSecretResolver::new();
-            resolver
-                .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
-                .await?
-        }
-    };
-    let provider = BoatProvider::new(BoatProviderConfig {
-        rig_name: rig.name.clone(),
-        api_url: eff_url,
-        api_key: resolved_key,
-        api_key_descriptor: key_source.descriptor(),
-        org: eff_org,
-        machine_type: machine_type.unwrap_or_default(),
-        idle_minutes: rig.idle_minutes,
-        no_env: *no_env,
-        ssh_bin: ssh_bin.map(str::to_string),
-        ssh_keygen_bin: None,
-        worker_bin: worker_bin.map(PathBuf::from),
-        lease_refresh_override: None,
-    })?;
-    Ok(provider)
 }
 
 #[cfg(test)]

@@ -95,6 +95,7 @@ fn live_provider_from_env() -> BoatProvider {
         ssh_bin: None,
         ssh_keygen_bin: None,
         worker_bin: None,
+        cache_dir: None,
         lease_refresh_override: None,
     })
     .expect("construct BoatProvider")
@@ -193,14 +194,12 @@ async fn live_boat_probe_and_diagnostics() {
     assert!(caps.supports_live_snapshot);
 
     let diag = provider
-        .diagnose_account()
+        .diagnose_runtime()
         .await
-        .expect("diagnose boat.dev account");
+        .expect("diagnose boat.dev runtime");
     eprintln!(
-        "boat live probe: canStart={} tiers=[{}] zeroDataRetention={:?}",
-        diag.can_start,
-        diag.available_tiers_summary(),
-        diag.zero_data_retention
+        "boat live probe: start_blocked={:?} compatibility_note={:?}",
+        diag.start_blocked, diag.compatibility_note
     );
 }
 
