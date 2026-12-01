@@ -298,13 +298,21 @@ impl PooledSlot {
 
         let _conn_guard = self.connect_lock.lock().await;
         // Double-check after acquiring connect_lock in case a peer just connected.
-        {
+        let stale_old = {
             let mut guard = self.inner.lock().await;
             if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
                 guard.last_used_at = Instant::now();
                 return Ok((session, true));
             }
+            guard.remote_manifest_digest = None;
+            guard.remote_git_digest = None;
+            guard.session.take()
+        };
+        if let Some(old) = stale_old {
+            let _ = old.shutdown().await;
         }
+        // Evict any tunnels bound to a previous dead/closed session before connecting a fresh one.
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
 
         let session =
             connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
@@ -380,16 +388,19 @@ impl PooledSlot {
     }
 
     pub async fn shutdown(&self) {
-        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
         let old = {
             let mut guard = self.inner.lock().await;
             guard.remote_manifest_digest = None;
             guard.remote_git_digest = None;
             guard.session.take()
         };
+        // Shut down the WorkerSession BEFORE acquiring `bind_gate` in `drop_sandbox_tunnels`
+        // so any in-flight tunnel RPC on a wedged session aborts immediately and cannot re-insert
+        // bindings after the sweep completes.
         if let Some(session) = old {
             let _ = session.shutdown().await;
         }
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
     }
 
     async fn status(&self) -> PooledSessionStatus {

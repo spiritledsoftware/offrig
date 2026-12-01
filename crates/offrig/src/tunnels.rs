@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use offrig_protocol::{
     ClientInboundHandler, ErrorCode, ErrorFrame, GitCredentialRequest, GitCredentialResponse,
@@ -208,17 +208,29 @@ fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
+fn is_same_live_session(owner: &Weak<WorkerSession>, current: &Arc<WorkerSession>) -> bool {
+    owner
+        .upgrade()
+        .is_some_and(|s| Arc::ptr_eq(&s, current) && !s.is_closed())
+}
+
+fn is_owner_session_alive(owner: &Weak<WorkerSession>) -> bool {
+    owner.upgrade().is_some_and(|s| !s.is_closed())
+}
+
 struct ActiveForward {
     binding_id: u64,
     sandbox_key: String,
+    session: Weak<WorkerSession>,
     remote_port: u16,
     refcount: usize,
-    abort: tokio::task::AbortHandle,
+    task: tokio::task::JoinHandle<()>,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 
 struct ActiveReverse {
     bind_id: u64,
+    session: Weak<WorkerSession>,
     local_port: u16,
     refcount: usize,
 }
@@ -261,7 +273,7 @@ impl TunnelState {
                     && let Some(removed) = self.forwards.remove(&spec.local_port)
                 {
                     let _ = removed.cancel.send(true);
-                    removed.abort.abort();
+                    removed.task.abort();
                     forwards_changed = true;
                 }
             }
@@ -356,8 +368,22 @@ impl TunnelManager {
 
         // 1. Acquire forward listeners (`127.0.0.1:<local_port>` -> `0x05` `remote_port`).
         for &spec in forwards {
+            let mut evicted_task: Option<tokio::task::JoinHandle<()>> = None;
             let bind_decision: Result<Option<u64>, String> = {
                 let mut st = self.state.lock().unwrap();
+                let stale_existing = st.forwards.get(&spec.local_port).is_some_and(|existing| {
+                    if existing.sandbox_key == sandbox_key {
+                        !is_same_live_session(&existing.session, &session)
+                    } else {
+                        !is_owner_session_alive(&existing.session)
+                    }
+                });
+                if stale_existing && let Some(removed) = st.forwards.remove(&spec.local_port) {
+                    let _ = removed.cancel.send(true);
+                    removed.task.abort();
+                    evicted_task = Some(removed.task);
+                }
+
                 if let Some(existing) = st.forwards.get_mut(&spec.local_port) {
                     if existing.sandbox_key == sandbox_key
                         && existing.remote_port == spec.remote_port
@@ -381,6 +407,10 @@ impl TunnelManager {
                     Ok(None)
                 }
             };
+            if let Some(task) = evicted_task {
+                // Ensure the evicted listener task finishes dropping its OS socket before rebind.
+                let _ = task.await;
+            }
             let existing_binding_id = match bind_decision {
                 Ok(v) => v,
                 Err(msg) => {
@@ -467,9 +497,10 @@ impl TunnelManager {
                     ActiveForward {
                         binding_id: new_id,
                         sandbox_key: sandbox_key.clone(),
+                        session: Arc::downgrade(&session),
                         remote_port: spec.remote_port,
                         refcount: 1,
-                        abort: task.abort_handle(),
+                        task,
                         cancel: cancel_tx,
                     },
                 );
@@ -492,6 +523,16 @@ impl TunnelManager {
             let key = (sandbox_key.clone(), spec.remote_port);
             let bind_decision: Result<(u64, bool), String> = {
                 let mut st = self.state.lock().unwrap();
+                if st
+                    .reverses
+                    .get(&key)
+                    .is_some_and(|existing| !is_same_live_session(&existing.session, &session))
+                    && let Some(removed) = st.reverses.remove(&key)
+                    && let Some(bind_entry) = st.bind_table.remove(&removed.bind_id)
+                {
+                    let _ = bind_entry.cancel.send(true);
+                }
+
                 if let Some(existing) = st.reverses.get_mut(&key) {
                     if existing.local_port == spec.local_port {
                         existing.refcount += 1;
@@ -580,6 +621,7 @@ impl TunnelManager {
                     key,
                     ActiveReverse {
                         bind_id,
+                        session: Arc::downgrade(&session),
                         local_port: spec.local_port,
                         refcount: 1,
                     },
@@ -644,38 +686,46 @@ impl TunnelManager {
     /// onto a closing session after the sweep completes.
     pub async fn drop_sandbox_tunnels(&self, sandbox_key: &str) {
         let _gate = self.bind_gate.lock().await;
-        let mut st = self.state.lock().unwrap();
-        let fwd_ports: Vec<u16> = st
-            .forwards
-            .iter()
-            .filter(|(_, f)| f.sandbox_key == sandbox_key)
-            .map(|(p, _)| *p)
-            .collect();
-        for p in fwd_ports {
-            if let Some(removed) = st.forwards.remove(&p) {
-                let _ = removed.cancel.send(true);
-                removed.abort.abort();
+        let evicted_tasks = {
+            let mut st = self.state.lock().unwrap();
+            let fwd_ports: Vec<u16> = st
+                .forwards
+                .iter()
+                .filter(|(_, f)| f.sandbox_key == sandbox_key)
+                .map(|(p, _)| *p)
+                .collect();
+            let mut tasks = Vec::with_capacity(fwd_ports.len());
+            for p in fwd_ports {
+                if let Some(removed) = st.forwards.remove(&p) {
+                    let _ = removed.cancel.send(true);
+                    removed.task.abort();
+                    tasks.push(removed.task);
+                }
             }
-        }
-        let rev_keys: Vec<(String, u16)> = st
-            .reverses
-            .keys()
-            .filter(|(k, _)| k == sandbox_key)
-            .cloned()
-            .collect();
-        for key in rev_keys {
-            st.reverses.remove(&key);
-        }
-        let bind_ids: Vec<u64> = st
-            .bind_table
-            .iter()
-            .filter(|(_, entry)| entry.sandbox_key == sandbox_key)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in bind_ids {
-            if let Some(bind_entry) = st.bind_table.remove(&id) {
-                let _ = bind_entry.cancel.send(true);
+            let rev_keys: Vec<(String, u16)> = st
+                .reverses
+                .keys()
+                .filter(|(k, _)| k == sandbox_key)
+                .cloned()
+                .collect();
+            for key in rev_keys {
+                st.reverses.remove(&key);
             }
+            let bind_ids: Vec<u64> = st
+                .bind_table
+                .iter()
+                .filter(|(_, entry)| entry.sandbox_key == sandbox_key)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in bind_ids {
+                if let Some(bind_entry) = st.bind_table.remove(&id) {
+                    let _ = bind_entry.cancel.send(true);
+                }
+            }
+            tasks
+        };
+        for task in evicted_tasks {
+            let _ = task.await;
         }
     }
 
@@ -979,9 +1029,10 @@ mod tests {
             ActiveForward {
                 binding_id: 20,
                 sandbox_key: "sb-1".to_string(),
+                session: Weak::new(),
                 remote_port: fwd_spec.remote_port,
                 refcount: 1,
-                abort: dummy_task.abort_handle(),
+                task: dummy_task,
                 cancel: fwd_cancel,
             },
         );
@@ -989,6 +1040,7 @@ mod tests {
             ("sb-1".to_string(), rev_spec.remote_port),
             ActiveReverse {
                 bind_id: 21,
+                session: Weak::new(),
                 local_port: rev_spec.local_port,
                 refcount: 1,
             },

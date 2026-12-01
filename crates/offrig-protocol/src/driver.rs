@@ -196,7 +196,7 @@ where
     let driver_closed = Arc::clone(&closed);
     let join = tokio::spawn(async move {
         let _closed_guard = ClosedGuard {
-            closed: driver_closed,
+            closed: Arc::clone(&driver_closed),
         };
         let mut pending_open: Option<oneshot::Sender<Result<YamuxStream, ProtocolError>>> = None;
         let mut close_waiter: Option<oneshot::Sender<Result<(), ProtocolError>>> = None;
@@ -207,6 +207,7 @@ where
             loop {
                 // Always check close requests first so Close can never deadlock behind pending_open.
                 if !closing && let Poll::Ready(Some(tx)) = close_rx.poll_recv(cx) {
+                    driver_closed.store(true, Ordering::Release);
                     if let Some(open_waiter) = pending_open.take() {
                         let _ = open_waiter.send(Err(ProtocolError::SessionClosed));
                     }
@@ -218,6 +219,7 @@ where
                     match connection.poll_close(cx) {
                         Poll::Ready(res) => {
                             let mapped = res.map_err(|e| map_yamux_error(e, &driver_limits));
+                            driver_closed.store(true, Ordering::Release);
                             if let Some(tx) = close_waiter.take() {
                                 let _ = tx.send(match &mapped {
                                     Ok(()) => Ok(()),
