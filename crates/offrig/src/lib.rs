@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod error;
 pub mod git_cred;
 pub mod loopback;
+pub mod progress;
 pub mod provider;
 pub mod runner;
 pub mod secrets;

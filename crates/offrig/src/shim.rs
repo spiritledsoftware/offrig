@@ -1484,6 +1484,9 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         .collect();
     let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
     daemon_req.provider_env = provider_env.clone();
+    // Respect `[shim].quiet` / `OFFRIG_SHIM_QUIET` for stderr phase progress without setting
+    // `daemon_req.quiet` (so interactive git credentials and OOM warnings stay intact).
+    daemon_req.suppress_progress = quiet;
 
     let remote_result = execute_shim_remote(
         &rig_cfg,

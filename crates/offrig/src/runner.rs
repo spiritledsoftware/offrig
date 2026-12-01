@@ -34,6 +34,10 @@ use crate::git_cred::{
     ChannelGitCredentialProvider, GitCredCallbackSender, GitCredentialProvider,
     LocalGitCredentialProvider,
 };
+use crate::progress::{
+    ProgressEvent, ProgressPhase, ProgressSink, ProgressTiming, render_progress_event,
+    run_phase_with_heartbeat, run_phase_with_heartbeat_and_events,
+};
 use crate::provider::{
     CreateSandboxReq, Provider, ProviderError, ProviderRuntimeEnv, ResourceSpec, RigCapabilities,
     SandboxFilter, SandboxId, SandboxInfo, SandboxKind, SandboxState, SnapshotRef,
@@ -42,7 +46,7 @@ use crate::provider::{
 use crate::secrets::{LocalSecretResolver, SecretResolver, SecretValue, resolve_named_secrets};
 use crate::snapshot::{
     DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan,
-    run_deps_command_on_session_with_run_id,
+    run_deps_command_on_session_with_events,
 };
 use crate::sync::writeback::{WritebackOptions, WritebackOutcome, skipped_writeback_stats};
 use crate::sync::{LocalManifest, SyncEngine, SyncStats, WorktreeLayout};
@@ -156,10 +160,13 @@ pub enum RunInputControl {
     ClientDisconnected,
 }
 
-/// Shared execution sink streaming warnings, sync/write-back events, and raw stdio
+/// Shared execution sink streaming progress, warnings, sync/write-back events, and raw stdio
 /// identically for direct `--no-daemon` mode and **Local daemon** IPC mode.
 #[async_trait]
 pub trait ExecutionSink: Send {
+    async fn progress(&mut self, _event: ProgressEvent) -> Result<(), OffrigError> {
+        Ok(())
+    }
     async fn warning(&mut self, message: String) -> Result<(), OffrigError>;
     async fn sync_complete(&mut self, sandbox: &str, stats: &SyncStats) -> Result<(), OffrigError>;
     async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError>;
@@ -173,6 +180,24 @@ pub trait ExecutionSink: Send {
         sandbox: &str,
         stats: &WritebackStats,
     ) -> Result<(), OffrigError>;
+}
+
+/// Bridge adapting any `&mut dyn ExecutionSink` to the narrow [`ProgressSink`] seam.
+struct ExecutionProgressSink<'a>(&'a mut dyn ExecutionSink);
+
+#[async_trait]
+impl ProgressSink for ExecutionProgressSink<'_> {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        self.0.progress(event).await
+    }
+
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        self.0.warning(message).await
+    }
+
+    async fn oom_event(&mut self, sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
+        self.0.oom_event(sandbox, event).await
+    }
 }
 
 /// Structured error returned by [`execute_run_core`] preserving telemetry context.
@@ -283,6 +308,7 @@ pub fn build_daemon_run_request(
         pull_globs: args.pull.clone(),
         conflict_policy,
         quiet: args.json.is_some(),
+        suppress_progress: args.json.is_some(),
         capture_streams: args.json == Some(JsonMode::Summary),
         emit_stream_events: args.json == Some(JsonMode::Stream),
     })
@@ -395,7 +421,7 @@ pub async fn sync_pull_with_provider(
         conflict_policy,
         quiet,
     };
-    let mut sink = LocalTerminalSink::new(None, rig, &[], quiet);
+    let mut sink = LocalTerminalSink::new(None, rig, &[], quiet, quiet, None);
     execute_sync_pull_core(provider, None, req, &mut sink)
         .await
         .map_err(|e| e.error)
@@ -497,19 +523,26 @@ async fn execute_prepared_with_provider_inner(
     let effective_rig = req.rig.clone();
     let cmd = req.cmd.clone();
     let quiet = req.quiet;
+    let suppress_progress = req.suppress_progress;
     let stdin_closed = req.stdin_closed;
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
-    let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
-        RawTerminalGuard::enter()
-    } else {
-        None
-    };
+    let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
+        io_cfg,
+        stdin_closed,
+        use_pty,
+        print_signal_notice: !quiet,
+        input_tx,
+    });
 
-    let stdin_pump = spawn_local_stdin_pump(io_cfg, stdin_closed, use_pty, input_tx.clone());
-    let signal_pump = spawn_local_signal_pump(use_pty, io_cfg.stdin_is_tty, !quiet, input_tx);
-
-    let mut sink = LocalTerminalSink::new(args.json, &effective_rig, &cmd, quiet);
+    let mut sink = LocalTerminalSink::new(
+        args.json,
+        &effective_rig,
+        &cmd,
+        quiet,
+        suppress_progress,
+        Some(deferred_input),
+    );
     let res = execute_run_core_with_git_callbacks(
         provider,
         None,
@@ -521,11 +554,7 @@ async fn execute_prepared_with_provider_inner(
     )
     .await;
 
-    if let Some(h) = stdin_pump {
-        h.abort();
-    }
-    signal_pump.abort();
-    drop(_raw_guard);
+    sink.deactivate_input();
     let remote_command_started = sink.remote_command_started;
     let result = match sink.finish_streams() {
         Ok(()) => Ok(res),
@@ -604,6 +633,7 @@ async fn execute_daemon_stream_inner(
     let effective_rig = req.rig.clone();
     let cmd = req.cmd.clone();
     let quiet = req.quiet;
+    let suppress_progress = req.suppress_progress;
     let stdin_closed = req.stdin_closed;
 
     let (mut reader, writer) = stream.into_split();
@@ -622,15 +652,14 @@ async fn execute_daemon_stream_inner(
         }
     }
 
-    let _raw_guard = if use_pty && io_cfg.stdin_is_tty {
-        RawTerminalGuard::enter()
-    } else {
-        None
-    };
-
     let (input_tx, mut input_rx) = mpsc::channel::<RunInputControl>(32);
-    let stdin_pump = spawn_local_stdin_pump(io_cfg, stdin_closed, use_pty, input_tx.clone());
-    let signal_pump = spawn_local_signal_pump(use_pty, io_cfg.stdin_is_tty, !quiet, input_tx);
+    let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
+        io_cfg,
+        stdin_closed,
+        use_pty,
+        print_signal_notice: !quiet,
+        input_tx,
+    });
 
     let writer_for_ctl = Arc::clone(&writer);
     let ctl_limits = limits.clone();
@@ -674,7 +703,14 @@ async fn execute_daemon_stream_inner(
         }
     });
 
-    let mut sink = LocalTerminalSink::new(args.json, &effective_rig, &cmd, quiet);
+    let mut sink = LocalTerminalSink::new(
+        args.json,
+        &effective_rig,
+        &cmd,
+        quiet,
+        suppress_progress,
+        Some(deferred_input),
+    );
     let mut outcome: Option<Result<RunExecutionResult, Box<CoreRunError>>> = None;
     let mut git_tasks = tokio::task::JoinSet::new();
 
@@ -693,6 +729,9 @@ async fn execute_daemon_stream_inner(
                         OffrigError::Sync(format!("malformed DaemonEvent frame: {err}"))
                     })?;
                     match ev {
+                        DaemonEvent::Progress { event } => {
+                            sink.progress(event).await?;
+                        }
                         DaemonEvent::Warning { message } => {
                             sink.warning(message).await?;
                         }
@@ -776,13 +815,9 @@ async fn execute_daemon_stream_inner(
     }
     .await;
 
-    if let Some(h) = stdin_pump {
-        h.abort();
-    }
-    signal_pump.abort();
+    sink.deactivate_input();
     forward_task.abort();
     git_tasks.abort_all();
-    drop(_raw_guard);
     let remote_command_started = sink.remote_command_started;
     let finish_res = sink.finish_streams();
 
@@ -847,6 +882,11 @@ pub async fn sync_pull_via_daemon_stream(
         let ev: DaemonEvent = rmp_serde::from_slice(&payload)
             .map_err(|err| OffrigError::Sync(format!("malformed DaemonEvent frame: {err}")))?;
         match ev {
+            DaemonEvent::Progress { event } => {
+                if !quiet {
+                    eprintln!("{}", render_progress_event(&event));
+                }
+            }
             DaemonEvent::Warning { message } => {
                 if !quiet {
                     eprintln!("offrig: warning: {message}");
@@ -973,9 +1013,34 @@ pub async fn execute_run_core_with_git_callbacks(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonRunRequest,
+    input_rx: mpsc::Receiver<RunInputControl>,
+    git_cred_tx: Option<GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    execute_run_core_with_timing(
+        provider,
+        pool,
+        req,
+        input_rx,
+        git_cred_tx,
+        git_provider_override,
+        ProgressTiming::default(),
+        sink,
+    )
+    .await
+}
+
+/// Extended **Run** core with injectable [`ProgressTiming`] for deterministic progress tests.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_run_core_with_timing(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonRunRequest,
     mut input_rx: mpsc::Receiver<RunInputControl>,
     git_cred_tx: Option<GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
     let started = Instant::now();
@@ -1016,8 +1081,11 @@ pub async fn execute_run_core_with_git_callbacks(
         .map_err(early_err)?;
     let base_spec = plan_base_snapshot(&req.layout.root, &req.config, caps.arch, false, false)
         .map_err(early_err)?;
-    let store = SnapshotStore::new(provider);
-    let base_ref = store.ensure_base(&base_spec).await.map_err(early_err)?;
+    let store = SnapshotStore::with_timing(provider, timing);
+    let base_ref = store
+        .ensure_base_with_progress(&base_spec, &mut ExecutionProgressSink(sink))
+        .await
+        .map_err(early_err)?;
     let deps_plan = resolve_deps_plan(
         &req.layout.root,
         &req.config.deps,
@@ -1062,6 +1130,7 @@ pub async fn execute_run_core_with_git_callbacks(
         req.isolated,
         req.recreate,
         req.quiet,
+        timing,
         sink,
     )
     .await
@@ -1080,6 +1149,7 @@ pub async fn execute_run_core_with_git_callbacks(
         git_cred_tx,
         git_provider_override,
         &mut input_rx,
+        timing,
         sink,
     )
     .await;
@@ -1100,6 +1170,17 @@ pub async fn execute_sync_pull_core(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonSyncPullRequest,
+    sink: &mut dyn ExecutionSink,
+) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
+    execute_sync_pull_core_with_timing(provider, pool, req, ProgressTiming::default(), sink).await
+}
+
+/// Same as [`execute_sync_pull_core`] with injectable [`ProgressTiming`].
+pub async fn execute_sync_pull_core_with_timing(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonSyncPullRequest,
+    timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
     let early_err = |err: OffrigError| {
@@ -1136,15 +1217,26 @@ pub async fn execute_sync_pull_core(
     };
 
     if sandbox.state != SandboxState::Running {
-        if !req.quiet && sandbox.state == SandboxState::Archived {
-            let notice = format!("offrig: unarchiving Sandbox `{}`...\n", sandbox.name);
-            sink.stderr(notice.as_bytes()).await.map_err(early_err)?;
-        }
-        provider
-            .start_sandbox(&sandbox.id)
-            .await
-            .map_err(OffrigError::from)
-            .map_err(early_err)?;
+        let phase = if sandbox.state == SandboxState::Archived {
+            ProgressPhase::UnarchiveSandbox
+        } else {
+            ProgressPhase::StartSandbox
+        };
+        run_phase_with_heartbeat(
+            &mut ExecutionProgressSink(sink),
+            phase,
+            Some(sandbox.name.clone()),
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                provider
+                    .start_sandbox(&sandbox.id)
+                    .await
+                    .map_err(OffrigError::from)
+            },
+        )
+        .await
+        .map_err(early_err)?;
     }
 
     let sandbox_name = sandbox.name.clone();
@@ -1178,8 +1270,41 @@ pub async fn execute_sync_pull_core(
         let _run_guard = p.begin_run(Some(Arc::clone(&slot)));
         let _sync_gate = slot.lock_sync_gate().await;
 
-        let (mut session, was_reused) =
-            slot.get_or_connect(provider, &sandbox.id)
+        let (mut session, was_reused) = if let Some(warm) = slot.try_get_warm_session().await {
+            (warm, true)
+        } else {
+            run_phase_with_heartbeat(
+                &mut ExecutionProgressSink(sink),
+                ProgressPhase::BootstrapWorker,
+                None,
+                timing.grace,
+                timing.heartbeat,
+                slot.get_or_connect(provider, &sandbox.id),
+            )
+            .await
+            .map_err(|error| {
+                Box::new(CoreSyncPullError {
+                    error,
+                    sandbox: Some(sandbox_name.clone()),
+                    writeback: None,
+                })
+            })?
+        };
+
+        let first = sync_engine
+            .apply_writeback(&session, &req.layout.root, &wb_opts, None)
+            .await;
+
+        let outcome = match first {
+            Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
+                session = run_phase_with_heartbeat(
+                    &mut ExecutionProgressSink(sink),
+                    ProgressPhase::BootstrapWorker,
+                    None,
+                    timing.grace,
+                    timing.heartbeat,
+                    slot.reconnect_after_transport_error(provider, &sandbox.id, &session),
+                )
                 .await
                 .map_err(|error| {
                     Box::new(CoreSyncPullError {
@@ -1188,23 +1313,6 @@ pub async fn execute_sync_pull_core(
                         writeback: None,
                     })
                 })?;
-
-        let first = sync_engine
-            .apply_writeback(&session, &req.layout.root, &wb_opts, None)
-            .await;
-
-        let outcome = match first {
-            Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
-                session = slot
-                    .reconnect_after_transport_error(provider, &sandbox.id, &session)
-                    .await
-                    .map_err(|error| {
-                        Box::new(CoreSyncPullError {
-                            error,
-                            sandbox: Some(sandbox_name.clone()),
-                            writeback: None,
-                        })
-                    })?;
                 sync_engine
                     .apply_writeback(&session, &req.layout.root, &wb_opts, None)
                     .await
@@ -1228,15 +1336,22 @@ pub async fn execute_sync_pull_core(
         }
         outcome
     } else {
-        let session = connect_worker_session(provider, &sandbox.id)
-            .await
-            .map_err(|error| {
-                Box::new(CoreSyncPullError {
-                    error,
-                    sandbox: Some(sandbox_name.clone()),
-                    writeback: None,
-                })
-            })?;
+        let session = run_phase_with_heartbeat(
+            &mut ExecutionProgressSink(sink),
+            ProgressPhase::BootstrapWorker,
+            None,
+            timing.grace,
+            timing.heartbeat,
+            connect_worker_session(provider, &sandbox.id),
+        )
+        .await
+        .map_err(|error| {
+            Box::new(CoreSyncPullError {
+                error,
+                sandbox: Some(sandbox_name.clone()),
+                writeback: None,
+            })
+        })?;
         let res = sync_engine
             .apply_writeback(&session, &req.layout.root, &wb_opts, None)
             .await;
@@ -1288,13 +1403,14 @@ async fn acquire_sandbox_for_run(
     isolated: bool,
     recreate: bool,
     quiet: bool,
+    timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<AcquiredSandbox, OffrigError> {
     let rig = rig_cfg.name.as_str();
     let runtime_policy = Some(cfg.effective_runtime_policy(rig_cfg));
     if isolated {
         let parent = store
-            .resolve_parent_for_new_sandbox_full(
+            .resolve_parent_for_new_sandbox_with_progress(
                 layout,
                 cfg,
                 base_ref,
@@ -1303,31 +1419,45 @@ async fn acquire_sandbox_for_run(
                 Some(deps_secrets),
                 git_provider,
                 quiet,
+                &mut ExecutionProgressSink(sink),
             )
             .await?;
-        let created = provider
-            .create_sandbox(&CreateSandboxReq {
-                kind: SandboxKind::Isolated,
-                snapshot: parent.snapshot,
-                worktree_hash: layout.worktree_hash.clone(),
-                worktree_path: layout.root.to_string_lossy().into_owned(),
-                repo_id: layout.repo_id.clone(),
-                repo_slug: layout.repo_slug.clone(),
-                lock_hash: parent.initial_lock_hash,
-                resources: cfg.resources.to_resource_spec(),
-                docker_mode: cfg.run.docker,
-                allow_host_docker: rig_cfg.allow_host_docker,
-                quiet_warnings: quiet,
-                runtime_policy,
-            })
-            .await?;
-        let iso_id = created.id.clone();
-        if let Err(err) = provider.start_sandbox(&iso_id).await {
-            let _ =
-                tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
+        let create_req = CreateSandboxReq {
+            kind: SandboxKind::Isolated,
+            snapshot: parent.snapshot,
+            worktree_hash: layout.worktree_hash.clone(),
+            worktree_path: layout.root.to_string_lossy().into_owned(),
+            repo_id: layout.repo_id.clone(),
+            repo_slug: layout.repo_slug.clone(),
+            lock_hash: parent.initial_lock_hash,
+            resources: cfg.resources.to_resource_spec(),
+            docker_mode: cfg.run.docker,
+            allow_host_docker: rig_cfg.allow_host_docker,
+            quiet_warnings: quiet,
+            runtime_policy,
+        };
+        let created = run_phase_with_heartbeat(
+            &mut ExecutionProgressSink(sink),
+            ProgressPhase::CreateSandbox,
+            None,
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                let created = provider.create_sandbox(&create_req).await?;
+                let iso_id = created.id.clone();
+                if let Err(err) = provider.start_sandbox(&iso_id).await {
+                    let _ = tokio::time::timeout(
+                        ISOLATED_CLEANUP_TIMEOUT,
+                        provider.delete_sandbox(&iso_id),
+                    )
                     .await;
-            return Err(err.into());
-        }
+                    return Err(err.into());
+                }
+                Ok(created)
+            },
+        )
+        .await?;
+        let iso_id = created.id.clone();
         return Ok(AcquiredSandbox {
             sandbox: created,
             ephemeral_id: Some(iso_id),
@@ -1360,7 +1490,7 @@ async fn acquire_sandbox_for_run(
             }
         }
         let parent = store
-            .resolve_parent_for_new_sandbox_full(
+            .resolve_parent_for_new_sandbox_with_progress(
                 layout,
                 cfg,
                 base_ref,
@@ -1369,6 +1499,7 @@ async fn acquire_sandbox_for_run(
                 Some(deps_secrets),
                 git_provider,
                 quiet,
+                &mut ExecutionProgressSink(sink),
             )
             .await?;
         for old in existing {
@@ -1377,23 +1508,33 @@ async fn acquire_sandbox_for_run(
             }
             provider.delete_sandbox(&old.id).await?;
         }
-        let created = provider
-            .create_sandbox(&CreateSandboxReq {
-                kind: SandboxKind::Sandbox,
-                snapshot: parent.snapshot,
-                worktree_hash: layout.worktree_hash.clone(),
-                worktree_path: layout.root.to_string_lossy().into_owned(),
-                repo_id: layout.repo_id.clone(),
-                repo_slug: layout.repo_slug.clone(),
-                lock_hash: parent.initial_lock_hash,
-                resources: cfg.resources.to_resource_spec(),
-                docker_mode: cfg.run.docker,
-                allow_host_docker: rig_cfg.allow_host_docker,
-                quiet_warnings: quiet,
-                runtime_policy,
-            })
-            .await?;
-        provider.start_sandbox(&created.id).await?;
+        let create_req = CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: parent.snapshot,
+            worktree_hash: layout.worktree_hash.clone(),
+            worktree_path: layout.root.to_string_lossy().into_owned(),
+            repo_id: layout.repo_id.clone(),
+            repo_slug: layout.repo_slug.clone(),
+            lock_hash: parent.initial_lock_hash,
+            resources: cfg.resources.to_resource_spec(),
+            docker_mode: cfg.run.docker,
+            allow_host_docker: rig_cfg.allow_host_docker,
+            quiet_warnings: quiet,
+            runtime_policy,
+        };
+        let created = run_phase_with_heartbeat(
+            &mut ExecutionProgressSink(sink),
+            ProgressPhase::CreateSandbox,
+            None,
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                let created = provider.create_sandbox(&create_req).await?;
+                provider.start_sandbox(&created.id).await?;
+                Ok(created)
+            },
+        )
+        .await?;
         return Ok(AcquiredSandbox {
             sandbox: created,
             ephemeral_id: None,
@@ -1435,11 +1576,25 @@ async fn acquire_sandbox_for_run(
             sink.warning(msg).await?;
         }
         if sb.state != SandboxState::Running {
-            if !quiet && sb.state == SandboxState::Archived {
-                let notice = format!("offrig: unarchiving Sandbox `{}`...\n", sb.name);
-                sink.stderr(notice.as_bytes()).await?;
-            }
-            provider.start_sandbox(&sb.id).await?;
+            let phase = if sb.state == SandboxState::Archived {
+                ProgressPhase::UnarchiveSandbox
+            } else {
+                ProgressPhase::StartSandbox
+            };
+            run_phase_with_heartbeat(
+                &mut ExecutionProgressSink(sink),
+                phase,
+                Some(sb.name.clone()),
+                Duration::ZERO,
+                timing.heartbeat,
+                async {
+                    provider
+                        .start_sandbox(&sb.id)
+                        .await
+                        .map_err(OffrigError::from)
+                },
+            )
+            .await?;
         }
         return Ok(AcquiredSandbox {
             sandbox: sb,
@@ -1450,7 +1605,7 @@ async fn acquire_sandbox_for_run(
     }
 
     let parent = store
-        .resolve_parent_for_new_sandbox_full(
+        .resolve_parent_for_new_sandbox_with_progress(
             layout,
             cfg,
             base_ref,
@@ -1459,25 +1614,36 @@ async fn acquire_sandbox_for_run(
             Some(deps_secrets),
             git_provider,
             quiet,
+            &mut ExecutionProgressSink(sink),
         )
         .await?;
-    let created = provider
-        .create_sandbox(&CreateSandboxReq {
-            kind: SandboxKind::Sandbox,
-            snapshot: parent.snapshot,
-            worktree_hash: layout.worktree_hash.clone(),
-            worktree_path: layout.root.to_string_lossy().into_owned(),
-            repo_id: layout.repo_id.clone(),
-            repo_slug: layout.repo_slug.clone(),
-            lock_hash: parent.initial_lock_hash,
-            resources: cfg.resources.to_resource_spec(),
-            docker_mode: cfg.run.docker,
-            allow_host_docker: rig_cfg.allow_host_docker,
-            quiet_warnings: quiet,
-            runtime_policy,
-        })
-        .await?;
-    provider.start_sandbox(&created.id).await?;
+    let create_req = CreateSandboxReq {
+        kind: SandboxKind::Sandbox,
+        snapshot: parent.snapshot,
+        worktree_hash: layout.worktree_hash.clone(),
+        worktree_path: layout.root.to_string_lossy().into_owned(),
+        repo_id: layout.repo_id.clone(),
+        repo_slug: layout.repo_slug.clone(),
+        lock_hash: parent.initial_lock_hash,
+        resources: cfg.resources.to_resource_spec(),
+        docker_mode: cfg.run.docker,
+        allow_host_docker: rig_cfg.allow_host_docker,
+        quiet_warnings: quiet,
+        runtime_policy,
+    };
+    let created = run_phase_with_heartbeat(
+        &mut ExecutionProgressSink(sink),
+        ProgressPhase::CreateSandbox,
+        None,
+        Duration::ZERO,
+        timing.heartbeat,
+        async {
+            let created = provider.create_sandbox(&create_req).await?;
+            provider.start_sandbox(&created.id).await?;
+            Ok(created)
+        },
+    )
+    .await?;
     Ok(AcquiredSandbox {
         sandbox: created,
         ephemeral_id: None,
@@ -1598,6 +1764,7 @@ async fn execute_on_acquired_sandbox_core(
     git_cred_tx: Option<GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
     input_rx: &mut mpsc::Receiver<RunInputControl>,
+    timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
     let sandbox = acquired.sandbox.clone();
@@ -1649,6 +1816,7 @@ async fn execute_on_acquired_sandbox_core(
         &acquired,
         git_cred_tx.as_ref(),
         git_provider_override,
+        timing,
         sink,
     )
     .await
@@ -2101,6 +2269,7 @@ async fn perform_pre_run_setup(
     acquired: &AcquiredSandbox,
     git_cred_tx: Option<&GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<PreRunSetup, OffrigError> {
     let _sync_gate = match &slot {
@@ -2123,7 +2292,19 @@ async fn perform_pre_run_setup(
 
     // Acquire or connect WorkerSession (with 1-shot pre-Run reconnect on reused warm session).
     let (mut session, was_reused, tunnels, sandbox_key) = if let Some(ref s) = slot {
-        let (sess, reused) = s.get_or_connect(provider, &acquired.sandbox.id).await?;
+        let (sess, reused) = if let Some(warm) = s.try_get_warm_session().await {
+            (warm, true)
+        } else {
+            run_phase_with_heartbeat(
+                &mut ExecutionProgressSink(sink),
+                ProgressPhase::BootstrapWorker,
+                None,
+                timing.grace,
+                timing.heartbeat,
+                s.get_or_connect(provider, &acquired.sandbox.id),
+            )
+            .await?
+        };
         let mgr = pool.map(|p| p.tunnels()).unwrap_or_else(TunnelManager::new);
         (sess, reused, mgr, s.sandbox_key())
     } else {
@@ -2142,8 +2323,15 @@ async fn perform_pre_run_setup(
         };
         let handler =
             SessionClientInboundHandler::new(sb_key.clone(), git_prov, Arc::clone(&local_tunnels));
-        let sess =
-            connect_worker_session_with_handler(provider, &acquired.sandbox.id, handler).await?;
+        let sess = run_phase_with_heartbeat(
+            &mut ExecutionProgressSink(sink),
+            ProgressPhase::BootstrapWorker,
+            None,
+            timing.grace,
+            timing.heartbeat,
+            connect_worker_session_with_handler(provider, &acquired.sandbox.id, handler),
+        )
+        .await?;
         (sess, false, local_tunnels, sb_key)
     };
 
@@ -2160,6 +2348,7 @@ async fn perform_pre_run_setup(
         acquired,
         local_manifest.as_deref(),
         git_cred_tx,
+        timing,
         sink,
     )
     .await;
@@ -2168,9 +2357,15 @@ async fn perform_pre_run_setup(
         Ok(stats) => stats,
         Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
             if let Some(ref s) = slot {
-                session = s
-                    .reconnect_after_transport_error(provider, &acquired.sandbox.id, &session)
-                    .await?;
+                session = run_phase_with_heartbeat(
+                    &mut ExecutionProgressSink(sink),
+                    ProgressPhase::BootstrapWorker,
+                    None,
+                    timing.grace,
+                    timing.heartbeat,
+                    s.reconnect_after_transport_error(provider, &acquired.sandbox.id, &session),
+                )
+                .await?;
                 run_pre_command_sync_and_deps(
                     &session,
                     pool,
@@ -2182,6 +2377,7 @@ async fn perform_pre_run_setup(
                     acquired,
                     local_manifest.as_deref(),
                     git_cred_tx,
+                    timing,
                     sink,
                 )
                 .await?
@@ -2216,6 +2412,7 @@ async fn run_pre_command_sync_and_deps(
     acquired: &AcquiredSandbox,
     local_manifest: Option<&LocalManifest>,
     git_cred_tx: Option<&GitCredCallbackSender>,
+    timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<Option<SyncStats>, OffrigError> {
     // Push current dynamic lifecycle + memory-guard policy onto existing/reused Sandboxes (`ADR-0014`).
@@ -2229,17 +2426,48 @@ async fn run_pre_command_sync_and_deps(
 
     let sync_stats = if let Some(manifest) = local_manifest {
         let sync_started = Instant::now();
-        let (stats, skipped_symlinks, committed_digest) = sync_engine
-            .push_manifest(
-                session,
-                &req.layout.root,
-                manifest,
-                known_ws_digest,
-                sync_started,
+        let (stats, skipped_symlinks, committed_digest, new_git_digest, git_warnings) =
+            run_phase_with_heartbeat(
+                &mut ExecutionProgressSink(sink),
+                ProgressPhase::SyncWorktree,
+                None,
+                timing.grace,
+                timing.heartbeat,
+                async {
+                    let (stats, skipped_symlinks, committed_digest) = sync_engine
+                        .push_manifest(
+                            session,
+                            &req.layout.root,
+                            manifest,
+                            known_ws_digest,
+                            sync_started,
+                        )
+                        .await?;
+                    // Synthesize and push isolated read-only `.git/` view via `SyncEngine`.
+                    let (new_git_digest, git_warnings) = sync_engine
+                        .sync_git_view(
+                            session,
+                            &req.layout.root,
+                            &req.layout.worktree_hash,
+                            req.config.sync.git,
+                            req.config.sync.git_max_bytes,
+                            known_git_digest,
+                        )
+                        .await?;
+                    Ok((
+                        stats,
+                        skipped_symlinks,
+                        committed_digest,
+                        new_git_digest,
+                        git_warnings,
+                    ))
+                },
             )
             .await?;
+
         if let Some(s) = slot {
             s.set_remote_manifest_digest(Some(committed_digest)).await;
+            s.set_remote_git_digest(new_git_digest).await;
         }
         if !skipped_symlinks.is_empty() {
             sink.warning(format!(
@@ -2248,21 +2476,6 @@ async fn run_pre_command_sync_and_deps(
                 skipped_symlinks.join(", ")
             ))
             .await?;
-        }
-
-        // Synthesize and push isolated read-only `.git/` view via `SyncEngine`.
-        let (new_git_digest, git_warnings) = sync_engine
-            .sync_git_view(
-                session,
-                &req.layout.root,
-                &req.layout.worktree_hash,
-                req.config.sync.git,
-                req.config.sync.git_max_bytes,
-                known_git_digest,
-            )
-            .await?;
-        if let Some(s) = slot {
-            s.set_remote_git_digest(new_git_digest).await;
         }
         for w in git_warnings {
             sink.warning(w).await?;
@@ -2274,14 +2487,42 @@ async fn run_pre_command_sync_and_deps(
         None
     };
 
-    // Handle Layer-2 incremental dependency update using CLI-resolved `req.deps_env` and `req.deps_secrets`.
+    // Handle incremental dependency update inside Sandbox using CLI-resolved `req.deps_env` and `req.deps_secrets`.
     if let DepsPlan::Active {
         command: deps_cmd,
         lock_hash: target_lock_hash,
         ..
     } = deps_plan
     {
-        let run_incremental = async {
+        let should_run_incremental = if acquired.needs_incremental_deps {
+            true
+        } else if !acquired.is_newly_created {
+            let effective_applied = session
+                .server_hello()
+                .applied_lock_hash
+                .as_deref()
+                .or_else(|| acquired.sandbox.effective_lock_hash());
+            if !effective_applied.is_some_and(|h| hash_prefix_matches(h, target_lock_hash.as_str()))
+            {
+                if req.config.deps.auto_update {
+                    true
+                } else {
+                    sink.warning(format!(
+                        "lockfile changed since Sandbox `{sandbox_name}` was prepared; \
+                         reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
+                         or run `offrig sandbox reset`)."
+                    ))
+                    .await?;
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if should_run_incremental {
             let deps_secrets_wire: Vec<(String, String)> = req
                 .deps_secrets
                 .iter()
@@ -2295,53 +2536,31 @@ async fn run_pre_command_sync_and_deps(
                 }
                 _ => None,
             };
-            run_deps_command_on_session_with_run_id(
-                session,
-                deps_run_id,
-                deps_cmd,
-                req.deps_env.clone(),
-                deps_secrets_wire,
-                git_enabled,
-                req.quiet,
+            let sb_name_owned = sandbox_name.clone();
+            let deps_env = req.deps_env.clone();
+            run_phase_with_heartbeat_and_events(
+                &mut ExecutionProgressSink(sink),
+                ProgressPhase::UpdateDepsIncremental,
+                Some(sb_name_owned.clone()),
+                Duration::ZERO,
+                timing.heartbeat,
+                |side_tx| async move {
+                    run_deps_command_on_session_with_events(
+                        session,
+                        deps_run_id,
+                        deps_cmd,
+                        deps_env,
+                        deps_secrets_wire,
+                        git_enabled,
+                        &sb_name_owned,
+                        Some(&side_tx),
+                    )
+                    .await?;
+                    session.record_lock_hash(target_lock_hash.clone()).await?;
+                    Ok(())
+                },
             )
             .await?;
-            session.record_lock_hash(target_lock_hash.clone()).await?;
-            Ok::<(), OffrigError>(())
-        };
-
-        if acquired.needs_incremental_deps {
-            if !req.quiet {
-                sink.warning(format!(
-                    "updating dependencies incrementally in `{sandbox_name}`..."
-                ))
-                .await?;
-            }
-            run_incremental.await?;
-        } else if !acquired.is_newly_created {
-            let effective_applied = session
-                .server_hello()
-                .applied_lock_hash
-                .as_deref()
-                .or_else(|| acquired.sandbox.effective_lock_hash());
-            if !effective_applied.is_some_and(|h| hash_prefix_matches(h, target_lock_hash.as_str()))
-            {
-                if req.config.deps.auto_update {
-                    if !req.quiet {
-                        sink.warning(format!(
-                            "lockfile changed; running `[deps].command` incrementally in `{sandbox_name}`..."
-                        ))
-                        .await?;
-                    }
-                    run_incremental.await?;
-                } else {
-                    sink.warning(format!(
-                        "lockfile changed since Sandbox `{sandbox_name}` was prepared; \
-                         reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
-                         or run `offrig sandbox reset`)."
-                    ))
-                    .await?;
-                }
-            }
         }
     }
 
@@ -2358,14 +2577,101 @@ fn is_reconnectable_transport_error(err: &OffrigError) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Local terminal sink + local stdin/signal pumps
+// Local terminal sink + deferred TTY/stdin/signal activation
 // ---------------------------------------------------------------------------
+
+struct LocalInputActivationConfig {
+    io_cfg: RunIoConfig,
+    stdin_closed: bool,
+    use_pty: bool,
+    print_signal_notice: bool,
+    input_tx: mpsc::Sender<RunInputControl>,
+}
+
+struct ActiveLocalInput {
+    _raw_guard: Option<RawTerminalGuard>,
+    stdin_pump: Option<tokio::task::JoinHandle<()>>,
+    signal_pump: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveLocalInput {
+    fn drop(&mut self) {
+        if let Some(h) = self.stdin_pump.take() {
+            h.abort();
+        }
+        self.signal_pump.abort();
+    }
+}
+
+/// Defers entering raw terminal mode, stdin pumping, and signal interception until
+/// `RunStarted` fires so pre-run stderr progress never staircases and Ctrl-C isn't
+/// swallowed during cold Snapshot builds or Sandbox startup.
+struct DeferredLocalInput {
+    config: Option<LocalInputActivationConfig>,
+    active: Option<ActiveLocalInput>,
+}
+
+impl DeferredLocalInput {
+    fn new(config: LocalInputActivationConfig) -> Self {
+        Self {
+            config: Some(config),
+            active: None,
+        }
+    }
+
+    fn activate(&mut self) {
+        let Some(cfg) = self.config.take() else {
+            return;
+        };
+        let raw_guard = if cfg.use_pty && cfg.io_cfg.stdin_is_tty {
+            RawTerminalGuard::enter()
+        } else {
+            None
+        };
+        if cfg.use_pty && cfg.io_cfg.stdin_is_tty {
+            let sz = query_terminal_size(true);
+            let _ = cfg.input_tx.try_send(RunInputControl::ResizePty {
+                cols: sz.cols,
+                rows: sz.rows,
+            });
+        }
+        let stdin_pump = spawn_local_stdin_pump(
+            cfg.io_cfg,
+            cfg.stdin_closed,
+            cfg.use_pty,
+            cfg.input_tx.clone(),
+        );
+        let signal_pump = spawn_local_signal_pump(
+            cfg.use_pty,
+            cfg.io_cfg.stdin_is_tty,
+            cfg.print_signal_notice,
+            cfg.input_tx,
+        );
+        self.active = Some(ActiveLocalInput {
+            _raw_guard: raw_guard,
+            stdin_pump,
+            signal_pump,
+        });
+    }
+
+    fn deactivate(&mut self) {
+        self.config = None;
+        self.active = None;
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+}
 
 struct LocalTerminalSink {
     json_mode: Option<JsonMode>,
     rig: String,
     cmd: Vec<String>,
     quiet: bool,
+    suppress_progress: bool,
+    deferred_input: Option<DeferredLocalInput>,
     remote_command_started: bool,
     stdout: tokio::io::Stdout,
     stderr: tokio::io::Stderr,
@@ -2374,17 +2680,36 @@ struct LocalTerminalSink {
 }
 
 impl LocalTerminalSink {
-    fn new(json_mode: Option<JsonMode>, rig: &str, cmd: &[String], quiet: bool) -> Self {
+    fn new(
+        json_mode: Option<JsonMode>,
+        rig: &str,
+        cmd: &[String],
+        quiet: bool,
+        suppress_progress: bool,
+        deferred_input: Option<DeferredLocalInput>,
+    ) -> Self {
         Self {
             json_mode,
             rig: rig.to_string(),
             cmd: cmd.to_vec(),
             quiet,
+            suppress_progress,
+            deferred_input,
             remote_command_started: false,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
             stdout_carry: Utf8StreamCarry::default(),
             stderr_carry: Utf8StreamCarry::default(),
+        }
+    }
+
+    fn should_emit_progress(&self) -> bool {
+        !self.suppress_progress && self.json_mode.is_none()
+    }
+
+    fn deactivate_input(&mut self) {
+        if let Some(ref mut input) = self.deferred_input {
+            input.deactivate();
         }
     }
 
@@ -2405,6 +2730,13 @@ impl LocalTerminalSink {
 
 #[async_trait]
 impl ExecutionSink for LocalTerminalSink {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        if self.should_emit_progress() {
+            eprintln!("{}", render_progress_event(&event));
+        }
+        Ok(())
+    }
+
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         if !self.quiet {
             eprintln!("offrig: warning: {message}");
@@ -2426,6 +2758,9 @@ impl ExecutionSink for LocalTerminalSink {
 
     async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError> {
         self.remote_command_started = true;
+        if let Some(ref mut input) = self.deferred_input {
+            input.activate();
+        }
         if self.json_mode == Some(JsonMode::Stream) {
             emit_ndjson(&StreamEvent::RunStart {
                 schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -2750,6 +3085,9 @@ pub enum ForwardStopSignal {
 /// Sink receiving lifecycle events from [`execute_forward_core`].
 #[async_trait]
 pub trait ForwardSink: Send {
+    async fn progress(&mut self, _event: ProgressEvent) -> Result<(), OffrigError> {
+        Ok(())
+    }
     async fn warning(&mut self, message: String) -> Result<(), OffrigError>;
     async fn ready(
         &mut self,
@@ -2764,6 +3102,24 @@ pub trait ForwardSink: Send {
         reason: &str,
         hold_cap_minutes: Option<u64>,
     ) -> Result<(), OffrigError>;
+}
+
+/// Bridge adapting any `&mut dyn ForwardSink` to the narrow [`ProgressSink`] seam.
+struct ForwardProgressSink<'a>(&'a mut dyn ForwardSink);
+
+#[async_trait]
+impl ProgressSink for ForwardProgressSink<'_> {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        self.0.progress(event).await
+    }
+
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        self.0.warning(message).await
+    }
+
+    async fn oom_event(&mut self, _sandbox: &str, _event: &OomEvent) -> Result<(), OffrigError> {
+        Ok(())
+    }
 }
 
 /// Local terminal / `--json` NDJSON sink for `offrig sandbox forward`.
@@ -2783,9 +3139,16 @@ impl LocalForwardSink {
 
 #[async_trait]
 impl ForwardSink for LocalForwardSink {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        if !self.json {
+            eprintln!("{}", render_progress_event(&event));
+        }
+        Ok(())
+    }
+
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         if !self.json {
-            eprintln!("offrig: {message}");
+            eprintln!("offrig: warning: {message}");
         }
         Ok(())
     }
@@ -2897,7 +3260,27 @@ pub async fn execute_forward_core(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonForwardRequest,
+    stop_rx: mpsc::Receiver<ForwardStopSignal>,
+    sink: &mut dyn ForwardSink,
+) -> Result<(), OffrigError> {
+    execute_forward_core_with_timing(
+        provider,
+        pool,
+        req,
+        stop_rx,
+        ProgressTiming::default(),
+        sink,
+    )
+    .await
+}
+
+/// Same as [`execute_forward_core`] with injectable [`ProgressTiming`].
+pub async fn execute_forward_core_with_timing(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonForwardRequest,
     mut stop_rx: mpsc::Receiver<ForwardStopSignal>,
+    timing: ProgressTiming,
     sink: &mut dyn ForwardSink,
 ) -> Result<(), OffrigError> {
     if req.forward_ports.is_empty() && req.reverse_ports.is_empty() {
@@ -2930,11 +3313,25 @@ pub async fn execute_forward_core(
     };
 
     if sandbox.state != SandboxState::Running {
-        if sandbox.state == SandboxState::Archived {
-            sink.warning(format!("unarchiving Sandbox `{}`...", sandbox.name))
-                .await?;
-        }
-        provider.start_sandbox(&sandbox.id).await?;
+        let phase = if sandbox.state == SandboxState::Archived {
+            ProgressPhase::UnarchiveSandbox
+        } else {
+            ProgressPhase::StartSandbox
+        };
+        run_phase_with_heartbeat(
+            &mut ForwardProgressSink(sink),
+            phase,
+            Some(sandbox.name.clone()),
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                provider
+                    .start_sandbox(&sandbox.id)
+                    .await
+                    .map_err(OffrigError::from)
+            },
+        )
+        .await?;
     }
 
     let (slot, session, tunnels, sandbox_key) = if let Some(ref p) = pool {
@@ -2946,13 +3343,31 @@ pub async fn execute_forward_core(
                 &req.layout.worktree_hash,
             )
             .await;
-        let (mut sess, was_reused) = slot.get_or_connect(provider, &sandbox.id).await?;
+        let (mut sess, was_reused) = if let Some(warm) = slot.try_get_warm_session().await {
+            (warm, true)
+        } else {
+            run_phase_with_heartbeat(
+                &mut ForwardProgressSink(sink),
+                ProgressPhase::BootstrapWorker,
+                None,
+                timing.grace,
+                timing.heartbeat,
+                slot.get_or_connect(provider, &sandbox.id),
+            )
+            .await?
+        };
         if let Err(err) = sess.configure_runtime(policy.clone()).await {
             let err: OffrigError = err.into();
             if was_reused && is_reconnectable_transport_error(&err) {
-                sess = slot
-                    .reconnect_after_transport_error(provider, &sandbox.id, &sess)
-                    .await?;
+                sess = run_phase_with_heartbeat(
+                    &mut ForwardProgressSink(sink),
+                    ProgressPhase::BootstrapWorker,
+                    None,
+                    timing.grace,
+                    timing.heartbeat,
+                    slot.reconnect_after_transport_error(provider, &sandbox.id, &sess),
+                )
+                .await?;
                 sess.configure_runtime(policy.clone()).await?;
             } else {
                 return Err(err);
@@ -2969,7 +3384,15 @@ pub async fn execute_forward_core(
         ));
         let handler =
             SessionClientInboundHandler::new(key.clone(), git_prov, Arc::clone(&local_tunnels));
-        let sess = connect_worker_session_with_handler(provider, &sandbox.id, handler).await?;
+        let sess = run_phase_with_heartbeat(
+            &mut ForwardProgressSink(sink),
+            ProgressPhase::BootstrapWorker,
+            None,
+            timing.grace,
+            timing.heartbeat,
+            connect_worker_session_with_handler(provider, &sandbox.id, handler),
+        )
+        .await?;
         if let Err(err) = sess.configure_runtime(policy.clone()).await {
             let _ = sess.shutdown().await;
             return Err(err.into());
@@ -3115,6 +3538,9 @@ pub async fn forward_via_daemon_stream_with_sink(
         let ev: DaemonEvent = rmp_serde::from_slice(&payload)
             .map_err(|err| OffrigError::Sync(format!("malformed DaemonEvent frame: {err}")))?;
         match ev {
+            DaemonEvent::Progress { event } => {
+                sink.progress(event).await?;
+            }
             DaemonEvent::Warning { message } => {
                 sink.warning(message).await?;
             }
@@ -3175,4 +3601,80 @@ fn spawn_forward_signal_pump(tx: mpsc::Sender<ForwardStopSignal>) -> tokio::task
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deferred_local_input_activates_only_on_run_started_and_sends_resize_pty() {
+        let (tx, mut rx) = mpsc::channel::<RunInputControl>(8);
+        let io_cfg = RunIoConfig {
+            stdin_is_tty: true,
+            stdout_is_tty: true,
+            forward_local_stdin: false,
+        };
+        let deferred = DeferredLocalInput::new(LocalInputActivationConfig {
+            io_cfg,
+            stdin_closed: true,
+            use_pty: true,
+            print_signal_notice: true,
+            input_tx: tx,
+        });
+        let mut sink = LocalTerminalSink::new(
+            None,
+            "local",
+            &["sh".to_string()],
+            false,
+            true, // suppress stderr output during unit test
+            Some(deferred),
+        );
+
+        // Pre-run progress events must NOT activate raw terminal mode or input pumps.
+        sink.progress(ProgressEvent::PhaseStarted {
+            phase: ProgressPhase::BuildBaseSnapshot,
+            detail: None,
+        })
+        .await
+        .unwrap();
+        assert!(!sink.deferred_input.as_ref().unwrap().is_active());
+        assert!(!sink.remote_command_started);
+        assert!(rx.try_recv().is_err());
+
+        // `run_started` activates raw terminal / pumps and emits a fresh `ResizePty`.
+        sink.run_started(1, "offrig-test-sb").await.unwrap();
+        assert!(sink.remote_command_started);
+        assert!(sink.deferred_input.as_ref().unwrap().is_active());
+        let first_ctl = rx.try_recv().expect("expected ResizePty on RunStarted");
+        assert!(matches!(
+            first_ctl,
+            RunInputControl::ResizePty { cols, rows } if cols > 0 && rows > 0
+        ));
+
+        // Deactivation tears down cleanly before finalize_run_output.
+        sink.deactivate_input();
+        assert!(!sink.deferred_input.as_ref().unwrap().is_active());
+    }
+
+    #[test]
+    fn local_terminal_sink_progress_suppression_matrix() {
+        let default_sink = LocalTerminalSink::new(None, "local", &[], false, false, None);
+        assert!(default_sink.should_emit_progress());
+
+        let quiet_shim_sink = LocalTerminalSink::new(None, "local", &[], false, true, None);
+        assert!(!quiet_shim_sink.should_emit_progress());
+        assert!(
+            !quiet_shim_sink.quiet,
+            "quiet shim must keep `quiet == false` for OOM warnings"
+        );
+
+        let json_summary =
+            LocalTerminalSink::new(Some(JsonMode::Summary), "local", &[], true, true, None);
+        assert!(!json_summary.should_emit_progress());
+
+        let json_stream =
+            LocalTerminalSink::new(Some(JsonMode::Stream), "local", &[], true, false, None);
+        assert!(!json_stream.should_emit_progress());
+    }
 }

@@ -435,6 +435,16 @@ impl SandboxInfo {
 pub trait Provider: Send + Sync {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError>;
 
+    /// Check whether a ready **Base Snapshot** matching `spec` already exists on this **Rig**
+    /// without triggering a build. Implementations validate `spec` upfront before cache checks
+    /// and return `Ok(None)` when `spec.force_rebuild` is set or no ready snapshot is cached.
+    async fn lookup_base_snapshot(
+        &self,
+        _spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        Ok(None)
+    }
+
     async fn ensure_base_snapshot(
         &self,
         spec: &BaseSnapshotSpec,

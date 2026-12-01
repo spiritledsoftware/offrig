@@ -4,21 +4,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use offrig_protocol::{
-    ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunEvent, RunStart, SecretMatch,
+    ClientHello, OomEvent, PROTOCOL_VERSION, ProtocolLimits, RunEvent, RunStart, SecretMatch,
     SecretScanRequest, WorkerSession,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 
 use crate::config::{BaseImageSource, DockerMode, ResolvedConfig, ResolvedDepsConfig};
 use crate::error::OffrigError;
 use crate::git_cred::{GitCredentialProvider, LocalGitCredentialProvider};
+use crate::progress::{
+    NullProgressSink, PhaseSideEvent, ProgressPhase, ProgressSink, ProgressTiming,
+    StderrProgressSink, run_phase_with_heartbeat, run_phase_with_heartbeat_and_events,
+};
 use crate::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, compute_base_env_hash, compute_custom_dockerfile_hash,
     compute_env_v2_hash,
@@ -468,6 +473,7 @@ pub struct NewSandboxParent {
 /// builder orchestration (`SnapshotPrep`), Saved Snapshot validation, and prune planning.
 pub struct SnapshotStore<'a> {
     provider: &'a dyn Provider,
+    timing: ProgressTiming,
 }
 
 /// Resolve CLI-local `[run].secrets` and `LocalGitCredentialProvider` for Deps Snapshot
@@ -504,11 +510,47 @@ pub async fn resolve_local_deps_auth(
 
 impl<'a> SnapshotStore<'a> {
     pub fn new(provider: &'a dyn Provider) -> Self {
-        Self { provider }
+        Self::with_timing(provider, ProgressTiming::default())
+    }
+
+    pub fn with_timing(provider: &'a dyn Provider, timing: ProgressTiming) -> Self {
+        Self { provider, timing }
+    }
+
+    pub fn timing(&self) -> ProgressTiming {
+        self.timing
     }
 
     pub async fn ensure_base(&self, spec: &BaseSnapshotSpec) -> Result<SnapshotRef, OffrigError> {
-        Ok(self.provider.ensure_base_snapshot(spec).await?)
+        let mut sink = NullProgressSink;
+        self.ensure_base_with_progress(spec, &mut sink).await
+    }
+
+    /// Resolve a **Base Snapshot**, returning a cached hit silently via `lookup_base_snapshot`
+    /// or emitting `BuildBaseSnapshot` phase progress + heartbeats during a cold build.
+    pub async fn ensure_base_with_progress(
+        &self,
+        spec: &BaseSnapshotSpec,
+        sink: &mut dyn ProgressSink,
+    ) -> Result<SnapshotRef, OffrigError> {
+        if let Some(hit) = self.provider.lookup_base_snapshot(spec).await? {
+            return Ok(hit);
+        }
+        let detail = Some(spec.env_hash[..spec.env_hash.len().min(12)].to_string());
+        run_phase_with_heartbeat(
+            sink,
+            ProgressPhase::BuildBaseSnapshot,
+            detail,
+            Duration::ZERO,
+            self.timing.heartbeat,
+            async {
+                self.provider
+                    .ensure_base_snapshot(spec)
+                    .await
+                    .map_err(OffrigError::from)
+            },
+        )
+        .await
     }
 
     /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)` without
@@ -627,6 +669,36 @@ impl<'a> SnapshotStore<'a> {
         git_provider: Option<Arc<dyn GitCredentialProvider>>,
         quiet: bool,
     ) -> Result<NewSandboxParent, OffrigError> {
+        let mut sink = StderrProgressSink::new(quiet);
+        self.resolve_parent_for_new_sandbox_with_progress(
+            layout,
+            cfg,
+            base_ref,
+            deps_plan,
+            deps_env,
+            deps_secrets,
+            git_provider,
+            quiet,
+            &mut sink,
+        )
+        .await
+    }
+
+    /// Full Layer-1 parent resolution routing closest-Deps warnings, `BuildDepsSnapshot` /
+    /// `CaptureDepsSnapshot` phases, secret-scan warnings, and OOM diagnostics through `sink`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_parent_for_new_sandbox_with_progress(
+        &self,
+        layout: &WorktreeLayout,
+        cfg: &ResolvedConfig,
+        base_ref: &SnapshotRef,
+        deps_plan: &DepsPlan,
+        deps_env: Option<&[(String, String)]>,
+        deps_secrets: Option<&[(String, SecretValue)]>,
+        git_provider: Option<Arc<dyn GitCredentialProvider>>,
+        quiet_provider_warnings: bool,
+        sink: &mut dyn ProgressSink,
+    ) -> Result<NewSandboxParent, OffrigError> {
         let DepsPlan::Active { lock_hash, .. } = deps_plan else {
             return Ok(NewSandboxParent {
                 snapshot: base_ref.clone(),
@@ -651,12 +723,11 @@ impl<'a> SnapshotStore<'a> {
                 needs_incremental_deps: false,
             }),
             DepsSnapshotLookup::Closest(snap) => {
-                if !quiet {
-                    eprintln!(
-                        "offrig: forking from closest Deps Snapshot `{}` (incremental update will run in Layer 2)",
-                        snap.tag
-                    );
-                }
+                sink.warning(format!(
+                    "forking from closest Deps Snapshot `{}` (incremental dependency update will run in Sandbox)",
+                    snap.tag
+                ))
+                .await?;
                 let prev_lock = snap.lock_hash.clone().unwrap_or_default();
                 Ok(NewSandboxParent {
                     snapshot: snapshot_info_to_ref(&snap, base_ref.arch),
@@ -666,7 +737,7 @@ impl<'a> SnapshotStore<'a> {
             }
             DepsSnapshotLookup::Missing => {
                 let built = self
-                    .build_deps_snapshot_full(
+                    .build_deps_snapshot_with_progress(
                         layout,
                         cfg,
                         base_ref,
@@ -674,7 +745,8 @@ impl<'a> SnapshotStore<'a> {
                         deps_env,
                         deps_secrets,
                         git_provider,
-                        quiet,
+                        quiet_provider_warnings,
+                        sink,
                     )
                     .await?;
                 Ok(NewSandboxParent {
@@ -697,8 +769,9 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
+        let mut sink = StderrProgressSink::new(quiet);
         let (resolved_secrets, git_provider) = resolve_local_deps_auth(cfg, quiet).await?;
-        self.build_deps_snapshot_full(
+        self.build_deps_snapshot_with_progress(
             layout,
             cfg,
             base_ref,
@@ -707,12 +780,16 @@ impl<'a> SnapshotStore<'a> {
             Some(&resolved_secrets),
             git_provider,
             quiet,
+            &mut sink,
         )
         .await
     }
 
+    /// Same as [`Self::build_deps_snapshot`], accepting pre-resolved env/secrets/git auth and
+    /// emitting `BuildDepsSnapshot` + `CaptureDepsSnapshot` phases, warnings, and OOM diagnostics
+    /// through `sink`.
     #[allow(clippy::too_many_arguments)]
-    async fn build_deps_snapshot_full(
+    pub async fn build_deps_snapshot_with_progress(
         &self,
         layout: &WorktreeLayout,
         cfg: &ResolvedConfig,
@@ -721,7 +798,8 @@ impl<'a> SnapshotStore<'a> {
         deps_env: Option<&[(String, String)]>,
         deps_secrets: Option<&[(String, SecretValue)]>,
         git_provider: Option<Arc<dyn GitCredentialProvider>>,
-        quiet: bool,
+        quiet_provider_warnings: bool,
+        sink: &mut dyn ProgressSink,
     ) -> Result<SnapshotRef, OffrigError> {
         let DepsPlan::Active {
             command, lock_hash, ..
@@ -733,36 +811,10 @@ impl<'a> SnapshotStore<'a> {
             ));
         };
 
-        if !quiet {
-            eprintln!(
-                "offrig: building Deps Snapshot for `{}` ({})...",
-                layout.repo_id,
-                &lock_hash[..lock_hash.len().min(12)]
-            );
-        }
-
-        let builder = self
-            .provider
-            .create_sandbox(&CreateSandboxReq {
-                kind: SandboxKind::Builder,
-                snapshot: base_ref.clone(),
-                worktree_hash: layout.worktree_hash.clone(),
-                worktree_path: layout.root.to_string_lossy().into_owned(),
-                repo_id: layout.repo_id.clone(),
-                repo_slug: layout.repo_slug.clone(),
-                lock_hash: lock_hash.clone(),
-                resources: cfg.resources.to_resource_spec(),
-                docker_mode: DockerMode::Off,
-                allow_host_docker: false,
-                quiet_warnings: quiet,
-                runtime_policy: None,
-            })
-            .await?;
-
-        let builder_id = builder.id.clone();
+        let builder_id_slot: Arc<StdMutex<Option<SandboxId>>> = Arc::new(StdMutex::new(None));
         let build_result = self
             .execute_builder_pipeline(
-                &builder_id,
+                Arc::clone(&builder_id_slot),
                 layout,
                 cfg,
                 base_ref,
@@ -771,13 +823,18 @@ impl<'a> SnapshotStore<'a> {
                 deps_env,
                 deps_secrets,
                 git_provider,
-                quiet,
+                quiet_provider_warnings,
+                sink,
             )
             .await;
 
         // Unconditional cleanup with bounded timeout even on error or signal interruption.
-        let _ =
-            tokio::time::timeout(CLEANUP_TIMEOUT, self.provider.delete_sandbox(&builder_id)).await;
+        let created_builder_id = builder_id_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(builder_id) = created_builder_id {
+            let _ =
+                tokio::time::timeout(CLEANUP_TIMEOUT, self.provider.delete_sandbox(&builder_id))
+                    .await;
+        }
 
         build_result
     }
@@ -785,7 +842,7 @@ impl<'a> SnapshotStore<'a> {
     #[allow(clippy::too_many_arguments)]
     async fn execute_builder_pipeline(
         &self,
-        builder_id: &SandboxId,
+        builder_id_slot: Arc<StdMutex<Option<SandboxId>>>,
         layout: &WorktreeLayout,
         cfg: &ResolvedConfig,
         base_ref: &SnapshotRef,
@@ -794,94 +851,152 @@ impl<'a> SnapshotStore<'a> {
         deps_env: Option<&[(String, String)]>,
         deps_secrets: Option<&[(String, SecretValue)]>,
         git_provider: Option<Arc<dyn GitCredentialProvider>>,
-        quiet: bool,
+        quiet_provider_warnings: bool,
+        sink: &mut dyn ProgressSink,
     ) -> Result<SnapshotRef, OffrigError> {
         let mut sigint = signal(SignalKind::interrupt())?;
         let mut sigterm = signal(SignalKind::terminate())?;
 
+        let detail = Some(format!(
+            "`{}` ({})",
+            layout.repo_id,
+            &lock_hash[..lock_hash.len().min(12)]
+        ));
+        let heartbeat = self.timing.heartbeat;
+
         let work = async {
-            self.provider.start_sandbox(builder_id).await?;
-            let stream = self.provider.open_worker_stream(builder_id).await?;
-            let limits = ProtocolLimits::from_env()?;
-            let client_hello = ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: env!("CARGO_PKG_VERSION").to_string(),
-            };
-            let session = if let Some(git_prov) = git_provider {
-                let handler = SessionClientInboundHandler::new(
-                    format!("builder:{}", builder_id.0),
-                    git_prov,
-                    TunnelManager::new(),
-                );
-                WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
-            } else {
-                WorkerSession::connect(stream, client_hello, limits).await?
-            };
+            let builder_id = run_phase_with_heartbeat_and_events(
+                sink,
+                ProgressPhase::BuildDepsSnapshot,
+                detail,
+                Duration::ZERO,
+                heartbeat,
+                move |side_tx| async move {
+                    let builder = self
+                        .provider
+                        .create_sandbox(&CreateSandboxReq {
+                            kind: SandboxKind::Builder,
+                            snapshot: base_ref.clone(),
+                            worktree_hash: layout.worktree_hash.clone(),
+                            worktree_path: layout.root.to_string_lossy().into_owned(),
+                            repo_id: layout.repo_id.clone(),
+                            repo_slug: layout.repo_slug.clone(),
+                            lock_hash: lock_hash.to_string(),
+                            resources: cfg.resources.to_resource_spec(),
+                            docker_mode: DockerMode::Off,
+                            allow_host_docker: false,
+                            quiet_warnings: quiet_provider_warnings,
+                            runtime_policy: None,
+                        })
+                        .await?;
+                    let builder_id = builder.id.clone();
+                    let builder_name = builder.name.clone();
+                    if let Ok(mut guard) = builder_id_slot.lock() {
+                        *guard = Some(builder_id.clone());
+                    }
 
-            let sync_engine = SyncEngine::from_sync_config(
-                cfg.sync.remote_only.clone(),
-                cfg.sync.include.clone(),
-            )?;
-            let _ = sync_engine.push(&session, &layout.root).await?;
+                    self.provider.start_sandbox(&builder_id).await?;
+                    let stream = self.provider.open_worker_stream(&builder_id).await?;
+                    let limits = ProtocolLimits::from_env()?;
+                    let client_hello = ClientHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_version: env!("CARGO_PKG_VERSION").to_string(),
+                    };
+                    let session = if let Some(git_prov) = git_provider {
+                        let handler = SessionClientInboundHandler::new(
+                            format!("builder:{}", builder_id.0),
+                            git_prov,
+                            TunnelManager::new(),
+                        );
+                        WorkerSession::connect_with_handler(stream, client_hello, limits, handler)
+                            .await?
+                    } else {
+                        WorkerSession::connect(stream, client_hello, limits).await?
+                    };
 
-            let env = match deps_env {
-                Some(resolved) => resolved.to_vec(),
-                None => cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?,
-            };
-            let secrets_wire: Vec<(String, String)> = deps_secrets
-                .unwrap_or(&[])
-                .iter()
-                .map(|(k, v)| (k.clone(), v.expose().to_string()))
-                .collect();
-            let git_enabled = !cfg.git.credential_hosts.is_empty();
-            run_deps_command_on_session_with_secrets(
-                &session,
-                command,
-                env,
-                secrets_wire.clone(),
-                git_enabled,
-                quiet,
+                    let sync_engine = SyncEngine::from_sync_config(
+                        cfg.sync.remote_only.clone(),
+                        cfg.sync.include.clone(),
+                    )?;
+                    let _ = sync_engine.push(&session, &layout.root).await?;
+
+                    let env = match deps_env {
+                        Some(resolved) => resolved.to_vec(),
+                        None => cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?,
+                    };
+                    let secrets_wire: Vec<(String, String)> = deps_secrets
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.expose().to_string()))
+                        .collect();
+                    let git_enabled = !cfg.git.credential_hosts.is_empty();
+                    run_deps_command_on_session_with_events(
+                        &session,
+                        0,
+                        command,
+                        env,
+                        secrets_wire.clone(),
+                        git_enabled,
+                        &builder_name,
+                        Some(&side_tx),
+                    )
+                    .await?;
+
+                    // Run SnapshotPrep first (preserving `<runtime_dir>`), then mandatory pre-snapshot SecretScan.
+                    let _prep = session
+                        .snapshot_prep_with_include(
+                            cfg.sync.remote_only.clone(),
+                            cfg.sync.include.clone(),
+                        )
+                        .await?;
+                    let scan = session
+                        .secret_scan(SecretScanRequest {
+                            force_full_scan: false,
+                            extra_secrets: secrets_wire,
+                        })
+                        .await?;
+                    if scan.files_skipped_large > 0 {
+                        let _ = side_tx.send(PhaseSideEvent::Warning(format!(
+                            "pre-snapshot secret scan skipped {} file(s) exceeding max file size \
+                             (adjust via `OFFRIG_SECRET_SCAN_MAX_FILE_BYTES`)",
+                            scan.files_skipped_large
+                        )));
+                    }
+                    if !scan.matches.is_empty() {
+                        let _ = session.close().await;
+                        return Err(format_secret_scan_error(&scan.matches, false));
+                    }
+                    let _ = session.close().await;
+                    Ok(builder_id)
+                },
             )
             .await?;
 
-            // Run SnapshotPrep first (preserving `<runtime_dir>`), then mandatory pre-snapshot SecretScan.
-            let _prep = session
-                .snapshot_prep_with_include(cfg.sync.remote_only.clone(), cfg.sync.include.clone())
-                .await?;
-            let scan = session
-                .secret_scan(SecretScanRequest {
-                    force_full_scan: false,
-                    extra_secrets: secrets_wire,
-                })
-                .await?;
-            if scan.files_skipped_large > 0 && !quiet {
-                eprintln!(
-                    "offrig: warning: pre-snapshot secret scan skipped {} file(s) exceeding max file size \
-                     (adjust via `OFFRIG_SECRET_SCAN_MAX_FILE_BYTES`)",
-                    scan.files_skipped_large
-                );
-            }
-            if !scan.matches.is_empty() {
-                let _ = session.close().await;
-                return Err(format_secret_scan_error(&scan.matches, false));
-            }
-            let _ = session.close().await;
-
-            let captured = self
-                .provider
-                .capture_snapshot(
-                    builder_id,
-                    &SnapshotMeta {
-                        kind: SnapshotKind::Deps,
-                        name: None,
-                        env_hash: base_ref.env_hash.clone(),
-                        repo: Some(layout.repo_id.clone()),
-                        lock_hash: Some(lock_hash.to_string()),
-                        arch: base_ref.arch,
-                        source_sandbox: None,
-                    },
-                )
-                .await?;
+            let captured = run_phase_with_heartbeat(
+                sink,
+                ProgressPhase::CaptureDepsSnapshot,
+                None,
+                Duration::ZERO,
+                heartbeat,
+                async {
+                    self.provider
+                        .capture_snapshot(
+                            &builder_id,
+                            &SnapshotMeta {
+                                kind: SnapshotKind::Deps,
+                                name: None,
+                                env_hash: base_ref.env_hash.clone(),
+                                repo: Some(layout.repo_id.clone()),
+                                lock_hash: Some(lock_hash.to_string()),
+                                arch: base_ref.arch,
+                                source_sandbox: None,
+                            },
+                        )
+                        .await
+                        .map_err(OffrigError::from)
+                },
+            )
+            .await?;
             Ok(captured)
         };
 
@@ -931,12 +1046,31 @@ pub async fn scan_sandbox_before_save(
     allow_secrets: bool,
     quiet: bool,
 ) -> Result<bool, OffrigError> {
+    let mut sink = StderrProgressSink::new(quiet);
+    scan_sandbox_before_save_with_progress(
+        provider,
+        sb,
+        cfg,
+        allow_secrets,
+        ProgressTiming::default(),
+        &mut sink,
+    )
+    .await
+}
+
+/// Same as [`scan_sandbox_before_save`], routing wake progress, `--allow-secrets` warning,
+/// and `files_skipped_large` warnings through `sink`.
+pub async fn scan_sandbox_before_save_with_progress(
+    provider: &dyn Provider,
+    sb: &SandboxInfo,
+    cfg: &ResolvedConfig,
+    allow_secrets: bool,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<bool, OffrigError> {
     if allow_secrets {
-        if !quiet {
-            eprintln!(
-                "offrig: warning: `--allow-secrets` passed; skipping pre-snapshot secret scan"
-            );
-        }
+        sink.warning("`--allow-secrets` passed; skipping pre-snapshot secret scan".to_string())
+            .await?;
         return Ok(false);
     }
 
@@ -953,20 +1087,60 @@ pub async fn scan_sandbox_before_save(
 
     let initially_running = sb.state == SandboxState::Running;
     if !initially_running {
-        provider.start_sandbox(&sb.id).await?;
-    }
-
-    let scan_res = async {
-        let stream = provider.open_worker_stream(&sb.id).await?;
-        let session = WorkerSession::connect(
-            stream,
-            ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: env!("CARGO_PKG_VERSION").to_string(),
+        let wake_phase = if sb.state == SandboxState::Archived {
+            ProgressPhase::UnarchiveSandbox
+        } else {
+            ProgressPhase::StartSandbox
+        };
+        run_phase_with_heartbeat(
+            sink,
+            wake_phase,
+            Some(sb.name.clone()),
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                provider
+                    .start_sandbox(&sb.id)
+                    .await
+                    .map_err(OffrigError::from)
             },
-            ProtocolLimits::from_env()?,
         )
         .await?;
+    }
+
+    let session_res = run_phase_with_heartbeat(
+        sink,
+        ProgressPhase::BootstrapWorker,
+        None,
+        timing.grace,
+        timing.heartbeat,
+        async {
+            let stream = provider.open_worker_stream(&sb.id).await?;
+            let session = WorkerSession::connect(
+                stream,
+                ClientHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+                ProtocolLimits::from_env()?,
+            )
+            .await?;
+            Ok(session)
+        },
+    )
+    .await;
+
+    let session = match session_res {
+        Ok(s) => s,
+        Err(err) => {
+            if !initially_running {
+                let _ = provider.stop_sandbox(&sb.id).await;
+            }
+            return Err(err);
+        }
+    };
+
+    let scan_res = async {
         let resp = session
             .secret_scan(SecretScanRequest {
                 force_full_scan: !initially_running,
@@ -988,12 +1162,13 @@ pub async fn scan_sandbox_before_save(
         }
     };
 
-    if scan.files_skipped_large > 0 && !quiet {
-        eprintln!(
-            "offrig: warning: pre-snapshot secret scan skipped {} file(s) exceeding max file size \
+    if scan.files_skipped_large > 0 {
+        sink.warning(format!(
+            "pre-snapshot secret scan skipped {} file(s) exceeding max file size \
              (adjust via `OFFRIG_SECRET_SCAN_MAX_FILE_BYTES`)",
             scan.files_skipped_large
-        );
+        ))
+        .await?;
     }
     if !scan.matches.is_empty() {
         if !initially_running {
@@ -1006,7 +1181,10 @@ pub async fn scan_sandbox_before_save(
 }
 
 /// Run `[deps].command` inside an already-open `WorkerSession` (used by both Layer-1
-/// builders and Layer-2 incremental updates), failing fast if exit code != 0.
+/// builders and incremental Sandbox updates), failing fast if exit code != 0.
+///
+/// Raw command stdout/stderr are intentionally suppressed (relying on phase progress,
+/// heartbeats, and the redacted 8-line failure tail on non-zero exit).
 pub async fn run_deps_command_on_session(
     session: &WorkerSession,
     command: &str,
@@ -1043,7 +1221,33 @@ pub async fn run_deps_command_on_session_with_run_id(
     env: Vec<(String, String)>,
     secrets: Vec<(String, String)>,
     git_credentials_enabled: bool,
-    quiet: bool,
+    _quiet: bool,
+) -> Result<(), OffrigError> {
+    run_deps_command_on_session_with_events(
+        session,
+        run_id,
+        command,
+        env,
+        secrets,
+        git_credentials_enabled,
+        "",
+        None,
+    )
+    .await
+}
+
+/// Run `[deps].command` inside an already-open `WorkerSession`, suppressing raw stdout/stderr,
+/// capturing a redacted 8-line tail on failure, and forwarding `OomEvent`s via `side_tx`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_deps_command_on_session_with_events(
+    session: &WorkerSession,
+    run_id: u64,
+    command: &str,
+    env: Vec<(String, String)>,
+    secrets: Vec<(String, String)>,
+    git_credentials_enabled: bool,
+    sandbox_name: &str,
+    side_tx: Option<&mpsc::UnboundedSender<PhaseSideEvent>>,
 ) -> Result<(), OffrigError> {
     let secret_vals: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
     let handle = session
@@ -1060,27 +1264,21 @@ pub async fn run_deps_command_on_session_with_run_id(
         .await?;
     let (_stdin, mut output) = handle.split();
     let mut captured_err = Vec::new();
+    let mut seen_ooms: Vec<OomEvent> = Vec::new();
     let mut complete = None;
     while let Some(ev) = output.next_event().await? {
         match ev {
-            RunEvent::Stdout(bytes) => {
-                if !quiet {
-                    use std::io::Write;
-                    let _ = std::io::stderr().write_all(&bytes);
-                }
-                captured_err.extend_from_slice(&bytes);
-            }
-            RunEvent::Stderr(bytes) => {
-                if !quiet {
-                    use std::io::Write;
-                    let _ = std::io::stderr().write_all(&bytes);
-                }
+            RunEvent::Stdout(bytes) | RunEvent::Stderr(bytes) => {
                 captured_err.extend_from_slice(&bytes);
             }
             RunEvent::OomEvent(oom) => {
-                if !quiet {
-                    eprintln!("{}", crate::telemetry::format_oom_diagnostic(&oom));
+                if let Some(tx) = side_tx {
+                    let _ = tx.send(PhaseSideEvent::Oom {
+                        sandbox: sandbox_name.to_string(),
+                        event: oom.clone(),
+                    });
                 }
+                seen_ooms.push(oom);
             }
             RunEvent::Complete(c) => {
                 complete = Some(c);
@@ -1093,6 +1291,19 @@ pub async fn run_deps_command_on_session_with_run_id(
             "deps command substream closed without completion".to_string(),
         ));
     };
+    if let Some(tx) = side_tx {
+        for oom in c.oom_events {
+            let already_seen = seen_ooms.iter().any(|seen| {
+                seen.pid == oom.pid && seen.signal == oom.signal && seen.timestamp == oom.timestamp
+            });
+            if !already_seen {
+                let _ = tx.send(PhaseSideEvent::Oom {
+                    sandbox: sandbox_name.to_string(),
+                    event: oom,
+                });
+            }
+        }
+    }
     if c.exit_code != 0 {
         let tail = String::from_utf8_lossy(&captured_err);
         let snippet = tail
@@ -1427,7 +1638,7 @@ pub fn plan_prune(
 
 /// Open a `WorkerSession`, sync the Worktree, run `[deps].command` (forwarding CLI-resolved
 /// `[run].secrets` and git credential callbacks), and record `applied-lock-hash` on a newly
-/// forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+/// forked Sandbox (`sandbox reset` / closest-snapshot fallback).
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_incremental_deps_on_sandbox(
     provider: &dyn Provider,
@@ -1440,25 +1651,82 @@ pub async fn apply_incremental_deps_on_sandbox(
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
     quiet: bool,
 ) -> Result<(), OffrigError> {
-    let stream = provider.open_worker_stream(sandbox_id).await?;
-    let limits = ProtocolLimits::from_env()?;
-    let client_hello = ClientHello {
-        protocol_version: PROTOCOL_VERSION,
-        client_version: env!("CARGO_PKG_VERSION").to_string(),
-    };
-    let session = if let Some(git_prov) = git_provider {
-        let handler = SessionClientInboundHandler::new(
-            format!("incremental:{}", sandbox_id.0),
-            git_prov,
-            TunnelManager::new(),
-        );
-        WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
-    } else {
-        WorkerSession::connect(stream, client_hello, limits).await?
-    };
+    let mut sink = StderrProgressSink::new(quiet);
+    apply_incremental_deps_on_sandbox_with_progress(
+        provider,
+        sandbox_id,
+        &sandbox_id.0,
+        layout,
+        cfg,
+        command,
+        lock_hash,
+        deps_secrets,
+        git_provider,
+        ProgressTiming::default(),
+        &mut sink,
+    )
+    .await
+}
+
+/// Same as [`apply_incremental_deps_on_sandbox`], routing `BootstrapWorker`, `SyncWorktree`,
+/// `UpdateDepsIncremental`, and OOM diagnostics through `sink`.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_incremental_deps_on_sandbox_with_progress(
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+    sandbox_name: &str,
+    layout: &WorktreeLayout,
+    cfg: &ResolvedConfig,
+    command: &str,
+    lock_hash: &str,
+    deps_secrets: Option<&[(String, SecretValue)]>,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<(), OffrigError> {
+    let session = run_phase_with_heartbeat(
+        sink,
+        ProgressPhase::BootstrapWorker,
+        None,
+        timing.grace,
+        timing.heartbeat,
+        async {
+            let stream = provider.open_worker_stream(sandbox_id).await?;
+            let limits = ProtocolLimits::from_env()?;
+            let client_hello = ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            let session = if let Some(git_prov) = git_provider {
+                let handler = SessionClientInboundHandler::new(
+                    format!("incremental:{}", sandbox_id.0),
+                    git_prov,
+                    TunnelManager::new(),
+                );
+                WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
+            } else {
+                WorkerSession::connect(stream, client_hello, limits).await?
+            };
+            Ok(session)
+        },
+    )
+    .await?;
+
     let sync_engine =
         SyncEngine::from_sync_config(cfg.sync.remote_only.clone(), cfg.sync.include.clone())?;
-    let _ = sync_engine.push(&session, &layout.root).await?;
+    run_phase_with_heartbeat(
+        sink,
+        ProgressPhase::SyncWorktree,
+        None,
+        timing.grace,
+        timing.heartbeat,
+        async {
+            let _ = sync_engine.push(&session, &layout.root).await?;
+            Ok(())
+        },
+    )
+    .await?;
+
     let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
     let secrets_wire: Vec<(String, String)> = deps_secrets
         .unwrap_or(&[])
@@ -1466,18 +1734,35 @@ pub async fn apply_incremental_deps_on_sandbox(
         .map(|(k, v)| (k.clone(), v.expose().to_string()))
         .collect();
     let git_enabled = !cfg.git.credential_hosts.is_empty();
-    run_deps_command_on_session_with_secrets(
-        &session,
-        command,
-        env,
-        secrets_wire,
-        git_enabled,
-        quiet,
+    let sb_name_owned = sandbox_name.to_string();
+    let deps_res = run_phase_with_heartbeat_and_events(
+        sink,
+        ProgressPhase::UpdateDepsIncremental,
+        Some(sb_name_owned.clone()),
+        Duration::ZERO,
+        timing.heartbeat,
+        |side_tx| {
+            let session = &session;
+            async move {
+                run_deps_command_on_session_with_events(
+                    session,
+                    0,
+                    command,
+                    env,
+                    secrets_wire,
+                    git_enabled,
+                    &sb_name_owned,
+                    Some(&side_tx),
+                )
+                .await?;
+                session.record_lock_hash(lock_hash.to_string()).await?;
+                Ok(())
+            }
+        },
     )
-    .await?;
-    session.record_lock_hash(lock_hash.to_string()).await?;
+    .await;
     let _ = session.close().await;
-    Ok(())
+    deps_res
 }
 
 /// Ensure a snapshot is not referenced by any existing Sandbox (helper for `snap rm`).
