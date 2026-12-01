@@ -235,9 +235,9 @@ struct ActiveReverse {
     refcount: usize,
 }
 
-#[derive(Debug, Clone)]
 struct ReverseBindEntry {
     sandbox_key: String,
+    session: Weak<WorkerSession>,
     local_port: u16,
     cancel: tokio::sync::watch::Sender<bool>,
 }
@@ -254,15 +254,16 @@ impl TunnelState {
     /// instances acquired by a lease set, aborting/cancelling any bindings whose refcount
     /// reaches zero. Matching by monotonic binding ID ensures a stale `TunnelLeaseSet` from
     /// an earlier dead `WorkerSession` can never tear down a live binding re-acquired after
-    /// reconnect. Returns `(unbind_ids, forwards_changed, remaining_forwards)`.
+    /// reconnect. Returns `(unbind_ids, forwards_changed, remaining_forwards, aborted_tasks)`.
     fn release_leases_sync(
         &mut self,
         sandbox_key: &str,
         forwards: &[(ForwardPortSpec, u64)],
         reverses: &[(ReversePortSpec, u64)],
-    ) -> (Vec<u64>, bool, u32) {
+    ) -> (Vec<u64>, bool, u32, Vec<tokio::task::JoinHandle<()>>) {
         let mut unbind_ids = Vec::new();
         let mut forwards_changed = false;
+        let mut aborted_tasks = Vec::new();
         for &(spec, binding_id) in forwards {
             if let Some(entry) = self.forwards.get_mut(&spec.local_port)
                 && entry.sandbox_key == sandbox_key
@@ -274,6 +275,7 @@ impl TunnelState {
                 {
                     let _ = removed.cancel.send(true);
                     removed.task.abort();
+                    aborted_tasks.push(removed.task);
                     forwards_changed = true;
                 }
             }
@@ -295,7 +297,12 @@ impl TunnelState {
             }
         }
         let remaining_forwards = TunnelManager::forward_count_for_sandbox_locked(self, sandbox_key);
-        (unbind_ids, forwards_changed, remaining_forwards)
+        (
+            unbind_ids,
+            forwards_changed,
+            remaining_forwards,
+            aborted_tasks,
+        )
     }
 }
 
@@ -554,6 +561,7 @@ impl TunnelManager {
                         bind_id,
                         ReverseBindEntry {
                             sandbox_key: sandbox_key.clone(),
+                            session: Arc::downgrade(&session),
                             local_port: spec.local_port,
                             cancel: cancel_tx,
                         },
@@ -665,10 +673,15 @@ impl TunnelManager {
         forwards: &[(ForwardPortSpec, u64)],
         reverses: &[(ReversePortSpec, u64)],
     ) {
-        let (unbind_ids, forwards_changed, remaining_forwards) = {
+        let (unbind_ids, forwards_changed, remaining_forwards, aborted_tasks) = {
             let mut st = self.state.lock().unwrap();
             st.release_leases_sync(sandbox_key, forwards, reverses)
         };
+        // Await aborted forward listener tasks while holding `bind_gate` so their OS
+        // `TcpListener` FDs are synchronously closed before any subsequent rebind.
+        for task in aborted_tasks {
+            let _ = task.await;
+        }
 
         if !session.is_closed() {
             for bind_id in unbind_ids {
@@ -680,10 +693,12 @@ impl TunnelManager {
         }
     }
 
-    /// Drop all active tunnel bindings for `sandbox_key` (e.g. when a Sandbox session closes).
+    /// Drop stale/dead tunnel bindings for `sandbox_key` whose owning `WorkerSession` is
+    /// no longer alive (e.g. after closing a pooled session on shutdown or reconnect).
     ///
-    /// Serialized under `bind_gate` so an in-flight `acquire_leases` cannot insert bindings
-    /// onto a closing session after the sweep completes.
+    /// Serialized under `bind_gate` and scoped strictly to dead sessions (`!is_owner_session_alive`)
+    /// so an evicted `PooledSlot::shutdown` finishing asynchronously can never tear down live
+    /// tunnels owned by a concurrent replacement slot for the same `sandbox_key`.
     pub async fn drop_sandbox_tunnels(&self, sandbox_key: &str) {
         let _gate = self.bind_gate.lock().await;
         let evicted_tasks = {
@@ -691,7 +706,9 @@ impl TunnelManager {
             let fwd_ports: Vec<u16> = st
                 .forwards
                 .iter()
-                .filter(|(_, f)| f.sandbox_key == sandbox_key)
+                .filter(|(_, f)| {
+                    f.sandbox_key == sandbox_key && !is_owner_session_alive(&f.session)
+                })
                 .map(|(p, _)| *p)
                 .collect();
             let mut tasks = Vec::with_capacity(fwd_ports.len());
@@ -704,9 +721,9 @@ impl TunnelManager {
             }
             let rev_keys: Vec<(String, u16)> = st
                 .reverses
-                .keys()
-                .filter(|(k, _)| k == sandbox_key)
-                .cloned()
+                .iter()
+                .filter(|((k, _), r)| k == sandbox_key && !is_owner_session_alive(&r.session))
+                .map(|(key, _)| key.clone())
                 .collect();
             for key in rev_keys {
                 st.reverses.remove(&key);
@@ -714,7 +731,9 @@ impl TunnelManager {
             let bind_ids: Vec<u64> = st
                 .bind_table
                 .iter()
-                .filter(|(_, entry)| entry.sandbox_key == sandbox_key)
+                .filter(|(_, entry)| {
+                    entry.sandbox_key == sandbox_key && !is_owner_session_alive(&entry.session)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             for id in bind_ids {
@@ -1049,17 +1068,19 @@ mod tests {
             21,
             ReverseBindEntry {
                 sandbox_key: "sb-1".to_string(),
+                session: Weak::new(),
                 local_port: rev_spec.local_port,
                 cancel: rev_cancel,
             },
         );
 
         // Releasing stale leases from session_1 (IDs 10, 11) must be a no-op!
-        let (unbind_ids, fwd_changed, remaining) =
+        let (unbind_ids, fwd_changed, remaining, aborted) =
             st.release_leases_sync("sb-1", &[(fwd_spec, 10)], &[(rev_spec, 11)]);
         assert!(unbind_ids.is_empty());
         assert!(!fwd_changed);
         assert_eq!(remaining, 1);
+        assert!(aborted.is_empty());
         assert_eq!(st.forwards.get(&fwd_spec.local_port).unwrap().refcount, 1);
         assert_eq!(
             st.reverses
@@ -1071,12 +1092,17 @@ mod tests {
         assert!(!*fwd_rx.borrow());
         assert!(!*rev_rx.borrow());
 
-        // Releasing the actual session_2 leases (IDs 20, 21) cleans up both cleanly.
-        let (unbind_ids2, fwd_changed2, remaining2) =
+        // Releasing the actual session_2 leases (IDs 20, 21) cleans up both cleanly and
+        // returns the aborted forward task handle so callers can await OS socket close.
+        let (unbind_ids2, fwd_changed2, remaining2, aborted2) =
             st.release_leases_sync("sb-1", &[(fwd_spec, 20)], &[(rev_spec, 21)]);
         assert_eq!(unbind_ids2, vec![21]);
         assert!(fwd_changed2);
         assert_eq!(remaining2, 0);
+        assert_eq!(aborted2.len(), 1);
+        for task in aborted2 {
+            let _ = task.await;
+        }
         assert!(st.forwards.is_empty());
         assert!(st.reverses.is_empty());
         assert!(st.bind_table.is_empty());

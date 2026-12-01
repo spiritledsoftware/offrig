@@ -335,7 +335,7 @@ impl PooledSlot {
         failed_session: &Arc<WorkerSession>,
     ) -> Result<Arc<WorkerSession>, OffrigError> {
         let _conn_guard = self.connect_lock.lock().await;
-        {
+        let old = {
             let mut guard = self.inner.lock().await;
             if let Some(cur) = guard
                 .session
@@ -346,11 +346,14 @@ impl PooledSlot {
                 guard.last_used_at = Instant::now();
                 return Ok(cur);
             }
-            if let Some(old) = guard.session.take() {
-                let _ = old.shutdown().await;
-            }
             guard.remote_manifest_digest = None;
             guard.remote_git_digest = None;
+            guard.session.take()
+        };
+        if let Some(old) = old {
+            let _ = old.shutdown().await;
+        } else {
+            let _ = failed_session.shutdown().await;
         }
         // Drop any tunnel listeners/reverse bindings attached to the dead WorkerSession
         // so stale listeners are never left orphaned after reconnect.

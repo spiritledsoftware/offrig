@@ -286,6 +286,7 @@ where
                         progressed = true;
                     }
                     Poll::Ready(Some(Err(err))) => {
+                        driver_closed.store(true, Ordering::Release);
                         if let Some(tx) = pending_open.take() {
                             let _ = tx.send(Err(ProtocolError::SessionClosed));
                         }
@@ -295,6 +296,7 @@ where
                         return Poll::Ready(Err(map_yamux_error(err, &driver_limits)));
                     }
                     Poll::Ready(None) => {
+                        driver_closed.store(true, Ordering::Release);
                         if let Some(tx) = pending_open.take() {
                             let _ = tx.send(Err(ProtocolError::SessionClosed));
                         }
