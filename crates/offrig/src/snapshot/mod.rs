@@ -684,7 +684,7 @@ impl<'a> SnapshotStore<'a> {
         .await
     }
 
-    /// Full Layer-1 parent resolution routing closest-Deps warnings, `BuildDepsSnapshot` /
+    /// Full **Deps Snapshot** parent resolution routing closest-Deps warnings, `BuildDepsSnapshot` /
     /// `CaptureDepsSnapshot` phases, secret-scan warnings, and OOM diagnostics through `sink`.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_parent_for_new_sandbox_with_progress(

@@ -1780,3 +1780,72 @@ command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line-$i-$MY_SECRET; done; exit
         ]
     );
 }
+
+#[tokio::test]
+async fn fake_provider_lookup_base_snapshot_validates_resources_before_cache_hit_and_force_rebuild()
+{
+    let tmp = TempDir::new("fake-lookup-validate");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let prov = FakeProvider::new(offrigd_bin(), tmp.path.join("fake"));
+    let caps = prov.probe().await.unwrap();
+
+    // Build and cache a valid Base Snapshot first.
+    let cfg = ResolvedConfig::load(&repo).unwrap();
+    let valid_spec = plan_base_snapshot(&repo, &cfg, caps.arch, false, false).unwrap();
+    let cached = prov.ensure_base_snapshot(&valid_spec).await.unwrap();
+    assert_eq!(
+        prov.lookup_base_snapshot(&valid_spec)
+            .await
+            .unwrap()
+            .map(|r| r.tag),
+        Some(cached.tag.clone())
+    );
+
+    // `force_rebuild = true` with valid resources returns `Ok(None)`.
+    let mut force_spec = valid_spec.clone();
+    force_spec.force_rebuild = true;
+    assert!(
+        prov.lookup_base_snapshot(&force_spec)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Invalid resources (exceeding probed `max_cpu`) must fail BEFORE returning the cache hit
+    // and BEFORE `force_rebuild` short-circuits.
+    let mut invalid_spec = valid_spec.clone();
+    invalid_spec.resources = ResourceSpec {
+        cpu: Some(caps.max_cpu.unwrap_or(16) + 1),
+        ..Default::default()
+    };
+    let err = prov
+        .lookup_base_snapshot(&invalid_spec)
+        .await
+        .expect_err("cached lookup must still validate resources upfront");
+    assert!(
+        err.to_string().contains("cpu"),
+        "expected resource validation error, got: {err}"
+    );
+
+    invalid_spec.force_rebuild = true;
+    let force_err = prov
+        .lookup_base_snapshot(&invalid_spec)
+        .await
+        .expect_err("force_rebuild lookup must still validate resources upfront");
+    assert!(
+        force_err.to_string().contains("cpu"),
+        "expected resource validation error on force_rebuild, got: {force_err}"
+    );
+}
+
+#[test]
+fn management_json_sinks_suppress_stderr_progress() {
+    use offrig::progress::StderrProgressSink;
+    use offrig::runner::LocalForwardSink;
+
+    assert!(StderrProgressSink::new(true).is_quiet());
+    assert!(!StderrProgressSink::new(false).is_quiet());
+    assert!(!LocalForwardSink::new("local", true).should_emit_progress());
+    assert!(LocalForwardSink::new("local", false).should_emit_progress());
+}

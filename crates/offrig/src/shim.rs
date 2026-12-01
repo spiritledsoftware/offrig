@@ -1322,6 +1322,21 @@ fn default_shim_run_args() -> RunArgs {
     }
 }
 
+fn build_shim_daemon_run_request(
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    run_args: &RunArgs,
+    full_cmd: &[String],
+    io_cfg: RunIoConfig,
+    quiet: bool,
+) -> Result<crate::daemon::ipc::DaemonRunRequest, OffrigError> {
+    let mut daemon_req = build_daemon_run_request(cfg, layout, run_args, full_cmd, io_cfg, false)?;
+    // Respect `[shim].quiet` / `OFFRIG_SHIM_QUIET` for stderr phase progress without setting
+    // `daemon_req.quiet` (so interactive git credentials and OOM warnings stay intact).
+    daemon_req.suppress_progress = quiet;
+    Ok(daemon_req)
+}
+
 /// Execute a shimmed command (`offrig shim exec <CMD> [--] [ARGS...]`).
 pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
     if let Err(msg) = validate_shim_command_name(command) {
@@ -1463,7 +1478,7 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         }
     };
     let mut daemon_req =
-        match build_daemon_run_request(&cfg, &layout, &run_args, &full_cmd, io_cfg, false) {
+        match build_shim_daemon_run_request(&cfg, &layout, &run_args, &full_cmd, io_cfg, quiet) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("offrig: {err}");
@@ -1484,9 +1499,6 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         .collect();
     let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
     daemon_req.provider_env = provider_env.clone();
-    // Respect `[shim].quiet` / `OFFRIG_SHIM_QUIET` for stderr phase progress without setting
-    // `daemon_req.quiet` (so interactive git credentials and OOM warnings stay intact).
-    daemon_req.suppress_progress = quiet;
 
     let remote_result = execute_shim_remote(
         &rig_cfg,
@@ -1938,5 +1950,34 @@ mod tests {
         assert_eq!(anchored.repo_slug, root_layout.repo_slug);
         assert_eq!(anchored.repo_id, root_layout.repo_id);
         assert_eq!(anchored.relative_cwd.as_deref(), Some("nested/sub"));
+    }
+
+    #[test]
+    fn shim_quiet_sets_suppress_progress_without_mutating_request_quiet() {
+        let tmp = TempDir::new("shim-quiet-progress");
+        let root = tmp.0.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let layout = WorktreeLayout::discover(&root).unwrap();
+        let cfg = ResolvedConfig::load(&layout.root).unwrap();
+        let run_args = default_shim_run_args();
+        let cmd = vec!["cargo".to_string(), "test".to_string()];
+        let io_cfg = RunIoConfig {
+            stdin_is_tty: true,
+            stdout_is_tty: true,
+            forward_local_stdin: true,
+        };
+
+        let quiet_req =
+            build_shim_daemon_run_request(&cfg, &layout, &run_args, &cmd, io_cfg, true).unwrap();
+        assert!(quiet_req.suppress_progress);
+        assert!(
+            !quiet_req.quiet,
+            "`[shim].quiet` must keep `daemon_req.quiet == false` so TTY git credential prompts and OOM warnings stay intact"
+        );
+
+        let verbose_req =
+            build_shim_daemon_run_request(&cfg, &layout, &run_args, &cmd, io_cfg, false).unwrap();
+        assert!(!verbose_req.suppress_progress);
+        assert!(!verbose_req.quiet);
     }
 }

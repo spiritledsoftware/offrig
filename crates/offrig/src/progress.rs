@@ -110,6 +110,10 @@ impl StderrProgressSink {
     pub fn new(quiet: bool) -> Self {
         Self { quiet }
     }
+
+    pub fn is_quiet(&self) -> bool {
+        self.quiet
+    }
 }
 
 #[async_trait]

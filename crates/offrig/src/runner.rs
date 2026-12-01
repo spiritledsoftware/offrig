@@ -3135,6 +3135,10 @@ impl LocalForwardSink {
             json,
         }
     }
+
+    pub fn should_emit_progress(&self) -> bool {
+        !self.json
+    }
 }
 
 #[async_trait]
