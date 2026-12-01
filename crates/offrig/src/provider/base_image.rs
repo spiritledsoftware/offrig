@@ -442,21 +442,13 @@ fn daytona_max_dockerfile_bytes() -> Result<usize, ProviderError> {
     }
 }
 
-/// Detect whether `dockerfile_text` references any local build-context inputs that cannot
-/// be satisfied by Daytona's inline `buildInfo.dockerfileContent` API (`ADR-0013`).
-///
-/// Honors `# escape=<char>` parser directives, comments inside continuations, and
-/// `RUN`/`COPY`/`ADD` heredoc blocks. Allows `COPY --from=`, `COPY`/`ADD <<EOF`, and
-/// remote `ADD` URLs (`http://`, `https://`, `git://`, `git@`, `ssh://`). Fails closed
-/// on local `COPY`/`ADD`, unresolved `$VAR`/`${VAR}`, unparseable JSON arrays, and
-/// `RUN --mount=type=bind` lacking `from=`.
-pub fn detect_local_build_context_inputs(dockerfile_text: &str) -> Result<(), Vec<String>> {
+/// Parse leading Dockerfile parser directives (`# escape=...`, `# syntax=...`),
+/// returning `(escape_char, directive_lines_consumed)`.
+fn parse_leading_dockerfile_directives(lines: &[&str]) -> (char, usize) {
     let mut escape_char = '\\';
-    let mut raw_lines = dockerfile_text.lines().peekable();
-    // Parse leading Dockerfile parser directives (`# escape=...`, `# syntax=...`).
-    let mut directive_lines_consumed = 0usize;
-    while let Some(&first) = raw_lines.peek() {
-        let trimmed = first.trim_end_matches('\r').trim();
+    let mut consumed = 0usize;
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r').trim();
         if let Some(rest) = trimmed.strip_prefix('#') {
             let body = rest.trim();
             if let Some((k, v)) = body.split_once('=') {
@@ -467,25 +459,36 @@ pub fn detect_local_build_context_inputs(dockerfile_text: &str) -> Result<(), Ve
                     } else if val == "\\" {
                         escape_char = '\\';
                     }
-                    raw_lines.next();
-                    directive_lines_consumed += 1;
+                    consumed += 1;
                     continue;
                 } else if k.trim().eq_ignore_ascii_case("syntax") {
-                    raw_lines.next();
-                    directive_lines_consumed += 1;
+                    consumed += 1;
                     continue;
                 }
             }
         }
         break;
     }
-    let _ = directive_lines_consumed;
+    (escape_char, consumed)
+}
+
+/// Detect whether `dockerfile_text` references any local build-context inputs that cannot
+/// be satisfied by Daytona's inline `buildInfo.dockerfileContent` API (`ADR-0013`).
+///
+/// Honors `# escape=<char>` parser directives, comments inside continuations, and
+/// `RUN`/`COPY`/`ADD` heredoc blocks. Allows `COPY --from=`, `COPY`/`ADD <<EOF`, and
+/// remote `ADD` URLs (`http://`, `https://`, `git://`, `git@`, `ssh://`). Fails closed
+/// on local `COPY`/`ADD`, unresolved `$VAR`/`${VAR}`, unparseable JSON arrays, and
+/// `RUN --mount=type=bind` lacking `from=`.
+pub fn detect_local_build_context_inputs(dockerfile_text: &str) -> Result<(), Vec<String>> {
+    let lines: Vec<&str> = dockerfile_text.lines().collect();
+    let (escape_char, consumed) = parse_leading_dockerfile_directives(&lines);
 
     let mut offending: Vec<String> = Vec::new();
     let mut pending_heredocs: VecDeque<String> = VecDeque::new();
     let mut current = String::new();
 
-    for raw in raw_lines {
+    for &raw in &lines[consumed..] {
         let line_no_cr = raw.trim_end_matches('\r');
         if let Some(marker) = pending_heredocs.front() {
             if line_no_cr.trim() == marker.as_str() {
@@ -687,6 +690,40 @@ fn inspect_logical_dockerfile_line(
     }
 }
 
+/// Render a POSIX `sh` snippet that drops privileges from `root` to the runtime user
+/// persisted in [`DAYTONA_RUNTIME_USER_FILE`] (`uid:gid:username:home`) via `setpriv`,
+/// `chroot --userspec`, or `su`.
+///
+/// Used both during Daytona inline Dockerfile `mise`/`setup` execution (`use_exec = false`)
+/// and when launching `offrigd worker` over SSH (`use_exec = true`).
+pub(crate) fn render_runtime_user_drop_snippet(
+    direct_cmd: &str,
+    su_sh_c_arg: &str,
+    use_exec: bool,
+) -> String {
+    let exec_prefix = if use_exec { "exec " } else { "" };
+    format!(
+        "if [ \"$(id -u)\" -eq 0 ] && [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+           IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+           if [ -n \"$_uid\" ] && [ \"$_uid\" != \"0\" ]; then \
+             if command -v setpriv >/dev/null 2>&1; then \
+               HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups {direct_cmd}; \
+             elif command -v chroot >/dev/null 2>&1; then \
+               HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}chroot --userspec=\"$_uid:$_gid\" / {direct_cmd}; \
+             elif [ -n \"$_uname\" ] && command -v su >/dev/null 2>&1; then \
+               {exec_prefix}su -p \"$_uname\" -s /bin/sh -c {su_sh_c_arg}; \
+             else \
+               echo 'offrig: cannot drop privileges to non-root runtime user (missing setpriv/chroot/su)' >&2; exit 1; \
+             fi; \
+           else \
+             {exec_prefix}{direct_cmd}; \
+           fi; \
+         else \
+           {exec_prefix}{direct_cmd}; \
+         fi"
+    )
+}
+
 fn append_daytona_inline_mise_and_setup(
     out: &mut String,
     mise_files: &[(String, Vec<u8>)],
@@ -698,20 +735,8 @@ fn append_daytona_inline_mise_and_setup(
             return inner.to_string();
         }
         let inner_q = shell_single_quote(inner);
-        format!(
-            "IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
-             if [ \"$_uid\" = \"0\" ] || [ -z \"$_uid\" ]; then \
-               /bin/sh -eu -c {inner_q}; \
-             elif command -v setpriv >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups /bin/sh -eu -c {inner_q}; \
-             elif command -v chroot >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" chroot --userspec=\"$_uid:$_gid\" / /bin/sh -eu -c {inner_q}; \
-             elif [ -n \"$_uname\" ] && command -v su >/dev/null 2>&1; then \
-               su -p \"$_uname\" -s /bin/sh -c {inner_q}; \
-             else \
-               echo 'offrig: cannot drop privileges to non-root image USER (missing setpriv/chroot/su)' >&2; exit 1; \
-             fi"
-        )
+        let direct = format!("/bin/sh -eu -c {inner_q}");
+        render_runtime_user_drop_snippet(&direct, &inner_q, false)
     };
 
     if !mise_files.is_empty() {
@@ -842,23 +867,9 @@ fn append_daytona_custom_probe_wrapper(
 fn ensure_final_from_has_stage(
     dockerfile_text: &str,
 ) -> Result<(String, String, bool), ProviderError> {
-    let mut escape_is_backtick = false;
     let lines: Vec<&str> = dockerfile_text.lines().collect();
-    for line in &lines {
-        let t = line.trim_end_matches('\r').trim();
-        if let Some(rest) = t.strip_prefix('#') {
-            let body = rest.trim();
-            if let Some((k, v)) = body.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("escape") {
-                    escape_is_backtick = v.trim() == "`";
-                    continue;
-                } else if k.trim().eq_ignore_ascii_case("syntax") {
-                    continue;
-                }
-            }
-        }
-        break;
-    }
+    let (escape_char, _) = parse_leading_dockerfile_directives(&lines);
+    let escape_is_backtick = escape_char == '`';
 
     let mut used_stages: BTreeSet<String> = BTreeSet::new();
     let mut last_from_idx: Option<usize> = None;

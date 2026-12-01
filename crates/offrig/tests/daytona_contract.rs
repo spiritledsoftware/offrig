@@ -16,6 +16,7 @@ use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use offrig::cli::{JsonMode, RigCommand, RigProviderArg, RunArgs};
 use offrig::commands::rig::run_rig_with_runtime_env;
 use offrig::config::{DockerMode, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource};
@@ -23,22 +24,27 @@ use offrig::daemon::client::{DaemonConnectOutcome, connect_or_start_with_spawner
 use offrig::daemon::pool::DefaultProviderFactory;
 use offrig::daemon::server::BoundDaemonServer;
 use offrig::daemon::{DaemonConfig, DaemonPaths};
+use offrig::error::OffrigError;
 use offrig::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, detect_local_build_context_inputs,
     render_daytona_inline_dockerfile,
 };
-use offrig::provider::daytona::{DaytonaProvider, DaytonaProviderConfig, DaytonaResourceProfile};
+use offrig::provider::daytona::{
+    DaytonaProvider, DaytonaProviderConfig, DaytonaResourceProfile, ENV_DAYTONA_DIND_TIMEOUT_SECS,
+};
 use offrig::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, CreateSandboxReq, Provider,
     ProviderError, ProviderRuntimeEnv, ResourceSpec, SandboxFilter, SandboxKind, SnapshotFilter,
     SnapshotKind, SnapshotMeta, TargetArch,
 };
 use offrig::runner::{
-    RunIoConfig, build_daemon_run_request, run_via_daemon_stream, run_with_provider_and_config,
+    ExecutionSink, RunIoConfig, build_daemon_run_request, execute_run_core, run_via_daemon_stream,
+    run_with_provider_and_config,
 };
 use offrig::secrets::SecretValue;
 use offrig::snapshot::{DepsSnapshotLookup, SnapshotStore, plan_prune};
-use offrig::sync::WorktreeLayout;
+use offrig::sync::{SyncStats, WorktreeLayout};
+use offrig::telemetry::WritebackStats;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -500,8 +506,8 @@ fn handle_mock_request(
         ("GET", "/regions") => (
             "200 OK",
             json!([
-                {"id": "us", "name": "us", "regionType": "shared", "sshGatewayUrl": null},
-                {"id": "eu", "name": "eu", "regionType": "shared", "sshGatewayUrl": "ssh.eu.daytona.local:2222"}
+                {"id": "us", "name": "US East", "regionType": "shared", "sshGatewayUrl": null},
+                {"id": "eu", "name": "Europe West", "regionType": "shared", "sshGatewayUrl": "ssh.eu.daytona.local:2222"}
             ])
             .to_string(),
         ),
@@ -1383,8 +1389,46 @@ async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_ro
     assert!(matches!(resize_err, ProviderError::Unsupported { .. }));
     assert!(resize_err.to_string().contains("offrig sandbox reset"));
 
-    // 4. Mark Sandbox `archived` + change `[resources]` -> verifies transparent unarchive
-    //    stderr notice AND E2 resource-drift warning!
+    // 4. Mark Sandbox `archived` + change `[resources]` -> explicitly assert BOTH
+    //    the transparent unarchive stderr notice AND the E2 resource-drift warning!
+    #[derive(Default)]
+    struct CaptureSink {
+        warnings: Vec<String>,
+        stderr: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl ExecutionSink for CaptureSink {
+        async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+            self.warnings.push(message);
+            Ok(())
+        }
+        async fn sync_complete(
+            &mut self,
+            _sandbox: &str,
+            _stats: &SyncStats,
+        ) -> Result<(), OffrigError> {
+            Ok(())
+        }
+        async fn run_started(&mut self, _run_id: u64, _sandbox: &str) -> Result<(), OffrigError> {
+            Ok(())
+        }
+        async fn stdout(&mut self, _bytes: &[u8]) -> Result<(), OffrigError> {
+            Ok(())
+        }
+        async fn stderr(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
+            self.stderr.extend_from_slice(bytes);
+            Ok(())
+        }
+        async fn writeback_complete(
+            &mut self,
+            _sandbox: &str,
+            _stats: &WritebackStats,
+        ) -> Result<(), OffrigError> {
+            Ok(())
+        }
+    }
+
     state
         .lock()
         .unwrap()
@@ -1396,8 +1440,7 @@ async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_ro
     cfg_bigger.resources.cpu = Some(4);
     let mut args_visible = default_run_args("cloud");
     args_visible.json = None; // allow stderr notice (non-quiet)
-    let res3 = run_with_provider_and_config(
-        &prov,
+    let core_req = build_daemon_run_request(
         &cfg_bigger,
         &layout,
         &args_visible,
@@ -1409,12 +1452,31 @@ async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_ro
         non_interactive_io(),
         false,
     )
-    .await
     .unwrap();
+    let (_in_tx, in_rx) = tokio::sync::mpsc::channel(4);
+    let mut sink = CaptureSink::default();
+    let res3 = execute_run_core(&prov, None, core_req, in_rx, &mut sink)
+        .await
+        .expect("execute_run_core on archived drifted sandbox");
     assert_eq!(res3.exit_code, 0);
     assert_eq!(
         state.lock().unwrap().sandboxes.get(&sb_id.0).unwrap().state,
         "started"
+    );
+    let captured_stderr = String::from_utf8_lossy(&sink.stderr);
+    assert!(
+        captured_stderr.contains("unarchiving Sandbox"),
+        "expected unarchive notice on stderr, got: {captured_stderr:?}"
+    );
+    assert!(
+        sink.warnings.iter().any(|w| {
+            w.contains("cpu=2")
+                && w.contains("cpu=4")
+                && w.contains("offrig sandbox reset")
+                && w.contains("--recreate")
+        }),
+        "expected E2 resource-drift warning, got: {:?}",
+        sink.warnings
     );
 
     // 5. Real Unix-socket Local daemon IPC with caller-resolved `ProviderRuntimeEnv`
@@ -1653,4 +1715,203 @@ COPY --from=builder /tmp/hello.txt /tmp/hello.txt
         allow_host_docker: false,
         idle_minutes: None,
     };
+}
+
+#[tokio::test]
+async fn daytona_region_name_target_host_docker_refusal_and_dind_timeout_hint() {
+    let secret = "dtn_region_dind_secret_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(
+        secret,
+        "dtn_ssh_tok_region_dind_5678",
+    )));
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let tmp = TempDir::new("region-dind");
+    let fake_elf = tmp.path.join("fake-offrigd");
+    let _fp = write_fake_x86_64_elf(&fake_elf);
+
+    // Stub SSH script that simulates `NEED_SETUP:0:1` (DinD needed) and then fails
+    // `offrigd wait-ready` with `docker_ready_timeout ... (raise via OFFRIG_DOCKER_TIMEOUT_SECS)`
+    // so we verify DaytonaProvider rewrites it to `daytona_dind_timeout` / `OFFRIG_DAYTONA_DIND_TIMEOUT_SECS`.
+    let dind_timeout_ssh = tmp.path.join("stub-ssh-dind-timeout");
+    fs::write(
+        &dind_timeout_ssh,
+        r#"#!/bin/sh
+set -eu
+cmd=""
+for arg in "$@"; do
+  cmd="$arg"
+done
+case "$cmd" in
+  *"OFFRIG_NEED_SETUP:"*)
+    printf 'OFFRIG_NEED_SETUP:0:1\n'
+    exit 0
+    ;;
+  *"wait-ready"*)
+    printf 'docker_ready_timeout after 60s (raise via OFFRIG_DOCKER_TIMEOUT_SECS)\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&dind_timeout_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Target configured by region `name` ("Europe West" -> id "eu") resolves consistently
+    //    across probe, Base Snapshot build, list_snapshots, create_sandbox, and list_sandboxes.
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "eu-cloud".to_string(),
+        api_url: base_url.clone(),
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("Europe West".to_string()),
+        auto_stop_minutes: Some(15),
+        auto_archive_days: Some(3),
+        ssh_bin: Some(dind_timeout_ssh.to_string_lossy().into_owned()),
+        worker_bin: Some(fake_elf.clone()),
+    })
+    .unwrap();
+
+    let caps = prov.probe().await.unwrap();
+    assert_eq!(caps.runtime_kind, ContainerRuntimeKind::Daytona);
+
+    let env_hash = "e1e2e3e4e5e60000000000000000000000000000000000000000000000000000";
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    // Verify snapshot was created in canonical region id `eu` and is visible via `list_snapshots`!
+    {
+        let g = state.lock().unwrap();
+        let stored = g.snapshots.iter().find(|s| s.id == base.id.0).unwrap();
+        assert_eq!(stored.region_ids, vec!["eu".to_string()]);
+    }
+    let listed_snaps = prov
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Base),
+            env_hash: Some(env_hash.to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed_snaps.len(), 1);
+    assert_eq!(listed_snaps[0].id, base.id);
+
+    // Create DinD Sandbox under region-name target -> stored with target `eu` and visible.
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base.clone(),
+            worktree_hash: "euwt1234567890ab".to_string(),
+            worktree_path: "/tmp/eu".to_string(),
+            repo_id: "eu-repo".to_string(),
+            repo_slug: "eu-repo".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Dind,
+            allow_host_docker: false,
+            quiet_warnings: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .get(&sb.id.0)
+            .unwrap()
+            .target,
+        "eu"
+    );
+    let listed_sbs = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(listed_sbs.len(), 1);
+    assert_eq!(listed_sbs[0].id, sb.id);
+
+    // 2. `docker = "host"` is refused at both config activation AND DaytonaProvider seams.
+    let wt_dir = TempDir::new("host-refuse");
+    fs::write(
+        wt_dir.path.join("offrig.toml"),
+        "[run]\ndocker = \"host\"\n",
+    )
+    .unwrap();
+    let mut cfg = ResolvedConfig::load(&wt_dir.path).unwrap();
+    cfg.rigs.insert(
+        "eu-cloud".to_string(),
+        RigConfig {
+            name: "eu-cloud".to_string(),
+            provider: RigProviderConfig::Daytona {
+                api_key: Some(SecretSource::Env {
+                    var: "DAYTONA_API_KEY".to_string(),
+                }),
+                api_url: Some(base_url),
+                target: Some("Europe West".to_string()),
+                auto_stop_minutes: None,
+                auto_archive_days: None,
+            },
+            allow_host_docker: true,
+            idle_minutes: None,
+        },
+    );
+    let act_err = cfg
+        .validate_run_activation("eu-cloud")
+        .unwrap_err()
+        .to_string();
+    assert!(act_err.contains("host"), "act_err={act_err}");
+    let sb_host_err = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base.clone(),
+            worktree_hash: "hostwt1234567890".to_string(),
+            worktree_path: "/tmp/host".to_string(),
+            repo_id: "host-repo".to_string(),
+            repo_slug: "host-repo".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Host,
+            allow_host_docker: true,
+            quiet_warnings: false,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(sb_host_err.contains("host"), "sb_host_err={sb_host_err}");
+
+    // 3. DinD `wait-ready` timeout maps cleanly to `daytona_dind_timeout` /
+    //    `OFFRIG_DAYTONA_DIND_TIMEOUT_SECS` (never leaking `OFFRIG_DOCKER_TIMEOUT_SECS`).
+    let dind_err = match prov.open_worker_stream(&sb.id).await {
+        Ok(_) => panic!("expected DinD wait-ready timeout error"),
+        Err(err) => err,
+    };
+    let dind_msg = dind_err.to_string();
+    assert!(
+        matches!(
+            dind_err,
+            ProviderError::Timeout {
+                limit: "daytona_dind_timeout",
+                env_var: ENV_DAYTONA_DIND_TIMEOUT_SECS,
+                ..
+            }
+        ),
+        "expected daytona_dind_timeout Timeout error, got: {dind_err:?} ({dind_msg})"
+    );
+    assert!(
+        !dind_msg.contains("OFFRIG_DOCKER_TIMEOUT_SECS"),
+        "must not leak Docker timeout env var: {dind_msg}"
+    );
+
+    srv.abort();
 }

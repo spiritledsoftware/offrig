@@ -1211,10 +1211,12 @@ async fn run_rig_doctor(
             } else {
                 "dind=unsupported (rootless)".to_string()
             });
-            parts.push(if c.runtime_kind == ContainerRuntimeKind::Daytona {
-                "host=unsupported (hosted cloud Sandbox)".to_string()
-            } else if !c.supports_host_docker {
-                "host=unsupported (non-Unix transport)".to_string()
+            parts.push(if !c.supports_host_docker {
+                if c.runtime_kind == ContainerRuntimeKind::Daytona {
+                    "host=unsupported (hosted cloud Sandbox)".to_string()
+                } else {
+                    "host=unsupported (non-Unix transport)".to_string()
+                }
             } else if rig.allow_host_docker {
                 "host=enabled (allow_host_docker=true)".to_string()
             } else {
@@ -1246,10 +1248,23 @@ async fn run_rig_doctor(
     match &caps {
         Some(c) => {
             if c.runtime_kind == ContainerRuntimeKind::Daytona {
+                let live_snap = if c.supports_live_snapshot {
+                    "yes"
+                } else {
+                    "no"
+                };
+                let resize = if c.supports_resize { "yes" } else { "no" };
+                let resize_note = if c.supports_resize {
+                    String::new()
+                } else {
+                    "; use `offrig sandbox reset` to change resources".to_string()
+                };
                 checks.push(DoctorCheck {
                     id: "runtime_compatibility".to_string(),
                     status: DoctorCheckStatus::Pass,
-                    detail: "daytona hosted container runtime (live_snapshot=yes, resize=no; use `offrig sandbox reset` to change resources)".to_string(),
+                    detail: format!(
+                        "daytona hosted container runtime (live_snapshot={live_snap}, resize={resize}{resize_note})"
+                    ),
                     hint: None,
                 });
             } else if c.runtime_kind == ContainerRuntimeKind::Podman && c.rootless == Some(true) {

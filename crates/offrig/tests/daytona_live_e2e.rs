@@ -12,22 +12,22 @@
 
 use std::fs;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::FutureExt;
 use offrig::cli::{JsonMode, RunArgs};
 use offrig::config::{
     DEFAULT_DAYTONA_API_URL, DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ResolvedConfig,
+    RigConfig, RigProviderConfig, SecretSource,
 };
 use offrig::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
 use offrig::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use offrig::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, CreateSandboxReq, Provider,
-    ProviderError, ResourceSpec, SandboxId, SandboxKind, SnapshotId, SnapshotKind, SnapshotMeta,
-    TargetArch,
+    ProviderError, ResourceSpec, SandboxFilter, SandboxId, SandboxKind, SandboxState,
+    SnapshotFilter, SnapshotId, SnapshotKind, SnapshotMeta, TargetArch,
 };
 use offrig::runner::{RunIoConfig, run_with_provider_and_config};
 use offrig::secrets::SecretValue;
@@ -55,7 +55,7 @@ impl LiveResourceTracker {
     }
 }
 
-fn live_provider_from_env() -> DaytonaProvider {
+fn live_env_settings() -> (String, String, Option<String>) {
     let api_key = std::env::var("DAYTONA_API_KEY")
         .expect("DAYTONA_API_KEY must be set to run daytona_live_e2e");
     let api_url = std::env::var(ENV_DAYTONA_API_URL)
@@ -65,6 +65,11 @@ fn live_provider_from_env() -> DaytonaProvider {
     let target = std::env::var(ENV_DAYTONA_TARGET)
         .ok()
         .filter(|s| !s.trim().is_empty());
+    (api_key, api_url, target)
+}
+
+fn live_provider_from_env() -> DaytonaProvider {
+    let (api_key, api_url, target) = live_env_settings();
     DaytonaProvider::new(DaytonaProviderConfig {
         rig_name: "daytona-live".to_string(),
         api_url,
@@ -77,6 +82,26 @@ fn live_provider_from_env() -> DaytonaProvider {
         worker_bin: None,
     })
     .expect("construct DaytonaProvider")
+}
+
+fn attach_live_rig(cfg: &mut ResolvedConfig, api_url: String, target: Option<String>) {
+    cfg.rigs.insert(
+        "daytona-live".to_string(),
+        RigConfig {
+            name: "daytona-live".to_string(),
+            provider: RigProviderConfig::Daytona {
+                api_key: Some(SecretSource::Env {
+                    var: "DAYTONA_API_KEY".to_string(),
+                }),
+                api_url: Some(api_url),
+                target,
+                auto_stop_minutes: Some(5),
+                auto_archive_days: Some(1),
+            },
+            allow_host_docker: false,
+            idle_minutes: Some(5),
+        },
+    );
 }
 
 async fn cleanup_tracked(provider: &DaytonaProvider, tracker: &Arc<Mutex<LiveResourceTracker>>) {
@@ -106,7 +131,8 @@ fn unique_hex12() -> String {
 
 #[tokio::test]
 #[ignore = "requires DAYTONA_API_KEY and Linux x86_64 offrigd sidecar"]
-async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
+async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
+    let (api_key, api_url, target) = live_env_settings();
     let provider = Arc::new(live_provider_from_env());
     let tracker = Arc::new(Mutex::new(LiveResourceTracker::default()));
 
@@ -143,7 +169,7 @@ async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
             .expect("ensure_base_snapshot");
         t.lock().unwrap().track_snapshot(base.id.clone());
 
-        // 3. Create Sandbox, verify Run + Write-back, capture Layer-1 Deps Snapshot
+        // 3. Create Sandbox, verify resize 404 -> Unsupported, capture Deps & Saved Snapshots
         let sb = p
             .create_sandbox(&CreateSandboxReq {
                 kind: SandboxKind::Sandbox,
@@ -180,7 +206,7 @@ async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
             );
         }
 
-        // Capture live Deps Snapshot
+        // Capture Layer-1 Deps Snapshot
         let deps = p
             .capture_snapshot(
                 &sb.id,
@@ -197,10 +223,96 @@ async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
                 },
             )
             .await
-            .expect("capture_snapshot");
+            .expect("capture Deps Snapshot");
         t.lock().unwrap().track_snapshot(deps.id.clone());
 
-        // End-to-end Run + Write-back on temporary local Worktree
+        // Capture Layer-2 Saved Snapshot and confirm it lists back as `SnapshotKind::Saved`
+        let saved_name = format!("live-saved-{suffix}");
+        let saved = p
+            .capture_snapshot(
+                &sb.id,
+                &SnapshotMeta {
+                    kind: SnapshotKind::Saved,
+                    name: Some(saved_name.clone()),
+                    env_hash: env_hash.clone(),
+                    repo: Some(format!("live-repo-{suffix}")),
+                    lock_hash: None,
+                    arch: TargetArch::X86_64,
+                    source_sandbox: Some(sb.name.clone()),
+                },
+            )
+            .await
+            .expect("capture Saved Snapshot");
+        t.lock().unwrap().track_snapshot(saved.id.clone());
+        let listed_saved = p
+            .list_snapshots(&SnapshotFilter {
+                kind: Some(SnapshotKind::Saved),
+                ..Default::default()
+            })
+            .await
+            .expect("list Saved Snapshots");
+        assert!(
+            listed_saved
+                .iter()
+                .any(|s| s.id == saved.id && s.name.as_deref() == Some(saved_name.as_str())),
+            "expected Saved Snapshot `{saved_name}` in list"
+        );
+
+        // 4. Archive -> verify `SandboxState::Archived` -> transparent unarchive via `start_sandbox`
+        p.stop_sandbox(&sb.id).await.expect("stop_sandbox");
+        let http = reqwest::Client::new();
+        let archive_url = format!(
+            "{}/sandbox/{}/archive",
+            api_url.trim_end_matches('/'),
+            sb.id.0
+        );
+        let arch_resp = http
+            .post(&archive_url)
+            .bearer_auth(&api_key)
+            .send()
+            .await
+            .expect("POST /sandbox/{id}/archive");
+        assert!(
+            arch_resp.status().is_success(),
+            "archive failed with HTTP {}",
+            arch_resp.status()
+        );
+        let mut saw_archived = false;
+        for _ in 0..30 {
+            let sbs = p
+                .list_sandboxes(&SandboxFilter {
+                    worktree_hash: Some(format!("livewt{suffix}")),
+                    ..Default::default()
+                })
+                .await
+                .expect("list_sandboxes polling archived");
+            if sbs
+                .iter()
+                .any(|s| s.id == sb.id && s.state == SandboxState::Archived)
+            {
+                saw_archived = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert!(saw_archived, "Sandbox never reached Archived state");
+        p.start_sandbox(&sb.id)
+            .await
+            .expect("transparent unarchive via start_sandbox");
+        let woke = p
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(format!("livewt{suffix}")),
+                ..Default::default()
+            })
+            .await
+            .expect("list_sandboxes after unarchive");
+        assert!(
+            woke.iter()
+                .any(|s| s.id == sb.id && s.state == SandboxState::Running),
+            "Sandbox should be Running after unarchive"
+        );
+
+        // 5. End-to-end persistent Sandbox Run + Write-back on temporary local Worktree
         let work_dir = std::env::temp_dir().join(format!("offrig-live-wt-{suffix}"));
         let _ = fs::remove_dir_all(&work_dir);
         fs::create_dir_all(&work_dir).unwrap();
@@ -208,7 +320,94 @@ async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
         fs::write(work_dir.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();
 
         let layout = WorktreeLayout::discover(&work_dir).unwrap();
-        let cfg = ResolvedConfig::load(&layout.root).unwrap();
+        let mut cfg = ResolvedConfig::load(&layout.root).unwrap();
+        attach_live_rig(&mut cfg, api_url.clone(), target.clone());
+        let args = RunArgs {
+            rig: Some("daytona-live".to_string()),
+            env: Vec::new(),
+            json: Some(JsonMode::Summary),
+            report_file: None,
+            tty: false,
+            no_tty: true,
+            isolated: false,
+            recreate: false,
+            ro: false,
+            pull: Vec::new(),
+            conflict: None,
+            no_daemon: true,
+        };
+        let io = RunIoConfig {
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            forward_local_stdin: false,
+        };
+        let run_res = run_with_provider_and_config(
+            p.as_ref(),
+            &cfg,
+            &layout,
+            &args,
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "cat in.txt && echo ok-from-daytona > out.txt".to_string(),
+            ],
+            io,
+            false,
+        )
+        .await
+        .expect("live persistent Run + Write-back");
+        // Track persistent Sandbox and any Base Snapshot created by the Run for cleanup.
+        if let Ok(run_sbs) = p
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(layout.worktree_hash.clone()),
+                include_ephemeral: true,
+                ..Default::default()
+            })
+            .await
+        {
+            for rsb in run_sbs {
+                t.lock().unwrap().track_sandbox(rsb.id);
+            }
+        }
+        assert_eq!(run_res.exit_code, 0);
+        assert_eq!(
+            fs::read_to_string(work_dir.join("out.txt")).unwrap(),
+            "ok-from-daytona\n"
+        );
+        let _ = fs::remove_dir_all(&work_dir);
+    })
+    .catch_unwind()
+    .await;
+
+    cleanup_tracked(&provider, &tracker).await;
+    if let Err(panic_payload) = outcome {
+        std::panic::resume_unwind(panic_payload);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DAYTONA_API_KEY and Linux x86_64 offrigd sidecar"]
+async fn live_daytona_dind_smoke() {
+    let (_, api_url, target) = live_env_settings();
+    let provider = Arc::new(live_provider_from_env());
+    let tracker = Arc::new(Mutex::new(LiveResourceTracker::default()));
+
+    let p = Arc::clone(&provider);
+    let t = Arc::clone(&tracker);
+    let outcome = AssertUnwindSafe(async move {
+        let suffix = unique_hex12();
+        let work_dir = std::env::temp_dir().join(format!("offrig-live-dind-{suffix}"));
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(
+            work_dir.join("offrig.toml"),
+            "[deps]\nenabled = false\n[run]\ndocker = \"dind\"\n",
+        )
+        .unwrap();
+
+        let layout = WorktreeLayout::discover(&work_dir).unwrap();
+        let mut cfg = ResolvedConfig::load(&layout.root).unwrap();
+        attach_live_rig(&mut cfg, api_url, target);
         let args = RunArgs {
             rig: Some("daytona-live".to_string()),
             env: Vec::new(),
@@ -228,7 +427,10 @@ async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
             stdout_is_tty: false,
             forward_local_stdin: false,
         };
-        let _ = run_with_provider_and_config(
+
+        // Exercises Layer-0 DinD Base Snapshot build, lazy `offrigd` upload, lazy `sudo
+        // offrigd supervisor --dind` + `wait-ready`, and live `dockerd` inside Daytona!
+        let res = run_with_provider_and_config(
             p.as_ref(),
             &cfg,
             &layout,
@@ -236,14 +438,31 @@ async fn live_daytona_probe_snapshots_run_writeback_and_resize_404() {
             &[
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                "cat in.txt && echo ok > out.txt".to_string(),
+                "docker info --format '{{.ServerVersion}}'".to_string(),
             ],
             io,
             false,
         )
-        .await;
+        .await
+        .expect("live Daytona DinD smoke run");
+
+        if let Ok(sbs) = p
+            .list_sandboxes(&SandboxFilter {
+                worktree_hash: Some(layout.worktree_hash.clone()),
+                include_ephemeral: true,
+                ..Default::default()
+            })
+            .await
+        {
+            for sb in sbs {
+                t.lock().unwrap().track_sandbox(sb.id);
+            }
+        }
+
+        assert_eq!(res.exit_code, 0);
+        let out = res.report.stdout.as_deref().unwrap_or("").trim();
+        assert!(!out.is_empty(), "expected non-empty docker ServerVersion");
         let _ = fs::remove_dir_all(&work_dir);
-        let _ = PathBuf::new();
     })
     .catch_unwind()
     .await;

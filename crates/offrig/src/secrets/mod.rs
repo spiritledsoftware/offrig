@@ -11,7 +11,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -38,10 +37,38 @@ const MIN_REDACT_LEN: usize = 4;
 /// Memory-only wrapper for a resolved secret value.
 ///
 /// `Debug` and `Display` always emit `"<redacted>"` so accidental formatting into
-/// logs, errors, or tracing spans cannot leak secret material.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+/// logs, errors, or tracing spans cannot leak secret material. Does NOT implement
+/// `serde::Serialize` globally so secrets cannot be accidentally written into JSON
+/// reports, logs, or config files; only the `0600` Local daemon IPC field uses
+/// [`ipc_option_serde`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretValue(String);
+
+/// Crate-private serde adapter used exclusively for passing memory-only credentials
+/// across the `0600` **Local daemon** Unix socket (`ProviderRuntimeEnv`).
+pub(crate) mod ipc_option_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::SecretValue;
+
+    pub fn serialize<S>(val: &Option<SecretValue>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(s) => serializer.serialize_some(s.expose()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SecretValue>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.map(SecretValue::new))
+    }
+}
 
 impl SecretValue {
     pub fn new(value: String) -> Self {

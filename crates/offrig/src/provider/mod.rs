@@ -17,8 +17,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
-    DEFAULT_DAYTONA_API_URL, DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig,
-    RigProviderConfig, normalize_daytona_api_url, validate_daytona_target,
+    DockerMode, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig, RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
@@ -471,6 +470,13 @@ pub trait Provider: Send + Sync {
     fn recreate_hint(&self, _sandbox: &SandboxInfo) -> Option<String> {
         Some("offrig sandbox reset".to_string())
     }
+
+    /// Normalize a configured [`ResourceSpec`] into the effective resource granularity
+    /// enforced by this **Provider** (for example, GiB ceiling rounding on hosted-sandbox
+    /// Providers) so drift detection stays provider-agnostic in callers.
+    fn normalize_resource_spec(&self, spec: &ResourceSpec) -> ResourceSpec {
+        spec.clone()
+    }
 }
 
 /// Minimum lowercase ASCII hex length required for prefix-based hash matching (`ADR-0013`).
@@ -539,7 +545,7 @@ pub struct ProviderRuntimeEnv {
     pub daytona_api_url_env: Option<String>,
     #[serde(default)]
     pub daytona_target_env: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub daytona_api_key: Option<SecretValue>,
 }
 
@@ -718,34 +724,11 @@ pub async fn build_provider_for_rig_with_overrides(
             auto_stop_minutes,
             auto_archive_days,
         } => {
-            let eff_url = match api_url {
-                Some(u) => normalize_daytona_api_url(u).map_err(OffrigError::Config)?,
-                None => match runtime_env
-                    .daytona_api_url_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => normalize_daytona_api_url(raw).map_err(|msg| {
-                        OffrigError::Config(format!("invalid {ENV_DAYTONA_API_URL}: {msg}"))
-                    })?,
-                    None => DEFAULT_DAYTONA_API_URL.to_string(),
-                },
-            };
-            let eff_target = match target {
-                Some(t) => Some(validate_daytona_target(t).map_err(OffrigError::Config)?),
-                None => match runtime_env
-                    .daytona_target_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(validate_daytona_target(raw).map_err(|msg| {
-                        OffrigError::Config(format!("invalid {ENV_DAYTONA_TARGET}: {msg}"))
-                    })?),
-                    None => None,
-                },
-            };
+            let (eff_url, eff_target) = crate::config::resolve_daytona_endpoint(
+                api_url.as_deref(),
+                target.as_deref(),
+                runtime_env,
+            )?;
             let key_source = effective_daytona_api_key_source(api_key.as_ref());
             let resolved_key = match &runtime_env.daytona_api_key {
                 Some(k) => k.clone(),

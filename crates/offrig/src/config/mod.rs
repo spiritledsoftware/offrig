@@ -364,35 +364,69 @@ impl RigConfig {
                 target,
                 ..
             } => {
-                let eff_url = api_url
-                    .as_deref()
-                    .map(str::to_string)
-                    .or_else(|| {
-                        runtime_env
-                            .daytona_api_url_env
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|raw| {
-                                normalize_daytona_api_url(raw).unwrap_or_else(|_| raw.to_string())
-                            })
-                    })
-                    .unwrap_or_else(|| DEFAULT_DAYTONA_API_URL.to_string());
-                let eff_target = target
-                    .as_deref()
-                    .or_else(|| {
-                        runtime_env
-                            .daytona_target_env
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or("default");
+                let (eff_url, eff_target) =
+                    resolve_daytona_endpoint(api_url.as_deref(), target.as_deref(), runtime_env)
+                        .unwrap_or_else(|_| {
+                            (
+                                api_url
+                                    .as_deref()
+                                    .or(runtime_env.daytona_api_url_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(DEFAULT_DAYTONA_API_URL)
+                                    .to_string(),
+                                target
+                                    .as_deref()
+                                    .or(runtime_env.daytona_target_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                            )
+                        });
+                let eff_target_str = eff_target.as_deref().unwrap_or("default");
                 let key_desc = effective_daytona_api_key_source(api_key.as_ref()).descriptor();
-                format!("daytona:{eff_url}:{eff_target}:{key_desc}")
+                format!("daytona:{eff_url}:{eff_target_str}:{key_desc}")
             }
         }
     }
+}
+
+/// Resolve and validate effective Daytona `(api_url, target)` applying explicit Rig fields,
+/// caller environment fallbacks (`DAYTONA_API_URL` / `DAYTONA_TARGET`), and defaults.
+pub fn resolve_daytona_endpoint(
+    api_url: Option<&str>,
+    target: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<(String, Option<String>), OffrigError> {
+    let eff_url = match api_url {
+        Some(u) => normalize_daytona_api_url(u).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .daytona_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_daytona_api_url(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_DAYTONA_API_URL}: {msg}"))
+            })?,
+            None => DEFAULT_DAYTONA_API_URL.to_string(),
+        },
+    };
+    let eff_target = match target {
+        Some(t) => Some(validate_daytona_target(t).map_err(OffrigError::Config)?),
+        None => match runtime_env
+            .daytona_target_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_daytona_target(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_DAYTONA_TARGET}: {msg}"))
+            })?),
+            None => None,
+        },
+    };
+    Ok((eff_url, eff_target))
 }
 
 /// One parsed `[run].ports` mapping (`local:remote`).
@@ -1055,6 +1089,38 @@ pub(crate) fn validate_user_config_text(path: &Path, src: &str) -> Result<(), Of
     merger.finish().map(|_| ())
 }
 
+fn reject_daytona_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let checks: [(&str, Option<usize>); 5] = [
+        ("api_key", inner.api_key.as_ref().map(|v| v.span().start)),
+        ("api_url", inner.api_url.as_ref().map(|v| v.span().start)),
+        ("target", inner.target.as_ref().map(|v| v.span().start)),
+        (
+            "auto_stop_minutes",
+            inner.auto_stop_minutes.as_ref().map(|v| v.span().start),
+        ),
+        (
+            "auto_archive_days",
+            inner.auto_archive_days.as_ref().map(|v| v.span().start),
+        ),
+    ];
+    for (field, span_start) in checks {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for provider `daytona`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<(), OffrigError> {
     if let Some(rig) = &cfg.default_rig
         && rig.get_ref().trim().is_empty()
@@ -1082,50 +1148,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         format!("`rigs.{name}.host` is only valid for provider `ssh`"),
                     ));
                 }
-                if let Some(api_key) = &inner.api_key {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_key.span().start,
-                        format!("`rigs.{name}.api_key` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.api_url {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!("`rigs.{name}.api_url` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.target {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!("`rigs.{name}.target` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.auto_stop_minutes {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_stop_minutes` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
-                if let Some(v) = &inner.auto_archive_days {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_archive_days` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
+                reject_daytona_only_fields(path, src, name, inner)?;
                 if let Some(socket) = &inner.socket
                     && let Err(msg) = validate_socket_path(socket.get_ref())
                 {
@@ -1168,50 +1191,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         format!("`rigs.{name}`: {msg}"),
                     ));
                 }
-                if let Some(api_key) = &inner.api_key {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_key.span().start,
-                        format!("`rigs.{name}.api_key` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.api_url {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!("`rigs.{name}.api_url` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.target {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!("`rigs.{name}.target` is only valid for provider `daytona`"),
-                    ));
-                }
-                if let Some(v) = &inner.auto_stop_minutes {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_stop_minutes` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
-                if let Some(v) = &inner.auto_archive_days {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        v.span().start,
-                        format!(
-                            "`rigs.{name}.auto_archive_days` is only valid for provider `daytona`"
-                        ),
-                    ));
-                }
+                reject_daytona_only_fields(path, src, name, inner)?;
             }
             "daytona" => {
                 if let Some(host) = &inner.host {

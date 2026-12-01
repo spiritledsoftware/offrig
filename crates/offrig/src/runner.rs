@@ -27,9 +27,9 @@ use crate::daemon::ipc::{
 use crate::daemon::pool::{DaemonPool, PooledSlot, connect_worker_session};
 use crate::error::OffrigError;
 use crate::provider::{
-    ContainerRuntimeKind, CreateSandboxReq, Provider, ProviderError, ProviderRuntimeEnv,
-    ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo, SandboxKind,
-    SandboxState, SnapshotRef, hash_prefix_matches,
+    CreateSandboxReq, Provider, ProviderError, ProviderRuntimeEnv, ResourceSpec, RigCapabilities,
+    SandboxFilter, SandboxId, SandboxInfo, SandboxKind, SandboxState, SnapshotRef,
+    hash_prefix_matches,
 };
 use crate::snapshot::{
     DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan, run_deps_command_on_session,
@@ -1071,7 +1071,7 @@ async fn acquire_sandbox_for_run(
             sink.warning(msg).await?;
         }
         if let Some(msg) =
-            detect_resource_drift_warning(&sb, &cfg.resources.to_resource_spec(), caps)
+            detect_resource_drift_warning(provider, &sb, &cfg.resources.to_resource_spec(), caps)
         {
             sink.warning(msg).await?;
         }
@@ -1132,26 +1132,19 @@ struct PreRunSetup {
 }
 
 /// Detect whether any explicitly configured `[resources]` field differs from a persistent
-/// **Sandbox**'s effective resources (`ADR-0013`), normalizing MiB values to GiB ceilings on
-/// Daytona so rounded requests do not emit spurious warnings.
+/// **Sandbox**'s effective resources (`ADR-0013`), delegating granularity normalization to
+/// `provider.normalize_resource_spec` so `runner` stays provider-agnostic.
 fn detect_resource_drift_warning(
+    provider: &dyn Provider,
     sb: &SandboxInfo,
     configured: &ResourceSpec,
     caps: &RigCapabilities,
 ) -> Option<String> {
-    let is_daytona = caps.runtime_kind == ContainerRuntimeKind::Daytona;
-    let norm_mib = |mib: u64| -> u64 {
-        if is_daytona {
-            mib.div_ceil(1024).max(1).saturating_mul(1024)
-        } else {
-            mib
-        }
-    };
-
+    let normalized = provider.normalize_resource_spec(configured);
     let mut actual_parts = Vec::new();
     let mut wanted_parts = Vec::new();
 
-    if let Some(want_cpu) = configured.cpu
+    if let Some(want_cpu) = normalized.cpu
         && sb.resources.cpu != Some(want_cpu)
     {
         actual_parts.push(format!(
@@ -1163,41 +1156,44 @@ fn detect_resource_drift_warning(
         ));
         wanted_parts.push(format!("cpu={want_cpu}"));
     }
-    if let Some(want_mem) = configured.memory_mib {
-        let eff_want = norm_mib(want_mem);
-        if sb.resources.memory_mib != Some(eff_want) {
-            actual_parts.push(format!(
-                "memory_mib={}",
-                sb.resources
-                    .memory_mib
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unset".to_string())
-            ));
-            wanted_parts.push(format!("memory_mib={eff_want}"));
-        }
+    if let Some(want_mem) = normalized.memory_mib
+        && sb.resources.memory_mib != Some(want_mem)
+    {
+        actual_parts.push(format!(
+            "memory_mib={}",
+            sb.resources
+                .memory_mib
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unset".to_string())
+        ));
+        wanted_parts.push(format!("memory_mib={want_mem}"));
     }
-    if is_daytona && let Some(want_disk) = configured.disk_mib {
-        let eff_want = norm_mib(want_disk);
-        if sb.resources.disk_mib != Some(eff_want) {
-            actual_parts.push(format!(
-                "disk_mib={}",
-                sb.resources
-                    .disk_mib
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unset".to_string())
-            ));
-            wanted_parts.push(format!("disk_mib={eff_want}"));
-        }
+    let tracks_disk = caps.max_disk_mib.is_some() || sb.resources.disk_mib.is_some();
+    if tracks_disk
+        && let Some(want_disk) = normalized.disk_mib
+        && sb.resources.disk_mib != Some(want_disk)
+    {
+        actual_parts.push(format!(
+            "disk_mib={}",
+            sb.resources
+                .disk_mib
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unset".to_string())
+        ));
+        wanted_parts.push(format!("disk_mib={want_disk}"));
     }
 
     if wanted_parts.is_empty() {
         return None;
     }
 
+    let reset_cmd = provider
+        .recreate_hint(sb)
+        .unwrap_or_else(|| "offrig sandbox reset".to_string());
     let hint = if caps.supports_resize {
-        "run `offrig sandbox resize ...` or `offrig sandbox reset` to apply"
+        format!("run `offrig sandbox resize ...` or `{reset_cmd}` to apply")
     } else {
-        "run `offrig sandbox reset` or pass `--recreate` to apply"
+        format!("run `{reset_cmd}` or pass `--recreate` to apply")
     };
     Some(format!(
         "Sandbox `{}` has resources ({}) differing from configured `[resources]` ({}); \

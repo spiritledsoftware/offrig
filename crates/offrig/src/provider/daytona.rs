@@ -23,7 +23,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::config::{DockerMode, validate_ssh_host};
-use crate::provider::base_image::{DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile};
+use crate::provider::base_image::{
+    DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile, render_runtime_user_drop_snippet,
+};
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
 use crate::provider::ssh::{ensure_ssh_socket_dir, resolve_ssh_bin};
@@ -52,6 +54,7 @@ pub const ENV_DAYTONA_DELETE_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_DELETE_TIMEOUT
 pub const ENV_DAYTONA_SSH_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_SSH_TIMEOUT_SECS";
 pub const ENV_DAYTONA_DIND_TIMEOUT_SECS: &str = "OFFRIG_DAYTONA_DIND_TIMEOUT_SECS";
 pub const ENV_DAYTONA_SSH_TOKEN_MINUTES: &str = "OFFRIG_DAYTONA_SSH_TOKEN_MINUTES";
+pub const ENV_DAYTONA_MAX_PAGES: &str = "OFFRIG_DAYTONA_MAX_PAGES";
 pub const ENV_DAYTONA_ARCH: &str = "OFFRIG_DAYTONA_ARCH";
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -65,12 +68,13 @@ const DEFAULT_SSH_TOKEN_MINUTES: u64 = 60;
 const MIN_SSH_TOKEN_MINUTES: u64 = 5;
 const MAX_SSH_TOKEN_MINUTES: u64 = 1440;
 
-const MAX_PAGINATION_PAGES: usize = 100;
+const DEFAULT_MAX_PAGINATION_PAGES: usize = 100;
 const MAX_ERROR_BODY_CHARS: usize = 512;
 const SSH_STDERR_RING_LIMIT: usize = 8 * 1024;
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
 const STREAM_GO_SENTINEL: &str = "OFFRIG_STREAM_GO";
 const NEED_SETUP_PREFIX: &str = "OFFRIG_NEED_SETUP:";
+const DIND_READY_CHECK_EXPR: &str = "[ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && kill -0 \"$(cat /var/run/docker.pid)\" 2>/dev/null";
 
 const LBL_MANAGED: &str = "dev.offrig.managed";
 const LBL_KIND: &str = "dev.offrig.kind";
@@ -83,10 +87,9 @@ const LBL_ARCH: &str = "dev.offrig.arch";
 const LBL_CREATED_AT: &str = "dev.offrig.created_at";
 const LBL_NAME: &str = "dev.offrig.name";
 const LBL_DOCKER_MODE: &str = "dev.offrig.docker_mode";
-const LBL_RUNTIME_USER: &str = "dev.offrig.runtime_user";
 const LBL_RESOURCES: &str = "dev.offrig.resources";
 
-static SSH_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
+static UNIQUE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // Configuration & timeouts
@@ -115,6 +118,7 @@ struct DaytonaTimeouts {
     ssh: Duration,
     dind: Duration,
     ssh_token_minutes: u64,
+    max_pages: usize,
 }
 
 impl DaytonaTimeouts {
@@ -147,6 +151,10 @@ impl DaytonaTimeouts {
                 ),
             });
         }
+        let max_pages = match parse_optional_timeout_env(ENV_DAYTONA_MAX_PAGES)? {
+            Some(v) => usize::try_from(v).unwrap_or(usize::MAX),
+            None => DEFAULT_MAX_PAGINATION_PAGES,
+        };
         Ok(Self {
             http: Duration::from_secs(http_secs),
             build: Duration::from_secs(build_secs),
@@ -156,6 +164,7 @@ impl DaytonaTimeouts {
             ssh: Duration::from_secs(ssh_secs),
             dind: Duration::from_secs(dind_secs),
             ssh_token_minutes,
+            max_pages,
         })
     }
 }
@@ -586,6 +595,7 @@ pub struct DaytonaProvider {
     client: Client,
     ssh_bin: String,
     cached_region_ssh_gateway: Mutex<Option<String>>,
+    resolved_target_region_id: Mutex<Option<String>>,
 }
 
 impl DaytonaProvider {
@@ -610,7 +620,58 @@ impl DaytonaProvider {
             client,
             ssh_bin,
             cached_region_ssh_gateway: Mutex::new(None),
+            resolved_target_region_id: Mutex::new(None),
         })
+    }
+
+    /// Resolve a configured `--target` (which may be a Daytona region `id` or `name`)
+    /// to its canonical region `id`, caching the lookup for subsequent list/create calls.
+    async fn resolve_effective_target_id(&self) -> Result<Option<String>, ProviderError> {
+        let Some(ref target) = self.cfg.target else {
+            return Ok(None);
+        };
+        if let Ok(guard) = self.resolved_target_region_id.lock()
+            && let Some(ref cached) = *guard
+        {
+            return Ok(Some(cached.clone()));
+        }
+        let (reg_status, _, reg_body) = self
+            .send_request(Method::GET, "/regions", None, true)
+            .await?;
+        if !reg_status.is_success() {
+            return Err(self.map_http_error(
+                reg_status,
+                &reg_body,
+                "regions",
+                NotFoundKind::Generic,
+            ));
+        }
+        let regions: Vec<RegionDto> = serde_json::from_str(&reg_body)
+            .map_err(|err| ProviderError::Other(format!("invalid Daytona /regions JSON: {err}")))?;
+        let Some(found) = regions
+            .iter()
+            .find(|r| r.id == *target || r.name == *target)
+        else {
+            let names: Vec<&str> = regions.iter().map(|r| r.id.as_str()).collect();
+            return Err(ProviderError::DaemonUnreachable(format!(
+                "configured Daytona target `{target}` not found at {}; available regions: {}",
+                self.cfg.api_url,
+                if names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    names.join(", ")
+                }
+            )));
+        };
+        if let Some(ref gw) = found.ssh_gateway_url
+            && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
+        {
+            *guard = Some(gw.clone());
+        }
+        if let Ok(mut guard) = self.resolved_target_region_id.lock() {
+            *guard = Some(found.id.clone());
+        }
+        Ok(Some(found.id.clone()))
     }
 
     fn redact(&self, text: &str, extra_secrets: &[&str]) -> String {
@@ -972,7 +1033,11 @@ impl DaytonaProvider {
         }
     }
 
-    fn snapshot_dto_to_info(&self, dto: &SnapshotDto) -> Option<SnapshotInfo> {
+    fn snapshot_dto_to_info(
+        &self,
+        dto: &SnapshotDto,
+        resolved_target_id: Option<&str>,
+    ) -> Option<SnapshotInfo> {
         if dto.general == Some(true) {
             return None;
         }
@@ -982,7 +1047,10 @@ impl DaytonaProvider {
         }
         if let Some(ref target) = self.cfg.target
             && !dto.region_ids.is_empty()
-            && !dto.region_ids.iter().any(|r| r == target)
+            && !dto
+                .region_ids
+                .iter()
+                .any(|r| r == target || resolved_target_id == Some(r.as_str()))
         {
             return None;
         }
@@ -1046,7 +1114,11 @@ impl DaytonaProvider {
         })
     }
 
-    fn sandbox_dto_to_info(&self, dto: &SandboxDto) -> Option<SandboxInfo> {
+    fn sandbox_dto_to_info(
+        &self,
+        dto: &SandboxDto,
+        resolved_target_id: Option<&str>,
+    ) -> Option<SandboxInfo> {
         let state_lower = dto.state.to_ascii_lowercase();
         if matches!(state_lower.as_str(), "destroyed" | "deleted" | "destroying") {
             return None;
@@ -1059,6 +1131,7 @@ impl DaytonaProvider {
             && let Some(ref sb_target) = dto.target
             && !sb_target.is_empty()
             && sb_target != target
+            && resolved_target_id != Some(sb_target.as_str())
         {
             return None;
         }
@@ -1273,7 +1346,7 @@ impl DaytonaProvider {
         sidecar: &WorkerSidecar,
         ssh_token: &str,
     ) -> Result<(), ProviderError> {
-        let nonce = SSH_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
         let remote_cmd = format!(
             "sh -eu -c 'SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
              TMP=\"/usr/local/lib/offrig/.offrigd.tmp.{nonce}.$$\"; \
@@ -1312,6 +1385,9 @@ impl DaytonaProvider {
         ssh_token: &str,
     ) -> Result<(), ProviderError> {
         let timeout_secs = self.timeouts.dind.as_secs();
+        let dind_ready_escaped = DIND_READY_CHECK_EXPR
+            .replace('"', "\\\"")
+            .replace("$(", "\\$(");
         let remote_cmd = format!(
             "sh -eu -c '\
              SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
@@ -1324,7 +1400,7 @@ impl DaytonaProvider {
              $SUDO sh -eu -c \"\
                mkdir -p /run/offrig /var/log; \
                start_dind() {{ \
-                 if [ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && kill -0 \\\"\\$(cat /var/run/docker.pid)\\\" 2>/dev/null; then \
+                 if {dind_ready_escaped}; then \
                    return 0; \
                  fi; \
                  rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
@@ -1358,6 +1434,18 @@ impl DaytonaProvider {
                 timeout_secs,
                 env_var: ENV_DAYTONA_DIND_TIMEOUT_SECS,
             },
+            ProviderError::Transport(msg) if msg.contains("docker_ready_timeout") => {
+                ProviderError::Timeout {
+                    limit: "daytona_dind_timeout",
+                    timeout_secs,
+                    env_var: ENV_DAYTONA_DIND_TIMEOUT_SECS,
+                }
+            }
+            ProviderError::Transport(msg) if msg.contains("OFFRIG_DOCKER_TIMEOUT_SECS") => {
+                ProviderError::Transport(
+                    msg.replace("OFFRIG_DOCKER_TIMEOUT_SECS", ENV_DAYTONA_DIND_TIMEOUT_SECS),
+                )
+            }
             other => other,
         })?;
         Ok(())
@@ -1542,6 +1630,9 @@ impl Provider for DaytonaProvider {
                 .iter()
                 .find(|r| r.id == *target || r.name == *target)
             {
+                if let Ok(mut guard) = self.resolved_target_region_id.lock() {
+                    *guard = Some(found.id.clone());
+                }
                 if let Some(ref gw) = found.ssh_gateway_url
                     && let Ok(mut guard) = self.cached_region_ssh_gateway.lock()
                 {
@@ -1655,12 +1746,13 @@ impl Provider for DaytonaProvider {
         }
 
         let dockerfile_content = render_daytona_inline_dockerfile(spec)?;
+        let resolved_region = self.resolve_effective_target_id().await?;
         let payload = serde_json::to_value(CreateSnapshotReq {
             name: name.clone(),
             cpu: profile.cpu,
             memory: profile.memory_gib,
             disk: profile.disk_gib,
-            region_id: self.cfg.target.clone(),
+            region_id: resolved_region,
             build_info: CreateBuildInfoReq { dockerfile_content },
         })
         .map_err(|e| ProviderError::Other(format!("failed serializing CreateSnapshotReq: {e}")))?;
@@ -1818,9 +1910,11 @@ impl Provider for DaytonaProvider {
             Some(res) => Some(DaytonaResourceProfile::from_spec(res)?),
             None => None,
         };
+        let resolved_target = self.resolve_effective_target_id().await?;
+        let max_pages = self.timeouts.max_pages;
 
         let mut results = Vec::new();
-        for page in 1..=MAX_PAGINATION_PAGES {
+        for page in 1..=max_pages {
             let path = format!("/snapshots?name=offrig-&page={page}&limit=200");
             let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
             if !status.is_success() {
@@ -1836,7 +1930,7 @@ impl Provider for DaytonaProvider {
             })?;
             let items_empty = page_dto.items.is_empty();
             for dto in &page_dto.items {
-                let Some(info) = self.snapshot_dto_to_info(dto) else {
+                let Some(info) = self.snapshot_dto_to_info(dto, resolved_target.as_deref()) else {
                     continue;
                 };
                 if filter.kind.is_some_and(|k| info.kind != k) {
@@ -1881,8 +1975,9 @@ impl Provider for DaytonaProvider {
             }
         }
         Err(ProviderError::Other(format!(
-            "daytona_pagination_limit exceeded after {MAX_PAGINATION_PAGES} pages while listing \
-             Snapshots; narrow the filter or prune unused Snapshots"
+            "daytona_pagination_limit exceeded after {max_pages} pages while listing \
+             Snapshots (raise via {ENV_DAYTONA_MAX_PAGES}, narrow the filter, or prune unused \
+             Snapshots with `offrig snapshot prune`)"
         )))
     }
 
@@ -1904,7 +1999,7 @@ impl Provider for DaytonaProvider {
         validate_resource_spec("DaytonaProvider", &caps, &req.resources, false)?;
 
         let short_wt = short12(&req.worktree_hash);
-        let nonce = SSH_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
         let sb_name = match req.kind {
             SandboxKind::Sandbox => format!("offrig-sb-{short_wt}"),
             SandboxKind::Isolated => format!("offrig-iso-{short_wt}-{nonce}"),
@@ -1926,8 +2021,8 @@ impl Provider for DaytonaProvider {
             LBL_DOCKER_MODE.to_string(),
             effective_docker_mode.as_str().to_string(),
         );
-        labels.insert(LBL_RUNTIME_USER.to_string(), "ubuntu".to_string());
 
+        let resolved_target = self.resolve_effective_target_id().await?;
         let auto_archive_interval = self
             .cfg
             .auto_archive_days
@@ -1938,7 +2033,7 @@ impl Provider for DaytonaProvider {
             name: sb_name,
             snapshot: req.snapshot.tag.clone(),
             labels,
-            target: self.cfg.target.clone(),
+            target: resolved_target.clone(),
             auto_stop_interval: self.cfg.auto_stop_minutes,
             auto_archive_interval,
         })
@@ -1965,12 +2060,13 @@ impl Provider for DaytonaProvider {
             .wait_sandbox_state(&SandboxId(created.id.clone()), &["started"])
             .await?;
 
-        self.sandbox_dto_to_info(&ready).ok_or_else(|| {
-            ProviderError::Other(format!(
-                "newly created Daytona Sandbox `{}` missing expected offrig labels",
-                ready.id
-            ))
-        })
+        self.sandbox_dto_to_info(&ready, resolved_target.as_deref())
+            .ok_or_else(|| {
+                ProviderError::Other(format!(
+                    "newly created Daytona Sandbox `{}` missing expected offrig labels",
+                    ready.id
+                ))
+            })
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
@@ -2071,26 +2167,30 @@ impl Provider for DaytonaProvider {
             ));
         }
 
+        let resolved_target = self.resolve_effective_target_id().await?;
         let updated: SandboxDto = serde_json::from_str(&body).map_err(|err| {
             ProviderError::Other(format!("invalid Daytona resize_sandbox JSON: {err}"))
         })?;
-        self.sandbox_dto_to_info(&updated).ok_or_else(|| {
-            ProviderError::Other(format!(
-                "resized Daytona Sandbox `{}` missing expected offrig labels",
-                updated.id
-            ))
-        })
+        self.sandbox_dto_to_info(&updated, resolved_target.as_deref())
+            .ok_or_else(|| {
+                ProviderError::Other(format!(
+                    "resized Daytona Sandbox `{}` missing expected offrig labels",
+                    updated.id
+                ))
+            })
     }
 
     async fn list_sandboxes(
         &self,
         filter: &SandboxFilter,
     ) -> Result<Vec<SandboxInfo>, ProviderError> {
+        let resolved_target = self.resolve_effective_target_id().await?;
+        let max_pages = self.timeouts.max_pages;
         let mut results = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
 
-        for _ in 0..MAX_PAGINATION_PAGES {
+        for _ in 0..max_pages {
             let path = match &cursor {
                 Some(c) => format!("/sandbox?limit=100&cursor={}", pct_encode_segment(c)),
                 None => "/sandbox?limit=100".to_string(),
@@ -2108,7 +2208,7 @@ impl Provider for DaytonaProvider {
                 ProviderError::Other(format!("invalid Daytona PaginatedSandboxesDto JSON: {err}"))
             })?;
             for dto in &page.items {
-                let Some(info) = self.sandbox_dto_to_info(dto) else {
+                let Some(info) = self.sandbox_dto_to_info(dto, resolved_target.as_deref()) else {
                     continue;
                 };
                 if !filter.include_ephemeral
@@ -2143,12 +2243,14 @@ impl Provider for DaytonaProvider {
         }
 
         Err(ProviderError::Other(format!(
-            "daytona_pagination_limit exceeded after {MAX_PAGINATION_PAGES} pages while listing \
-             Sandboxes"
+            "daytona_pagination_limit exceeded after {max_pages} pages while listing \
+             Sandboxes (raise via {ENV_DAYTONA_MAX_PAGES} or remove unused Sandboxes with \
+             `offrig stop` / `offrig sandbox reset`)"
         )))
     }
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
+        let resolved_target = self.resolve_effective_target_id().await?;
         let dto = self.get_sandbox_dto(id).await?;
         if !dto.state.eq_ignore_ascii_case("started") {
             return Err(ProviderError::Transport(format!(
@@ -2156,9 +2258,11 @@ impl Provider for DaytonaProvider {
                 id.0, dto.state
             )));
         }
-        let info = self.sandbox_dto_to_info(&dto).ok_or_else(|| {
-            ProviderError::SandboxNotFound(format!("{} (not managed by offrig)", id.0))
-        })?;
+        let info = self
+            .sandbox_dto_to_info(&dto, resolved_target.as_deref())
+            .ok_or_else(|| {
+                ProviderError::SandboxNotFound(format!("{} (not managed by offrig)", id.0))
+            })?;
         let arch = info.arch.unwrap_or(Self::resolve_target_arch()?);
         let sidecar = match &self.cfg.worker_bin {
             Some(path) => crate::provider::sidecar::load_and_verify_linux_elf(path, arch)?,
@@ -2208,6 +2312,18 @@ impl Provider for DaytonaProvider {
             }
         }
     }
+
+    fn normalize_resource_spec(&self, spec: &ResourceSpec) -> ResourceSpec {
+        ResourceSpec {
+            cpu: spec.cpu,
+            memory_mib: spec
+                .memory_mib
+                .map(|m| m.div_ceil(1024).max(1).saturating_mul(1024)),
+            disk_mib: spec
+                .disk_mib
+                .map(|d| d.div_ceil(1024).max(1).saturating_mul(1024)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,31 +2331,17 @@ impl Provider for DaytonaProvider {
 // ---------------------------------------------------------------------------
 
 fn exec_worker_snippet() -> String {
-    format!(
-        "printf '{STREAM_GO_SENTINEL}\\n'; \
-         if [ \"$(id -u)\" -eq 0 ] && [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
-           IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
-           if [ -n \"$_uid\" ] && [ \"$_uid\" != \"0\" ]; then \
-             if command -v setpriv >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" exec setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups {WORKER_REMOTE_PATH} worker; \
-             elif command -v chroot >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" exec chroot --userspec=\"$_uid:$_gid\" / {WORKER_REMOTE_PATH} worker; \
-             elif [ -n \"$_uname\" ] && command -v su >/dev/null 2>&1; then \
-               exec su -p \"$_uname\" -s /bin/sh -c 'exec {WORKER_REMOTE_PATH} worker'; \
-             else \
-               echo 'offrig: cannot drop privileges to non-root runtime user' >&2; exit 1; \
-             fi; \
-           fi; \
-         fi; \
-         exec {WORKER_REMOTE_PATH} worker"
-    )
+    let direct = format!("{WORKER_REMOTE_PATH} worker");
+    let su_arg = format!("'exec {WORKER_REMOTE_PATH} worker'");
+    let drop_and_exec = render_runtime_user_drop_snippet(&direct, &su_arg, true);
+    format!("printf '{STREAM_GO_SENTINEL}\\n'; {drop_and_exec}")
 }
 
 fn build_bootstrap_shell_cmd(expected_fingerprint: &str, check_dind: bool) -> String {
     let dind_check = if check_dind {
-        "if [ -f /run/offrig/dind.ready ] && [ -S /var/run/docker.sock ] && [ -f /var/run/docker.pid ] && kill -0 \"$(cat /var/run/docker.pid)\" 2>/dev/null; then need_dind=0; else need_dind=1; fi;"
+        format!("if {DIND_READY_CHECK_EXPR}; then need_dind=0; else need_dind=1; fi;")
     } else {
-        "need_dind=0;"
+        "need_dind=0;".to_string()
     };
     let exec_part = exec_worker_snippet();
     format!(
@@ -2273,7 +2375,7 @@ impl TempSshConfigGuard {
     ) -> Result<Self, ProviderError> {
         let parent = ensure_ssh_socket_dir()?;
         let uid = rustix::process::getuid().as_raw();
-        let nonce = SSH_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
         let dir_path = parent.join(format!("daytona-{}-{nonce}", std::process::id()));
         fs::create_dir(&dir_path).map_err(|err| {
             ProviderError::Transport(format!(
