@@ -1473,9 +1473,9 @@ secrets = ["E2E_SECRET"]
             &layout,
             &oom_args,
             &[
-                "python3".to_string(),
-                "-c".to_string(),
-                "import time; open('partial.txt','w').write('dirty'); a = bytearray(105 * 1024 * 1024); a[:] = b'x' * len(a); time.sleep(5)"
+                "perl".to_string(),
+                "-e".to_string(),
+                "open(my $fh, '>', 'partial.txt') or die $!; print $fh 'dirty'; close($fh); my @c; for (1..26) { push @c, ('x' x (4 * 1024 * 1024)); select(undef, undef, undef, 0.05); } sleep 10;"
                     .to_string(),
             ],
             non_interactive_io(),
@@ -1543,25 +1543,33 @@ secrets = ["E2E_SECRET"]
         let cfg_ref = &cfg;
         let layout_ref = &layout;
         let port_cmd = [
-            "python3".to_string(),
-            "-c".to_string(),
+            "perl".to_string(),
+            "-MSocket".to_string(),
+            "-e".to_string(),
             r#"
-import socket
-r = socket.create_connection(('127.0.0.1', 15432), 5)
-r.sendall(b'hi')
-assert r.recv(32) == b'host:hi'
-r.close()
-srv = socket.socket()
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(('127.0.0.1', 18080))
-srv.listen(1)
-srv.settimeout(10)
-conn, _ = srv.accept()
-data = conn.recv(32)
-conn.sendall(b'sandbox:' + data)
-conn.close()
-srv.close()
-print('ports-ok')
+use strict;
+use warnings;
+socket(my $r, PF_INET, SOCK_STREAM, 0) or die "socket r: $!";
+connect($r, pack_sockaddr_in(15432, inet_aton('127.0.0.1'))) or die "connect r: $!";
+send($r, 'hi', 0) or die "send r: $!";
+my $resp = '';
+recv($r, $resp, 32, 0);
+die "unexpected rev resp: $resp" unless $resp eq 'host:hi';
+close($r);
+socket(my $srv, PF_INET, SOCK_STREAM, 0) or die "socket srv: $!";
+setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1) or die "setsockopt: $!";
+bind($srv, pack_sockaddr_in(18080, inet_aton('127.0.0.1'))) or die "bind: $!";
+listen($srv, 1) or die "listen: $!";
+my $rin = '';
+vec($rin, fileno($srv), 1) = 1;
+select($rin, undef, undef, 10) or die "accept timeout";
+accept(my $conn, $srv) or die "accept: $!";
+my $data = '';
+recv($conn, $data, 32, 0);
+send($conn, "sandbox:$data", 0) or die "send conn: $!";
+close($conn);
+close($srv);
+print "ports-ok\n";
 "#
             .to_string(),
         ];
