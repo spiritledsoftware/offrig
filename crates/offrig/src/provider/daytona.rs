@@ -1317,12 +1317,12 @@ impl DaytonaProvider {
                 Ok(false) => {}
                 Err(_) => return,
             }
-            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            let Some(remaining) = timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+            else {
                 return;
             };
-            if remaining.is_zero() {
-                return;
-            }
             tokio::time::sleep(poll_delay_fast(step).min(remaining)).await;
             step += 1;
         }
@@ -2230,20 +2230,18 @@ impl Provider for DaytonaProvider {
                     }
                 }
             }
-            let Some(remaining) = self.timeouts.delete.checked_sub(started.elapsed()) else {
+            let Some(remaining) = self
+                .timeouts
+                .delete
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+            else {
                 return Err(ProviderError::Timeout {
                     limit: "daytona_delete_timeout",
                     timeout_secs: self.timeouts.delete.as_secs(),
                     env_var: ENV_DAYTONA_DELETE_TIMEOUT_SECS,
                 });
             };
-            if remaining.is_zero() {
-                return Err(ProviderError::Timeout {
-                    limit: "daytona_delete_timeout",
-                    timeout_secs: self.timeouts.delete.as_secs(),
-                    env_var: ENV_DAYTONA_DELETE_TIMEOUT_SECS,
-                });
-            }
             tokio::time::sleep(poll_delay_fast(step).min(remaining)).await;
             step += 1;
         }

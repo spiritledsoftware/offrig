@@ -2245,6 +2245,46 @@ async fn daytona_list_sandboxes_hydrates_stale_state_preserves_order_dedupes_and
     let sb2_after = after_stop.iter().find(|s| s.id.0 == "sb-02").unwrap();
     assert_eq!(sb2_after.state, SandboxState::Stopped);
 
+    // Verify immediate start_sandbox -> list_sandboxes reconciliation when list stays stale
+    // `"stopped"` (from stopped) and `"archived"` (from archived).
+    {
+        let mut g = state.lock().unwrap();
+        g.sandboxes.get_mut("sb-02").unwrap().list_state_override = Some("stopped".to_string());
+        let sb3 = g.sandboxes.get_mut("sb-03").unwrap();
+        sb3.state = "archived".to_string();
+        sb3.list_state_override = Some("archived".to_string());
+    }
+    prov.start_sandbox(&SandboxId("sb-02".to_string()))
+        .await
+        .unwrap();
+    prov.start_sandbox(&SandboxId("sb-03".to_string()))
+        .await
+        .unwrap();
+    let after_start = prov
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some("wt-a".to_string()),
+            repo_id: Some("repo-a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        after_start
+            .iter()
+            .find(|s| s.id.0 == "sb-02")
+            .unwrap()
+            .state,
+        SandboxState::Running
+    );
+    assert_eq!(
+        after_start
+            .iter()
+            .find(|s| s.id.0 == "sb-03")
+            .unwrap()
+            .state,
+        SandboxState::Running
+    );
+
     srv.abort();
 }
 
@@ -2274,6 +2314,9 @@ async fn daytona_list_sandboxes_hydration_drops_404_and_destroying_destroyed_del
             "r1",
         );
         destroying.list_state_override = Some("started".to_string());
+        // Keep mock GET /sandbox/sb-3-destroying returning 200 OK with state="destroying"
+        // instead of transitioning immediately to 404.
+        destroying.delete_polls_left = 1;
 
         let mut destroyed = make_mock_sandbox(
             "sb-4-destroyed",
@@ -2323,6 +2366,14 @@ async fn daytona_list_sandboxes_hydration_drops_404_and_destroying_destroyed_del
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id.0, "sb-1-live");
     assert_eq!(listed[0].state, SandboxState::Running);
+    // Ensure `sb-3-destroying` stayed present (200 OK state="destroying") rather than 404'ing.
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .contains_key("sb-3-destroying")
+    );
 
     srv.abort();
 }
