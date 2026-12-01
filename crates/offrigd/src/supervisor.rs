@@ -1236,6 +1236,20 @@ pub(crate) fn run_probe_supervisor(
     }
 }
 
+fn emit_secret_scan_error(json: bool, code: &str, message: &str) {
+    if json {
+        println!(
+            "{{\"clean\":false,\"error\":{},\"message\":{}}}",
+            format_json_string(code),
+            format_json_string(message)
+        );
+    } else if code == "timeout" {
+        eprintln!("offrigd secret-scan: timeout: {message}");
+    } else {
+        eprintln!("offrigd secret-scan: {message}");
+    }
+}
+
 /// Standalone pre-snapshot secret scan CLI wrapping `supervisor.sock` IPC
 /// (`offrigd secret-scan --socket <path> [--force-full] [--timeout-secs <n>] [--json]`).
 ///
@@ -1292,59 +1306,31 @@ pub(crate) fn run_secret_scan_cli(
             }
         }
         Ok(SupervisorResponse::Error(err)) if err.code == ErrorCode::LimitExceeded => {
-            if json {
-                println!(
-                    "{{\"clean\":false,\"error\":\"timeout\",\"message\":{}}}",
-                    format_json_string(&err.message)
-                );
-            } else {
-                eprintln!("offrigd secret-scan: timeout: {}", err.message);
-            }
+            emit_secret_scan_error(json, "timeout", &err.message);
             ExitCode::from(11)
         }
         Ok(SupervisorResponse::Error(err)) => {
-            if json {
-                println!(
-                    "{{\"clean\":false,\"error\":\"supervisor_error\",\"message\":{}}}",
-                    format_json_string(&err.message)
-                );
-            } else {
-                eprintln!("offrigd secret-scan: {}", err.message);
-            }
+            emit_secret_scan_error(json, "supervisor_error", &err.message);
             ExitCode::from(1)
         }
         Ok(_) => {
-            let msg = "unexpected supervisor response to secret-scan";
-            if json {
-                println!(
-                    "{{\"clean\":false,\"error\":\"supervisor_error\",\"message\":{}}}",
-                    format_json_string(msg)
-                );
-            } else {
-                eprintln!("offrigd secret-scan: {msg}");
-            }
+            emit_secret_scan_error(
+                json,
+                "supervisor_error",
+                "unexpected supervisor response to secret-scan",
+            );
             ExitCode::from(1)
         }
         Err(SyncIpcError::Timeout(msg)) => {
-            if json {
-                println!(
-                    "{{\"clean\":false,\"error\":\"timeout\",\"message\":{}}}",
-                    format_json_string(&msg)
-                );
-            } else {
-                eprintln!("offrigd secret-scan: timeout: {msg}");
-            }
+            let detailed = format!(
+                "secret_scan_ipc_timeout exceeded after {effective_timeout}s \
+                 (raise via `--timeout-secs`): {msg}"
+            );
+            emit_secret_scan_error(json, "timeout", &detailed);
             ExitCode::from(11)
         }
         Err(SyncIpcError::Other(msg)) => {
-            if json {
-                println!(
-                    "{{\"clean\":false,\"error\":\"supervisor_error\",\"message\":{}}}",
-                    format_json_string(&msg)
-                );
-            } else {
-                eprintln!("offrigd secret-scan: {msg}");
-            }
+            emit_secret_scan_error(json, "supervisor_error", &msg);
             ExitCode::from(1)
         }
     }

@@ -480,12 +480,10 @@ fn run_rig_ls(
         } else {
             format!("  {}", e.name)
         };
-        let is_hosted_cloud = cfg.rigs.get(&e.name).is_some_and(|r| {
-            matches!(
-                r.provider,
-                RigProviderConfig::Daytona { .. } | RigProviderConfig::Cloudflare { .. }
-            )
-        });
+        let is_hosted_cloud = cfg
+            .rigs
+            .get(&e.name)
+            .is_some_and(RigConfig::is_hosted_cloud);
         let hd = if is_hosted_cloud {
             "n/a"
         } else if e.allow_host_docker {
@@ -720,27 +718,12 @@ async fn run_rig_add(
                     "`--allow-host-docker` is not valid with `--provider daytona`".to_string(),
                 ));
             }
-            let api_key = if let Some(var) = p.api_key_env {
-                if var.trim().is_empty() {
-                    return Err(OffrigError::Cli(
-                        "`--api-key-env` must not be empty".to_string(),
-                    ));
-                }
-                Some(SecretSource::Env {
-                    var: var.to_string(),
-                })
-            } else if let Some(path) = p.api_key_file {
-                if path.trim().is_empty() {
-                    return Err(OffrigError::Cli(
-                        "`--api-key-file` must not be empty".to_string(),
-                    ));
-                }
-                Some(SecretSource::File {
-                    path: path.to_string(),
-                })
-            } else {
-                None
-            };
+            let api_key = parse_optional_secret_flag(
+                p.api_key_env,
+                p.api_key_file,
+                "--api-key-env",
+                "--api-key-file",
+            )?;
             let api_url = match p.api_url {
                 Some(raw) => Some(normalize_daytona_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,

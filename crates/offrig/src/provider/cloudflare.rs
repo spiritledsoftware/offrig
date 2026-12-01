@@ -146,6 +146,36 @@ pub fn disk_mib_to_disk_mb(disk_mib: u64) -> u64 {
     ((disk_mib.saturating_mul(1000)) / 1024).clamp(2_000, 20_000)
 }
 
+/// Validate any explicitly specified resource fields against Cloudflare Containers'
+/// independent platform bounds (`docs/research/cloudflare-containers.md`).
+fn validate_cloudflare_bounds(spec: &ResourceSpec) -> Result<(), ProviderError> {
+    if let Some(cpu) = spec.cpu
+        && !(CLOUDFLARE_MIN_CPU..=CLOUDFLARE_MAX_CPU).contains(&cpu)
+    {
+        return Err(ProviderError::InvalidResource(format!(
+            "requested `cpu = {cpu}` is out of Cloudflare Containers bounds \
+             ({CLOUDFLARE_MIN_CPU}..={CLOUDFLARE_MAX_CPU} vCPU)"
+        )));
+    }
+    if let Some(memory_mib) = spec.memory_mib
+        && !(CLOUDFLARE_MIN_MEMORY_MIB..=CLOUDFLARE_MAX_MEMORY_MIB).contains(&memory_mib)
+    {
+        return Err(ProviderError::InvalidResource(format!(
+            "requested `memory_mib = {memory_mib}` is out of Cloudflare Containers bounds \
+             ({CLOUDFLARE_MIN_MEMORY_MIB}..={CLOUDFLARE_MAX_MEMORY_MIB} MiB)"
+        )));
+    }
+    if let Some(disk_mib) = spec.disk_mib
+        && !(CLOUDFLARE_MIN_DISK_MIB..=CLOUDFLARE_MAX_DISK_MIB).contains(&disk_mib)
+    {
+        return Err(ProviderError::InvalidResource(format!(
+            "requested `disk_mib = {disk_mib}` is out of Cloudflare Containers bounds \
+             ({CLOUDFLARE_MIN_DISK_MIB}..={CLOUDFLARE_MAX_DISK_MIB} MiB)"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate requested resources against live-verified Cloudflare Containers independent
 /// platform bounds (`ADR-0017`, `docs/research/cloudflare-containers.md`) and fill in
 /// unspecified fields with Cloudflare's `standard-3` default (`2 vCPU / 8192 MiB / default_disk_mib`).
@@ -159,34 +189,13 @@ pub fn resolve_cloudflare_resources(
              ({CLOUDFLARE_MIN_DISK_MIB}..={CLOUDFLARE_MAX_DISK_MIB} MiB)"
         )));
     }
-    let cpu = spec.cpu.unwrap_or(DEFAULT_CLOUDFLARE_CPU);
-    let memory_mib = spec.memory_mib.unwrap_or(DEFAULT_CLOUDFLARE_MEMORY_MIB);
-    let disk_mib = spec.disk_mib.unwrap_or(default_disk_mib);
-
-    if !(CLOUDFLARE_MIN_CPU..=CLOUDFLARE_MAX_CPU).contains(&cpu) {
-        return Err(ProviderError::InvalidResource(format!(
-            "requested `cpu = {cpu}` is out of Cloudflare Containers bounds \
-             ({CLOUDFLARE_MIN_CPU}..={CLOUDFLARE_MAX_CPU} vCPU)"
-        )));
-    }
-    if !(CLOUDFLARE_MIN_MEMORY_MIB..=CLOUDFLARE_MAX_MEMORY_MIB).contains(&memory_mib) {
-        return Err(ProviderError::InvalidResource(format!(
-            "requested `memory_mib = {memory_mib}` is out of Cloudflare Containers bounds \
-             ({CLOUDFLARE_MIN_MEMORY_MIB}..={CLOUDFLARE_MAX_MEMORY_MIB} MiB)"
-        )));
-    }
-    if !(CLOUDFLARE_MIN_DISK_MIB..=CLOUDFLARE_MAX_DISK_MIB).contains(&disk_mib) {
-        return Err(ProviderError::InvalidResource(format!(
-            "requested `disk_mib = {disk_mib}` is out of Cloudflare Containers bounds \
-             ({CLOUDFLARE_MIN_DISK_MIB}..={CLOUDFLARE_MAX_DISK_MIB} MiB)"
-        )));
-    }
-
-    Ok(ResourceSpec {
-        cpu: Some(cpu),
-        memory_mib: Some(memory_mib),
-        disk_mib: Some(disk_mib),
-    })
+    let resolved = ResourceSpec {
+        cpu: Some(spec.cpu.unwrap_or(DEFAULT_CLOUDFLARE_CPU)),
+        memory_mib: Some(spec.memory_mib.unwrap_or(DEFAULT_CLOUDFLARE_MEMORY_MIB)),
+        disk_mib: Some(spec.disk_mib.unwrap_or(default_disk_mib)),
+    };
+    validate_cloudflare_bounds(&resolved)?;
+    Ok(resolved)
 }
 
 fn http_url_to_ws_url(base_url: &str, path: &str) -> Result<String, ProviderError> {
@@ -1033,7 +1042,7 @@ impl Provider for CloudflareProvider {
                         .iter()
                         .map(|(p, bytes)| MiseFilePayload {
                             path: p.clone(),
-                            content_base64: base64_encode(bytes),
+                            content_base64: crate::provider::base_image::base64_encode(bytes),
                         })
                         .collect(),
                     setup: setup.clone(),
@@ -1346,30 +1355,7 @@ impl Provider for CloudflareProvider {
         resources: &ResourceSpec,
     ) -> Result<SandboxInfo, ProviderError> {
         // Validate any explicitly provided fields client-side before round-tripping.
-        if let Some(cpu) = resources.cpu
-            && !(CLOUDFLARE_MIN_CPU..=CLOUDFLARE_MAX_CPU).contains(&cpu)
-        {
-            return Err(ProviderError::InvalidResource(format!(
-                "requested `cpu = {cpu}` is out of Cloudflare Containers bounds \
-                 ({CLOUDFLARE_MIN_CPU}..={CLOUDFLARE_MAX_CPU} vCPU)"
-            )));
-        }
-        if let Some(mem) = resources.memory_mib
-            && !(CLOUDFLARE_MIN_MEMORY_MIB..=CLOUDFLARE_MAX_MEMORY_MIB).contains(&mem)
-        {
-            return Err(ProviderError::InvalidResource(format!(
-                "requested `memory_mib = {mem}` is out of Cloudflare Containers bounds \
-                 ({CLOUDFLARE_MIN_MEMORY_MIB}..={CLOUDFLARE_MAX_MEMORY_MIB} MiB)"
-            )));
-        }
-        if let Some(disk) = resources.disk_mib
-            && !(CLOUDFLARE_MIN_DISK_MIB..=CLOUDFLARE_MAX_DISK_MIB).contains(&disk)
-        {
-            return Err(ProviderError::InvalidResource(format!(
-                "requested `disk_mib = {disk}` is out of Cloudflare Containers bounds \
-                 ({CLOUDFLARE_MIN_DISK_MIB}..={CLOUDFLARE_MAX_DISK_MIB} MiB)"
-            )));
-        }
+        validate_cloudflare_bounds(resources)?;
 
         let path = format!("/v1/sandboxes/{}/resize", url_encode_segment(&id.0));
         let payload = GatewayResourcesDto {
@@ -1466,11 +1452,10 @@ impl Provider for CloudflareProvider {
     }
 
     fn normalize_resource_spec(&self, spec: &ResourceSpec) -> ResourceSpec {
-        ResourceSpec {
-            cpu: Some(spec.cpu.unwrap_or(DEFAULT_CLOUDFLARE_CPU)),
-            memory_mib: Some(spec.memory_mib.unwrap_or(DEFAULT_CLOUDFLARE_MEMORY_MIB)),
-            disk_mib: Some(spec.disk_mib.unwrap_or(self.config.default_disk_mib)),
-        }
+        // Preserve `None` on unspecified fields so `detect_resource_drift` only warns when
+        // `[resources]` explicitly specifies a value that diverges from the Sandbox's actual
+        // allocation (preventing spurious drift warnings after `offrig sandbox resize`).
+        spec.clone()
     }
 }
 
@@ -1531,38 +1516,6 @@ fn url_encode_segment(raw: &str) -> String {
             use std::fmt::Write as _;
             let _ = write!(out, "%{b:02X}");
         }
-    }
-    out
-}
-
-const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for chunk in chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(B64_STD[((n >> 18) & 0x3F) as usize] as char);
-        out.push(B64_STD[((n >> 12) & 0x3F) as usize] as char);
-        out.push(B64_STD[((n >> 6) & 0x3F) as usize] as char);
-        out.push(B64_STD[(n & 0x3F) as usize] as char);
-    }
-    match rem.len() {
-        1 => {
-            let n = u32::from(rem[0]) << 16;
-            out.push(B64_STD[((n >> 18) & 0x3F) as usize] as char);
-            out.push(B64_STD[((n >> 12) & 0x3F) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-            out.push(B64_STD[((n >> 18) & 0x3F) as usize] as char);
-            out.push(B64_STD[((n >> 12) & 0x3F) as usize] as char);
-            out.push(B64_STD[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
     }
     out
 }

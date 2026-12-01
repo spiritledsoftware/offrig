@@ -43,35 +43,42 @@ pub const DEFAULT_SHIM_MIN_FREE_MEMORY_PERCENT: u8 = 20;
 pub const MAX_SHIM_MIN_FREE_MEMORY_PERCENT: u8 = 99;
 pub const FORBIDDEN_SHIM_COMMANDS: &[&str] = &["offrig", "offrigd", "sh", "ssh", "git"];
 
-/// Validate and normalize a Daytona REST API base URL (`http://` or `https://`,
-/// non-empty host, no whitespace/control chars, no embedded `user:pass@` userinfo,
-/// trailing `/` trimmed).
-pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
+fn normalize_http_url(
+    raw: &str,
+    field_name: &str,
+    cred_hint: &str,
+    require_https_non_loopback: bool,
+) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("`api_url` must not be empty".to_string());
+        return Err(format!("`{field_name}` must not be empty"));
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("`api_url` must not contain whitespace or control characters".to_string());
+        return Err(format!(
+            "`{field_name}` must not contain whitespace or control characters"
+        ));
     }
-    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
-        r
+    let (is_http, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (false, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
-        r
+        (true, r)
+    } else if require_https_non_loopback {
+        return Err(format!(
+            "`{field_name}` `{trimmed}` must start with `https://` (or `http://` for loopback test servers)"
+        ));
     } else {
         return Err(format!(
-            "`api_url` `{trimmed}` must start with `https://` or `http://`"
+            "`{field_name}` `{trimmed}` must start with `https://` or `http://`"
         ));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
-        return Err(format!("`api_url` `{trimmed}` must include a host"));
+        return Err(format!("`{field_name}` `{trimmed}` must include a host"));
     }
     if authority.contains('@') {
-        return Err(
-            "`api_url` must not contain embedded `user:pass@` credentials (use `api_key` instead)"
-                .to_string(),
-        );
+        return Err(format!(
+            "`{field_name}` must not contain embedded `user:pass@` credentials (use `{cred_hint}` instead)"
+        ));
     }
     let host_part = if authority.starts_with('[') {
         authority
@@ -83,13 +90,27 @@ pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
     };
     if host_part.is_empty() {
         return Err(format!(
-            "`api_url` `{trimmed}` must include a non-empty host"
+            "`{field_name}` `{trimmed}` must include a non-empty host"
+        ));
+    }
+    if require_https_non_loopback && is_http && !is_loopback_host(host_part) {
+        return Err(format!(
+            "`{field_name}` `{trimmed}` must use `https://` for non-loopback host `{host_part}`"
         ));
     }
     if rest.contains('?') || rest.contains('#') {
-        return Err("`api_url` must not contain query or fragment components".to_string());
+        return Err(format!(
+            "`{field_name}` must not contain query or fragment components"
+        ));
     }
     Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Validate and normalize a Daytona REST API base URL (`http://` or `https://`,
+/// non-empty host, no whitespace/control chars, no embedded `user:pass@` userinfo,
+/// trailing `/` trimmed).
+pub fn normalize_daytona_api_url(raw: &str) -> Result<String, String> {
+    normalize_http_url(raw, "api_url", "api_key", false)
 }
 
 /// Validate a Daytona region/target identifier or display name (non-empty, printable,
@@ -116,52 +137,7 @@ pub fn validate_daytona_target(raw: &str) -> Result<String, String> {
 /// non-loopback hosts; `http://` allowed only for loopback `localhost`, `127.0.0.1`, `[::1]`;
 /// no whitespace/control chars, no embedded `user:pass@`, no query or fragment, trailing `/` trimmed).
 pub fn normalize_cloudflare_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("`url` must not be empty".to_string());
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("`url` must not contain whitespace or control characters".to_string());
-    }
-    let (is_http, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (false, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (true, r)
-    } else {
-        return Err(format!(
-            "`url` `{trimmed}` must start with `https://` (or `http://` for loopback test servers)"
-        ));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(format!("`url` `{trimmed}` must include a host"));
-    }
-    if authority.contains('@') {
-        return Err(
-            "`url` must not contain embedded `user:pass@` credentials (use `token` instead)"
-                .to_string(),
-        );
-    }
-    let host_part = if authority.starts_with('[') {
-        authority
-            .split_once(']')
-            .map(|(h, _)| h.trim_start_matches('['))
-            .unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host_part.is_empty() {
-        return Err(format!("`url` `{trimmed}` must include a non-empty host"));
-    }
-    if is_http && !is_loopback_host(host_part) {
-        return Err(format!(
-            "`url` `{trimmed}` must use `https://` for non-loopback host `{host_part}`"
-        ));
-    }
-    if rest.contains('?') || rest.contains('#') {
-        return Err("`url` must not contain query or fragment components".to_string());
-    }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    normalize_http_url(raw, "url", "token", true)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -480,6 +456,14 @@ impl RigConfig {
     /// Return `true` when this **Rig** runs on the local machine (`local` Provider).
     pub fn is_local(&self) -> bool {
         matches!(self.provider, RigProviderConfig::Local { .. })
+    }
+
+    /// Return `true` when this **Rig** targets a hosted cloud **Provider** with no host Docker socket.
+    pub fn is_hosted_cloud(&self) -> bool {
+        matches!(
+            self.provider,
+            RigProviderConfig::Daytona { .. } | RigProviderConfig::Cloudflare { .. }
+        )
     }
 
     /// Return `true` when this **Rig** requires the local OpenSSH client binary (`ssh`).
@@ -1033,10 +1017,7 @@ impl ResolvedConfig {
     pub fn validate_run_activation(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
         let rig = self.resolve_active_rig(effective_rig)?;
         if self.run.docker == DockerMode::Host {
-            if matches!(
-                rig.provider,
-                RigProviderConfig::Daytona { .. } | RigProviderConfig::Cloudflare { .. }
-            ) {
+            if rig.is_hosted_cloud() {
                 let provider_label = match rig.provider {
                     RigProviderConfig::Daytona { .. } => "Daytona",
                     RigProviderConfig::Cloudflare { .. } => "Cloudflare",

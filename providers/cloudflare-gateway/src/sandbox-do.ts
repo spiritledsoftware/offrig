@@ -37,6 +37,9 @@ const STORAGE_SANDBOX_ID = "sandbox_id";
 const STORAGE_PENDING_BUILD = "pending_base_build";
 const STORAGE_IDLE_MINUTES = "idle_minutes";
 const STORAGE_HOLD_CAP_MINUTES = "hold_cap_minutes";
+const STORAGE_STARTED_AT_MS = "started_at_ms";
+const STORAGE_SUPERVISOR_STARTED = "supervisor_started";
+const STARTUP_SUPERVISOR_GRACE_MS = 90_000;
 
 export interface WebSocketLike {
   binaryType?: string;
@@ -178,6 +181,7 @@ export type AlarmDecision =
 
 /**
  * Pure alarm policy evaluator matching `ADR-0014` + `ADR-0017` lifecycle states.
+ * Respects explicit `idle_minutes === 0` (idle auto-stop disabled) without overriding it.
  */
 export function computeAlarmDecision(
   probe: SupervisorProbeJson,
@@ -211,7 +215,7 @@ export function computeAlarmDecision(
   }
 
   const effectiveIdleMin =
-    probe.idle_minutes > 0 ? probe.idle_minutes : fallbackIdleMinutes;
+    typeof probe.idle_minutes === "number" ? probe.idle_minutes : fallbackIdleMinutes;
   if (effectiveIdleMin === 0) {
     return { action: "none" };
   }
@@ -367,13 +371,24 @@ async function runExecCollect(
   return { exitCode, stdout, stderr };
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  limitName: string,
+  configHint: string,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(`${limitName} exceeded after ${timeoutMs}ms (${configHint})`),
+            ),
+          timeoutMs,
+        );
       }),
     ]);
   } finally {
@@ -585,6 +600,8 @@ export class SandboxDO {
     await this.ctx.storage.put(STORAGE_SANDBOX_ID, sb.id);
     await this.ctx.storage.put(STORAGE_IDLE_MINUTES, sb.idle_minutes);
     await this.ctx.storage.put(STORAGE_HOLD_CAP_MINUTES, sb.hold_cap_minutes);
+    await this.ctx.storage.put(STORAGE_STARTED_AT_MS, this.now());
+    await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, false);
     await this.patchSandboxRecord(sb.id, { state: "running" });
 
     // Schedule idle / Hold-cap monitoring alarm.
@@ -665,9 +682,15 @@ export class SandboxDO {
       return `auto-snapshot skipped on ${reason}: secret leak detected in ${paths || "Sandbox filesystem"}`;
     }
     if (scan.exitCode === 11) {
-      return `auto-snapshot skipped on ${reason}: pre-snapshot secret scan timed out`;
+      const detail =
+        scan.parsed?.message?.trim() ||
+        "secret_scan_timeout exceeded (configure via OFFRIG_SECRET_SCAN_TIMEOUT_SECS or --timeout-secs)";
+      return `auto-snapshot skipped on ${reason}: ${detail}`;
     }
-    return `auto-snapshot skipped on ${reason}: pre-snapshot secret scan failed (exit ${scan.exitCode})`;
+    const detail = scan.parsed?.message?.trim();
+    return detail
+      ? `auto-snapshot skipped on ${reason}: pre-snapshot secret scan failed (exit ${scan.exitCode}): ${detail}`
+      : `auto-snapshot skipped on ${reason}: pre-snapshot secret scan failed (exit ${scan.exitCode})`;
   }
 
   /**
@@ -685,9 +708,15 @@ export class SandboxDO {
       return { snapshotted: false, warning: null };
     }
 
-    // Unchanged-disk wake: skip scan & snapshot entirely when no Run executed since boot.
-    if (probe && !probe.had_run_since_boot) {
+    const supervisorStarted =
+      (await this.ctx.storage.get<boolean>(STORAGE_SUPERVISOR_STARTED)) ?? false;
+
+    // Unchanged-disk wake: skip scan & snapshot entirely when no Run executed since boot,
+    // or when the supervisor was never started in this Container boot.
+    if ((probe && !probe.had_run_since_boot) || (!probe && !supervisorStarted)) {
       await this.container.destroy();
+      await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, false);
+      await this.ctx.storage.delete(STORAGE_STARTED_AT_MS);
       await this.patchSandboxRecord(sandboxId, { state: "stopped" });
       return { snapshotted: false, warning: null };
     }
@@ -706,7 +735,8 @@ export class SandboxDO {
           const captured = await withTimeout(
             this.container.snapshotContainer({ name: `l2-${sandboxId}` }),
             SNAPSHOT_TIMEOUT_MS,
-            "snapshotContainer",
+            "SNAPSHOT_TIMEOUT_MS",
+            "fixed Gateway limit in providers/cloudflare-gateway/src/types.ts",
           );
           // Mid-snapshot activity re-check: if a new Run or tunnel arrived during snapshotContainer(),
           // abort stopping so active work is not interrupted.
@@ -731,6 +761,8 @@ export class SandboxDO {
 
     // Always destroy the Container to bound idle billing.
     await this.container.destroy();
+    await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, false);
+    await this.ctx.storage.delete(STORAGE_STARTED_AT_MS);
 
     if (newSnapshotId) {
       await this.patchSandboxRecord(sandboxId, {
@@ -780,9 +812,34 @@ export class SandboxDO {
 
     const probe = await this.probeSupervisor();
     if (!probe) {
-      // Supervisor missing or crashed: fail closed on snapshot and destroy to bound cost.
+      const supervisorStarted =
+        (await this.ctx.storage.get<boolean>(STORAGE_SUPERVISOR_STARTED)) ?? false;
+      if (!supervisorStarted) {
+        // Container was booted (e.g. `sandbox start`, post-resize restart, or slow DinD boot)
+        // before supervisor started. Honor idle_minutes === 0 or a startup/idle grace window
+        // instead of prematurely destroying it.
+        if (fallbackIdle === 0) {
+          await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+          return;
+        }
+        const startedAt =
+          (await this.ctx.storage.get<number>(STORAGE_STARTED_AT_MS)) ?? this.now();
+        const graceMs = Math.max(fallbackIdle * 60_000, STARTUP_SUPERVISOR_GRACE_MS);
+        if (this.now() - startedAt < graceMs) {
+          await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+          return;
+        }
+        // Exceeded idle/startup grace with no supervisor or Run ever started: destroy cleanly.
+        await this.executeIdleStop(sandboxId, null, "idle_timeout");
+        return;
+      }
+      // Supervisor was running and is now missing/crashed: fail closed on snapshot and destroy.
       await this.executeIdleStop(sandboxId, null, "idle_timeout");
       return;
+    }
+
+    if (!(await this.ctx.storage.get<boolean>(STORAGE_SUPERVISOR_STARTED))) {
+      await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, true);
     }
 
     const decision = computeAlarmDecision(probe, fallbackIdle, fallbackHoldCap);
@@ -849,11 +906,15 @@ export class SandboxDO {
         }
       }
 
-      // 2. Optional `mise` config files streamed over `exec` stdin + `mise install`.
+      // 2. Optional `mise` config files staged in `/tmp/offrig-mise`, trusted explicitly
+      // per file (matching `base_image.rs`), installed, reshimmed, and cleaned up before snapshot.
       if (job.mise_files.length > 0) {
+        const miseStageDir = "/tmp/offrig-mise";
+        const stagedPaths: string[] = [];
         for (const mf of job.mise_files) {
           const safeRel = validateRelativeWorkspacePath(mf.path);
-          const targetPath = `/workspace/${safeRel}`;
+          const targetPath = `${miseStageDir}/${safeRel}`;
+          stagedPaths.push(targetPath);
           const bytes = decodeBase64ToBytes(mf.content_base64);
           const writeRes = await runExecCollect(
             this.container,
@@ -868,9 +929,18 @@ export class SandboxDO {
             throw new Error(`failed writing mise file \`${safeRel}\`: ${writeRes.stderr.slice(-512)}`);
           }
         }
+        const trustChain = stagedPaths
+          .map((p) => `mise trust ${shellSingleQuote(p)}`)
+          .join(" && ");
+        const miseCmd =
+          `command -v mise >/dev/null 2>&1 || { echo 'offrig: mise is not installed in this image' >&2; exit 1; }; ` +
+          `cd ${shellSingleQuote(miseStageDir)}; ` +
+          `${trustChain}; ` +
+          `mise install --yes && mise reshim; ` +
+          `cd / && rm -rf ${shellSingleQuote(miseStageDir)}`;
         const miseRes = await runExecCollect(
           this.container,
-          ["/bin/sh", "-ec", "mise trust --yes /workspace && mise install --yes"],
+          ["/bin/sh", "-ec", miseCmd],
           { user: "ubuntu" },
         );
         if (miseRes.exitCode !== 0) {
@@ -893,7 +963,8 @@ export class SandboxDO {
       const snap = await withTimeout(
         this.container.snapshotContainer({ name: `base-${job.env_hash.slice(0, 12)}` }),
         SNAPSHOT_TIMEOUT_MS,
-        "snapshotContainer",
+        "SNAPSHOT_TIMEOUT_MS",
+        "fixed Gateway limit in providers/cloudflare-gateway/src/types.ts",
       );
       return await updateStatus("ready", {
         cf_snapshot_id: snap.id,
@@ -967,10 +1038,12 @@ export class SandboxDO {
     // Live-verified detached launch (`docs/research/cloudflare-containers.md` Exp 6):
     // run directly as `user: "root"` with `DOCKER_ALLOW_IPV6_ON_IPV4_INTERFACE=1` and `nohup`
     // stdio detachment so `ctx.container.exec` returns immediately after `wait-ready`.
+    // Intentionally omit `--runtime-dir` so `offrigd supervisor` (running as root) creates
+    // `/run/offrig` with mode `0755` (allowing `ubuntu` `1000:1000` to traverse to `supervisor.sock`)
+    // rather than explicit `--runtime-dir`'s `0700` mode.
     const cmd =
       `nohup ${WORKER_REMOTE_PATH} supervisor --background${dindFlag}` +
       ` --socket-user 1000:1000` +
-      ` --runtime-dir ${SUPERVISOR_RUNTIME_DIR}` +
       ` --idle-minutes ${idleMinutes}` +
       ` --hold-cap-minutes ${holdCapMinutes}` +
       ` </dev/null >/var/log/offrig-supervisor.log 2>&1 & ` +
@@ -991,6 +1064,7 @@ export class SandboxDO {
     await this.ctx.storage.put(STORAGE_SANDBOX_ID, sandboxId);
     await this.ctx.storage.put(STORAGE_IDLE_MINUTES, idleMinutes);
     await this.ctx.storage.put(STORAGE_HOLD_CAP_MINUTES, holdCapMinutes);
+    await this.ctx.storage.put(STORAGE_SUPERVISOR_STARTED, true);
     await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
 
     return jsonResponse({ ready: true, docker_mode: dockerMode }, 200);
@@ -1182,7 +1256,12 @@ export class SandboxDO {
       }
       queuedInboundBytes += bytes.byteLength;
       if (queuedInboundBytes > WS_INBOUND_QUEUE_CAP_BYTES) {
-        this.ctx.waitUntil(teardown(1008, "inbound queue cap (1 MiB) exceeded"));
+        this.ctx.waitUntil(
+          teardown(
+            1008,
+            "WS_INBOUND_QUEUE_CAP_BYTES (1 MiB) exceeded (fixed Gateway limit in types.ts)",
+          ),
+        );
         return;
       }
       inboundQueue.push(bytes);
@@ -1348,7 +1427,8 @@ export class SandboxDO {
       const captured = await withTimeout(
         this.container.snapshotContainer({ name: `resize-${sandboxId}` }),
         SNAPSHOT_TIMEOUT_MS,
-        "snapshotContainer",
+        "SNAPSHOT_TIMEOUT_MS",
+        "fixed Gateway limit in providers/cloudflare-gateway/src/types.ts",
       );
       capturedId = captured.id;
     } catch (err) {
@@ -1382,7 +1462,8 @@ export class SandboxDO {
       const captured = await withTimeout(
         this.container.snapshotContainer({ name: meta.name ?? `${meta.kind}-${sandboxId}` }),
         SNAPSHOT_TIMEOUT_MS,
-        "snapshotContainer",
+        "SNAPSHOT_TIMEOUT_MS",
+        "fixed Gateway limit in providers/cloudflare-gateway/src/types.ts",
       );
       cfSnapshotId = captured.id;
       sizeBytes = captured.size;
@@ -1481,6 +1562,8 @@ export class SandboxDO {
         }
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.delete(STORAGE_SANDBOX_ID);
+        await this.ctx.storage.delete(STORAGE_STARTED_AT_MS);
+        await this.ctx.storage.delete(STORAGE_SUPERVISOR_STARTED);
         return jsonResponse({ destroyed: true }, 200);
       }
 

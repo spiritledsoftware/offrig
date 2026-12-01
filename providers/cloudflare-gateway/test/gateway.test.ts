@@ -504,6 +504,73 @@ describe("RegistryDO catalog & reconciliation", () => {
     h.registry.deleteSnapshot("snap-deps");
     expect(h.registry.getSnapshot("snap-deps")).toBeNull();
   });
+
+  it("deduplicates base snapshots by env_hash+arch+digest and replaces duplicate Saved snapshots by name", () => {
+    const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+    const h = createHarness({ initialNowMs: t0, imageDigest: "sha256:digest-v1" });
+
+    h.registry.upsertSnapshot({
+      id: "snap-base-1",
+      tag: "offrig/base:x86_64-111111111111",
+      kind: "base",
+      name: null,
+      env_hash: "111111111111",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: "cf-base-1",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+
+    // Fresh base hit for matching env_hash + arch + digest.
+    expect(
+      h.registry.findFreshBaseSnapshot("111111111111", "x86_64", "sha256:digest-v1")?.id,
+    ).toBe("snap-base-1");
+    // Digest mismatch misses.
+    expect(
+      h.registry.findFreshBaseSnapshot("111111111111", "x86_64", "sha256:digest-v2"),
+    ).toBeNull();
+    // Stale >29d base snapshot misses.
+    h.setNow(t0 + SNAPSHOT_MAX_AGE_MS + 60_000);
+    expect(
+      h.registry.findFreshBaseSnapshot("111111111111", "x86_64", "sha256:digest-v1"),
+    ).toBeNull();
+    h.setNow(t0);
+
+    // Saved snapshot deduplication: upserting a second `saved` snapshot with the same name
+    // replaces the earlier row cleanly.
+    h.registry.upsertSnapshot({
+      id: "snap-saved-1",
+      tag: "offrig/saved:my-checkpoint",
+      kind: "saved",
+      name: "my-checkpoint",
+      env_hash: "111111111111",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: "cf-saved-1",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+    h.registry.upsertSnapshot({
+      id: "snap-saved-2",
+      tag: "offrig/saved:my-checkpoint",
+      kind: "saved",
+      name: "my-checkpoint",
+      env_hash: "111111111111",
+      arch: "x86_64",
+      created_at: new Date(t0 + 1_000).toISOString(),
+      cf_snapshot_id: "cf-saved-2",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+
+    const savedList = h.registry.listSnapshots({
+      kind: "saved",
+      current_image_digest: "sha256:digest-v1",
+    });
+    expect(savedList.map((s) => s.id)).toEqual(["snap-saved-2"]);
+    expect(h.registry.getSnapshot("snap-saved-1")).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -550,6 +617,14 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
       action: "stop",
       reason: "idle_timeout",
     });
+    // Explicit `idle_minutes === 0` disables idle auto-stop instead of falling back.
+    expect(
+      computeAlarmDecision(
+        baseProbe({ idle_minutes: 0, phase_elapsed_ms: 24 * 60 * 60_000 }),
+        30,
+        60,
+      ).action,
+    ).toBe("none");
   });
 
   it("handles unchanged wake, clean auto-snapshot, leak exit 10 sticky warning, and mid-snapshot activity re-check", async () => {
@@ -659,6 +734,141 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     expect(activeMid.container.destroyCount).toBe(0);
     expect(activeMid.container.running).toBe(true);
     expect(await activeMid.state.storage.getAlarm()).not.toBeNull();
+
+    // Case E: secret-scan timeout (exit 11) -> preserves limit/config message, skips snapshot, destroys Container.
+    const timeoutSb = seedSandbox("sb-scan-timeout");
+    await timeoutSb.state.storage.put("sandbox_id", "sb-scan-timeout");
+    timeoutSb.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 11,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [],
+            error: "timeout",
+            message:
+              "secret_scan_timeout exceeded after 30s (configure via OFFRIG_SECRET_SCAN_TIMEOUT_SECS or --timeout-secs)",
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    await timeoutSb.doObj.alarm();
+    expect(timeoutSb.container.destroyCount).toBe(1);
+    expect(timeoutSb.container.snapshots).toHaveLength(0);
+    const timeoutRec = h.registry.getSandbox("sb-scan-timeout")!;
+    expect(timeoutRec.state).toBe("stopped");
+    expect(timeoutRec.last_stop_warning).toContain("secret_scan_timeout");
+    expect(timeoutRec.last_stop_warning).toContain("OFFRIG_SECRET_SCAN_TIMEOUT_SECS");
+
+    // Case F: secret-scan runtime error (exit 1) -> records sticky warning and destroys Container.
+    const errSb = seedSandbox("sb-scan-err");
+    await errSb.state.storage.put("sandbox_id", "sb-scan-err");
+    errSb.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [],
+            error: "ipc_error",
+            message: "supervisor socket closed",
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    await errSb.doObj.alarm();
+    expect(errSb.container.destroyCount).toBe(1);
+    expect(errSb.container.snapshots).toHaveLength(0);
+    const errRec = h.registry.getSandbox("sb-scan-err")!;
+    expect(errRec.state).toBe("stopped");
+    expect(errRec.last_stop_warning).toContain("exit 1");
+    expect(errRec.last_stop_warning).toContain("supervisor socket closed");
+
+    // Case G: Startup grace before supervisor starts (e.g. `sandbox start` or slow DinD boot)
+    // keeps the Container alive during grace, and stops cleanly without sticky warning once grace expires.
+    const tStart = Date.parse("2026-12-01T01:00:00.000Z");
+    h.setNow(tStart);
+    const bootSb = seedSandbox("sb-boot-grace");
+    bootSb.container.running = false;
+    bootSb.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        return { exitCode: 0 };
+      }
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 1, stderr: "socket not ready" };
+      }
+      return { exitCode: 0 };
+    });
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-boot-grace/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+
+    // 30s after start (still inside grace window): alarm must rearm and NOT destroy!
+    h.setNow(tStart + 30_000);
+    await bootSb.doObj.alarm();
+    expect(bootSb.container.destroyCount).toBe(0);
+    expect(bootSb.container.running).toBe(true);
+
+    // After idle/grace window expires with no supervisor ever started: destroys cleanly without warning.
+    h.setNow(tStart + 31 * 60_000);
+    await bootSb.doObj.alarm();
+    expect(bootSb.container.destroyCount).toBe(1);
+    expect(bootSb.container.running).toBe(false);
+    const bootRec = h.registry.getSandbox("sb-boot-grace")!;
+    expect(bootRec.state).toBe("stopped");
+    expect(bootRec.last_stop_warning).toBeNull();
+  });
+
+  it("omits --runtime-dir when launching offrigd supervisor as root so /run/offrig stays 0755", async () => {
+    const h = createHarness();
+    h.registry.createSandbox({
+      id: "sb-sup",
+      name: "offrig-sup",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-sup",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "dind",
+      source_snapshot_id: "snap-base",
+    });
+    const entry = h.getOrCreateSandbox("sb-sup");
+    entry.container.running = true;
+
+    const supRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-sup/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "dind", idle_minutes: 15, hold_cap_minutes: 60 }),
+      }),
+      h.env,
+    );
+    expect(supRes.status).toBe(200);
+    const supCall = entry.container.execCalls.find((c) => c.cmd[2]?.includes("supervisor --background"));
+    expect(supCall).toBeDefined();
+    expect(supCall?.options?.user).toBe("root");
+    expect(supCall?.cmd[2]).toContain("--socket-user 1000:1000");
+    expect(supCall?.cmd[2]).toContain("--dind");
+    expect(supCall?.cmd[2]).not.toContain("--runtime-dir");
   });
 });
 
@@ -806,6 +1016,8 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
     server.emitMessage(new Uint8Array(600 * 1024).buffer);
     await new Promise((r) => setTimeout(r, 10));
     expect(server.closedWith?.code).toBe(1008);
+    expect(server.closedWith?.reason).toContain("WS_INBOUND_QUEUE_CAP_BYTES");
+    expect(server.closedWith?.reason).toContain("types.ts");
     unblockStdin?.();
   });
 
@@ -857,7 +1069,18 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     const builder = h.sandboxes.get(`builder-${pending.id}`)!;
     await builder.doObj.alarm();
 
-    // Builder container MUST be destroyed after capture.
+    // Builder container MUST stage mise_files under /tmp/offrig-mise, trust explicitly,
+    // reshim, clean /tmp/offrig-mise, and be destroyed after capture.
+    const miseWriteCmd = builder.container.execCalls.find((c) =>
+      c.cmd[2]?.includes("/tmp/offrig-mise/mise.toml"),
+    );
+    expect(miseWriteCmd).toBeDefined();
+    const miseInstallCmd = builder.container.execCalls.find((c) =>
+      c.cmd[2]?.includes("mise install --yes"),
+    );
+    expect(miseInstallCmd?.cmd[2]).toContain("mise trust '/tmp/offrig-mise/mise.toml'");
+    expect(miseInstallCmd?.cmd[2]).toContain("mise reshim");
+    expect(miseInstallCmd?.cmd[2]).toContain("rm -rf '/tmp/offrig-mise'");
     expect(builder.container.destroyCount).toBe(1);
     expect(builder.container.running).toBe(false);
 
@@ -1007,6 +1230,43 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     expect(updated.resources).toEqual({ cpu: 4, memory_mib: 12288, disk_mib: 20480 });
     expect(entry.container.destroyCount).toBe(1);
     expect(entry.container.running).toBe(true);
+
+    // Stopped resize updates resources in place without scanning, snapshotting, or starting!
+    h.registry.createSandbox({
+      id: "sb-rsz-stopped",
+      name: "offrig-rsz-stopped",
+      kind: "sandbox",
+      state: "stopped",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-rsz-stopped",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base",
+    });
+    const stoppedEntry = h.getOrCreateSandbox("sb-rsz-stopped");
+    stoppedEntry.container.running = false;
+    const stoppedRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz-stopped/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 4, memory_mib: 12288, disk_mib: 20480 }),
+      }),
+      h.env,
+    );
+    expect(stoppedRes.status).toBe(200);
+    const stoppedUpdated = (await stoppedRes.json()) as SandboxRecord;
+    expect(stoppedUpdated.state).toBe("stopped");
+    expect(stoppedUpdated.resources).toEqual({ cpu: 4, memory_mib: 12288, disk_mib: 20480 });
+    expect(stoppedEntry.container.running).toBe(false);
+    expect(stoppedEntry.container.starts).toHaveLength(0);
+    expect(stoppedEntry.container.snapshots).toHaveLength(0);
+    expect(stoppedEntry.container.execCalls).toHaveLength(0);
   });
 
   it("fails loud with HTTP 410 and `offrig sandbox reset` hint when Layer-2 snapshot expired", async () => {

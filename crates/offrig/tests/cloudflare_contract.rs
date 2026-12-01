@@ -1352,6 +1352,33 @@ async fn cloudflare_auth_cf_access_redaction_snapshots_428_warm_1rtt_chunking_an
         "warnings={:?}",
         rec_sink.warnings
     );
+    // Unset `[resources]` must NOT produce spurious resource-drift warnings after `resize_sandbox`!
+    assert!(
+        !rec_sink
+            .warnings
+            .iter()
+            .any(|w| w.contains("resources") || w.contains("resize")),
+        "unexpected resource drift warning after resize with unset [resources]: {:?}",
+        rec_sink.warnings
+    );
+
+    // 8b. Stopped `resize_sandbox` updates resources in place while staying stopped.
+    provider.stop_sandbox(&sb.id).await.unwrap();
+    let stopped_resized = provider
+        .resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: Some(3),
+                memory_mib: Some(10_240),
+                disk_mib: Some(20_480),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped_resized.state, SandboxState::Stopped);
+    assert_eq!(stopped_resized.resources.cpu, Some(3));
+    assert_eq!(stopped_resized.resources.memory_mib, Some(10_240));
+    assert_eq!(stopped_resized.resources.disk_mib, Some(20_480));
 
     // 9. Layer-2 restore failure (`HTTP 410 snapshot_expired`) surfaces `offrig sandbox reset` hint!
     {
