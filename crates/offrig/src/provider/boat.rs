@@ -850,6 +850,19 @@ impl BoatProvider {
         }
     }
 
+    fn record_observed_sandbox_ttl(&self, sandbox_id: &str, ttl: Option<u64>) {
+        if let Ok(mut map) = self.sandbox_ttls.lock()
+            && !map.contains_key(sandbox_id)
+        {
+            map.insert(sandbox_id.to_string(), ttl);
+            if let Some(secs) = ttl
+                && secs > 0
+            {
+                self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn effective_ttl_for_sandbox(&self, sandbox_id: &str) -> Option<u64> {
         if let Ok(map) = self.sandbox_ttls.lock()
             && let Some(recorded) = map.get(sandbox_id)
@@ -1205,16 +1218,7 @@ impl BoatProvider {
         }
         let env: SandboxEnvelopeDto = serde_json::from_str(&body)
             .map_err(|err| ProviderError::Other(format!("invalid Boat Sandbox JSON: {err}")))?;
-        if let Ok(mut map) = self.sandbox_ttls.lock()
-            && !map.contains_key(&env.sandbox.id)
-        {
-            map.insert(env.sandbox.id.clone(), env.sandbox.ttl_seconds);
-            if let Some(secs) = env.sandbox.ttl_seconds
-                && secs > 0
-            {
-                self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
-            }
-        }
+        self.record_observed_sandbox_ttl(&env.sandbox.id, env.sandbox.ttl_seconds);
         Ok(env.sandbox)
     }
 
@@ -2238,15 +2242,15 @@ impl Provider for BoatProvider {
             .trigger_saved_snapshot(sandbox_id, &snap_name, false)
             .await?;
 
-        // When `--force` overwrites a Saved Snapshot whose `env_hash`/`lock_hash` changed,
-        // the new Boat name has a different `<meta25>` prefix. Clean up any superseded
-        // Saved Snapshot carrying the same logical user name so `rollback` stays unambiguous.
+        // When `--force` overwrites a Saved Snapshot whose `env_hash`/`lock_hash`/`repo`
+        // changed, the new Boat name has a different `<meta25>` prefix. Saved Snapshot
+        // names are Rig-wide, so clean up any superseded Saved Snapshot carrying the
+        // same logical user name across repos so `rollback` stays unambiguous.
         if meta.kind == SnapshotKind::Saved
             && let Some(logical_name) = meta.name.as_deref()
             && let Ok(existing) = self
                 .list_snapshots(&SnapshotFilter {
                     kind: Some(SnapshotKind::Saved),
-                    repo: meta.repo.clone(),
                     ..Default::default()
                 })
                 .await
@@ -2702,6 +2706,7 @@ impl Provider for BoatProvider {
                 {
                     continue;
                 }
+                self.record_observed_sandbox_ttl(&dto.id, dto.ttl_seconds);
                 out.push(info);
             }
 

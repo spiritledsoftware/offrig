@@ -1593,6 +1593,40 @@ async fn boat_snapshot_inventory_63_char_grammar_snap_ls_and_prune() {
         "non-offrig snapshots must never enter prune plan"
     );
 
+    // Cross-repo `--force` overwrite of a Rig-wide Saved Snapshot name deletes the superseded
+    // Boat snapshot from the other repo so `rollback <name>` stays unambiguous.
+    let cross_repo_ref = provider
+        .capture_snapshot(
+            &SandboxId("sb_src".to_string()),
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                name: Some("other-repo-snap".to_string()),
+                env_hash: env_hash.to_string(),
+                repo: Some(layout.repo_id.clone()),
+                lock_hash: None,
+                arch: TargetArch::X86_64,
+                source_sandbox: Some("sb_src".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    let cross_repo_matches: Vec<_> = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.name.as_deref() == Some("other-repo-snap"))
+        .collect();
+    assert_eq!(
+        cross_repo_matches.len(),
+        1,
+        "cross-repo overwrite must delete superseded Saved Snapshot: {cross_repo_matches:?}"
+    );
+    assert_eq!(cross_repo_matches[0].id, cross_repo_ref.id);
+
     // DELETE /saved-snapshots/{name} NEVER sends `X-Ascii-Confirm-Delete`.
     provider.delete_snapshot(&saved_ref.id).await.unwrap();
     {
@@ -2032,6 +2066,42 @@ async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refus
     // Verify VM-native Docker startup was invoked (not supervisor --dind).
     assert!(remote_root.join("sup.ready").exists());
     assert!(remote_root.join("docker.ready").exists());
+
+    // Reusing an already-running Sandbox via `list_sandboxes` on a fresh provider whose
+    // Rig has `idle_minutes = 0` must still observe the Sandbox's `ttlSeconds = 180` so
+    // `run_with_lease_refresh` computes `clamp(180 / 3, 30s, 300s) = 60s` and patches `180`.
+    let reuse_provider = make_provider(
+        &base_url,
+        "boat_key_ssh",
+        None,
+        BoatMachineType::Default,
+        Some(0),
+        None,
+        None,
+        None,
+        Some(cache_dir),
+        None,
+    );
+    assert_eq!(reuse_provider.lease_refresh_interval(), None);
+    let reused = reuse_provider
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(reused.len(), 1);
+    assert_eq!(
+        reuse_provider.lease_refresh_interval(),
+        Some(Duration::from_secs(60))
+    );
+    let patches_before = state.lock().unwrap().lease_patches.len();
+    reuse_provider.refresh_lease(&reused[0].id).await.unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.lease_patches.len(), patches_before + 1);
+        assert_eq!(st.lease_patches.last().unwrap().1["ttlSeconds"], 180);
+    }
 
     srv.abort();
 }
