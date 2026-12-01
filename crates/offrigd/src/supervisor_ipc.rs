@@ -205,7 +205,52 @@ fn ensure_owned_dir(path: &Path, expected_uid: u32, mode: u32) -> Result<(), Str
     Ok(())
 }
 
-/// Discover an existing `supervisor.sock` from explicit overrides or canonical locations.
+/// Resolve a directory writable by the current `offrigd worker` process for per-worker
+/// local Unix sockets (such as `git-cred-<pid>.sock`).
+///
+/// When `supervisor` runs as root (Daytona or Docker DinD/Host), `/run/offrig` is `0755 root:root`
+/// and therefore not writable by a non-root worker; this helper probes writability and falls back
+/// cleanly to `/var/lib/offrig/run` or `/tmp/offrig-run-<euid>` (`0700`, verified owner/non-symlink).
+pub(crate) fn resolve_writable_worker_sock_dir(preferred: &Path) -> Result<PathBuf, String> {
+    let euid = rustix::process::geteuid().as_raw();
+    if is_dir_writable_by_current_user(preferred) {
+        return Ok(preferred.to_path_buf());
+    }
+    let nonroot_dir = PathBuf::from(DEFAULT_NONROOT_RUNTIME_DIR);
+    if ensure_owned_dir(&nonroot_dir, euid, 0o700).is_ok()
+        && is_dir_writable_by_current_user(&nonroot_dir)
+    {
+        return Ok(nonroot_dir);
+    }
+    let tmp_dir = PathBuf::from(format!("/tmp/offrig-run-{euid}"));
+    ensure_owned_dir(&tmp_dir, euid, 0o700)?;
+    Ok(tmp_dir)
+}
+
+fn is_dir_writable_by_current_user(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".offrig-wprobe-{}", std::process::id()));
+    match OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Discover a live `supervisor.sock` from explicit overrides or canonical locations.
+///
+/// Actively probes each candidate with a short synchronous `Ping`/`Pong` so a stale socket
+/// file (for example left in `/run/offrig/supervisor.sock` after a Snapshot fork) never
+/// shadows a live non-root supervisor socket (`ADR-0014`).
 pub(crate) fn discover_supervisor_socket(
     explicit_runtime: Option<&Path>,
     explicit_state: Option<&Path>,
@@ -222,7 +267,13 @@ pub(crate) fn discover_supervisor_socket(
     let euid = rustix::process::geteuid().as_raw();
     candidates.push(PathBuf::from(format!("/tmp/offrig-run-{euid}")).join(SUPERVISOR_SOCK_NAME));
 
-    candidates.into_iter().find(|p| p.exists())
+    candidates.into_iter().find(|p| {
+        p.exists()
+            && matches!(
+                probe_supervisor_sync(p, false, Duration::from_millis(250)),
+                Ok(SupervisorResponse::Pong { .. })
+            )
+    })
 }
 
 /// Synchronous `Ping`/`Pong` probe against `supervisor.sock` (used by `offrigd probe-supervisor`
@@ -257,7 +308,9 @@ pub(crate) fn probe_supervisor_sync(
         .map_err(|err| format!("failed reading supervisor probe length: {err}"))?;
     let resp_len = u32::from_be_bytes(len_buf) as usize;
     if resp_len > MAX_SUPERVISOR_FRAME_BYTES {
-        return Err(format!("supervisor probe response too large ({resp_len})"));
+        return Err(format!(
+            "max_supervisor_ipc_frame_bytes safety cap exceeded ({resp_len} > {MAX_SUPERVISOR_FRAME_BYTES}; fixed internal limit)"
+        ));
     }
     let mut resp_buf = vec![0u8; resp_len];
     stream

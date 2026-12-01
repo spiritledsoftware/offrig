@@ -344,6 +344,9 @@ impl PooledSlot {
             guard.remote_manifest_digest = None;
             guard.remote_git_digest = None;
         }
+        // Drop any tunnel listeners/reverse bindings attached to the dead WorkerSession
+        // so stale listeners are never left orphaned after reconnect.
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key());
 
         let _ = provider.start_sandbox(sandbox_id).await;
         let session =

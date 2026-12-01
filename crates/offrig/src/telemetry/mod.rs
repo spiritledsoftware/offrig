@@ -6,8 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use offrig_protocol::{OomEvent, OomTrigger};
 use serde::{Deserialize, Serialize};
 
-pub use offrig_protocol::{OomEvent as TelemetryOomEvent, OomTrigger as TelemetryOomTrigger};
-
 use crate::error::OffrigError;
 use crate::sync::SyncStats;
 

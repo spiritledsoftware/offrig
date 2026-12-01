@@ -479,3 +479,172 @@ async fn supervisor_idle_self_stop_and_hold_cap_expiry_pid1_vs_background() {
     bg_sup.kill().await.unwrap();
     let _ = bg_sup.wait().await;
 }
+
+#[tokio::test]
+async fn concurrent_workers_same_run_id_rotated_secrets_and_background_hold_cap_stream_teardown() {
+    // 1. Two concurrent workers both running `run_id = 1` must not collide in supervisor
+    //    `active_runs`, and rotating a secret value must NOT evict earlier values from SecretScan.
+    let tmp = TempDir::new("cc-rot");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    let ws = scan_root.join("ws");
+    let state = scan_root.join("st");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(scan_root.join("tmp")).unwrap();
+
+    // PID-1 supervisor with short idle (2 * 150ms = 300ms): if worker 1 finishing run_id=1
+    // erroneously cleared worker 2's active run_id=1, supervisor would idle-exit mid-Run!
+    let mut sup = spawn_supervisor(
+        &rt_dir,
+        &scan_root,
+        &["--idle-minutes", "2", "--hold-cap-minutes", "10"],
+        150,
+    )
+    .await;
+
+    let h1 = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let h2 = Arc::new(TestClientHandler {
+        allowed_bind_id: 2,
+        local_target_port: 1,
+    });
+    let (mut w1, s1) = spawn_worker_with_handler(&ws, &state, &rt_dir, h1).await;
+    let (mut w2, s2) = spawn_worker_with_handler(&ws, &state, &rt_dir, h2).await;
+
+    let leak_path = scan_root.join("tmp/rotated_leak");
+    // Worker 2 runs for ~650ms with run_id = 1 and secret ROTATED_KEY = first_secret_value_abc.
+    let run2 = s2
+        .start_run(RunStart {
+            run_id: 1,
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s\\n' \"$ROTATED_KEY\" > '{}'; sleep 0.65",
+                    leak_path.display()
+                ),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            secrets: vec![(
+                "ROTATED_KEY".to_string(),
+                "first_secret_value_abc".to_string(),
+            )],
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+
+    // Worker 1 ALSO uses run_id = 1 with rotated ROTATED_KEY = second_secret_value_xyz and finishes immediately.
+    let run1 = s1
+        .start_run(RunStart {
+            run_id: 1,
+            argv: vec!["sh".to_string(), "-c".to_string(), "echo fast".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            secrets: vec![(
+                "ROTATED_KEY".to_string(),
+                "second_secret_value_xyz".to_string(),
+            )],
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+    let out1 = run1.wait_with_output().await.unwrap();
+    assert_eq!(out1.complete.exit_code, 0);
+
+    // Wait past the 300ms idle threshold while run2 is still active; supervisor MUST stay alive!
+    let out2 = run2.wait_with_output().await.unwrap();
+    assert_eq!(out2.complete.exit_code, 0);
+    assert!(
+        sup.try_wait().unwrap().is_none(),
+        "supervisor must remain in RunHeld while second worker's run_id=1 is still running"
+    );
+
+    // SecretScan must still detect `first_secret_value_abc` even after `ROTATED_KEY` was rotated!
+    let scan = s1.secret_scan(SecretScanRequest::default()).await.unwrap();
+    assert!(
+        scan.matches
+            .iter()
+            .any(|m| m.path == "/tmp/rotated_leak" && m.secret_name == "ROTATED_KEY"),
+        "earlier rotated secret value must remain in SecretRegistry, got {:?}",
+        scan.matches
+    );
+
+    let _ = s1.close().await;
+    let _ = s2.close().await;
+    let _ = w1.wait().await;
+    let _ = w2.wait().await;
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+
+    // 2. Daytona `--background` Hold-cap expiry tears down active `0x05` forward TCP streams
+    //    immediately without exiting supervisor.
+    let tmp2 = TempDir::new("bg-fwd-drop");
+    let rt_dir2 = tmp2.path.join("rt");
+    let scan_root2 = tmp2.path.join("root");
+    let ws2 = scan_root2.join("ws");
+    let state2 = scan_root2.join("st");
+    fs::create_dir_all(&ws2).unwrap();
+    fs::create_dir_all(&state2).unwrap();
+
+    let mut bg_sup = spawn_supervisor(
+        &rt_dir2,
+        &scan_root2,
+        &[
+            "--background",
+            "--idle-minutes",
+            "1",
+            "--hold-cap-minutes",
+            "2",
+        ],
+        150,
+    )
+    .await;
+
+    // Hold-open Sandbox-side TCP server (keeps connection open until peer drops).
+    let hold_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_port = hold_srv.local_addr().unwrap().port();
+    let srv_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = hold_srv.accept().await {
+            let mut buf = [0u8; 32];
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let h3 = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut w3, s3) = spawn_worker_with_handler(&ws2, &state2, &rt_dir2, h3).await;
+    s3.set_forward_tunnel_count(1).await.unwrap();
+
+    let mut active_fwd = s3.open_tcp_forward(hold_port).await.unwrap();
+    // Wait for Hold cap to expire and verify the open 0x05 stream is torn down (EOF).
+    let mut eof_buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(3), active_fwd.read(&mut eof_buf))
+        .await
+        .expect("active 0x05 forward stream must be closed when Hold cap expires")
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF on torn-down forward stream");
+
+    // Supervisor stays alive in `--background` mode.
+    assert!(bg_sup.try_wait().unwrap().is_none());
+
+    srv_task.abort();
+    let _ = s3.close().await;
+    let _ = w3.wait().await;
+    bg_sup.kill().await.unwrap();
+    let _ = bg_sup.wait().await;
+}

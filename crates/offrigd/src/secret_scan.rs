@@ -37,12 +37,14 @@ const SYSTEM_LARGE_FILE_PREFIXES: &[&str] = &["usr/", "lib/", "lib64/", "bin/", 
 
 /// RAM-only registry of injected secrets and minted git tokens held inside `offrigd supervisor`.
 ///
-/// Never persisted to disk or logged. Tracks the set of `(name, value)` entries verified by
-/// the last clean scan so incremental `ctime > started` scans stay sound.
+/// Never persisted to disk or logged. Stores a set of values per logical name so secret rotation
+/// or multiple repo-scoped `git:<host>` tokens never evict earlier leaked values from pre-snapshot
+/// scanning. Tracks the set of `(name, values)` entries verified by the last clean scan so
+/// incremental `ctime > started` scans stay sound.
 #[derive(Default)]
 pub(crate) struct SecretRegistry {
-    entries: BTreeMap<String, String>,
-    last_clean_snapshot: Option<BTreeMap<String, String>>,
+    entries: BTreeMap<String, BTreeSet<String>>,
+    last_clean_snapshot: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl SecretRegistry {
@@ -54,19 +56,17 @@ impl SecretRegistry {
         if value.is_empty() {
             return;
         }
-        if self.entries.get(&name).map(String::as_str) != Some(value.as_str()) {
-            self.entries.insert(name, value);
-        }
+        self.entries.entry(name).or_default().insert(value);
     }
 
     pub(crate) fn effective_map(
         &self,
         extra_secrets: &[(String, String)],
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, BTreeSet<String>> {
         let mut combined = self.entries.clone();
         for (k, v) in extra_secrets {
             if !v.is_empty() {
-                combined.insert(k.clone(), v.clone());
+                combined.entry(k.clone()).or_default().insert(v.clone());
             }
         }
         combined
@@ -76,7 +76,7 @@ impl SecretRegistry {
     pub(crate) fn needs_full_scan(
         &self,
         force_full_scan: bool,
-        effective: &BTreeMap<String, String>,
+        effective: &BTreeMap<String, BTreeSet<String>>,
     ) -> bool {
         if force_full_scan {
             return true;
@@ -88,10 +88,13 @@ impl SecretRegistry {
     }
 
     /// Record that `effective` passed a clean scan (0 matches).
-    pub(crate) fn mark_clean(&mut self, effective: BTreeMap<String, String>) {
-        // Also retain any extra_secrets in RAM for the remainder of this Sandbox boot.
-        for (k, v) in &effective {
-            self.entries.insert(k.clone(), v.clone());
+    pub(crate) fn mark_clean(&mut self, effective: BTreeMap<String, BTreeSet<String>>) {
+        // Retain all values in RAM for the remainder of this Sandbox boot.
+        for (k, vals) in &effective {
+            self.entries
+                .entry(k.clone())
+                .or_default()
+                .extend(vals.iter().cloned());
         }
         self.last_clean_snapshot = Some(effective);
     }
@@ -138,22 +141,24 @@ impl SecretScanOptions {
 
 /// Execute a streaming `aho-corasick` scan over `options.root` without following symlinks.
 pub(crate) fn run_secret_scan(
-    secrets: &BTreeMap<String, String>,
+    secrets: &BTreeMap<String, BTreeSet<String>>,
     options: &SecretScanOptions,
 ) -> Result<SecretScanResponse, ErrorFrame> {
     let mut pattern_bytes: Vec<Vec<u8>> = Vec::new();
     let mut pattern_names: Vec<String> = Vec::new();
     let mut distinct_names: HashSet<String> = HashSet::new();
 
-    for (name, value) in secrets {
-        let extracted = extract_secret_patterns(value);
-        if extracted.is_empty() {
-            continue;
-        }
-        distinct_names.insert(name.clone());
-        for pat in extracted {
-            pattern_bytes.push(pat);
-            pattern_names.push(name.clone());
+    for (name, values) in secrets {
+        for value in values {
+            let extracted = extract_secret_patterns(value);
+            if extracted.is_empty() {
+                continue;
+            }
+            distinct_names.insert(name.clone());
+            for pat in extracted {
+                pattern_bytes.push(pat);
+                pattern_names.push(name.clone());
+            }
         }
     }
 
@@ -613,8 +618,11 @@ ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
         let big = tmp.root.join("workspace/big.bin");
         fs::write(&big, vec![b'a'; 2048]).unwrap();
 
-        let mut secrets = BTreeMap::new();
-        secrets.insert("API_KEY".to_string(), secret.to_string());
+        let mut secrets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        secrets
+            .entry("API_KEY".to_string())
+            .or_default()
+            .insert(secret.to_string());
 
         let opts = SecretScanOptions {
             root: tmp.root.clone(),
@@ -633,6 +641,38 @@ ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
             }]
         );
         assert!(resp.full_scan);
+
+        // Multi-value retention: registering a second token under the same name (e.g. rotated
+        // secret or second repo-scoped `git:<host>` token) NEVER evicts the first token!
+        let mut reg = SecretRegistry::new();
+        let tok1 = "ghp_first_repo_token_11111111";
+        let tok2 = "ghp_second_repo_token_22222222";
+        reg.register("git:github.com".to_string(), tok1.to_string());
+        reg.register("git:github.com".to_string(), tok2.to_string());
+        let leak1 = tmp.root.join("tmp/tok1.txt");
+        let leak2 = tmp.root.join("tmp/tok2.txt");
+        fs::write(&leak1, tok1).unwrap();
+        fs::write(&leak2, tok2).unwrap();
+        let eff = reg.effective_map(&[]);
+        let multi_resp = run_secret_scan(&eff, &opts).unwrap();
+        assert!(
+            multi_resp.matches.contains(&SecretMatch {
+                path: "/tmp/tok1.txt".to_string(),
+                secret_name: "git:github.com".to_string(),
+            }),
+            "matches={:?}",
+            multi_resp.matches
+        );
+        assert!(
+            multi_resp.matches.contains(&SecretMatch {
+                path: "/tmp/tok2.txt".to_string(),
+                secret_name: "git:github.com".to_string(),
+            }),
+            "matches={:?}",
+            multi_resp.matches
+        );
+        let _ = fs::remove_file(&leak1);
+        let _ = fs::remove_file(&leak2);
 
         // Incremental scan with started_ctime newer than file skips /tmp/leak.
         let meta = fs::metadata(&boundary_file).unwrap();

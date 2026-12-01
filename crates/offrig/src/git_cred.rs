@@ -166,7 +166,7 @@ impl GitCredentialProvider for LocalGitCredentialProvider {
         if stdout_bytes.len() > MAX_GIT_CRED_OUTPUT_BYTES {
             return GitCredentialResponse::Error {
                 message: format!(
-                    "git credential output exceeded {MAX_GIT_CRED_OUTPUT_BYTES} bytes"
+                    "max_git_cred_output_bytes ({MAX_GIT_CRED_OUTPUT_BYTES} bytes, fixed safety cap) exceeded by `git credential fill` output"
                 ),
             };
         }

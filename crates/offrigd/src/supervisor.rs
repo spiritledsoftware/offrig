@@ -22,7 +22,8 @@ use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
 use crate::supervisor_ipc::{
     SUPERVISOR_LOCK_NAME, SUPERVISOR_SOCK_NAME, SupervisorEnvelope, SupervisorFrame,
     SupervisorPush, SupervisorRequest, SupervisorResponse, create_started_marker,
-    probe_supervisor_sync, read_ipc_frame, resolve_runtime_dir, write_ipc_frame,
+    discover_supervisor_socket, probe_supervisor_sync, read_ipc_frame, resolve_runtime_dir,
+    write_ipc_frame,
 };
 
 pub(crate) const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
@@ -190,10 +191,20 @@ impl LifecycleTracker {
 
 #[derive(Debug, Clone)]
 struct ActiveRunMeta {
-    worker_conn_id: u64,
     pgid: u32,
     sid: Option<u32>,
     started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum SupervisorBroadcast {
+    OomEvent {
+        target_conn_id: Option<u64>,
+        event: OomEvent,
+    },
+    HoldCapExpired {
+        hold_cap_minutes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -207,9 +218,11 @@ struct SharedState {
     policy: RuntimePolicy,
     lifecycle: LifecycleTracker,
     workers: HashMap<u64, WorkerLease>,
-    active_runs: HashMap<u64, ActiveRunMeta>,
+    /// Keyed by `(worker_conn_id, run_id)` so concurrent `--no-daemon` workers starting at
+    /// `run_id = 1` never overwrite each other's active Run metadata (`ADR-0014`).
+    active_runs: HashMap<(u64, u64), ActiveRunMeta>,
     secrets: SecretRegistry,
-    oom_buffer: VecDeque<(Instant, OomEvent)>,
+    oom_buffer: VecDeque<(Instant, Option<u64>, OomEvent)>,
     dockerd_pid: Option<u32>,
     dind_ready: bool,
     dind_failed: Option<String>,
@@ -241,10 +254,10 @@ impl SharedState {
         }
         let mut active_run_pgids = HashMap::new();
         let mut active_run_sids = HashMap::new();
-        for (&run_id, meta) in &self.active_runs {
-            active_run_pgids.insert(meta.pgid, run_id);
+        for (&(conn_id, run_id), meta) in &self.active_runs {
+            active_run_pgids.insert(meta.pgid, (conn_id, run_id));
             if let Some(sid) = meta.sid {
-                active_run_sids.insert(sid, run_id);
+                active_run_sids.insert(sid, (conn_id, run_id));
             }
         }
         MemoryGuardContext {
@@ -256,20 +269,26 @@ impl SharedState {
         }
     }
 
-    fn record_oom_event(&mut self, now: Instant, ev: OomEvent) {
+    fn record_oom_event(&mut self, now: Instant, target_conn_id: Option<u64>, ev: OomEvent) {
         if self.oom_buffer.len() >= OOM_BUFFER_MAX {
             self.oom_buffer.pop_front();
         }
-        self.oom_buffer.push_back((now, ev));
+        self.oom_buffer.push_back((now, target_conn_id, ev));
     }
 
-    fn collect_run_oom_events(&self, run_id: u64, started_at: Instant) -> Vec<OomEvent> {
+    fn collect_run_oom_events(
+        &self,
+        conn_id: u64,
+        run_id: u64,
+        started_at: Instant,
+    ) -> Vec<OomEvent> {
         self.oom_buffer
             .iter()
-            .filter(|(ts, ev)| {
-                ev.run_id == Some(run_id) || (ev.run_id.is_none() && *ts >= started_at)
+            .filter(|(ts, target_cid, ev)| {
+                (*target_cid == Some(conn_id) && ev.run_id == Some(run_id))
+                    || (target_cid.is_none() && ev.run_id.is_none() && *ts >= started_at)
             })
-            .map(|(_, ev)| ev.clone())
+            .map(|(_, _, ev)| ev.clone())
             .collect()
     }
 }
@@ -283,8 +302,7 @@ impl Drop for WorkerConnGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.lock() {
             st.workers.remove(&self.conn_id);
-            st.active_runs
-                .retain(|_, meta| meta.worker_conn_id != self.conn_id);
+            st.active_runs.retain(|(cid, _), _| *cid != self.conn_id);
             st.recompute_lifecycle(Instant::now());
         }
     }
@@ -411,7 +429,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
         started_marker_ns,
     }));
 
-    let (push_tx, _) = broadcast::channel::<SupervisorPush>(128);
+    let (push_tx, _) = broadcast::channel::<SupervisorBroadcast>(128);
     let shutdown_notify = Arc::new(Notify::new());
 
     // Spawn supervisor.sock IPC accept loop.
@@ -502,7 +520,7 @@ fn acquire_supervisor_lock(runtime_dir: &Path) -> Result<Option<File>, String> {
 async fn run_supervisor_ipc_loop(
     listener: UnixListener,
     state: Arc<StdMutex<SharedState>>,
-    push_tx: broadcast::Sender<SupervisorPush>,
+    push_tx: broadcast::Sender<SupervisorBroadcast>,
     allowed_peer_uid: Option<u32>,
 ) {
     let my_euid = rustix::process::geteuid().as_raw();
@@ -533,7 +551,7 @@ async fn handle_supervisor_connection(
     stream: UnixStream,
     conn_id: u64,
     state: Arc<StdMutex<SharedState>>,
-    mut push_rx: broadcast::Receiver<SupervisorPush>,
+    mut push_rx: broadcast::Receiver<SupervisorBroadcast>,
 ) {
     let _guard = WorkerConnGuard {
         conn_id,
@@ -555,8 +573,29 @@ async fn handle_supervisor_connection(
     let push_task = tokio::spawn(async move {
         loop {
             match push_rx.recv().await {
-                Ok(push) => {
-                    if push_writer.send(SupervisorFrame::Push(push)).await.is_err() {
+                Ok(SupervisorBroadcast::OomEvent {
+                    target_conn_id,
+                    event,
+                }) => {
+                    if target_conn_id.is_some_and(|cid| cid != conn_id) {
+                        continue;
+                    }
+                    if push_writer
+                        .send(SupervisorFrame::Push(SupervisorPush::OomEvent(event)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(SupervisorBroadcast::HoldCapExpired { hold_cap_minutes }) => {
+                    if push_writer
+                        .send(SupervisorFrame::Push(SupervisorPush::HoldCapExpired {
+                            hold_cap_minutes,
+                        }))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -617,9 +656,8 @@ async fn dispatch_supervisor_request(
             }
             st.workers.entry(conn_id).or_default();
             st.active_runs.insert(
-                run_id,
+                (conn_id, run_id),
                 ActiveRunMeta {
-                    worker_conn_id: conn_id,
                     pgid,
                     sid,
                     started_at: now,
@@ -631,8 +669,8 @@ async fn dispatch_supervisor_request(
         SupervisorRequest::RunFinished { run_id } => {
             let mut st = state.lock().unwrap();
             let now = Instant::now();
-            let oom_events = if let Some(meta) = st.active_runs.remove(&run_id) {
-                st.collect_run_oom_events(run_id, meta.started_at)
+            let oom_events = if let Some(meta) = st.active_runs.remove(&(conn_id, run_id)) {
+                st.collect_run_oom_events(conn_id, run_id, meta.started_at)
             } else {
                 Vec::new()
             };
@@ -706,7 +744,7 @@ async fn handle_supervisor_secret_scan(
 
 async fn run_guard_and_lifecycle_loop(
     state: Arc<StdMutex<SharedState>>,
-    push_tx: broadcast::Sender<SupervisorPush>,
+    push_tx: broadcast::Sender<SupervisorBroadcast>,
     shutdown_notify: Arc<Notify>,
 ) {
     let platform = LinuxMemoryPlatform::default_linux();
@@ -732,9 +770,12 @@ async fn run_guard_and_lifecycle_loop(
         let oom_events = guard.step(now, &platform, &ctx);
         if !oom_events.is_empty() {
             let mut st = state.lock().unwrap();
-            for ev in oom_events {
-                st.record_oom_event(now, ev.clone());
-                let _ = push_tx.send(SupervisorPush::OomEvent(ev));
+            for attr in oom_events {
+                st.record_oom_event(now, attr.worker_conn_id, attr.event.clone());
+                let _ = push_tx.send(SupervisorBroadcast::OomEvent {
+                    target_conn_id: attr.worker_conn_id,
+                    event: attr.event,
+                });
             }
         }
 
@@ -754,7 +795,7 @@ async fn run_guard_and_lifecycle_loop(
                 hold_cap_minutes,
                 shutdown_after_grace,
             } => {
-                let _ = push_tx.send(SupervisorPush::HoldCapExpired { hold_cap_minutes });
+                let _ = push_tx.send(SupervisorBroadcast::HoldCapExpired { hold_cap_minutes });
                 if shutdown_after_grace {
                     pending_shutdown_at = Some(now + HOLD_CAP_SHUTDOWN_GRACE);
                 }
@@ -1101,11 +1142,17 @@ pub(crate) fn run_wait_ready(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     loop {
         if let Some(sock) = socket {
-            if let Ok(SupervisorResponse::Pong {
-                dind_ready,
-                dind_failed,
-                ..
-            }) = probe_supervisor_sync(sock, require_dind, Duration::from_millis(500))
+            let resolved_sock = if sock == Path::new("auto") {
+                discover_supervisor_socket(None, None)
+            } else {
+                Some(sock.to_path_buf())
+            };
+            if let Some(ref probe_path) = resolved_sock
+                && let Ok(SupervisorResponse::Pong {
+                    dind_ready,
+                    dind_failed,
+                    ..
+                }) = probe_supervisor_sync(probe_path, require_dind, Duration::from_millis(500))
             {
                 if !require_dind || dind_ready {
                     return ExitCode::SUCCESS;
@@ -1145,10 +1192,17 @@ pub(crate) fn run_wait_ready(
                 .or(ready)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "supervisor".to_string());
-            eprintln!(
-                "docker_ready_timeout exceeded after {}s waiting for `{target}` (raise via `OFFRIG_DOCKER_TIMEOUT_SECS`)",
-                timeout_secs.max(1),
-            );
+            if require_dind || socket.is_none() {
+                eprintln!(
+                    "docker_ready_timeout exceeded after {}s waiting for `{target}` (raise via `OFFRIG_DOCKER_TIMEOUT_SECS`)",
+                    timeout_secs.max(1),
+                );
+            } else {
+                eprintln!(
+                    "supervisor_ready_timeout exceeded after {}s waiting for `{target}` (raise via `--timeout-secs` or `OFFRIG_DOCKER_TIMEOUT_SECS`)",
+                    timeout_secs.max(1),
+                );
+            }
             return ExitCode::from(1);
         }
         std::thread::sleep(Duration::from_millis(50));

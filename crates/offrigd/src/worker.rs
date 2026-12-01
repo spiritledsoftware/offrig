@@ -25,7 +25,7 @@ use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::process::Command;
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::git_credential::{
     LocalGitCredRequest, build_git_config_env, constant_time_eq, generate_random_nonce,
@@ -33,7 +33,8 @@ use crate::git_credential::{
 use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
 use crate::supervisor_ipc::{
     SupervisorClient, SupervisorPush, SupervisorRequest, SupervisorResponse,
-    discover_supervisor_socket, read_ipc_frame, resolve_runtime_dir, write_ipc_frame,
+    discover_supervisor_socket, read_ipc_frame, resolve_runtime_dir,
+    resolve_writable_worker_sock_dir, write_ipc_frame,
 };
 use crate::sync::{SyncManager, resolve_state_dir};
 use crate::telemetry::RunTelemetrySampler;
@@ -126,6 +127,7 @@ struct ProcessWorkerHandler {
     git_cred_task: Mutex<Option<tokio::task::AbortHandle>>,
     reverse_listeners: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
     forward_tunnel_count: Arc<AtomicU32>,
+    tunnel_gen: Arc<watch::Sender<u64>>,
     hold_cap_expired_minutes: Arc<Mutex<Option<u64>>>,
     hold_cap_notify: Arc<Notify>,
     push_listener_task: Mutex<Option<tokio::task::AbortHandle>>,
@@ -178,6 +180,8 @@ impl ProcessWorkerHandler {
         let reverse_listeners: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let forward_tunnel_count = Arc::new(AtomicU32::new(0));
+        let (tunnel_gen_tx, _tunnel_gen_rx) = watch::channel(0u64);
+        let tunnel_gen = Arc::new(tunnel_gen_tx);
         let hold_cap_expired_minutes = Arc::new(Mutex::new(None));
         let hold_cap_notify = Arc::new(Notify::new());
 
@@ -186,6 +190,7 @@ impl ProcessWorkerHandler {
             let sup_clone = Arc::clone(sup);
             let rev_map = Arc::clone(&reverse_listeners);
             let fwd_count = Arc::clone(&forward_tunnel_count);
+            let tunnel_gen_clone = Arc::clone(&tunnel_gen);
             let expired_mins = Arc::clone(&hold_cap_expired_minutes);
             let notify = Arc::clone(&hold_cap_notify);
             tokio::spawn(async move {
@@ -197,6 +202,9 @@ impl ProcessWorkerHandler {
                                     abort.abort();
                                 }
                             }
+                            // Bump generation to immediately tear down active `0x05` forward
+                            // streams and established `0x06` reverse stream proxies.
+                            tunnel_gen_clone.send_modify(|g| *g = g.wrapping_add(1));
                             fwd_count.store(0, Ordering::Release);
                             let _ = sup_clone
                                 .call(SupervisorRequest::SetTunnelHold {
@@ -234,6 +242,7 @@ impl ProcessWorkerHandler {
             git_cred_task: Mutex::new(None),
             reverse_listeners,
             forward_tunnel_count,
+            tunnel_gen,
             hold_cap_expired_minutes,
             hold_cap_notify,
             push_listener_task: Mutex::new(push_listener_task),
@@ -245,10 +254,9 @@ impl ProcessWorkerHandler {
         if let Some(existing) = sock_slot.as_ref() {
             return Ok(existing.clone());
         }
-        let _ = std::fs::create_dir_all(&self.runtime_dir);
-        let path = self
-            .runtime_dir
-            .join(format!("git-cred-{}.sock", std::process::id()));
+        let sock_dir = resolve_writable_worker_sock_dir(&self.runtime_dir)
+            .map_err(|msg| ErrorFrame::new(ErrorCode::Internal, msg))?;
+        let path = sock_dir.join(format!("git-cred-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).map_err(|err| {
             ErrorFrame::new(
@@ -663,15 +671,20 @@ impl WorkerHandler for ProcessWorkerHandler {
                     )
                 })?;
 
+            let tunnel_gen = Arc::clone(&self.tunnel_gen);
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut tcp, _)) = listener.accept().await else {
                         break;
                     };
                     let outbound = outbound.clone();
+                    let mut gen_rx = tunnel_gen.subscribe();
                     tokio::spawn(async move {
                         if let Ok(mut sub) = outbound.open_tcp_reverse(bind_id, remote_port).await {
-                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut sub).await;
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional(&mut tcp, &mut sub) => {}
+                                _ = gen_rx.changed() => {}
+                            }
                         }
                     });
                 }
@@ -730,6 +743,8 @@ impl WorkerHandler for ProcessWorkerHandler {
         Box::pin(async move {
             loop {
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(mins) = expired_mins.lock().ok().and_then(|g| *g) {
                     return Ok(HoldCapOutcome::Expired {
                         hold_cap_minutes: mins,
@@ -745,6 +760,7 @@ impl WorkerHandler for ProcessWorkerHandler {
         req: TcpForwardOpen,
         responder: TcpTunnelResponder,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let mut gen_rx = self.tunnel_gen.subscribe();
         Box::pin(async move {
             if req.remote_port == 0 {
                 let _ = responder
@@ -759,7 +775,10 @@ impl WorkerHandler for ProcessWorkerHandler {
             match TcpStream::connect(("127.0.0.1", req.remote_port)).await {
                 Ok(mut tcp) => {
                     if let Ok(mut sub) = responder.accept().await {
-                        let _ = tokio::io::copy_bidirectional(&mut sub, &mut tcp).await;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut sub, &mut tcp) => {}
+                            _ = gen_rx.changed() => {}
+                        }
                     }
                 }
                 Err(err) => {

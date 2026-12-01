@@ -59,6 +59,7 @@ const HOST_DOCKER_READY_PATH: &str = "/run/offrig/host-docker.ready";
 const HOST_DOCKER_FAILED_PATH: &str = "/run/offrig/host-docker.failed";
 const DIND_READY_TIMEOUT_SECS: u64 = 30;
 const HOST_DOCKER_READY_TIMEOUT_SECS: u64 = 15;
+const SUPERVISOR_READY_TIMEOUT_SECS: u64 = 10;
 const STDERR_RING_LIMIT: usize = 8 * 1024;
 const NANO_CPUS_PER_CORE: i64 = 1_000_000_000;
 const BYTES_PER_MIB: i64 = 1024 * 1024;
@@ -1643,47 +1644,77 @@ impl Provider for DockerProvider {
             Err(err) => return Err(self.map_control_err("failed starting Sandbox", err)),
         }
 
-        // Wait 1 RTT for nested Docker readiness when `docker_mode != Off` (ADR-0012).
+        // Wait 1 RTT for PID 1 `offrigd supervisor` readiness (and nested Docker when
+        // `docker_mode != Off`, ADR-0012 / ADR-0014) so subsequent `offrigd worker` sessions
+        // never race `supervisor.sock` binding after the 20 ms ctime marker sleep.
         let (docker_mode, _) = self.inspect_container_docker_meta(&id.0).await?;
 
-        if let Some((ready_path, failed_path, default_timeout_secs)) = match docker_mode {
-            DockerMode::Off => None,
-            DockerMode::Dind => Some((DIND_READY_PATH, DIND_FAILED_PATH, DIND_READY_TIMEOUT_SECS)),
-            DockerMode::Host => Some((
-                HOST_DOCKER_READY_PATH,
-                HOST_DOCKER_FAILED_PATH,
-                HOST_DOCKER_READY_TIMEOUT_SECS,
-            )),
-        } {
-            let timeout_secs = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?
-                .unwrap_or(default_timeout_secs);
-            let (exit_code, _stdout, stderr) = self
-                .exec_collect_output(
-                    &id.0,
-                    vec![
-                        WORKER_REMOTE_PATH.to_string(),
-                        "wait-ready".to_string(),
-                        "--socket".to_string(),
-                        SUPERVISOR_REMOTE_SOCKET.to_string(),
-                        "--require-dind".to_string(),
-                        "--ready".to_string(),
-                        ready_path.to_string(),
-                        "--failed".to_string(),
-                        failed_path.to_string(),
-                        "--timeout-secs".to_string(),
-                        timeout_secs.to_string(),
-                    ],
-                    Some("0"),
-                )
-                .await?;
-            if exit_code != 0 {
-                return Err(ProviderError::Other(format!(
-                    "nested Docker (`docker = \"{}\"`) failed to become ready in Sandbox `{}` \
-                     (raise timeout via {ENV_DOCKER_TIMEOUT_SECS}): {}",
-                    docker_mode.as_str(),
-                    id.0,
-                    stderr.trim()
-                )));
+        match docker_mode {
+            DockerMode::Off => {
+                let (exit_code, _stdout, stderr) = self
+                    .exec_collect_output(
+                        &id.0,
+                        vec![
+                            WORKER_REMOTE_PATH.to_string(),
+                            "wait-ready".to_string(),
+                            "--socket".to_string(),
+                            "auto".to_string(),
+                            "--timeout-secs".to_string(),
+                            SUPERVISOR_READY_TIMEOUT_SECS.to_string(),
+                        ],
+                        None,
+                    )
+                    .await?;
+                if exit_code != 0 {
+                    return Err(ProviderError::Other(format!(
+                        "resident supervisor failed to become ready in Sandbox `{}`: {}",
+                        id.0,
+                        stderr.trim()
+                    )));
+                }
+            }
+            DockerMode::Dind | DockerMode::Host => {
+                let (ready_path, failed_path, default_timeout_secs) = match docker_mode {
+                    DockerMode::Dind => {
+                        (DIND_READY_PATH, DIND_FAILED_PATH, DIND_READY_TIMEOUT_SECS)
+                    }
+                    DockerMode::Host => (
+                        HOST_DOCKER_READY_PATH,
+                        HOST_DOCKER_FAILED_PATH,
+                        HOST_DOCKER_READY_TIMEOUT_SECS,
+                    ),
+                    DockerMode::Off => unreachable!(),
+                };
+                let timeout_secs = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?
+                    .unwrap_or(default_timeout_secs);
+                let (exit_code, _stdout, stderr) = self
+                    .exec_collect_output(
+                        &id.0,
+                        vec![
+                            WORKER_REMOTE_PATH.to_string(),
+                            "wait-ready".to_string(),
+                            "--socket".to_string(),
+                            SUPERVISOR_REMOTE_SOCKET.to_string(),
+                            "--require-dind".to_string(),
+                            "--ready".to_string(),
+                            ready_path.to_string(),
+                            "--failed".to_string(),
+                            failed_path.to_string(),
+                            "--timeout-secs".to_string(),
+                            timeout_secs.to_string(),
+                        ],
+                        Some("0"),
+                    )
+                    .await?;
+                if exit_code != 0 {
+                    return Err(ProviderError::Other(format!(
+                        "nested Docker (`docker = \"{}\"`) failed to become ready in Sandbox `{}` \
+                         (raise timeout via {ENV_DOCKER_TIMEOUT_SECS}): {}",
+                        docker_mode.as_str(),
+                        id.0,
+                        stderr.trim()
+                    )));
+                }
             }
         }
         Ok(())

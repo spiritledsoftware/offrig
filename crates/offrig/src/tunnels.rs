@@ -213,6 +213,7 @@ struct ActiveForward {
     remote_port: u16,
     refcount: usize,
     abort: tokio::task::AbortHandle,
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 struct ActiveReverse {
@@ -225,6 +226,7 @@ struct ActiveReverse {
 struct ReverseBindEntry {
     sandbox_key: String,
     local_port: u16,
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -234,11 +236,58 @@ struct TunnelState {
     bind_table: HashMap<u64, ReverseBindEntry>,
 }
 
+impl TunnelState {
+    /// Synchronously decrement lease refcounts, aborting/cancelling any bindings whose
+    /// refcount reaches zero. Returns `(unbind_ids, forwards_changed, remaining_forwards)`.
+    fn release_leases_sync(
+        &mut self,
+        sandbox_key: &str,
+        forwards: &[ForwardPortSpec],
+        reverses: &[ReversePortSpec],
+    ) -> (Vec<u64>, bool, u32) {
+        let mut unbind_ids = Vec::new();
+        let mut forwards_changed = false;
+        for spec in forwards {
+            if let Some(entry) = self.forwards.get_mut(&spec.local_port)
+                && entry.sandbox_key == sandbox_key
+            {
+                entry.refcount = entry.refcount.saturating_sub(1);
+                if entry.refcount == 0
+                    && let Some(removed) = self.forwards.remove(&spec.local_port)
+                {
+                    let _ = removed.cancel.send(true);
+                    removed.abort.abort();
+                    forwards_changed = true;
+                }
+            }
+        }
+        for spec in reverses {
+            let key = (sandbox_key.to_string(), spec.remote_port);
+            if let Some(entry) = self.reverses.get_mut(&key) {
+                entry.refcount = entry.refcount.saturating_sub(1);
+                if entry.refcount == 0
+                    && let Some(removed) = self.reverses.remove(&key)
+                {
+                    if let Some(bind_entry) = self.bind_table.remove(&removed.bind_id) {
+                        let _ = bind_entry.cancel.send(true);
+                    }
+                    unbind_ids.push(removed.bind_id);
+                }
+            }
+        }
+        let remaining_forwards = TunnelManager::forward_count_for_sandbox_locked(self, sandbox_key);
+        (unbind_ids, forwards_changed, remaining_forwards)
+    }
+}
+
 /// Shared refcounted loopback-only TCP tunnel manager (`ADR-0014`).
 ///
 /// Used persistently inside `DaemonPool` and ephemerally under `--no-daemon`.
 pub struct TunnelManager {
     state: Mutex<TunnelState>,
+    /// Serializes async acquire/release mutations so concurrent callers never race
+    /// `TcpListener::bind` or remote `reverse_forward_bind` / rollback transitions.
+    bind_gate: tokio::sync::Mutex<()>,
     next_bind_id: AtomicU64,
 }
 
@@ -246,6 +295,7 @@ impl TunnelManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(TunnelState::default()),
+            bind_gate: tokio::sync::Mutex::new(()),
             next_bind_id: AtomicU64::new(1),
         })
     }
@@ -288,6 +338,7 @@ impl TunnelManager {
         forwards: &[ForwardPortSpec],
         reverses: &[ReversePortSpec],
     ) -> Result<TunnelLeaseSet, OffrigError> {
+        let _gate = self.bind_gate.lock().await;
         let mut acquired_forwards: Vec<ForwardPortSpec> = Vec::new();
         let mut acquired_reverses: Vec<ReversePortSpec> = Vec::new();
 
@@ -321,7 +372,7 @@ impl TunnelManager {
             let need_bind = match bind_decision {
                 Ok(v) => v,
                 Err(msg) => {
-                    self.rollback(
+                    self.release_locked(
                         &sandbox_key,
                         &session,
                         &acquired_forwards,
@@ -336,7 +387,7 @@ impl TunnelManager {
                 let listener = match TcpListener::bind(("127.0.0.1", spec.local_port)).await {
                     Ok(l) => l,
                     Err(err) => {
-                        self.rollback(
+                        self.release_locked(
                             &sandbox_key,
                             &session,
                             &acquired_forwards,
@@ -350,6 +401,8 @@ impl TunnelManager {
                         )));
                     }
                 };
+                let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+                let cancel_for_accept = cancel_tx.clone();
                 let remote_port = spec.remote_port;
                 let sess = Arc::clone(&session);
                 let task = tokio::spawn(async move {
@@ -358,53 +411,32 @@ impl TunnelManager {
                             break;
                         };
                         let sess = Arc::clone(&sess);
+                        let mut cancel_rx = cancel_for_accept.subscribe();
                         tokio::spawn(async move {
+                            if *cancel_rx.borrow() {
+                                return;
+                            }
                             if let Ok(mut sub) = sess.open_tcp_forward(remote_port).await {
-                                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut sub).await;
+                                tokio::select! {
+                                    _ = tokio::io::copy_bidirectional(&mut tcp, &mut sub) => {}
+                                    _ = cancel_rx.changed() => {}
+                                }
                             }
                         });
                     }
                 });
 
-                let insert_res: Result<(), String> = {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(existing) = st.forwards.get_mut(&spec.local_port) {
-                        // Concurrent race won bind; abort our duplicate listener and check compatibility.
-                        task.abort();
-                        if existing.sandbox_key == sandbox_key
-                            && existing.remote_port == spec.remote_port
-                        {
-                            existing.refcount += 1;
-                            Ok(())
-                        } else {
-                            Err(format!(
-                                "local port 127.0.0.1:{} became bound to another forward concurrently",
-                                spec.local_port
-                            ))
-                        }
-                    } else {
-                        st.forwards.insert(
-                            spec.local_port,
-                            ActiveForward {
-                                sandbox_key: sandbox_key.clone(),
-                                remote_port: spec.remote_port,
-                                refcount: 1,
-                                abort: task.abort_handle(),
-                            },
-                        );
-                        Ok(())
-                    }
-                };
-                if let Err(msg) = insert_res {
-                    self.rollback(
-                        &sandbox_key,
-                        &session,
-                        &acquired_forwards,
-                        &acquired_reverses,
-                    )
-                    .await;
-                    return Err(OffrigError::Cli(msg));
-                }
+                let mut st = self.state.lock().unwrap();
+                st.forwards.insert(
+                    spec.local_port,
+                    ActiveForward {
+                        sandbox_key: sandbox_key.clone(),
+                        remote_port: spec.remote_port,
+                        refcount: 1,
+                        abort: task.abort_handle(),
+                        cancel: cancel_tx,
+                    },
+                );
             }
             acquired_forwards.push(spec);
         }
@@ -436,19 +468,16 @@ impl TunnelManager {
                     }
                 } else {
                     let bind_id = self.next_bind_id.fetch_add(1, Ordering::Relaxed);
-                    st.reverses.insert(
-                        key.clone(),
-                        ActiveReverse {
-                            bind_id,
-                            local_port: spec.local_port,
-                            refcount: 1,
-                        },
-                    );
+                    let (cancel_tx, _) = tokio::sync::watch::channel(false);
+                    // Register unique `bind_id` so an immediate inbound `0x06` connection
+                    // is authorized, but hold off inserting into `st.reverses` until the
+                    // remote bind succeeds (`bind_gate` prevents concurrent callers racing).
                     st.bind_table.insert(
                         bind_id,
                         ReverseBindEntry {
                             sandbox_key: sandbox_key.clone(),
                             local_port: spec.local_port,
+                            cancel: cancel_tx,
                         },
                     );
                     Ok(Some(bind_id))
@@ -457,7 +486,7 @@ impl TunnelManager {
             let need_remote_bind = match bind_decision {
                 Ok(v) => v,
                 Err(msg) => {
-                    self.rollback(
+                    self.release_locked(
                         &sandbox_key,
                         &session,
                         &acquired_forwards,
@@ -468,27 +497,38 @@ impl TunnelManager {
                 }
             };
 
-            if let Some(bind_id) = need_remote_bind
-                && let Err(err) = session
+            if let Some(bind_id) = need_remote_bind {
+                if let Err(err) = session
                     .reverse_forward_bind(bind_id, spec.remote_port)
                     .await
-            {
                 {
-                    let mut st = self.state.lock().unwrap();
-                    st.reverses.remove(&key);
-                    st.bind_table.remove(&bind_id);
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if let Some(entry) = st.bind_table.remove(&bind_id) {
+                            let _ = entry.cancel.send(true);
+                        }
+                    }
+                    self.release_locked(
+                        &sandbox_key,
+                        &session,
+                        &acquired_forwards,
+                        &acquired_reverses,
+                    )
+                    .await;
+                    return Err(OffrigError::Cli(format!(
+                        "failed binding reverse tunnel Sandbox 127.0.0.1:{} -> laptop 127.0.0.1:{}: {err}",
+                        spec.remote_port, spec.local_port
+                    )));
                 }
-                self.rollback(
-                    &sandbox_key,
-                    &session,
-                    &acquired_forwards,
-                    &acquired_reverses,
-                )
-                .await;
-                return Err(OffrigError::Cli(format!(
-                    "failed binding reverse tunnel Sandbox 127.0.0.1:{} -> laptop 127.0.0.1:{}: {err}",
-                    spec.remote_port, spec.local_port
-                )));
+                let mut st = self.state.lock().unwrap();
+                st.reverses.insert(
+                    key,
+                    ActiveReverse {
+                        bind_id,
+                        local_port: spec.local_port,
+                        refcount: 1,
+                    },
+                );
             }
             acquired_reverses.push(spec);
         }
@@ -503,17 +543,6 @@ impl TunnelManager {
         })
     }
 
-    async fn rollback(
-        self: &Arc<Self>,
-        sandbox_key: &str,
-        session: &Arc<WorkerSession>,
-        forwards: &[ForwardPortSpec],
-        reverses: &[ReversePortSpec],
-    ) {
-        self.release_inner(sandbox_key, session, forwards, reverses)
-            .await;
-    }
-
     async fn release_inner(
         &self,
         sandbox_key: &str,
@@ -521,38 +550,22 @@ impl TunnelManager {
         forwards: &[ForwardPortSpec],
         reverses: &[ReversePortSpec],
     ) {
-        let mut unbind_ids: Vec<u64> = Vec::new();
-        let mut forwards_changed = false;
-        let remaining_forwards;
-        {
+        let _gate = self.bind_gate.lock().await;
+        self.release_locked(sandbox_key, session, forwards, reverses)
+            .await;
+    }
+
+    async fn release_locked(
+        &self,
+        sandbox_key: &str,
+        session: &Arc<WorkerSession>,
+        forwards: &[ForwardPortSpec],
+        reverses: &[ReversePortSpec],
+    ) {
+        let (unbind_ids, forwards_changed, remaining_forwards) = {
             let mut st = self.state.lock().unwrap();
-            for spec in forwards {
-                if let Some(entry) = st.forwards.get_mut(&spec.local_port)
-                    && entry.sandbox_key == sandbox_key
-                {
-                    entry.refcount = entry.refcount.saturating_sub(1);
-                    if entry.refcount == 0
-                        && let Some(removed) = st.forwards.remove(&spec.local_port)
-                    {
-                        removed.abort.abort();
-                        forwards_changed = true;
-                    }
-                }
-            }
-            for spec in reverses {
-                let key = (sandbox_key.to_string(), spec.remote_port);
-                if let Some(entry) = st.reverses.get_mut(&key) {
-                    entry.refcount = entry.refcount.saturating_sub(1);
-                    if entry.refcount == 0
-                        && let Some(removed) = st.reverses.remove(&key)
-                    {
-                        st.bind_table.remove(&removed.bind_id);
-                        unbind_ids.push(removed.bind_id);
-                    }
-                }
-            }
-            remaining_forwards = Self::forward_count_for_sandbox_locked(&st, sandbox_key);
-        }
+            st.release_leases_sync(sandbox_key, forwards, reverses)
+        };
 
         if !session.is_closed() {
             for bind_id in unbind_ids {
@@ -575,6 +588,7 @@ impl TunnelManager {
             .collect();
         for p in fwd_ports {
             if let Some(removed) = st.forwards.remove(&p) {
+                let _ = removed.cancel.send(true);
                 removed.abort.abort();
             }
         }
@@ -585,8 +599,10 @@ impl TunnelManager {
             .cloned()
             .collect();
         for key in rev_keys {
-            if let Some(removed) = st.reverses.remove(&key) {
-                st.bind_table.remove(&removed.bind_id);
+            if let Some(removed) = st.reverses.remove(&key)
+                && let Some(bind_entry) = st.bind_table.remove(&removed.bind_id)
+            {
+                let _ = bind_entry.cancel.send(true);
             }
         }
     }
@@ -599,14 +615,14 @@ impl TunnelManager {
         req: TcpReverseOpen,
         responder: TcpTunnelResponder,
     ) {
-        let trusted_local_port = {
+        let trusted_entry = {
             let st = self.state.lock().unwrap();
             st.bind_table
                 .get(&req.bind_id)
                 .filter(|entry| entry.sandbox_key == sandbox_key)
-                .map(|entry| entry.local_port)
+                .map(|entry| (entry.local_port, entry.cancel.subscribe()))
         };
-        let Some(local_port) = trusted_local_port else {
+        let Some((local_port, mut cancel_rx)) = trusted_entry else {
             let _ = responder
                 .reject(ErrorFrame::new(
                     ErrorCode::InvalidRequest,
@@ -623,7 +639,13 @@ impl TunnelManager {
         match TcpStream::connect(("127.0.0.1", local_port)).await {
             Ok(mut local_tcp) => {
                 if let Ok(mut sub) = responder.accept().await {
-                    let _ = tokio::io::copy_bidirectional(&mut sub, &mut local_tcp).await;
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut sub, &mut local_tcp) => {}
+                        _ = cancel_rx.changed() => {}
+                    }
                 }
             }
             Err(err) => {
@@ -700,29 +722,7 @@ impl Drop for TunnelLeaseSet {
         } else {
             // Synchronously release local listeners when outside a Tokio runtime.
             let mut st = manager.state.lock().unwrap();
-            for spec in &forwards {
-                if let Some(entry) = st.forwards.get_mut(&spec.local_port)
-                    && entry.sandbox_key == sandbox_key
-                {
-                    entry.refcount = entry.refcount.saturating_sub(1);
-                    if entry.refcount == 0
-                        && let Some(removed) = st.forwards.remove(&spec.local_port)
-                    {
-                        removed.abort.abort();
-                    }
-                }
-            }
-            for spec in &reverses {
-                let key = (sandbox_key.clone(), spec.remote_port);
-                if let Some(entry) = st.reverses.get_mut(&key) {
-                    entry.refcount = entry.refcount.saturating_sub(1);
-                    if entry.refcount == 0
-                        && let Some(removed) = st.reverses.remove(&key)
-                    {
-                        st.bind_table.remove(&removed.bind_id);
-                    }
-                }
-            }
+            let _ = st.release_leases_sync(&sandbox_key, &forwards, &reverses);
         }
     }
 }

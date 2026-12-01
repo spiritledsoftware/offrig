@@ -470,6 +470,37 @@ pub struct SnapshotStore<'a> {
     provider: &'a dyn Provider,
 }
 
+/// Resolve CLI-local `[run].secrets` and `LocalGitCredentialProvider` for Deps Snapshot
+/// builds or Layer-2 incremental deps updates triggered directly by the CLI (e.g. `snap build`
+/// or `sandbox reset`). Never call from the **Local daemon**.
+pub async fn resolve_local_deps_auth(
+    cfg: &ResolvedConfig,
+    quiet: bool,
+) -> Result<
+    (
+        Vec<(String, SecretValue)>,
+        Option<Arc<dyn GitCredentialProvider>>,
+    ),
+    OffrigError,
+> {
+    let resolved_secrets = if cfg.run.secrets.is_empty() {
+        Vec::new()
+    } else {
+        let resolver = LocalSecretResolver::new();
+        resolve_named_secrets(&resolver, &cfg.secrets, &cfg.run.secrets).await?
+    };
+    let git_provider: Option<Arc<dyn GitCredentialProvider>> =
+        if cfg.git.credential_hosts.is_empty() {
+            None
+        } else {
+            Some(Arc::new(LocalGitCredentialProvider::new(
+                &cfg.git.credential_hosts,
+                quiet,
+            )))
+        };
+    Ok((resolved_secrets, git_provider))
+}
+
 impl<'a> SnapshotStore<'a> {
     pub fn new(provider: &'a dyn Provider) -> Self {
         Self { provider }
@@ -546,8 +577,22 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<NewSandboxParent, OffrigError> {
-        self.resolve_parent_for_new_sandbox_with_env(layout, cfg, base_ref, deps_plan, None, quiet)
-            .await
+        let (resolved_secrets, git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
+            resolve_local_deps_auth(cfg, quiet).await?
+        } else {
+            (Vec::new(), None)
+        };
+        self.resolve_parent_for_new_sandbox_full(
+            layout,
+            cfg,
+            base_ref,
+            deps_plan,
+            None,
+            Some(&resolved_secrets),
+            git_provider,
+            quiet,
+        )
+        .await
     }
 
     /// Like [`Self::resolve_parent_for_new_sandbox`], using pre-resolved `deps_env`
@@ -651,21 +696,7 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
-        let resolved_secrets = if cfg.run.secrets.is_empty() {
-            Vec::new()
-        } else {
-            let resolver = LocalSecretResolver::new();
-            resolve_named_secrets(&resolver, &cfg.secrets, &cfg.run.secrets).await?
-        };
-        let git_provider: Option<Arc<dyn GitCredentialProvider>> =
-            if cfg.git.credential_hosts.is_empty() {
-                None
-            } else {
-                Some(Arc::new(LocalGitCredentialProvider::new(
-                    &cfg.git.credential_hosts,
-                    quiet,
-                )))
-            };
+        let (resolved_secrets, git_provider) = resolve_local_deps_auth(cfg, quiet).await?;
         self.build_deps_snapshot_full(
             layout,
             cfg,
@@ -1393,8 +1424,10 @@ pub fn plan_prune(
     PrunePlan { to_delete, kept }
 }
 
-/// Open a `WorkerSession`, sync the Worktree, run `[deps].command`, and record `applied-lock-hash`
-/// on a newly forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+/// Open a `WorkerSession`, sync the Worktree, run `[deps].command` (forwarding CLI-resolved
+/// `[run].secrets` and git credential callbacks), and record `applied-lock-hash` on a newly
+/// forked Layer-2 Sandbox (`sandbox reset` / closest-snapshot fallback).
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_incremental_deps_on_sandbox(
     provider: &dyn Provider,
     sandbox_id: &SandboxId,
@@ -1402,23 +1435,45 @@ pub async fn apply_incremental_deps_on_sandbox(
     cfg: &ResolvedConfig,
     command: &str,
     lock_hash: &str,
+    deps_secrets: Option<&[(String, SecretValue)]>,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
     quiet: bool,
 ) -> Result<(), OffrigError> {
     let stream = provider.open_worker_stream(sandbox_id).await?;
-    let session = WorkerSession::connect(
-        stream,
-        ClientHello {
-            protocol_version: PROTOCOL_VERSION,
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
-        },
-        ProtocolLimits::from_env()?,
-    )
-    .await?;
+    let limits = ProtocolLimits::from_env()?;
+    let client_hello = ClientHello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let session = if let Some(git_prov) = git_provider {
+        let handler = SessionClientInboundHandler::new(
+            format!("incremental:{}", sandbox_id.0),
+            git_prov,
+            TunnelManager::new(),
+        );
+        WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
+    } else {
+        WorkerSession::connect(stream, client_hello, limits).await?
+    };
     let sync_engine =
         SyncEngine::from_sync_config(cfg.sync.remote_only.clone(), cfg.sync.include.clone())?;
     let _ = sync_engine.push(&session, &layout.root).await?;
     let env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
-    run_deps_command_on_session(&session, command, env, quiet).await?;
+    let secrets_wire: Vec<(String, String)> = deps_secrets
+        .unwrap_or(&[])
+        .iter()
+        .map(|(k, v)| (k.clone(), v.expose().to_string()))
+        .collect();
+    let git_enabled = !cfg.git.credential_hosts.is_empty();
+    run_deps_command_on_session_with_secrets(
+        &session,
+        command,
+        env,
+        secrets_wire,
+        git_enabled,
+        quiet,
+    )
+    .await?;
     session.record_lock_hash(lock_hash.to_string()).await?;
     let _ = session.close().await;
     Ok(())

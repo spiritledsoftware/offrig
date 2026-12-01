@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use offrig::cli::{
     JsonMode, ParsedCommand, RunArgs, SandboxCommand, SnapBuildTarget, SnapCommand, parse_argv,
 };
-use offrig::commands::{run_snap_with_config, run_status_with_config};
+use offrig::commands::{run_sandbox_with_config, run_snap_with_config, run_status_with_config};
 use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig, RigConfig, SecretSource};
 use offrig::daemon::client::{
     DaemonConnectOutcome, connect_or_start_with_spawner, query_daemon_status, stop_daemon,
@@ -1599,4 +1599,73 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     local_srv_task.abort();
     let _ = stop_daemon(&dcfg).await;
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn m5_sandbox_reset_forwards_deps_secrets_for_build_and_incremental_update() {
+    let tmp = TempDir::new("reset-deps-sec");
+    let repo = tmp.path.join("repo");
+    let state_root = tmp.path.join("fake-state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("Cargo.lock"), "v1\n").unwrap();
+
+    // Configure `[deps]` using `[run].secrets` (`PKG_TOKEN` from a local file secret).
+    let secret_file = tmp.path.join("pkg.secret");
+    fs::write(&secret_file, "reset_deps_secret_value_777\n").unwrap();
+
+    let user_cfg = tmp.path.join("user-offrig.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "[rigs.local]\n\
+             provider = \"local\"\n\
+             [secrets.PKG_TOKEN]\n\
+             file = \"{}\"\n",
+            secret_file.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("offrig.toml"),
+        "[deps]\n\
+         lockfiles = [\"Cargo.lock\"]\n\
+         command = \"test \\\"$PKG_TOKEN\\\" = \\\"reset_deps_secret_value_777\\\" && echo deps-ok > .deps-ran\"\n\
+         [run]\n\
+         secrets = [\"PKG_TOKEN\"]\n",
+    )
+    .unwrap();
+
+    let env_map = HashMap::from([(ENV_OFFRIG_CONFIG, user_cfg.to_string_lossy().into_owned())]);
+    let cfg = ResolvedConfig::load_with_env(&repo, |k| env_map.get(k).cloned()).unwrap();
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let provider = FakeProvider::new(offrigd_bin(), state_root);
+
+    // 1. Initial `sandbox reset`: no Deps Snapshot exists yet -> builds Layer-1 Deps Snapshot
+    //    forwarding `PKG_TOKEN` via `RunStart.secrets` (fails if secret is missing!).
+    let out1 = run_sandbox_with_config(
+        &provider,
+        &cfg,
+        &layout,
+        &SandboxCommand::Reset {
+            rig: Some("local".to_string()),
+        },
+    )
+    .await
+    .expect("sandbox reset Layer-1 Deps build must forward [run].secrets");
+    assert!(out1.contains("Reset Sandbox"));
+
+    // 2. Change lockfile so closest Deps Snapshot matches -> `sandbox reset` forks from closest
+    //    and runs `apply_incremental_deps_on_sandbox`, which MUST ALSO forward `PKG_TOKEN`!
+    fs::write(repo.join("Cargo.lock"), "v2\n").unwrap();
+    let out2 = run_sandbox_with_config(
+        &provider,
+        &cfg,
+        &layout,
+        &SandboxCommand::Reset {
+            rig: Some("local".to_string()),
+        },
+    )
+    .await
+    .expect("sandbox reset incremental deps must forward [run].secrets");
+    assert!(out2.contains("Reset Sandbox"));
 }

@@ -21,8 +21,9 @@ use crate::provider::{
 use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore, apply_incremental_deps_on_sandbox,
     detect_mise_files, detect_root_lockfiles, ensure_snapshot_not_in_use, parse_older_than,
-    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_snapshot_target,
-    scan_sandbox_before_save, snapshot_info_to_ref, validate_saved_snapshot_name,
+    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_local_deps_auth,
+    resolve_snapshot_target, scan_sandbox_before_save, snapshot_info_to_ref,
+    validate_saved_snapshot_name,
 };
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
@@ -1077,9 +1078,25 @@ pub async fn run_sandbox_with_config(
                 eprintln!("offrig: warning: {w}");
             }
 
+            let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. })
+            {
+                resolve_local_deps_auth(cfg, false).await?
+            } else {
+                (Vec::new(), None)
+            };
+
             // Build/ensure target Snapshots BEFORE deleting the old persistent Sandbox.
             let parent = store
-                .resolve_parent_for_new_sandbox(layout, cfg, &base_ref, &deps_plan, false)
+                .resolve_parent_for_new_sandbox_full(
+                    layout,
+                    cfg,
+                    &base_ref,
+                    &deps_plan,
+                    None,
+                    Some(&deps_secrets),
+                    deps_git_provider.clone(),
+                    false,
+                )
                 .await?;
 
             let existing = provider
@@ -1128,6 +1145,8 @@ pub async fn run_sandbox_with_config(
                     cfg,
                     command,
                     lock_hash,
+                    Some(&deps_secrets),
+                    deps_git_provider,
                     false,
                 )
                 .await?;

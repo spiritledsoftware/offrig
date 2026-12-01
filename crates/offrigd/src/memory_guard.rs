@@ -264,12 +264,20 @@ pub(crate) struct MemoryGuardContext {
     pub config: MemoryGuardConfig,
     /// PIDs that must never be killed (supervisor, connected workers, plus their ancestor chains).
     pub protected_pids: HashSet<u32>,
-    /// Active Run process groups (`pgid -> run_id`).
-    pub active_run_pgids: HashMap<u32, u64>,
-    /// Active PTY session IDs (`sid -> run_id`).
-    pub active_run_sids: HashMap<u32, u64>,
+    /// Active Run process groups (`pgid -> (worker_conn_id, run_id)`).
+    pub active_run_pgids: HashMap<u32, (u64, u64)>,
+    /// Active PTY session IDs (`sid -> (worker_conn_id, run_id)`).
+    pub active_run_sids: HashMap<u32, (u64, u64)>,
     /// Supervised `dockerd` PID (if DinD is active); its subtree is Tier 2.
     pub dockerd_pid: Option<u32>,
+}
+
+/// Attributed OOM intervention returned by [`MemoryGuard::step`], carrying the owning
+/// supervisor worker connection id when attributable to a specific Run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttributedOomEvent {
+    pub worker_conn_id: Option<u64>,
+    pub event: OomEvent,
 }
 
 #[derive(Debug, Clone)]
@@ -294,7 +302,7 @@ impl MemoryGuard {
         now: Instant,
         platform: &dyn MemoryGuardPlatform,
         ctx: &MemoryGuardContext,
-    ) -> Vec<OomEvent> {
+    ) -> Vec<AttributedOomEvent> {
         if !ctx.config.enabled {
             self.pending_sigterm.clear();
             return Vec::new();
@@ -341,21 +349,25 @@ impl MemoryGuard {
             if let Some(proc_info) = proc_map.get(&pid)
                 && platform.send_signal(pid, Signal::KILL).is_ok()
             {
-                events.push(OomEvent {
-                    pid,
-                    comm: proc_info.comm.clone(),
-                    rss_bytes: proc_info.rss_bytes,
-                    limit_bytes: sample.limit_bytes,
-                    used_bytes: sample.used_bytes,
-                    signal: 9,
-                    trigger: if level == OomTrigger::Hard {
-                        OomTrigger::Hard
-                    } else {
-                        OomTrigger::Soft
+                let (worker_conn_id, run_id) = attribute_run(proc_info, ctx);
+                events.push(AttributedOomEvent {
+                    worker_conn_id,
+                    event: OomEvent {
+                        pid,
+                        comm: proc_info.comm.clone(),
+                        rss_bytes: proc_info.rss_bytes,
+                        limit_bytes: sample.limit_bytes,
+                        used_bytes: sample.used_bytes,
+                        signal: 9,
+                        trigger: if level == OomTrigger::Hard {
+                            OomTrigger::Hard
+                        } else {
+                            OomTrigger::Soft
+                        },
+                        threshold_key: key,
+                        run_id,
+                        timestamp: timestamp.clone(),
                     },
-                    threshold_key: key,
-                    run_id: attribute_run_id(proc_info, ctx),
-                    timestamp: timestamp.clone(),
                 });
             }
         }
@@ -372,17 +384,21 @@ impl MemoryGuard {
             OomTrigger::Hard => {
                 self.pending_sigterm.remove(&victim.pid);
                 if platform.send_signal(victim.pid, Signal::KILL).is_ok() {
-                    events.push(OomEvent {
-                        pid: victim.pid,
-                        comm: victim.comm.clone(),
-                        rss_bytes: victim.rss_bytes,
-                        limit_bytes: sample.limit_bytes,
-                        used_bytes: sample.used_bytes,
-                        signal: 9,
-                        trigger: OomTrigger::Hard,
-                        threshold_key: threshold_key.to_string(),
-                        run_id: attribute_run_id(victim, ctx),
-                        timestamp,
+                    let (worker_conn_id, run_id) = attribute_run(victim, ctx);
+                    events.push(AttributedOomEvent {
+                        worker_conn_id,
+                        event: OomEvent {
+                            pid: victim.pid,
+                            comm: victim.comm.clone(),
+                            rss_bytes: victim.rss_bytes,
+                            limit_bytes: sample.limit_bytes,
+                            used_bytes: sample.used_bytes,
+                            signal: 9,
+                            trigger: OomTrigger::Hard,
+                            threshold_key: threshold_key.to_string(),
+                            run_id,
+                            timestamp,
+                        },
                     });
                 }
             }
@@ -399,17 +415,21 @@ impl MemoryGuard {
                             threshold_key: threshold_key.to_string(),
                         },
                     );
-                    events.push(OomEvent {
-                        pid: victim.pid,
-                        comm: victim.comm.clone(),
-                        rss_bytes: victim.rss_bytes,
-                        limit_bytes: sample.limit_bytes,
-                        used_bytes: sample.used_bytes,
-                        signal: 15,
-                        trigger: OomTrigger::Soft,
-                        threshold_key: threshold_key.to_string(),
-                        run_id: attribute_run_id(victim, ctx),
-                        timestamp,
+                    let (worker_conn_id, run_id) = attribute_run(victim, ctx);
+                    events.push(AttributedOomEvent {
+                        worker_conn_id,
+                        event: OomEvent {
+                            pid: victim.pid,
+                            comm: victim.comm.clone(),
+                            rss_bytes: victim.rss_bytes,
+                            limit_bytes: sample.limit_bytes,
+                            used_bytes: sample.used_bytes,
+                            signal: 15,
+                            trigger: OomTrigger::Soft,
+                            threshold_key: threshold_key.to_string(),
+                            run_id,
+                            timestamp,
+                        },
                     });
                 }
             }
@@ -451,11 +471,16 @@ fn evaluate_thresholds(
     None
 }
 
-fn attribute_run_id(proc_info: &ProcInfo, ctx: &MemoryGuardContext) -> Option<u64> {
-    ctx.active_run_pgids
+fn attribute_run(proc_info: &ProcInfo, ctx: &MemoryGuardContext) -> (Option<u64>, Option<u64>) {
+    match ctx
+        .active_run_pgids
         .get(&proc_info.pgid)
         .or_else(|| ctx.active_run_sids.get(&proc_info.sid))
         .copied()
+    {
+        Some((conn_id, run_id)) => (Some(conn_id), Some(run_id)),
+        None => (None, None),
+    }
 }
 
 fn select_victim<'a>(
@@ -494,7 +519,7 @@ fn select_victim<'a>(
         if protected.contains(&p.pid) {
             continue;
         }
-        let target_slot = if attribute_run_id(p, ctx).is_some() {
+        let target_slot = if attribute_run(p, ctx).1.is_some() {
             &mut tier0
         } else if is_in_subtree(p.pid, ctx.dockerd_pid, proc_map) {
             &mut tier2
@@ -757,7 +782,7 @@ mod tests {
         let mut protected_pids = HashSet::new();
         protected_pids.insert(11);
         let mut active_run_pgids = HashMap::new();
-        active_run_pgids.insert(40, 7);
+        active_run_pgids.insert(40, (2, 7));
 
         let ctx = MemoryGuardContext {
             config: MemoryGuardConfig::default(),
@@ -770,13 +795,17 @@ mod tests {
         let mut guard = MemoryGuard::new();
         let t0 = Instant::now();
 
-        // First soft tick sends SIGTERM to Tier-0 `cargo` (pid 40), attributed to run_id 7.
+        // First soft tick sends SIGTERM to Tier-0 `cargo` (pid 40), attributed to (conn 2, run_id 7).
         let ev1 = guard.step(t0, &platform, &ctx);
         assert_eq!(ev1.len(), 1);
-        assert_eq!(ev1[0].pid, 40);
-        assert_eq!(ev1[0].signal, 15);
-        assert_eq!(ev1[0].run_id, Some(7));
-        assert_eq!(ev1[0].threshold_key, "resources.memory_guard_soft_pct");
+        assert_eq!(ev1[0].worker_conn_id, Some(2));
+        assert_eq!(ev1[0].event.pid, 40);
+        assert_eq!(ev1[0].event.signal, 15);
+        assert_eq!(ev1[0].event.run_id, Some(7));
+        assert_eq!(
+            ev1[0].event.threshold_key,
+            "resources.memory_guard_soft_pct"
+        );
 
         // Tick at +1s during grace window does NOT duplicate SIGTERM.
         let ev2 = guard.step(t0 + Duration::from_secs(1), &platform, &ctx);
@@ -785,16 +814,18 @@ mod tests {
         // Tick at +3s escalates pid 40 to SIGKILL.
         let ev3 = guard.step(t0 + Duration::from_secs(3), &platform, &ctx);
         assert_eq!(ev3.len(), 1);
-        assert_eq!(ev3[0].pid, 40);
-        assert_eq!(ev3[0].signal, 9);
-        assert_eq!(ev3[0].run_id, Some(7));
+        assert_eq!(ev3[0].worker_conn_id, Some(2));
+        assert_eq!(ev3[0].event.pid, 40);
+        assert_eq!(ev3[0].event.signal, 9);
+        assert_eq!(ev3[0].event.run_id, Some(7));
 
         // Remove pid 40; next tick picks Tier 1 `bg-daemon` (pid 30), never sshd/worker/dockerd.
         platform.procs.lock().unwrap().retain(|p| p.pid != 40);
         let ev4 = guard.step(t0 + Duration::from_secs(4), &platform, &ctx);
         assert_eq!(ev4.len(), 1);
-        assert_eq!(ev4[0].pid, 30);
-        assert_eq!(ev4[0].run_id, None);
+        assert_eq!(ev4[0].worker_conn_id, None);
+        assert_eq!(ev4[0].event.pid, 30);
+        assert_eq!(ev4[0].event.run_id, None);
     }
 
     #[test]

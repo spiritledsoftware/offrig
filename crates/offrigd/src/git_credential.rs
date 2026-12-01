@@ -130,7 +130,7 @@ pub(crate) fn run_git_credential(op: Option<&str>) -> ExitCode {
     }
     if stdin_buf.len() > MAX_GIT_CRED_STDIN_BYTES {
         eprintln!(
-            "offrigd git-credential: max_git_cred_stdin_bytes limit exceeded ({} > {MAX_GIT_CRED_STDIN_BYTES})",
+            "offrigd git-credential: max_git_cred_stdin_bytes safety cap exceeded ({} > {MAX_GIT_CRED_STDIN_BYTES}; fixed internal limit)",
             stdin_buf.len()
         );
         return ExitCode::from(1);
@@ -268,7 +268,7 @@ fn query_worker_git_credential(
     let resp_len = u32::from_be_bytes(len_buf) as usize;
     if resp_len > MAX_IPC_FRAME_BYTES {
         return Err(format!(
-            "git-credential response exceeds max frame size ({resp_len} > {MAX_IPC_FRAME_BYTES})"
+            "max_git_cred_frame_bytes safety cap exceeded ({resp_len} > {MAX_IPC_FRAME_BYTES}; fixed internal limit)"
         ));
     }
     let mut resp_buf = vec![0u8; resp_len];
