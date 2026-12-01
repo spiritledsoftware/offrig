@@ -1299,15 +1299,15 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     expect(entry.container.snapshots).toHaveLength(1);
     expect(entry.container.running).toBe(true);
 
-    // Back-to-back running resize before supervisor starts (`probe-supervisor` fails because
-    // supervisor hasn't started yet in the restarted Container) -> cleanly restarts on the new
-    // spec without failing 422 or capturing a redundant snapshot, preserving `latest_cf_snapshot_id`!
+    // Back-to-back running resize before supervisor starts (`exec` rejects with ENOENT because
+    // `offrigd` is not yet uploaded or supervisor hasn't started) -> cleanly restarts on the new
+    // spec without failing 500/422 or capturing a redundant snapshot, preserving `latest_cf_snapshot_id`!
     entry.container.setExecHandler(async (cmd) => {
       if (cmd[0] === "true") {
         return { exitCode: 0 };
       }
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 1, stderr: "socket not ready" };
+        throw new Error("ENOENT: /usr/local/lib/offrig/offrigd not found");
       }
       throw new Error(`unexpected exec on pre-supervisor resize: ${cmd.join(" ")}`);
     });

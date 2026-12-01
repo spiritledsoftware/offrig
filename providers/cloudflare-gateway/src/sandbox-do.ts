@@ -655,23 +655,28 @@ export class SandboxDO {
   }
 
   private async probeSupervisor(): Promise<SupervisorProbeJson | null> {
-    const res = await runExecCollect(
-      this.container,
-      [
-        WORKER_REMOTE_PATH,
-        "probe-supervisor",
-        "--socket",
-        SUPERVISOR_SOCKET_PATH,
-        "--json",
-        "--timeout-secs",
-        "2",
-      ],
-      { user: "ubuntu" },
-    );
-    if (res.exitCode !== 0) {
+    try {
+      const res = await runExecCollect(
+        this.container,
+        [
+          WORKER_REMOTE_PATH,
+          "probe-supervisor",
+          "--socket",
+          SUPERVISOR_SOCKET_PATH,
+          "--json",
+          "--timeout-secs",
+          "2",
+        ],
+        { user: "ubuntu" },
+      );
+      if (res.exitCode !== 0) {
+        return null;
+      }
+      return parseProbeJson(res.stdout);
+    } catch {
+      // `ctx.container.exec` can reject (e.g. `ENOENT`) before `offrigd` is uploaded.
       return null;
     }
-    return parseProbeJson(res.stdout);
   }
 
   private formatScanWarning(
@@ -1045,21 +1050,21 @@ export class SandboxDO {
     const idleMinutes = body.idle_minutes ?? sb.idle_minutes;
     const holdCapMinutes = body.hold_cap_minutes ?? sb.hold_cap_minutes;
     const rawTimeoutSecs = body.timeout_secs ?? (dockerMode === "dind" ? 60 : 30);
-    if (!Number.isInteger(idleMinutes) || idleMinutes < 0) {
+    if (!Number.isSafeInteger(idleMinutes) || idleMinutes < 0) {
       return errorResponse(
         400,
         "invalid_request",
         "`idle_minutes` must be a non-negative integer",
       );
     }
-    if (!Number.isInteger(holdCapMinutes) || holdCapMinutes < 0) {
+    if (!Number.isSafeInteger(holdCapMinutes) || holdCapMinutes < 0) {
       return errorResponse(
         400,
         "invalid_request",
         "`hold_cap_minutes` must be a non-negative integer",
       );
     }
-    if (!Number.isInteger(rawTimeoutSecs) || rawTimeoutSecs <= 0) {
+    if (!Number.isSafeInteger(rawTimeoutSecs) || rawTimeoutSecs <= 0) {
       return errorResponse(
         400,
         "invalid_request",
