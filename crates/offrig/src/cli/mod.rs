@@ -1022,7 +1022,7 @@ fn render_top_level_help() -> String {
     text.push_str("  shell     Open an interactive shell inside the Worktree's Sandbox\n");
     text.push_str("  snap      Manage Base, Deps, and Saved Snapshots (ls/build/save/inspect/rollback/prune/rm)\n");
     text.push_str(
-        "  sandbox   Manage persistent Worktree Sandboxes (ls/status/stop/reset/rm/resize)\n",
+        "  sandbox   Manage persistent Worktree Sandboxes (ls/status/stop/reset/rm/resize/forward)\n",
     );
     text.push_str("  sync      Pull remote changes back to the local Worktree (pull)\n");
     text.push_str(

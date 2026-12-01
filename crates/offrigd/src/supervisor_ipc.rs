@@ -231,13 +231,10 @@ fn is_dir_writable_by_current_user(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let probe = dir.join(format!(".offrig-wprobe-{}", std::process::id()));
-    match OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&probe)
-    {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".offrig-wprobe-{}-{seq}", std::process::id()));
+    match OpenOptions::new().create_new(true).write(true).open(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
             true
@@ -337,7 +334,10 @@ where
     if payload.len() > MAX_SUPERVISOR_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("supervisor IPC frame exceeds {MAX_SUPERVISOR_FRAME_BYTES} bytes"),
+            format!(
+                "max_supervisor_ipc_frame_bytes safety cap exceeded ({} > {MAX_SUPERVISOR_FRAME_BYTES}; fixed internal limit)",
+                payload.len()
+            ),
         ));
     }
     let len = u32::try_from(payload.len())
@@ -365,7 +365,9 @@ where
     if len > MAX_SUPERVISOR_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("supervisor IPC frame exceeds {MAX_SUPERVISOR_FRAME_BYTES} bytes"),
+            format!(
+                "max_supervisor_ipc_frame_bytes safety cap exceeded ({len} > {MAX_SUPERVISOR_FRAME_BYTES}; fixed internal limit)"
+            ),
         ));
     }
     let mut buf = vec![0u8; len];

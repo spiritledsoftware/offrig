@@ -1651,6 +1651,8 @@ impl Provider for DockerProvider {
 
         match docker_mode {
             DockerMode::Off => {
+                let timeout_secs = parse_optional_timeout_env(ENV_DOCKER_TIMEOUT_SECS)?
+                    .unwrap_or(SUPERVISOR_READY_TIMEOUT_SECS);
                 let (exit_code, _stdout, stderr) = self
                     .exec_collect_output(
                         &id.0,
@@ -1660,14 +1662,15 @@ impl Provider for DockerProvider {
                             "--socket".to_string(),
                             "auto".to_string(),
                             "--timeout-secs".to_string(),
-                            SUPERVISOR_READY_TIMEOUT_SECS.to_string(),
+                            timeout_secs.to_string(),
                         ],
                         None,
                     )
                     .await?;
                 if exit_code != 0 {
                     return Err(ProviderError::Other(format!(
-                        "resident supervisor failed to become ready in Sandbox `{}`: {}",
+                        "resident supervisor failed to become ready in Sandbox `{}` \
+                         (raise timeout via {ENV_DOCKER_TIMEOUT_SECS}): {}",
                         id.0,
                         stderr.trim()
                     )));

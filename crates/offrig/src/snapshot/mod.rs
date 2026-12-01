@@ -493,9 +493,10 @@ pub async fn resolve_local_deps_auth(
         if cfg.git.credential_hosts.is_empty() {
             None
         } else {
+            let non_interactive = quiet || !std::io::IsTerminal::is_terminal(&std::io::stdin());
             Some(Arc::new(LocalGitCredentialProvider::new(
                 &cfg.git.credential_hosts,
-                quiet,
+                non_interactive,
             )))
         };
     Ok((resolved_secrets, git_provider))

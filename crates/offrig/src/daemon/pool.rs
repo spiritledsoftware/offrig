@@ -346,7 +346,7 @@ impl PooledSlot {
         }
         // Drop any tunnel listeners/reverse bindings attached to the dead WorkerSession
         // so stale listeners are never left orphaned after reconnect.
-        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key());
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
 
         let _ = provider.start_sandbox(sandbox_id).await;
         let session =
@@ -380,7 +380,7 @@ impl PooledSlot {
     }
 
     pub async fn shutdown(&self) {
-        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key());
+        self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
         let old = {
             let mut guard = self.inner.lock().await;
             guard.remote_manifest_digest = None;

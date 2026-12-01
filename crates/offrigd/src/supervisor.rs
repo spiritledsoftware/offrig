@@ -1199,7 +1199,7 @@ pub(crate) fn run_wait_ready(
                 );
             } else {
                 eprintln!(
-                    "supervisor_ready_timeout exceeded after {}s waiting for `{target}` (raise via `--timeout-secs` or `OFFRIG_DOCKER_TIMEOUT_SECS`)",
+                    "supervisor_ready_timeout exceeded after {}s waiting for `{target}` (raise via `--timeout-secs` or provider timeout env var such as `OFFRIG_DOCKER_TIMEOUT_SECS`)",
                     timeout_secs.max(1),
                 );
             }
