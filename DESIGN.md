@@ -163,7 +163,7 @@ This system is **strictly flat**. Depth is conveyed through material contrast (g
 
 ### Install Command Switcher
 - **Character:** Tactile single-line CLI control anchored directly under the hero headline.
-- **Structure:** Minimal text tabs (`install.sh` default, `Homebrew`, `Cargo`) with a `2px` bottom rule under the active tab, paired with a `6px`-rounded bordered `JetBrains Mono` command box (horizontally scrollable on narrow mobile screens so full commands stay inspectable) and inline copy icon button that flips to cobalt with a check state for `1.6s`.
+- **Structure:** Minimal text tabs (`install.sh` default, `Homebrew`, `Cargo`) with a `2px` bottom rule under the active tab, paired with a `6px`-rounded bordered `JetBrains Mono` command box (word-wrapped on narrow mobile screens so full commands stay readable without clipping) and inline copy icon button that flips to cobalt with a check state for `1.6s`.
 
 ### Provider Registry Table
 - **Character:** Scannable architectural ledger rather than equal-size feature cards.

@@ -36,7 +36,14 @@ export default Alchemy.Stack(
           "public/**",
           "astro.config.mjs",
           "package.json",
-          "../install.sh",
+          "package-lock.json",
+        ],
+        workspaces: [
+          {
+            cwd: "..",
+            include: ["install.sh"],
+            exclude: ["*/"],
+          },
         ],
       },
     });
