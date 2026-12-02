@@ -851,7 +851,7 @@ impl BoatProvider {
             )));
         }
         let timeouts = BoatRuntimeLimits::from_env()?;
-        let client = Client::builder()
+        let client = super::http_client_builder()
             .connect_timeout(timeouts.http.min(Duration::from_secs(15)))
             .timeout(timeouts.http)
             .user_agent(format!("offrig/{}", env!("CARGO_PKG_VERSION")))

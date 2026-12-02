@@ -1,8 +1,8 @@
 name: Release
 
 # release-please.yml calls this with the tag of the release it just made, a draft:
-# it builds static Linux offrigd sidecars (x86_64 + aarch64), builds offrig across macOS and Linux,
-# smoke-tests the unpacked archive via install.sh (including `offrig doctor --offline --json`),
+# it builds static Linux offrigd sidecars (x86_64 + aarch64) and offrig across macOS and Linux in parallel,
+# packages and smoke-tests the unpacked archives via install.sh (including `offrig doctor --offline --json`),
 # attests build provenance, uploads the archives + SHA256SUMS + install.sh and publishes the release,
 # then publishes the workspace crates to crates.io and updates spiritledsoftware/homebrew-tap (homebrew.yml).
 # Dispatch it with a tag to finish a release whose run failed. A pull request that touches the release
@@ -32,6 +32,7 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/homebrew.yml"
       - ".github/workflows/release-please.yml"
+      - ".github/actions/install-musl-tools/action.yml"
       - "scripts/homebrew-formula.sh"
       - "install.sh"
       - "Cargo.toml"
@@ -43,6 +44,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,47 +66,81 @@ jobs:
         with:
           # The tag's commit; a pull request's own (inputs.tag is empty).
           ref: ${{ inputs.tag }}
-      - uses: dtolnay/rust-toolchain@stable
+          sparse-checkout: |
+            Cargo.toml
+            Cargo.lock
+            crates/offrig/Cargo.toml
+            crates/offrigd/Cargo.toml
+            crates/offrig-protocol/Cargo.toml
+          sparse-checkout-cone-mode: false
       - name: Validate workspace crate versions
         id: meta
         run: |
-          set -euo pipefail
-          versions="$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "offrig" or .name == "offrigd" or .name == "offrig-protocol") | "\(.name)=\(.version)"' \
-            | sort)"
-          echo "${versions}"
-          unique_versions="$(printf '%s\n' "${versions}" | cut -d= -f2 | sort -u)"
-          count="$(printf '%s\n' "${unique_versions}" | wc -l | tr -d ' ')"
-          if [ "${count}" != "1" ]; then
-            echo "::error::Workspace crate versions diverge: ${versions}"
-            exit 1
-          fi
-          version="${unique_versions}"
-          tag="v${version}"
+          python3 - <<'PY'
+          import os, sys, tomllib
 
-          should_publish="false"
-          if [ -n "${INPUT_TAG}" ]; then
-            if [ "${INPUT_TAG}" != "${tag}" ]; then
-              echo "::error::Tag ${INPUT_TAG} does not match Cargo workspace version ${version} (expected ${tag})"
-              exit 1
-            fi
-            should_publish="true"
-          fi
+          with open("Cargo.toml", "rb") as f:
+              root = tomllib.load(f)
+          ws_version = root.get("workspace", {}).get("package", {}).get("version")
 
-          is_prerelease="false"
-          case "${version}" in
-            *-*) is_prerelease="true" ;;
-          esac
+          versions = {}
+          for path in (
+              "crates/offrig/Cargo.toml",
+              "crates/offrigd/Cargo.toml",
+              "crates/offrig-protocol/Cargo.toml",
+          ):
+              with open(path, "rb") as f:
+                  pkg = tomllib.load(f)["package"]
+              ver = pkg.get("version")
+              if isinstance(ver, dict) and ver.get("workspace") is True:
+                  ver = ws_version
+              if not isinstance(ver, str) or not ver:
+                  print(f"::error::Missing package version in {path}")
+                  sys.exit(1)
+              versions[pkg["name"]] = ver
 
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-          echo "should_publish=${should_publish}" >> "${GITHUB_OUTPUT}"
-          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
+          for name in sorted(versions):
+              print(f"{name}={versions[name]}")
+
+          unique = sorted(set(versions.values()))
+          if len(unique) != 1:
+              print(f"::error::Workspace crate versions diverge: {versions}")
+              sys.exit(1)
+
+          version = unique[0]
+          tag = f"v{version}"
+
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          lock_versions = {
+              p["name"]: p["version"]
+              for p in lock.get("package", [])
+              if p.get("name") in versions
+          }
+          if lock_versions != versions:
+              print(f"::error::Cargo.lock versions {lock_versions} do not match Cargo.toml {versions}")
+              sys.exit(1)
+
+          input_tag = os.environ.get("INPUT_TAG", "")
+          should_publish = "false"
+          if input_tag:
+              if input_tag != tag:
+                  print(f"::error::Tag {input_tag} does not match Cargo workspace version {version} (expected {tag})")
+                  sys.exit(1)
+              should_publish = "true"
+
+          is_prerelease = "true" if "-" in version else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"should_publish={should_publish}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+          PY
         env:
           INPUT_TAG: ${{ inputs.tag }}
 
-  build-workers:
-    name: Build static offrigd (${{ matrix.arch }})
+  build-linux:
+    name: Build static offrig & offrigd (${{ matrix.target }})
     needs: prepare
     strategy:
       fail-fast: false
@@ -123,22 +162,17 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-worker-${{ matrix.target }}
-      - name: Install musl-tools
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
-        env:
-          TARGET: ${{ matrix.target }}
-      - name: Build static offrigd
-        run: cargo build --locked --release -p offrigd --target ${{ matrix.target }}
-      - name: Verify static linkage, < 5 MiB budget, and protocol version
+          key: release-linux-${{ matrix.target }}
+      - uses: ./.github/actions/install-musl-tools
+        with:
+          target: ${{ matrix.target }}
+      - name: Build static release offrigd and offrig
+        run: cargo build --locked --release -p offrigd -p offrig --target ${{ matrix.target }}
+      - name: Verify static offrigd linkage, < 5 MiB budget, and protocol version
         run: |
           set -euo pipefail
           bin="target/${TARGET}/release/offrigd"
-          file_desc="$(file "${bin}")"
+          file_desc="$(file -b "${bin}")"
           echo "${file_desc}"
           if ! echo "${file_desc}" | grep -Eq 'statically linked|static-pie linked'; then
             echo "::error::${bin} is not statically linked"
@@ -158,9 +192,11 @@ jobs:
           proto_ver="$("${bin}" --protocol-version)"
           echo "offrigd --protocol-version => ${proto_ver}"
           test "${proto_ver}" = "1"
-          mkdir -p worker-out
+          mkdir -p worker-out cli-out
           cp "${bin}" "worker-out/offrigd-linux-${ARCH}"
           chmod 0755 "worker-out/offrigd-linux-${ARCH}"
+          cp "target/${TARGET}/release/offrig" "cli-out/offrig"
+          chmod 0755 "cli-out/offrig"
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
@@ -169,27 +205,24 @@ jobs:
           name: worker-linux-${{ matrix.arch }}
           path: worker-out/offrigd-linux-${{ matrix.arch }}
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: cli-out/offrig
+          if-no-files-found: error
 
-  build-cli:
-    name: Build & smoke-test offrig (${{ matrix.target }})
-    needs: [prepare, build-workers]
+  build-macos:
+    name: Build release offrig (${{ matrix.target }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            os_kind: macos
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            os_kind: macos
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            os_kind: linux
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            os_kind: linux
-    runs-on: ${{ matrix.runner }}
+          - target: aarch64-apple-darwin
+            expected_arch: arm64
+          - target: x86_64-apple-darwin
+            expected_arch: x86_64
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -200,19 +233,56 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-cli-${{ matrix.target }}
-      - name: Install Linux musl build toolchain (aws-lc-sys / zstd-sys)
-        if: matrix.os_kind == 'linux'
+      - name: Build release offrig binary
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake musl-tools musl-dev
-          echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
-        env:
-          TARGET: ${{ matrix.target }}
-      - name: Build release offrig binary
-        run: cargo build --locked --release -p offrig --target ${{ matrix.target }}
+          cargo build --locked --release -p offrig --target "${TARGET}"
+          bin="target/${TARGET}/release/offrig"
+          file_desc="$(file -b "${bin}")"
+          echo "${file_desc}"
+          echo "${file_desc}" | grep -Fq "${EXPECTED_ARCH}"
+          mkdir -p cli-out
+          cp "${bin}" cli-out/offrig
+          chmod 0755 cli-out/offrig
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          TARGET: ${{ matrix.target }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: cli-out/offrig
+          if-no-files-found: error
+
+  package-and-smoke:
+    name: Package & smoke-test (${{ matrix.label }})
+    needs: [prepare, build-linux, build-macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-unknown-linux-musl
+            artifact_id: linux-x86_64
+            runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl
+          - label: aarch64-unknown-linux-musl
+            artifact_id: linux-aarch64
+            runner: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+          - label: macOS (aarch64 + x86_64)
+            artifact_id: macos
+            runner: macos-15
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          sparse-checkout: |
+            install.sh
+            LICENSE
+            README.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           name: worker-linux-aarch64
@@ -221,84 +291,99 @@ jobs:
         with:
           name: worker-linux-x86_64
           path: workers
-      - name: Stage archive with libexec/ dual-arch sidecars and offrigd.sha256
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: clis
+      - name: Stage archive(s) and smoke-test via install.sh
         run: |
           set -euo pipefail
-          pkg="offrig-${TAG}-${TARGET}"
-          archive="${pkg}.tar.gz"
-          stage="stage/${pkg}"
-          mkdir -p "${stage}/bin" "${stage}/libexec" dist
-          cp "target/${TARGET}/release/offrig" "${stage}/bin/offrig"
-          chmod 0755 "${stage}/bin/offrig"
-          cp workers/offrigd-linux-aarch64 "${stage}/libexec/offrigd-linux-aarch64"
-          cp workers/offrigd-linux-x86_64 "${stage}/libexec/offrigd-linux-x86_64"
-          chmod 0755 "${stage}/libexec/offrigd-linux-aarch64" "${stage}/libexec/offrigd-linux-x86_64"
-          (
-            cd "${stage}/libexec"
+          sha256_files() {
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256
+              sha256sum "$@"
             else
-              shasum -a 256 offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256
+              shasum -a 256 "$@"
             fi
-          )
-          cp LICENSE README.md "${stage}/"
-          COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C stage "${pkg}"
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archive}" > "${archive}.sha256"
+          }
+          run_for_target() {
+            local target="$1"
+            shift
+            if [ "${target}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+              # Put Apple's universal /usr/bin tools ahead of arm64-only Homebrew tools so
+              # `uname -m` reports `x86_64` inside `install.sh` under Rosetta 2.
+              PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH}" arch -x86_64 "$@"
             else
-              shasum -a 256 "${archive}" > "${archive}.sha256"
+              "$@"
             fi
-          )
-          cat "dist/${archive}.sha256"
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-      - name: Install with install.sh and smoke-test in isolated prefix
-        run: |
-          set -euo pipefail
-          smoke_dir="$(mktemp -d)"
-          iso_home="${smoke_dir}/home"
-          iso_prefix="${smoke_dir}/prefix"
-          mkdir -p "${iso_home}" "${iso_prefix}"
+          }
 
-          OFFRIG_BASE_URL="file://${PWD}/dist" \
-          OFFRIG_VERSION="${TAG}" \
-          OFFRIG_PREFIX="${iso_prefix}" \
-            bash install.sh
+          mkdir -p dist
+          for target in ${TARGETS}; do
+            pkg="offrig-${TAG}-${target}"
+            archive="${pkg}.tar.gz"
+            stage="stage/${pkg}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}/bin" "${stage}/libexec"
+            cp "clis/cli-${target}/offrig" "${stage}/bin/offrig"
+            chmod 0755 "${stage}/bin/offrig"
+            cp workers/offrigd-linux-aarch64 "${stage}/libexec/offrigd-linux-aarch64"
+            cp workers/offrigd-linux-x86_64 "${stage}/libexec/offrigd-linux-x86_64"
+            chmod 0755 "${stage}/libexec/offrigd-linux-aarch64" "${stage}/libexec/offrigd-linux-x86_64"
+            (cd "${stage}/libexec" && sha256_files offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256)
+            cp LICENSE README.md "${stage}/"
+            COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C stage "${pkg}"
+            (cd dist && sha256_files "${archive}" > "${archive}.sha256")
+            cat "dist/${archive}.sha256"
 
-          ver_out="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-            "${iso_prefix}/bin/offrig" --version)"
-          echo "version => ${ver_out}"
-          echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
+            smoke_dir="$(mktemp -d)"
+            iso_home="${smoke_dir}/home"
+            iso_prefix="${smoke_dir}/prefix"
+            mkdir -p "${iso_home}" "${iso_prefix}"
 
-          doctor_json="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-            "${iso_prefix}/bin/offrig" doctor --offline --json)"
-          echo "${doctor_json}"
-          printf '%s\n' "${doctor_json}" | jq -e '
-            .schema_version == 1
-            and .ok == true
-            and .offline == true
-            and .fail == 0
-            and ((.workstation[] | select(.id == "worker_sidecars") | .status) == "pass")
-          ' >/dev/null
+            # Use universal /bin/bash (not arm64-only Homebrew bash) so arch -x86_64 works under Rosetta 2.
+            OFFRIG_BASE_URL="file://${PWD}/dist" \
+            OFFRIG_VERSION="${TAG}" \
+            OFFRIG_PREFIX="${iso_prefix}" \
+              run_for_target "${target}" /bin/bash install.sh
 
-          HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-            "${iso_prefix}/bin/offrig" shim env >/dev/null
+            case "${target}" in
+              aarch64-apple-darwin) file -b "${iso_prefix}/bin/offrig" | grep -Fq "arm64" ;;
+              x86_64-apple-darwin) file -b "${iso_prefix}/bin/offrig" | grep -Fq "x86_64" ;;
+            esac
+
+            ver_out="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
+              run_for_target "${target}" "${iso_prefix}/bin/offrig" --version)"
+            echo "${target} version => ${ver_out}"
+            echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
+
+            doctor_json="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
+              run_for_target "${target}" "${iso_prefix}/bin/offrig" doctor --offline --json)"
+            echo "${doctor_json}"
+            printf '%s\n' "${doctor_json}" | jq -e '
+              .schema_version == 1
+              and .ok == true
+              and .offline == true
+              and .fail == 0
+              and ((.workstation[] | select(.id == "worker_sidecars") | .status) == "pass")
+            ' >/dev/null
+
+            HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
+              run_for_target "${target}" "${iso_prefix}/bin/offrig" shim env >/dev/null
+            rm -rf "${smoke_dir}"
+          done
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
       - uses: actions/upload-artifact@v4
         with:
-          name: archive-${{ matrix.target }}
+          name: archive-${{ matrix.artifact_id }}
           path: dist/
           if-no-files-found: error
 
   publish:
     name: Checksums, formula validation, attestation, and release
-    needs: [prepare, build-cli]
+    needs: [prepare, package-and-smoke]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

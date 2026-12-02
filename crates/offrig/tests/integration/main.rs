@@ -1,0 +1,11 @@
+mod boat_contract;
+mod cloudflare_contract;
+mod daemon_writeback_m3;
+mod daytona_contract;
+mod fake_e2e;
+mod loopback;
+mod m4a_rigs_and_docker;
+mod m5_security_memory_and_tunnels;
+mod m6_shims_doctor_and_sidecars;
+mod progress_spi_1491;
+mod sync_m3;

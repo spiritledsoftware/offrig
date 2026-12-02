@@ -608,7 +608,7 @@ impl DaytonaProvider {
     pub fn new(cfg: DaytonaProviderConfig) -> Result<Self, ProviderError> {
         let timeouts = DaytonaRuntimeLimits::from_env()?;
         let connect_timeout = timeouts.http.min(Duration::from_secs(10));
-        let client = Client::builder()
+        let client = super::http_client_builder()
             .connect_timeout(connect_timeout)
             .timeout(timeouts.http)
             .build()

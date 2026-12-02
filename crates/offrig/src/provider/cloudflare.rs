@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -72,14 +72,6 @@ const WS_DUPLEX_BUF_BYTES: usize = 256 * 1024;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ERROR_BODY_CHARS: usize = 512;
-
-static RUSTLS_PROVIDER_INIT: Once = Once::new();
-
-fn ensure_rustls_crypto_provider() {
-    RUSTLS_PROVIDER_INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
 
 // ---------------------------------------------------------------------------
 // Configuration, resource validation, and timeout limits
@@ -419,9 +411,8 @@ pub struct CloudflareProvider {
 
 impl CloudflareProvider {
     pub fn new(config: CloudflareProviderConfig) -> Result<Self, ProviderError> {
-        ensure_rustls_crypto_provider();
         let limits = CloudflareRuntimeLimits::from_env()?;
-        let http = Client::builder()
+        let http = super::http_client_builder()
             .connect_timeout(Duration::from_secs(15))
             .build()
             .map_err(|err| {

@@ -10,7 +10,7 @@ pub mod ssh;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,6 +37,25 @@ use crate::secrets::{
     LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
     effective_cloudflare_token_source, effective_daytona_api_key_source,
 };
+
+static RUSTLS_PROVIDER_INIT: Once = Once::new();
+
+/// Install `ring` as the process-wide `rustls` crypto provider once.
+///
+/// Required because `reqwest` is built with `rustls-no-provider` so we avoid
+/// compiling a duplicate `aws-lc-sys` stack alongside `ring`.
+pub fn ensure_rustls_crypto_provider() {
+    RUSTLS_PROVIDER_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Return a `reqwest::ClientBuilder` after ensuring the `ring` TLS crypto
+/// provider is installed once for this process.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+}
 
 /// Sticky Sandbox label populated when an auto-snapshot on idle stop was skipped
 /// (for example due to a pre-snapshot secret leak or scan timeout; `ADR-0017`).
