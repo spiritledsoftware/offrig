@@ -12,6 +12,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/spiritledsoftware/offrig"
+readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -29,7 +30,7 @@ clap = { version = "4.6", features = ["derive"] }
 futures-util = "0.3"
 ignore = "0.4"
 notify = "8.2"
-offrig-protocol = { path = "crates/offrig-protocol" }
+offrig-protocol = { version = "0.1.0", path = "crates/offrig-protocol" }
 pty-process = { version = "0.5", features = ["async"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rmp-serde = "1.3"

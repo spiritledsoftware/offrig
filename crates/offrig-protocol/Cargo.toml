@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 description = "Wire framing, yamux session seam, and RPC types shared by offrig and offrigd"
+keywords = ["offrig", "protocol", "rpc", "yamux", "sandbox"]
+categories = ["network-programming", "development-tools"]
 
 [lints]
 workspace = true
@@ -15,7 +18,7 @@ blake3.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
 tokio-util.workspace = true
 yamux.workspace = true
 

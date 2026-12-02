@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 description = "Provider-agnostic CLI for offloading commands onto snapshotted remote containers and VMs"
+keywords = ["cli", "docker", "sandbox", "remote", "snapshots"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lints]
 workspace = true

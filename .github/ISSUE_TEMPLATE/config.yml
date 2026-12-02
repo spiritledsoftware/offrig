@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/spiritledsoftware/offrig/security/advisories/new
+    about: Please report security problems privately, not as an issue (see SECURITY.md).
+  - name: Architecture & docs
+    url: https://github.com/spiritledsoftware/offrig/blob/main/docs/architecture/overview.md
+    about: Architecture overview, CLI contract, and ADRs.
