@@ -92,10 +92,10 @@ export interface ContainerExecOptions {
 }
 
 export interface ExecProcess {
-  stdin: WritableStream<Uint8Array> | null;
-  stdout: ReadableStream<Uint8Array> | null;
-  stderr: ReadableStream<Uint8Array> | null;
-  exited: Promise<number>;
+  readonly stdin: WritableStream<Uint8Array> | null;
+  readonly stdout: ReadableStream<Uint8Array> | null;
+  readonly stderr: ReadableStream<Uint8Array> | null;
+  readonly exitCode: Promise<number>;
   kill?(signal?: string | number): void;
 }
 

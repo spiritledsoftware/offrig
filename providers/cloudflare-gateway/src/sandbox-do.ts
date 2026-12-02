@@ -369,7 +369,7 @@ async function runExecCollect(
   const [stdout, stderr, exitCode] = await Promise.all([
     readStreamToText(proc.stdout),
     readStreamToText(proc.stderr),
-    proc.exited,
+    proc.exitCode,
     writePromise,
   ]);
   return { exitCode, stdout, stderr };
@@ -538,10 +538,12 @@ export class SandboxDO {
     }
 
     const instance = resourcesToContainerInstance(sb.resources);
+    // Cloudflare Containers caps container label names at 16 bytes; full `dev.offrig.*`
+    // labels live in RegistryDO SQLite.
     const labels: Record<string, string> = {
-      "dev.offrig.managed": "true",
-      "dev.offrig.sandbox_id": sb.id,
-      "dev.offrig.kind": sb.kind,
+      offrig_managed: "true",
+      offrig_sb_id: sb.id.slice(0, 64),
+      offrig_kind: sb.kind,
     };
 
     if (snapshotToRestore) {
@@ -891,9 +893,9 @@ export class SandboxDO {
         instance: resourcesToContainerInstance(job.resources),
         enableInternet: true,
         labels: {
-          "dev.offrig.managed": "true",
-          "dev.offrig.kind": "builder",
-          "dev.offrig.snapshot_id": job.snapshot_id,
+          offrig_managed: "true",
+          offrig_kind: "builder",
+          offrig_snap_id: job.snapshot_id.slice(0, 64),
         },
       });
       await runExecCollect(this.container, ["true"]);
@@ -1408,11 +1410,15 @@ export class SandboxDO {
 
     // Close WebSocket cleanly when worker exits.
     this.ctx.waitUntil(
-      proc.exited.then(async (code) => {
-        const tail = stderrRing.toString().trim().slice(-120);
-        const reason = code === 0 ? "worker exited" : `worker exited (${code})${tail ? `: ${tail}` : ""}`;
-        await teardown(code === 0 ? 1000 : 1011, reason.slice(0, 120));
-      }),
+      proc.exitCode
+        .then(async (code) => {
+          const tail = stderrRing.toString().trim().slice(-120);
+          const reason = code === 0 ? "worker exited" : `worker exited (${code})${tail ? `: ${tail}` : ""}`;
+          await teardown(code === 0 ? 1000 : 1011, reason.slice(0, 120));
+        })
+        .catch(async () => {
+          await teardown(1011, "worker process failed");
+        }),
     );
   }
 
