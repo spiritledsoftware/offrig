@@ -19,20 +19,56 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  changes:
+    name: Detect changed surfaces
+    runs-on: ubuntu-24.04
+    outputs:
+      check_os_matrix: ${{ steps.filter.outputs.check_os_matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: Determine Rust check OS matrix
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ] || ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
+          echo "Changed files:"
+          printf '%s\n' "${changed}"
+          if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)' <<< "${changed}"; then
+            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
+          elif grep -Eq '^providers/cloudflare-gateway/' <<< "${changed}"; then
+            # Run Ubuntu check so cargo test's embedded-asset parity tests catch gateway drift
+            # without allocating a macOS runner.
+            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
+          else
+            echo 'check_os_matrix=[]' >> "${GITHUB_OUTPUT}"
+          fi
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+
   check:
     name: fmt, clippy, test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.check_os_matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.changes.outputs.check_os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}
       - uses: Swatinem/rust-cache@v2
       - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings

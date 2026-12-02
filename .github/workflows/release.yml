@@ -1,12 +1,13 @@
 name: Release
 
 # release-please.yml calls this with the tag of the release it just made, a draft:
-# it builds static Linux offrigd sidecars (x86_64 + aarch64) and offrig across macOS and Linux in parallel,
-# packages and smoke-tests the unpacked archives via install.sh (including `offrig doctor --offline --json`),
-# attests build provenance, uploads the archives + SHA256SUMS + install.sh and publishes the release,
-# then publishes the workspace crates to crates.io and updates spiritledsoftware/homebrew-tap (homebrew.yml).
+# it builds static Linux offrigd sidecars (x86_64 + aarch64) and Linux offrig binaries, builds + packages +
+# smoke-tests both macOS targets (aarch64 + x86_64) on a single macOS runner, packages + smoke-tests the
+# Linux archives via install.sh (including `offrig doctor --offline --json`), attests build provenance,
+# uploads the archives + SHA256SUMS + install.sh and publishes the release, then publishes the workspace
+# crates to crates.io and updates spiritledsoftware/homebrew-tap (homebrew.yml).
 # Dispatch it with a tag to finish a release whose run failed. A pull request that touches the release
-# only builds, packages, smoke-tests, and validates the Homebrew formula.
+# (excluding automated release-please--* bump PRs) only builds, packages, smoke-tests, and validates the Homebrew formula.
 on:
   workflow_call:
     inputs:
@@ -58,6 +59,15 @@ env:
 jobs:
   prepare:
     name: Verify workspace version and release tag
+    if: >-
+      ${{
+        github.event_name != 'pull_request'
+        || !(
+          github.event.pull_request.head.repo.full_name == github.repository
+          && startsWith(github.head_ref, 'release-please--')
+          && github.event.pull_request.user.type == 'Bot'
+        )
+      }}
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -272,69 +282,134 @@ jobs:
           path: cli-out/offrig
           if-no-files-found: error
 
-  build-macos:
-    name: Build release offrig (${{ matrix.target }})
-    needs: [prepare, build-cloudflare-image]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            expected_arch: arm64
-          - target: x86_64-apple-darwin
-            expected_arch: x86_64
-    runs-on: macos-15
+  build-and-package-macos:
+    name: Build, package & smoke-test macOS (aarch64 + x86_64)
+    needs: [prepare, build-cloudflare-image, build-linux]
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-cli-${{ matrix.target }}
-      - name: Build release offrig binary
+          key: release-cli-macos
+      - uses: actions/download-artifact@v8
+        with:
+          name: worker-linux-aarch64
+          path: workers
+      - uses: actions/download-artifact@v8
+        with:
+          name: worker-linux-x86_64
+          path: workers
+      - name: Build, package, and smoke-test macOS archives (aarch64 + x86_64)
         run: |
           set -euo pipefail
-          cargo build --locked --release -p offrig --target "${TARGET}"
-          bin="target/${TARGET}/release/offrig"
-          file_desc="$(file -b "${bin}")"
-          echo "${file_desc}"
-          echo "${file_desc}" | grep -Fq "${EXPECTED_ARCH}"
-          mkdir -p cli-out
-          cp "${bin}" cli-out/offrig
-          chmod 0755 cli-out/offrig
+          run_for_target() {
+            local target="$1"
+            shift
+            if [ "${target}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+              # Put Apple's universal /usr/bin tools ahead of arm64-only Homebrew tools so
+              # `uname -m` reports `x86_64` inside `install.sh` under Rosetta 2.
+              PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH}" arch -x86_64 "$@"
+            else
+              "$@"
+            fi
+          }
+          run_isolated() {
+            local target="$1"
+            local iso_home="$2"
+            shift 2
+            HOME="${iso_home}" \
+            XDG_CONFIG_HOME="${iso_home}/cfg" \
+            XDG_DATA_HOME="${iso_home}/data" \
+            XDG_CACHE_HOME="${iso_home}/cache" \
+              run_for_target "${target}" "$@"
+          }
+
+          mkdir -p dist
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
+            target="${pair%%:*}"
+            expected_arch="${pair##*:}"
+
+            cargo build --locked --release -p offrig --target "${target}"
+            bin="target/${target}/release/offrig"
+            file_desc="$(file -b "${bin}")"
+            echo "${target} => ${file_desc}"
+            echo "${file_desc}" | grep -Fq "${expected_arch}"
+
+            pkg="offrig-${TAG}-${target}"
+            archive="${pkg}.tar.gz"
+            stage="stage/${pkg}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}/bin" "${stage}/libexec"
+            cp "${bin}" "${stage}/bin/offrig"
+            chmod 0755 "${stage}/bin/offrig"
+            cp workers/offrigd-linux-aarch64 "${stage}/libexec/offrigd-linux-aarch64"
+            cp workers/offrigd-linux-x86_64 "${stage}/libexec/offrigd-linux-x86_64"
+            chmod 0755 "${stage}/libexec/offrigd-linux-aarch64" "${stage}/libexec/offrigd-linux-x86_64"
+            (cd "${stage}/libexec" && shasum -a 256 offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256)
+            cp LICENSE README.md "${stage}/"
+            COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C stage "${pkg}"
+            (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
+            cat "dist/${archive}.sha256"
+
+            smoke_dir="$(mktemp -d)"
+            iso_home="${smoke_dir}/home"
+            iso_prefix="${smoke_dir}/prefix"
+            mkdir -p "${iso_home}" "${iso_prefix}"
+
+            # Use universal /bin/bash (not arm64-only Homebrew bash) so arch -x86_64 works under Rosetta 2.
+            OFFRIG_BASE_URL="file://${PWD}/dist" \
+            OFFRIG_VERSION="${TAG}" \
+            OFFRIG_PREFIX="${iso_prefix}" \
+              run_for_target "${target}" /bin/bash install.sh
+
+            file -b "${iso_prefix}/bin/offrig" | grep -Fq "${expected_arch}"
+
+            ver_out="$(run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/offrig" --version)"
+            echo "${target} version => ${ver_out}"
+            echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
+
+            doctor_json="$(run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/offrig" doctor --offline --json)"
+            echo "${doctor_json}"
+            printf '%s\n' "${doctor_json}" | jq -e '
+              .schema_version == 1
+              and .ok == true
+              and .offline == true
+              and .fail == 0
+              and ((.workstation[] | select(.id == "worker_sidecars") | .status) == "pass")
+            ' >/dev/null
+
+            run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/offrig" shim env >/dev/null
+            rm -rf "${smoke_dir}"
+          done
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-          TARGET: ${{ matrix.target }}
-          EXPECTED_ARCH: ${{ matrix.expected_arch }}
           OFFRIG_CLOUDFLARE_BASE_IMAGE: ${{ needs.build-cloudflare-image.outputs.image_ref }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
       - uses: actions/upload-artifact@v7
         with:
-          name: cli-${{ matrix.target }}
-          path: cli-out/offrig
+          name: archive-macos
+          path: dist/
           if-no-files-found: error
 
   package-and-smoke:
-    name: Package & smoke-test (${{ matrix.label }})
-    needs: [prepare, build-linux, build-macos]
+    name: Package & smoke-test (${{ matrix.target }})
+    needs: [prepare, build-linux]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: x86_64-unknown-linux-musl
+          - target: x86_64-unknown-linux-musl
             artifact_id: linux-x86_64
             runner: ubuntu-24.04
-            targets: x86_64-unknown-linux-musl
-          - label: aarch64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
             artifact_id: linux-aarch64
             runner: ubuntu-24.04-arm
-            targets: aarch64-unknown-linux-musl
-          - label: macOS (aarch64 + x86_64)
-            artifact_id: macos
-            runner: macos-15
-            targets: "aarch64-apple-darwin x86_64-apple-darwin"
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -355,88 +430,68 @@ jobs:
           path: workers
       - uses: actions/download-artifact@v8
         with:
-          pattern: cli-*
-          path: clis
-      - name: Stage archive(s) and smoke-test via install.sh
+          name: cli-${{ matrix.target }}
+          path: cli
+      - name: Stage archive and smoke-test via install.sh
         run: |
           set -euo pipefail
-          sha256_files() {
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$@"
-            else
-              shasum -a 256 "$@"
-            fi
-          }
-          run_for_target() {
-            local target="$1"
+          run_isolated() {
+            local iso_home="$1"
             shift
-            if [ "${target}" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-              # Put Apple's universal /usr/bin tools ahead of arm64-only Homebrew tools so
-              # `uname -m` reports `x86_64` inside `install.sh` under Rosetta 2.
-              PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH}" arch -x86_64 "$@"
-            else
+            HOME="${iso_home}" \
+            XDG_CONFIG_HOME="${iso_home}/cfg" \
+            XDG_DATA_HOME="${iso_home}/data" \
+            XDG_CACHE_HOME="${iso_home}/cache" \
               "$@"
-            fi
           }
 
           mkdir -p dist
-          for target in ${TARGETS}; do
-            pkg="offrig-${TAG}-${target}"
-            archive="${pkg}.tar.gz"
-            stage="stage/${pkg}"
-            rm -rf "${stage}"
-            mkdir -p "${stage}/bin" "${stage}/libexec"
-            cp "clis/cli-${target}/offrig" "${stage}/bin/offrig"
-            chmod 0755 "${stage}/bin/offrig"
-            cp workers/offrigd-linux-aarch64 "${stage}/libexec/offrigd-linux-aarch64"
-            cp workers/offrigd-linux-x86_64 "${stage}/libexec/offrigd-linux-x86_64"
-            chmod 0755 "${stage}/libexec/offrigd-linux-aarch64" "${stage}/libexec/offrigd-linux-x86_64"
-            (cd "${stage}/libexec" && sha256_files offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256)
-            cp LICENSE README.md "${stage}/"
-            COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C stage "${pkg}"
-            (cd dist && sha256_files "${archive}" > "${archive}.sha256")
-            cat "dist/${archive}.sha256"
+          pkg="offrig-${TAG}-${TARGET}"
+          archive="${pkg}.tar.gz"
+          stage="stage/${pkg}"
+          rm -rf "${stage}"
+          mkdir -p "${stage}/bin" "${stage}/libexec"
+          cp cli/offrig "${stage}/bin/offrig"
+          chmod 0755 "${stage}/bin/offrig"
+          cp workers/offrigd-linux-aarch64 "${stage}/libexec/offrigd-linux-aarch64"
+          cp workers/offrigd-linux-x86_64 "${stage}/libexec/offrigd-linux-x86_64"
+          chmod 0755 "${stage}/libexec/offrigd-linux-aarch64" "${stage}/libexec/offrigd-linux-x86_64"
+          (cd "${stage}/libexec" && sha256sum offrigd-linux-aarch64 offrigd-linux-x86_64 > offrigd.sha256)
+          cp LICENSE README.md "${stage}/"
+          tar -czf "dist/${archive}" -C stage "${pkg}"
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          cat "dist/${archive}.sha256"
 
-            smoke_dir="$(mktemp -d)"
-            iso_home="${smoke_dir}/home"
-            iso_prefix="${smoke_dir}/prefix"
-            mkdir -p "${iso_home}" "${iso_prefix}"
+          smoke_dir="$(mktemp -d)"
+          iso_home="${smoke_dir}/home"
+          iso_prefix="${smoke_dir}/prefix"
+          mkdir -p "${iso_home}" "${iso_prefix}"
 
-            # Use universal /bin/bash (not arm64-only Homebrew bash) so arch -x86_64 works under Rosetta 2.
-            OFFRIG_BASE_URL="file://${PWD}/dist" \
-            OFFRIG_VERSION="${TAG}" \
-            OFFRIG_PREFIX="${iso_prefix}" \
-              run_for_target "${target}" /bin/bash install.sh
+          OFFRIG_BASE_URL="file://${PWD}/dist" \
+          OFFRIG_VERSION="${TAG}" \
+          OFFRIG_PREFIX="${iso_prefix}" \
+            /bin/bash install.sh
 
-            case "${target}" in
-              aarch64-apple-darwin) file -b "${iso_prefix}/bin/offrig" | grep -Fq "arm64" ;;
-              x86_64-apple-darwin) file -b "${iso_prefix}/bin/offrig" | grep -Fq "x86_64" ;;
-            esac
+          ver_out="$(run_isolated "${iso_home}" "${iso_prefix}/bin/offrig" --version)"
+          echo "${TARGET} version => ${ver_out}"
+          echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
 
-            ver_out="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-              run_for_target "${target}" "${iso_prefix}/bin/offrig" --version)"
-            echo "${target} version => ${ver_out}"
-            echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
+          doctor_json="$(run_isolated "${iso_home}" "${iso_prefix}/bin/offrig" doctor --offline --json)"
+          echo "${doctor_json}"
+          printf '%s\n' "${doctor_json}" | jq -e '
+            .schema_version == 1
+            and .ok == true
+            and .offline == true
+            and .fail == 0
+            and ((.workstation[] | select(.id == "worker_sidecars") | .status) == "pass")
+          ' >/dev/null
 
-            doctor_json="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-              run_for_target "${target}" "${iso_prefix}/bin/offrig" doctor --offline --json)"
-            echo "${doctor_json}"
-            printf '%s\n' "${doctor_json}" | jq -e '
-              .schema_version == 1
-              and .ok == true
-              and .offline == true
-              and .fail == 0
-              and ((.workstation[] | select(.id == "worker_sidecars") | .status) == "pass")
-            ' >/dev/null
-
-            HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-              run_for_target "${target}" "${iso_prefix}/bin/offrig" shim env >/dev/null
-            rm -rf "${smoke_dir}"
-          done
+          run_isolated "${iso_home}" "${iso_prefix}/bin/offrig" shim env >/dev/null
+          rm -rf "${smoke_dir}"
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          TARGETS: ${{ matrix.targets }}
+          TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.artifact_id }}
@@ -445,7 +500,7 @@ jobs:
 
   publish:
     name: Checksums, formula validation, attestation, and release
-    needs: [prepare, package-and-smoke]
+    needs: [prepare, package-and-smoke, build-and-package-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
