@@ -1,6 +1,0 @@
-# linear cli
-# https://github.com/schpet/linear-cli
-
-workspace = "spiritledsoftware"
-team_id = "SPI"
-issue_sort = "manual"

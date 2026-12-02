@@ -15,7 +15,7 @@ Provider-agnostic CLI for offloading local developer and coding-agent commands o
 
 ### Issue tracker
 
-Contributors use GitHub Issues through `gh`; the Maintainer works them in Linear (team SPI, project `spiritledsoftware/offrig`). See `docs/agents/issue-tracker.md`.
+GitHub Issues (`spiritledsoftware/offrig`), via `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Code host
 

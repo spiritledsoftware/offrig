@@ -139,16 +139,16 @@ Each milestone ships a complete, verifiable vertical slice before the next begin
 
 ## Deferred Post-v1 Backlog
 
-Tracked as Backlog issues in Linear (`spiritledsoftware/offrig`):
+Tracked as GitHub Issues in `spiritledsoftware/offrig`:
 
-1. **Hetzner Cloud managed VM Provider** (`SPI-1477`) — on-demand VM create/resize + detached persistent Volume scale-to-zero
-2. **Additional cloud/serverless Providers** (`SPI-1478`) — Fly Machines / Sprites, AWS EC2 / Spot, Modal, Cloudflare Containers
-3. **Cold Snapshot Store (S3 / R2 / OCI Registry push & pull)** (`SPI-1479`) — behind `SnapshotStore`
-4. **Native `containerd` + `btrfs`/`zfs` host runtime** (`SPI-1480`) — sub-second block-level CoW on dedicated Linux VMs
-5. **MicroVM isolation runtime (`microsandbox` / Firecracker / Kata)** (`SPI-1481`) — KVM hosts and untrusted workloads
-6. **Built-in MCP server (`offrig mcp`)** (`SPI-1482`) — structured agent tool invocation
-7. **Additional environment formats (`devcontainer.json` & Nix flakes)** (`SPI-1483`) — Environment adapters
-8. **Continuous live bidirectional sync mode** (`SPI-1484`) — long-running remote file watchers
-9. **Read-only virtual/FUSE access for oversized datasets** (`SPI-1485`) — on-demand dataset access outside `/workspace`
-10. **Native OS Keychain & 1Password SDK secret resolvers** (`SPI-1486`) — optional zero-subprocess resolvers
-11. **Pure-Rust `russh` transport option** (`SPI-1487`) — fallback for environments lacking an OpenSSH client binary
+1. **Hetzner Cloud managed VM Provider** ([`#27`](https://github.com/spiritledsoftware/offrig/issues/27)) — on-demand VM create/resize + detached persistent Volume scale-to-zero
+2. **Additional cloud/serverless Providers** ([`#28`](https://github.com/spiritledsoftware/offrig/issues/28)) — Fly Machines / Sprites, AWS EC2 / Spot, Modal, Cloudflare Containers
+3. **Cold Snapshot Store (S3 / R2 / OCI Registry push & pull)** ([`#29`](https://github.com/spiritledsoftware/offrig/issues/29)) — behind `SnapshotStore`
+4. **Native `containerd` + `btrfs`/`zfs` host runtime** ([`#30`](https://github.com/spiritledsoftware/offrig/issues/30)) — sub-second block-level CoW on dedicated Linux VMs
+5. **MicroVM isolation runtime (`microsandbox` / Firecracker / Kata)** ([`#31`](https://github.com/spiritledsoftware/offrig/issues/31)) — KVM hosts and untrusted workloads
+6. **Built-in MCP server (`offrig mcp`)** ([`#32`](https://github.com/spiritledsoftware/offrig/issues/32)) — structured agent tool invocation
+7. **Additional environment formats (`devcontainer.json` & Nix flakes)** ([`#33`](https://github.com/spiritledsoftware/offrig/issues/33)) — Environment adapters
+8. **Continuous live bidirectional sync mode** ([`#34`](https://github.com/spiritledsoftware/offrig/issues/34)) — long-running remote file watchers
+9. **Read-only virtual/FUSE access for oversized datasets** ([`#35`](https://github.com/spiritledsoftware/offrig/issues/35)) — on-demand dataset access outside `/workspace`
+10. **Native OS Keychain & 1Password SDK secret resolvers** ([`#36`](https://github.com/spiritledsoftware/offrig/issues/36)) — optional zero-subprocess resolvers
+11. **Pure-Rust `russh` transport option** ([`#37`](https://github.com/spiritledsoftware/offrig/issues/37)) — fallback for environments lacking an OpenSSH client binary

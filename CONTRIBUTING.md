@@ -9,9 +9,6 @@ Open a [GitHub issue](https://github.com/spiritledsoftware/offrig/issues/new/cho
 request form. For a bug, include `offrig --version`, the **Provider**, and `offrig doctor --offline --json` output with
 secrets removed. Report security problems privately instead, as [SECURITY.md](SECURITY.md) says.
 
-The maintainers track work in Linear, which copies each new GitHub issue. Its identifiers, such as `SPI-123`, show
-up in commit messages and pull requests; the GitHub issue stays where you hear back.
-
 ## Before you write code
 
 For anything bigger than a small fix, open an issue first, or comment on one, so we can agree on the approach before

@@ -1,4 +1,4 @@
-<!-- What this changes and why. Link the issue it fixes: "Fixes #123" (or "Fixes SPI-123"). -->
+<!-- What this changes and why. Link the issue it fixes: "Fixes #123". -->
 
 ## Checks
 
