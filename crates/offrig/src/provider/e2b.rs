@@ -105,6 +105,7 @@ const LBL_CREATED_AT: &str = "dev.offrig.created_at";
 const LBL_NAME: &str = "dev.offrig.name";
 const LBL_DOCKER_MODE: &str = "dev.offrig.docker_mode";
 const LBL_DISK_MIB: &str = "dev.offrig.disk_mib";
+const LBL_TIMEOUT_SECS: &str = "dev.offrig.timeout_secs";
 const LBL_SNAPSHOT: &str = "dev.offrig.snapshot";
 const LBL_RESOURCES: &str = "dev.offrig.resources";
 
@@ -1801,6 +1802,12 @@ pub struct E2bProvider {
     envd_upload_client: Client,
     endpoint_cache: Mutex<HashMap<String, CachedSandboxEndpoint>>,
     docker_modes: Mutex<HashMap<String, DockerMode>>,
+    /// Per-Sandbox effective E2B `timeout` in seconds (honoring repo `[resources].idle_minutes`
+    /// via `CreateSandboxReq::runtime_policy` or `dev.offrig.timeout_secs` metadata).
+    sandbox_timeouts: Mutex<HashMap<String, u64>>,
+    /// Minimum positive `timeout` observed across active Sandboxes (or `u64::MAX` when none)
+    /// so `lease_refresh_interval` never lags behind a shorter repo `[resources].idle_minutes`.
+    min_active_timeout_secs: AtomicU64,
     sandbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -1867,6 +1874,8 @@ impl E2bProvider {
             envd_upload_client,
             endpoint_cache: Mutex::new(HashMap::new()),
             docker_modes: Mutex::new(HashMap::new()),
+            sandbox_timeouts: Mutex::new(HashMap::new()),
+            min_active_timeout_secs: AtomicU64::new(u64::MAX),
             sandbox_locks: Mutex::new(HashMap::new()),
         })
     }
@@ -1877,6 +1886,35 @@ impl E2bProvider {
 
     fn timeout_secs(&self) -> u64 {
         self.effective_idle_minutes().saturating_mul(60)
+    }
+
+    fn record_sandbox_timeout(&self, sandbox_id: &str, timeout_secs: u64) {
+        if timeout_secs == 0 {
+            return;
+        }
+        let mut map = self.sandbox_timeouts.lock().unwrap();
+        map.insert(sandbox_id.to_string(), timeout_secs);
+        let next_min = map.values().copied().min().unwrap_or(u64::MAX);
+        self.min_active_timeout_secs
+            .store(next_min, Ordering::Relaxed);
+    }
+
+    fn forget_sandbox_timeout(&self, sandbox_id: &str) {
+        let mut map = self.sandbox_timeouts.lock().unwrap();
+        if map.remove(sandbox_id).is_some() {
+            let next_min = map.values().copied().min().unwrap_or(u64::MAX);
+            self.min_active_timeout_secs
+                .store(next_min, Ordering::Relaxed);
+        }
+    }
+
+    fn effective_timeout_for_sandbox(&self, sandbox_id: &str) -> u64 {
+        self.sandbox_timeouts
+            .lock()
+            .unwrap()
+            .get(sandbox_id)
+            .copied()
+            .unwrap_or_else(|| self.timeout_secs())
     }
 
     fn paused_retention_secs(&self) -> Option<u64> {
@@ -1937,6 +1975,7 @@ impl E2bProvider {
         self.endpoint_cache.lock().unwrap().remove(sandbox_id);
         if purge_metadata {
             self.docker_modes.lock().unwrap().remove(sandbox_id);
+            self.forget_sandbox_timeout(sandbox_id);
             self.sandbox_locks.lock().unwrap().remove(sandbox_id);
         }
     }
@@ -2148,6 +2187,15 @@ impl E2bProvider {
             .and_then(|m| m.get(LBL_DOCKER_MODE))
             .and_then(|v| DockerMode::from_label(v))
             .unwrap_or(DockerMode::Off);
+        if let Some(secs) = dto
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(LBL_TIMEOUT_SECS))
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&t| t > 0)
+        {
+            self.record_sandbox_timeout(id, secs);
+        }
         self.cache_endpoint(
             id,
             dto.envd_access_token.as_deref(),
@@ -3284,6 +3332,13 @@ impl E2bProvider {
             .and_then(|v| DockerMode::from_label(v))
             .unwrap_or(DockerMode::Off);
         self.remember_docker_mode(&dto.sandbox_id, docker_mode);
+        if let Some(secs) = labels
+            .get(LBL_TIMEOUT_SECS)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&t| t > 0)
+        {
+            self.record_sandbox_timeout(&dto.sandbox_id, secs);
+        }
         // Decouple requested `minFreeDiskMb` from E2B's variable total `diskSizeMB` (`ADR-0019`).
         let disk_mib = labels
             .get(LBL_DISK_MIB)
@@ -4122,6 +4177,7 @@ impl Provider for E2bProvider {
             req.docker_mode.as_str().to_string(),
         );
         metadata.insert(LBL_DISK_MIB.to_string(), profile.disk_mib.to_string());
+        metadata.insert(LBL_TIMEOUT_SECS.to_string(), timeout_secs.to_string());
         metadata.insert(
             LBL_SNAPSHOT.to_string(),
             truncate_utf8_bytes(&req.snapshot.tag, MAX_METADATA_VALUE_BYTES),
@@ -4174,6 +4230,7 @@ impl Provider for E2bProvider {
                 ProviderError::Transport(format!("invalid E2B create_sandbox JSON: {err}"))
             })?;
         // Cache envdAccessToken + domain in memory; trafficAccessToken is never retained.
+        self.record_sandbox_timeout(&created.sandbox_id, timeout_secs);
         self.cache_endpoint(
             &created.sandbox_id,
             created.envd_access_token.as_deref(),
@@ -4217,7 +4274,7 @@ impl Provider for E2bProvider {
 
         loop {
             let req = ConnectSandboxRequest {
-                timeout: self.timeout_secs(),
+                timeout: self.effective_timeout_for_sandbox(&id.0),
                 memory: recovered_without_memory.then_some(false),
             };
             let payload = serde_json::to_value(&req).map_err(|err| {
@@ -4532,15 +4589,16 @@ impl Provider for E2bProvider {
         if let Some(ov) = self.cfg.lease_refresh_override {
             return Some(ov);
         }
-        Some(Duration::from_secs(
-            (self.timeout_secs() / 3).clamp(30, 300),
-        ))
+        let configured = self.timeout_secs();
+        let observed = self.min_active_timeout_secs.load(Ordering::Relaxed);
+        let effective = configured.min(observed);
+        Some(Duration::from_secs((effective / 3).clamp(30, 300)))
     }
 
     async fn refresh_lease(&self, id: &SandboxId) -> Result<(), ProviderError> {
         let path = format!("/sandboxes/{}/timeout", pct_encode_segment(&id.0));
         let payload = serde_json::to_value(TimeoutSandboxRequest {
-            timeout: self.timeout_secs(),
+            timeout: self.effective_timeout_for_sandbox(&id.0),
         })
         .map_err(|err| {
             ProviderError::Other(format!("failed serializing timeout refresh: {err}"))

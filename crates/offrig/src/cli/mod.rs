@@ -589,7 +589,7 @@ pub enum RigCommand {
         /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
         #[arg(long = "allow-host-docker")]
         allow_host_docker: bool,
-        /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat; E2B allows `1..=1440`).
+        /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat/Modal; max `43200` on Boat, `1440` on Modal, `1..=1440` on E2B).
         #[arg(long = "idle-minutes")]
         idle_minutes: Option<u64>,
         /// Environment variable holding API key (`--provider daytona`, `boat`, or `e2b`).

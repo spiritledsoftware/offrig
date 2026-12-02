@@ -1,9 +1,9 @@
 //! Minimal safe-Rust Connect-RPC + proto3 wire codec for E2B's guest `envd`
 //! `process.Process` service (`Start`, `SendInput`, `CloseStdin`, `SendSignal`).
 //!
-//! Keeps `crates/offrig` free of `prost`/`tonic`/`flate2` while implementing the
-//! exact `spec/envd/process/process.proto` wire tags verified live against `envd`
-//! (`docs/research/e2b.md`, `ADR-0019`).
+//! Adds zero new crates or `protoc`/`flate2` dependencies for E2B while
+//! implementing the exact `spec/envd/process/process.proto` wire tags verified
+//! live against `envd` (`docs/research/e2b.md`, `ADR-0019`).
 
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::Deserialize;

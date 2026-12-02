@@ -2714,4 +2714,65 @@ async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_tea
         got_sigterm,
         "Drop must escalate to SIGTERM for a hung worker even after stdin half-close"
     );
+
+    // 5) Repo-level `[resources].idle_minutes = 2` (120s) on a 15m Rig shortens `lease_refresh_interval`
+    //    to 40s and is preserved by `refresh_lease`, `start_sandbox`, and fresh-provider hydration.
+    let short_sb = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: SnapshotRef {
+                id: SnapshotId("tpl-short".to_string()),
+                tag: "offrig-base-amd64-cccccccccccc-c2m4096d0".to_string(),
+                env_hash: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    .to_string(),
+                arch: TargetArch::X86_64,
+            },
+            worktree_hash: "wt-short".to_string(),
+            worktree_path: "/tmp/wt-short".to_string(),
+            repo_id: "github-acme-short".to_string(),
+            repo_slug: "acme-short".to_string(),
+            lock_hash: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                .to_string(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: Some(offrig_protocol::RuntimePolicy {
+                idle_minutes: 2,
+                hold_cap_minutes: 60,
+                memory_guard: offrig_protocol::MemoryGuardConfig::default(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.lease_refresh_interval(),
+        Some(Duration::from_secs(40)),
+        "repo idle_minutes=2 (120s) must lower lease_refresh_interval to 40s"
+    );
+    provider.refresh_lease(&short_sb.id).await.unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().timeout_refresh_calls.last(),
+        Some(&(short_sb.id.0.clone(), 120))
+    );
+    provider.stop_sandbox(&short_sb.id).await.unwrap();
+    provider.start_sandbox(&short_sb.id).await.unwrap();
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .connect_requests_seen
+            .last()
+            .and_then(|v| v.get("timeout"))
+            .and_then(Value::as_u64),
+        Some(120),
+        "start_sandbox must preserve repo-level 120s timeout"
+    );
+    provider.delete_sandbox(&short_sb.id).await.unwrap();
+    assert_eq!(
+        provider.lease_refresh_interval(),
+        Some(Duration::from_secs(300)),
+        "deleting the short-idle Sandbox must restore Rig-level 300s refresh interval"
+    );
 }

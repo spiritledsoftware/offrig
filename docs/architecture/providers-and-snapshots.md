@@ -101,7 +101,7 @@ Active **Worktree** **Sandboxes** are never silently wiped beneath an agent or d
 ## Nested Docker (`docker = "off" | "dind" | "host"`)
 
 - **`"off"` (default):** No Docker daemon or socket inside the **Sandbox**.
-- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (`local`/`ssh`, Daytona DinD snapshot profile on `daytona`, VM-native Docker on `boat`, `--network=host` on `cloudflare`, and `runtime = "vm"` on `modal`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
+- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (`local`/`ssh`, Daytona DinD snapshot profile on `daytona`, VM-native Docker on `boat`, `--network=host` on `cloudflare`, `runtime = "vm"` on `modal`, and Firecracker VM-native `dockerd` on `e2b`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
 - **`"host"`:** Opt-in on `local` and `ssh` **Rigs** only, and only when the user's `~/.config/offrig/config.toml` explicitly sets `allow_host_docker = true` on that **Rig** ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)). Bind-mounts the host Docker socket and injects a unique `COMPOSE_PROJECT_NAME=offrig-<worktree_hash>` to avoid compose collisions. Refused cleanly with an actionable error on hosted cloud **Providers** or unpermitted **Rigs**.
 
 ## Idle Self-Stop and Hold Cap
