@@ -1236,7 +1236,7 @@ pub fn parse_e2b_dockerfile(dockerfile_text: &str) -> Result<ParsedE2bDockerfile
                 if from_image.is_some() {
                     return Err(ProviderError::Unsupported {
                         provider: "e2b",
-                        operation: "multi-stage FROM in env.dockerfile (publish a prebuilt OCI image via `[env].image` or use a single-stage Dockerfile)",
+                        operation: "multi-stage FROM in env.dockerfile (publish a prebuilt OCI image via `[env].image` or use a single-stage Dockerfile)".into(),
                     });
                 }
                 let mut rem = rest;
@@ -1275,7 +1275,7 @@ pub fn parse_e2b_dockerfile(dockerfile_text: &str) -> Result<ParsedE2bDockerfile
                     if opt.to_ascii_lowercase().starts_with("--mount=") {
                         return Err(ProviderError::Unsupported {
                             provider: "e2b",
-                            operation: "RUN --mount= in env.dockerfile (not supported by E2B Build System 2.0)",
+                            operation: "RUN --mount= in env.dockerfile (not supported by E2B Build System 2.0)".into(),
                         });
                     }
                     rem = tail;
@@ -1368,7 +1368,7 @@ pub fn parse_e2b_dockerfile(dockerfile_text: &str) -> Result<ParsedE2bDockerfile
                     if opt.to_ascii_lowercase().starts_with("--from=") {
                         return Err(ProviderError::Unsupported {
                             provider: "e2b",
-                            operation: "COPY --from= in env.dockerfile (multi-stage builds are unsupported on E2B)",
+                            operation: "COPY --from= in env.dockerfile (multi-stage builds are unsupported on E2B)".into(),
                         });
                     } else if let Some(v) = opt.strip_prefix("--chown=") {
                         chown = Some(v.to_string());
@@ -1381,7 +1381,7 @@ pub fn parse_e2b_dockerfile(dockerfile_text: &str) -> Result<ParsedE2bDockerfile
                 if toks.len() != 2 || extract_heredoc_spec(toks[0]).is_none() {
                     return Err(ProviderError::Unsupported {
                         provider: "e2b",
-                        operation: "local/remote COPY in env.dockerfile (inline small files via `COPY <<EOF` or publish an OCI image via `[env].image`)",
+                        operation: "local/remote COPY in env.dockerfile (inline small files via `COPY <<EOF` or publish an OCI image via `[env].image`)".into(),
                     });
                 }
                 let body = item.heredoc_bodies.first().cloned().unwrap_or_default();
@@ -1406,31 +1406,37 @@ pub fn parse_e2b_dockerfile(dockerfile_text: &str) -> Result<ParsedE2bDockerfile
             "ADD" => {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "ADD in env.dockerfile (use `RUN curl ...`, inline `COPY <<EOF`, or publish an OCI image via `[env].image`)",
+                    operation: "ADD in env.dockerfile (use `RUN curl ...`, inline `COPY <<EOF`, or publish an OCI image via `[env].image`)".into(),
                 });
             }
             "SHELL" => {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "SHELL in env.dockerfile (not supported by E2B Build System 2.0)",
+                    operation: "SHELL in env.dockerfile (not supported by E2B Build System 2.0)"
+                        .into(),
                 });
             }
             "ONBUILD" => {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "ONBUILD in env.dockerfile (not supported by E2B Build System 2.0)",
+                    operation: "ONBUILD in env.dockerfile (not supported by E2B Build System 2.0)"
+                        .into(),
                 });
             }
             "HEALTHCHECK" => {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "HEALTHCHECK in env.dockerfile (not supported by E2B Build System 2.0)",
+                    operation:
+                        "HEALTHCHECK in env.dockerfile (not supported by E2B Build System 2.0)"
+                            .into(),
                 });
             }
             "STOPSIGNAL" => {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "STOPSIGNAL in env.dockerfile (not supported by E2B Build System 2.0)",
+                    operation:
+                        "STOPSIGNAL in env.dockerfile (not supported by E2B Build System 2.0)"
+                            .into(),
                 });
             }
             // Harmless OCI metadata instructions ignored by E2B's Build System 2.0.
@@ -2237,7 +2243,7 @@ impl E2bProvider {
         if spec.arch != TargetArch::X86_64 {
             return Err(ProviderError::Unsupported {
                 provider: "e2b",
-                operation: "non-x86_64 Base Snapshot (E2B runs x86_64 Firecracker microVMs)",
+                operation: "non-x86_64 Base Snapshot (E2B runs x86_64 Firecracker microVMs)".into(),
             });
         }
         let docker_mode = match &spec.build {
@@ -2249,7 +2255,7 @@ impl E2bProvider {
         if docker_mode == DockerMode::Host {
             return Err(ProviderError::Unsupported {
                 provider: "e2b",
-                operation: "run.docker = \"host\" (E2B Sandboxes are hosted Firecracker microVMs; use docker = \"dind\")",
+                operation: "run.docker = \"host\" (E2B Sandboxes are hosted Firecracker microVMs; use docker = \"dind\")".into(),
             });
         }
         let profile = validate_e2b_resources(&spec.resources)?;
@@ -3640,6 +3646,7 @@ impl Provider for E2bProvider {
             supports_host_docker: false,
             supports_resize: false,
             supports_live_snapshot: true,
+            supports_shared_snapshots: true,
             max_cpu: Some(MAX_E2B_CPU),
             max_memory_mib: None,
             max_disk_mib: None,
@@ -3827,7 +3834,9 @@ impl Provider for E2bProvider {
             SnapshotKind::Base | SnapshotKind::BaseIntermediate => {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "capture_snapshot for Base/BaseIntermediate (use ensure_base_snapshot)",
+                    operation:
+                        "capture_snapshot for Base/BaseIntermediate (use ensure_base_snapshot)"
+                            .into(),
                 });
             }
         };
@@ -3869,7 +3878,7 @@ impl Provider for E2bProvider {
             {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "filesystem-only one-to-many Snapshots (`memory: false` is disabled for this E2B team; offrig refuses to capture guest RAM into shared Snapshots per ADR-0019)",
+                    operation: "filesystem-only one-to-many Snapshots (`memory: false` is disabled for this E2B team; offrig refuses to capture guest RAM into shared Snapshots per ADR-0019)".into(),
                 });
             }
             if status == StatusCode::CONFLICT
@@ -3877,7 +3886,7 @@ impl Provider for E2bProvider {
             {
                 return Err(ProviderError::Unsupported {
                     provider: "e2b",
-                    operation: "filesystem-only one-to-many Snapshots on this E2B orchestrator node (offrig refuses to downgrade to `memory: true` per ADR-0019)",
+                    operation: "filesystem-only one-to-many Snapshots on this E2B orchestrator node (offrig refuses to downgrade to `memory: true` per ADR-0019)".into(),
                 });
             }
             return Err(self.map_api_error(
@@ -4129,7 +4138,7 @@ impl Provider for E2bProvider {
         if req.docker_mode == DockerMode::Host {
             return Err(ProviderError::Unsupported {
                 provider: "e2b",
-                operation: "run.docker = \"host\" (E2B Sandboxes are hosted Firecracker microVMs; use docker = \"dind\")",
+                operation: "run.docker = \"host\" (E2B Sandboxes are hosted Firecracker microVMs; use docker = \"dind\")".into(),
             });
         }
         let eff_idle = req
@@ -4446,7 +4455,7 @@ impl Provider for E2bProvider {
         validate_e2b_resources(resources)?;
         Err(ProviderError::Unsupported {
             provider: "e2b",
-            operation: "resize_sandbox (E2B Sandboxes have fixed resources; update `[resources]` and run `offrig sandbox reset` or pass `--recreate`)",
+            operation: "resize_sandbox (E2B Sandboxes have fixed resources; update `[resources]` and run `offrig sandbox reset` or pass `--recreate`)".into(),
         })
     }
 
@@ -4791,7 +4800,9 @@ fn check_min_envd_version(raw: Option<&str>) -> Result<(), ProviderError> {
     if (maj, min, pat) < MIN_ENVD_VERSION {
         return Err(ProviderError::Unsupported {
             provider: "e2b",
-            operation: "envd version < 0.5.7 (rebuild the Base Snapshot so E2B provisions envd >= 0.5.7)",
+            operation:
+                "envd version < 0.5.7 (rebuild the Base Snapshot so E2B provisions envd >= 0.5.7)"
+                    .into(),
         });
     }
     Ok(())

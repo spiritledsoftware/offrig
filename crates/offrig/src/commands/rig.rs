@@ -14,9 +14,10 @@ use crate::config::{
     ModalRuntime, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
     normalize_boat_api_url, normalize_cloudflare_url, normalize_daytona_api_url,
     normalize_e2b_api_url, normalize_e2b_sandbox_url, normalize_modal_server_url,
-    validate_boat_org, validate_cloudflare_default_disk_mib, validate_daytona_target,
-    validate_e2b_domain, validate_e2b_idle_minutes, validate_e2b_paused_retention_days,
-    validate_modal_environment, validate_rig_name, validate_socket_path, validate_ssh_host,
+    normalize_sprites_api_url, validate_boat_org, validate_cloudflare_default_disk_mib,
+    validate_daytona_target, validate_e2b_domain, validate_e2b_idle_minutes,
+    validate_e2b_paused_retention_days, validate_modal_environment, validate_rig_name,
+    validate_socket_path, validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::deploy::cloudflare::CloudflareGatewayDeployer;
@@ -1009,6 +1010,10 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
             entry.sandbox_url = sandbox_url;
             entry.paused_retention_days = paused_retention_days;
         }
+        RigProviderConfig::Sprites { token, api_url } => {
+            entry.token_source = token.as_ref().map(SecretSource::descriptor);
+            entry.api_url = api_url;
+        }
         RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
     }
     entry
@@ -1644,6 +1649,64 @@ async fn run_rig_add(
             }
             rig
         }
+        RigProviderArg::Sprites => {
+            if p.host.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--host` is only valid with `--provider ssh`".to_string(),
+                ));
+            }
+            if p.socket.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
+                        .to_string(),
+                ));
+            }
+            if p.allow_host_docker {
+                return Err(OffrigError::Cli(
+                    "`--allow-host-docker` is not valid with `--provider sprites`".to_string(),
+                ));
+            }
+            if p.api_key_env.is_some() || p.api_key_file.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, or `e2b` (use `--token-env` or `--token-file` for `--provider sprites`)"
+                        .to_string(),
+                ));
+            }
+            reject_daytona_only_flags(&p, "sprites")?;
+            reject_boat_only_flags(&p, "sprites")?;
+            reject_cloudflare_exclusive_flags(&p, "sprites")?;
+            reject_modal_only_flags(&p, "sprites")?;
+            reject_e2b_only_flags(&p, "sprites")?;
+            let api_url = match p.api_url {
+                Some(raw) => Some(normalize_sprites_api_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let token = parse_optional_secret_flag(
+                p.token_env,
+                p.token_file,
+                "--token-env",
+                "--token-file",
+            )?;
+            let rig = RigConfig {
+                name: p.name.to_string(),
+                provider: RigProviderConfig::Sprites { token, api_url },
+                allow_host_docker: false,
+                idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
+            }
+            rig
+        }
     };
 
     let outcome = upsert_rig(config_path, &rig, p.set_default, p.force)?;
@@ -1700,15 +1763,13 @@ fn parse_optional_secret_flag(
     }
 }
 
-fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+fn reject_cloudflare_exclusive_flags(
+    p: &RigAddParams<'_>,
+    provider: &str,
+) -> Result<(), OffrigError> {
     if p.url.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--url` is only valid with `--provider cloudflare`, not `{provider}`"
-        )));
-    }
-    if p.token_env.is_some() || p.token_file.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--token-env` / `--token-file` are only valid with `--provider cloudflare`, not `{provider}`"
         )));
     }
     if p.cf_access_client_id_env.is_some()
@@ -1723,6 +1784,16 @@ fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<
     if p.default_disk_mib.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--default-disk-mib` is only valid with `--provider cloudflare`, not `{provider}`"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+    reject_cloudflare_exclusive_flags(p, provider)?;
+    if p.token_env.is_some() || p.token_file.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--token-env` / `--token-file` are only valid with `--provider cloudflare` or `--provider sprites`, not `{provider}`"
         )));
     }
     Ok(())
@@ -1794,7 +1865,7 @@ fn reject_hosted_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), 
     }
     if p.api_url.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-url` is only valid with `--provider daytona`, `boat`, or `e2b`, not `{provider}`"
+            "`--api-url` is only valid with `--provider daytona`, `boat`, `e2b`, or `sprites`, not `{provider}`"
         )));
     }
     reject_daytona_only_flags(p, provider)?;
@@ -2422,6 +2493,26 @@ pub async fn diagnose_rig_with_state_dir(
                 hint: None,
             });
         }
+        RigProviderConfig::Sprites { .. } => {
+            checks.push(DoctorCheck {
+                id: "ssh_binary".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for sprites Rig (uses HTTPS REST + WebSocket)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for sprites Rig (uses HTTPS REST + WebSocket)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for sprites Rig (uses HTTPS REST + WebSocket)".to_string(),
+                hint: None,
+            });
+        }
         RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
@@ -2450,6 +2541,7 @@ pub async fn diagnose_rig_with_state_dir(
     let is_cloudflare = matches!(rig.provider, RigProviderConfig::Cloudflare { .. });
     let is_modal = matches!(rig.provider, RigProviderConfig::Modal { .. });
     let is_e2b = matches!(rig.provider, RigProviderConfig::E2b { .. });
+    let is_sprites = matches!(rig.provider, RigProviderConfig::Sprites { .. });
     let mut provider_diag = ProviderDiagnostics::default();
     let caps_res = if ssh_ready {
         match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
@@ -2509,6 +2601,8 @@ pub async fn diagnose_rig_with_state_dir(
                 "Verify your Modal credentials (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `[rigs.<name>].token_id`/`token_secret`, or `~/.modal.toml`), `modal_environment`, and `server_url`."
             } else if is_e2b {
                 "Verify your E2B API key (`E2B_API_KEY` or `[rigs.<name>].api_key`), `domain`, `api_url`, and `sandbox_url`."
+            } else if is_sprites {
+                "Verify your Fly Sprites API token (`SPRITES_TOKEN` or `[rigs.<name>].token`; create one at https://sprites.dev/account) and optional `api_url`."
             } else {
                 "Ensure Docker/Podman is running and accessible at the configured endpoint."
             };
@@ -2604,6 +2698,7 @@ pub async fn diagnose_rig_with_state_dir(
                     ContainerRuntimeKind::Daytona
                         | ContainerRuntimeKind::Cloudflare
                         | ContainerRuntimeKind::Modal
+                        | ContainerRuntimeKind::Sprites
                 ) {
                     "host=unsupported (hosted cloud Sandbox)".to_string()
                 } else if c.runtime_kind == ContainerRuntimeKind::Boat {

@@ -108,7 +108,7 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        let slots: [Option<&crate::secrets::SecretValue>; 8] = [
+        let slots: [Option<&crate::secrets::SecretValue>; 9] = [
             runtime_env.daytona_api_key.as_ref(),
             runtime_env.boat_api_key.as_ref(),
             runtime_env.cloudflare_token.as_ref(),
@@ -117,6 +117,7 @@ impl DefaultProviderFactory {
             runtime_env.modal_token_id.as_ref(),
             runtime_env.modal_token_secret.as_ref(),
             runtime_env.e2b_api_key.as_ref(),
+            runtime_env.sprites_token.as_ref(),
         ];
         if slots.iter().all(Option::is_none) {
             return None;
@@ -250,12 +251,12 @@ struct SlotInner {
     session: Option<Arc<WorkerSession>>,
     remote_manifest_digest: Option<[u8; 32]>,
     remote_git_digest: Option<[u8; 32]>,
-    last_used_at: Instant,
     last_lease_refresh_at: Instant,
     lease_backoff_until: Option<Instant>,
     client_idle_stop_timeout: Option<Duration>,
     idle_stop_failures: u32,
     idle_stop_backoff_until: Option<Instant>,
+    lease_acquired: bool,
 }
 
 /// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
@@ -271,8 +272,12 @@ pub struct PooledSlot {
     /// Held ONLY across delta push and **Write-back** — NEVER during command execution.
     sync_gate: Mutex<()>,
     active_runs: AtomicUsize,
+    active_since: StdMutex<Option<Instant>>,
     last_activity_at: Arc<StdMutex<Instant>>,
+    last_used_at: StdMutex<Instant>,
     lease_refresh_in_flight: Arc<AtomicBool>,
+    lease_release_in_flight: Arc<AtomicBool>,
+    is_shut_down: Arc<AtomicBool>,
     last_lease_warn: Arc<StdMutex<Option<Instant>>>,
     idle_stop_in_flight: Arc<AtomicBool>,
     idle_stop_done: Arc<Notify>,
@@ -299,8 +304,12 @@ impl PooledSlot {
             connect_lock: Mutex::new(()),
             sync_gate: Mutex::new(()),
             active_runs: AtomicUsize::new(0),
+            active_since: StdMutex::new(None),
             last_activity_at: Arc::new(StdMutex::new(now)),
+            last_used_at: StdMutex::new(now),
             lease_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            lease_release_in_flight: Arc::new(AtomicBool::new(false)),
+            is_shut_down: Arc::new(AtomicBool::new(false)),
             last_lease_warn: Arc::new(StdMutex::new(None)),
             idle_stop_in_flight: Arc::new(AtomicBool::new(false)),
             idle_stop_done: Arc::new(Notify::new()),
@@ -308,12 +317,12 @@ impl PooledSlot {
                 session: None,
                 remote_manifest_digest: None,
                 remote_git_digest: None,
-                last_used_at: now,
                 last_lease_refresh_at: now,
                 lease_backoff_until: None,
                 client_idle_stop_timeout: None,
                 idle_stop_failures: 0,
                 idle_stop_backoff_until: None,
+                lease_acquired: false,
             }),
         }
     }
@@ -322,14 +331,25 @@ impl PooledSlot {
         *self.last_activity_at.lock().expect("slot activity mutex") = Instant::now();
     }
 
+    pub fn touch_last_used(&self) {
+        *self.last_used_at.lock().expect("last_used_at mutex") = Instant::now();
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        self.last_used_at
+            .lock()
+            .expect("last_used_at mutex")
+            .elapsed()
+    }
+
     /// Arm, update, or disarm this slot's client-orchestrated idle-stop timer (`ADR-0018`).
     pub async fn configure_client_idle_stop(&self, timeout: Option<Duration>) {
         self.touch_activity_now();
+        self.touch_last_used();
         let mut guard = self.inner.lock().await;
         guard.client_idle_stop_timeout = timeout;
         guard.idle_stop_failures = 0;
         guard.idle_stop_backoff_until = None;
-        guard.last_used_at = Instant::now();
     }
 
     /// Return `true` when this slot has an armed client-idle-stop timer or an in-flight stop.
@@ -351,13 +371,13 @@ impl PooledSlot {
         }
     }
 
-    fn effective_idle_elapsed_with_guard(&self, guard: &SlotInner) -> Duration {
+    fn effective_idle_elapsed_with_guard(&self, _guard: &SlotInner) -> Duration {
         let act_elapsed = self
             .last_activity_at
             .lock()
             .expect("slot activity mutex")
             .elapsed();
-        guard.last_used_at.elapsed().min(act_elapsed)
+        self.idle_elapsed().min(act_elapsed)
     }
 
     pub fn sandbox_key(&self) -> String {
@@ -390,9 +410,9 @@ impl PooledSlot {
 
     /// Return an existing live pooled `WorkerSession` without establishing a new connection.
     pub async fn try_get_warm_session(&self) -> Option<Arc<WorkerSession>> {
-        let mut guard = self.inner.lock().await;
+        let guard = self.inner.lock().await;
         if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
-            guard.last_used_at = Instant::now();
+            self.touch_last_used();
             return Some(session);
         }
         None
@@ -406,9 +426,9 @@ impl PooledSlot {
         sandbox_id: &SandboxId,
     ) -> Result<(Arc<WorkerSession>, bool), OffrigError> {
         {
-            let mut guard = self.inner.lock().await;
+            let guard = self.inner.lock().await;
             if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
-                guard.last_used_at = Instant::now();
+                self.touch_last_used();
                 return Ok((session, true));
             }
         }
@@ -418,7 +438,7 @@ impl PooledSlot {
         let stale_old = {
             let mut guard = self.inner.lock().await;
             if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
-                guard.last_used_at = Instant::now();
+                self.touch_last_used();
                 return Ok((session, true));
             }
             guard.remote_manifest_digest = None;
@@ -440,7 +460,7 @@ impl PooledSlot {
         guard.session = Some(Arc::clone(&session));
         guard.remote_manifest_digest = manifest_digest;
         guard.remote_git_digest = git_digest;
-        guard.last_used_at = Instant::now();
+        self.touch_last_used();
         Ok((session, false))
     }
 
@@ -460,7 +480,7 @@ impl PooledSlot {
                 .filter(|c| !Arc::ptr_eq(c, failed_session) && !c.is_closed())
                 .cloned()
             {
-                guard.last_used_at = Instant::now();
+                self.touch_last_used();
                 return Ok(cur);
             }
             guard.remote_manifest_digest = None;
@@ -486,7 +506,7 @@ impl PooledSlot {
         guard.session = Some(Arc::clone(&session));
         guard.remote_manifest_digest = manifest_digest;
         guard.remote_git_digest = git_digest;
-        guard.last_used_at = Instant::now();
+        self.touch_last_used();
         Ok(session)
     }
 
@@ -498,21 +518,30 @@ impl PooledSlot {
     pub async fn set_remote_manifest_digest(&self, digest: Option<[u8; 32]>) {
         let mut guard = self.inner.lock().await;
         guard.remote_manifest_digest = digest;
-        guard.last_used_at = Instant::now();
+        self.touch_last_used();
     }
 
     pub async fn set_remote_git_digest(&self, digest: Option<[u8; 32]>) {
         let mut guard = self.inner.lock().await;
         guard.remote_git_digest = digest;
-        guard.last_used_at = Instant::now();
+        self.touch_last_used();
     }
 
     pub async fn shutdown(&self) {
-        let old = {
+        self.shutdown_with_provider(None).await;
+    }
+
+    pub async fn shutdown_with_provider(&self, provider: Option<&dyn Provider>) {
+        self.is_shut_down.store(true, Ordering::Release);
+        let (old, should_release_lease) = {
             let mut guard = self.inner.lock().await;
             guard.remote_manifest_digest = None;
             guard.remote_git_digest = None;
-            guard.session.take()
+            *self.active_since.lock().expect("active_since mutex") = None;
+            let release =
+                guard.lease_acquired || self.lease_refresh_in_flight.load(Ordering::Acquire);
+            guard.lease_acquired = false;
+            (guard.session.take(), release)
         };
         // Shut down the WorkerSession BEFORE acquiring `bind_gate` in `drop_sandbox_tunnels`
         // so any in-flight tunnel RPC on a wedged session aborts immediately and cannot re-insert
@@ -521,6 +550,18 @@ impl PooledSlot {
             let _ = session.shutdown().await;
         }
         self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
+        if should_release_lease
+            && let Some(prov) = provider
+            && self
+                .lease_release_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let sandbox_id = SandboxId(self.sandbox_id.clone());
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), prov.release_lease(&sandbox_id)).await;
+            self.lease_release_in_flight.store(false, Ordering::Release);
+        }
     }
 
     async fn status(&self) -> PooledSessionStatus {
@@ -531,7 +572,7 @@ impl PooledSlot {
             worktree_hash: self.worktree_hash.clone(),
             connected: guard.session.as_ref().is_some_and(|s| !s.is_closed()),
             active_runs: self.active_runs(),
-            idle_secs: guard.last_used_at.elapsed().as_secs(),
+            idle_secs: self.idle_elapsed().as_secs(),
         }
     }
 
@@ -559,8 +600,17 @@ pub struct ActiveRunGuard {
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
         if let Some(ref slot) = self.slot {
+            // Reset idle timers at Run completion so short `idle_session_ttl` Providers
+            // (e.g., Fly Sprites `15s`) and client-idle-stop Providers (Modal) grant a full
+            // warm-reuse window after long Runs.
             slot.touch_activity_now();
-            slot.active_runs.fetch_sub(1, Ordering::AcqRel);
+            slot.touch_last_used();
+            if slot.active_runs.fetch_sub(1, Ordering::AcqRel) == 1 && slot.active_tunnels() == 0 {
+                let mut active = slot.active_since.lock().expect("active_since mutex");
+                if slot.active_runs() == 0 && slot.active_tunnels() == 0 {
+                    *active = None;
+                }
+            }
         }
         self.global_active.fetch_sub(1, Ordering::AcqRel);
     }
@@ -663,8 +713,7 @@ impl DaemonPool {
         for slot in matching {
             slot.wait_idle_stop_if_in_flight().await;
             slot.touch_activity_now();
-            let mut inner = slot.inner.lock().await;
-            inner.last_used_at = Instant::now();
+            slot.touch_last_used();
         }
     }
 
@@ -827,25 +876,22 @@ impl DaemonPool {
     }
 
     /// Refresh cloud **Sandbox** leases for pooled slots that currently have at least one
-    /// active **Run** or tunnel (`active_runs > 0 || active_tunnels > 0`). Warm idle pooled
-    /// connections never trigger lease refreshes (`ADR-0016`).
+    /// active **Run** or tunnel (`active_runs > 0 || active_tunnels > 0`), and release any
+    /// previously acquired lease once a slot becomes idle (`ADR-0016`, `ADR-0020`). Warm idle
+    /// pooled connections never trigger lease refreshes.
     pub async fn refresh_active_leases(&self) {
-        let active_slots: Vec<Arc<PooledSlot>> = {
+        let all_slots: Vec<Arc<PooledSlot>> = {
             let guard = self.slots.lock().await;
-            guard
-                .values()
-                .filter(|s| s.active_runs() > 0 || s.active_tunnels() > 0)
-                .cloned()
-                .collect()
+            guard.values().cloned().collect()
         };
-        if active_slots.is_empty() {
+        if all_slots.is_empty() {
             return;
         }
         let providers: HashMap<(String, String), Arc<dyn Provider>> = {
             let guard = self.rig_providers.lock().await;
             guard.clone()
         };
-        for slot in active_slots {
+        for slot in all_slots {
             let Some(provider) = providers
                 .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
                 .cloned()
@@ -855,12 +901,58 @@ impl DaemonPool {
             let Some(interval) = provider.lease_refresh_interval() else {
                 continue;
             };
+            let is_active = slot.active_runs() > 0 || slot.active_tunnels() > 0;
+            if !is_active {
+                {
+                    let mut active = slot.active_since.lock().expect("active_since mutex");
+                    if slot.active_runs() == 0 && slot.active_tunnels() == 0 {
+                        *active = None;
+                    }
+                }
+                let mut guard = slot.inner.lock().await;
+                let has_lease = guard.lease_acquired;
+                if has_lease
+                    && slot
+                        .lease_release_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    guard.lease_acquired = false;
+                    drop(guard);
+                    let slot_clone = Arc::clone(&slot);
+                    tokio::spawn(async move {
+                        let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            provider.release_lease(&sandbox_id),
+                        )
+                        .await;
+                        slot_clone
+                            .lease_release_in_flight
+                            .store(false, Ordering::Release);
+                    });
+                }
+                continue;
+            }
+
+            let initial_delay = provider.initial_lease_delay();
             let due = {
                 let guard = slot.inner.lock().await;
-                guard.last_lease_refresh_at.elapsed() >= interval
-                    && guard
-                        .lease_backoff_until
-                        .is_none_or(|until| Instant::now() >= until)
+                let now = Instant::now();
+                let backoff_clear = guard.lease_backoff_until.is_none_or(|until| now >= until);
+                if !backoff_clear {
+                    false
+                } else if let Some(delay) = initial_delay
+                    && !guard.lease_acquired
+                {
+                    let started = {
+                        let mut active = slot.active_since.lock().expect("active_since mutex");
+                        *active.get_or_insert(now)
+                    };
+                    started.elapsed() >= delay
+                } else {
+                    guard.last_lease_refresh_at.elapsed() >= interval
+                }
             };
             if !due {
                 continue;
@@ -878,9 +970,20 @@ impl DaemonPool {
                 let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
                 match provider.refresh_lease(&sandbox_id).await {
                     Ok(()) => {
-                        let mut guard = slot_clone.inner.lock().await;
-                        guard.last_lease_refresh_at = Instant::now();
-                        guard.lease_backoff_until = None;
+                        if slot_clone.is_shut_down.load(Ordering::Acquire) {
+                            // Slot was shut down while refresh was in flight; release immediately
+                            // so a late-completing hold cannot leak.
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                provider.release_lease(&sandbox_id),
+                            )
+                            .await;
+                        } else {
+                            let mut guard = slot_clone.inner.lock().await;
+                            guard.last_lease_refresh_at = Instant::now();
+                            guard.lease_backoff_until = None;
+                            guard.lease_acquired = true;
+                        }
                     }
                     Err(err) => {
                         {
@@ -945,8 +1048,13 @@ impl DaemonPool {
     pub fn begin_run(&self, slot: Option<Arc<PooledSlot>>) -> ActiveRunGuard {
         self.touch_activity();
         self.active_runs.fetch_add(1, Ordering::AcqRel);
-        if let Some(ref s) = slot {
-            s.active_runs.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref s) = slot
+            && s.active_runs.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            let mut active = s.active_since.lock().expect("active_since mutex");
+            if active.is_none() {
+                *active = Some(Instant::now());
+            }
         }
         ActiveRunGuard {
             global_active: Arc::clone(&self.active_runs),
@@ -1001,6 +1109,30 @@ impl DaemonPool {
         slot
     }
 
+    async fn shutdown_slots_with_providers(
+        providers: &HashMap<(String, String), Arc<dyn Provider>>,
+        slots: Vec<Arc<PooledSlot>>,
+    ) {
+        for slot in slots {
+            let prov = providers
+                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                .map(|p| p.as_ref());
+            slot.shutdown_with_provider(prov).await;
+            slot.wait_idle_stop_if_in_flight().await;
+        }
+    }
+
+    async fn shutdown_slots(&self, slots: Vec<Arc<PooledSlot>>) {
+        if slots.is_empty() {
+            return;
+        }
+        let providers: HashMap<(String, String), Arc<dyn Provider>> = {
+            let guard = self.rig_providers.lock().await;
+            guard.clone()
+        };
+        Self::shutdown_slots_with_providers(&providers, slots).await;
+    }
+
     /// Evict idle pooled slots for `rig` whose `endpoint_fingerprint` no longer matches
     /// the current caller's resolved endpoint (`config.toml` / `OFFRIG_CONFIG` / `DOCKER_HOST`).
     pub async fn reconcile_rig_endpoint(&self, rig: &str, active_fingerprint: &str) {
@@ -1029,10 +1161,7 @@ impl DaemonPool {
                 .collect();
             (removed, remaining)
         };
-        for slot in removed {
-            slot.shutdown().await;
-            slot.wait_idle_stop_if_in_flight().await;
-        }
+        self.shutdown_slots(removed).await;
         let mut provs = self.rig_providers.lock().await;
         provs.retain(|(r, fp), _| {
             r != rig
@@ -1128,10 +1257,7 @@ impl DaemonPool {
             keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
         };
 
-        for slot in removed {
-            slot.shutdown().await;
-            slot.wait_idle_stop_if_in_flight().await;
-        }
+        self.shutdown_slots(removed).await;
         if sandbox_id.is_none() && worktree_hash.is_none() {
             let mut provs = self.rig_providers.lock().await;
             provs.retain(|(r, _), _| r != rig);
@@ -1149,13 +1275,23 @@ impl DaemonPool {
         }
     }
 
-    /// Evict idle watches and idle pooled sessions past `watch_ttl` (Tier 1 idle cleanup).
+    /// Evict idle watches past `watch_ttl` and idle pooled sessions past each Provider's
+    /// effective idle session TTL (`idle_session_ttl().min(watch_ttl)`, `ADR-0020`).
     pub async fn evict_idle(&self, watch_ttl: Duration) {
+        let providers: HashMap<(String, String), Arc<dyn Provider>> = {
+            let guard = self.rig_providers.lock().await;
+            guard.clone()
+        };
         let expired_slots: Vec<Arc<PooledSlot>> = {
             let mut guard = self.slots.lock().await;
             let mut to_remove = Vec::new();
             for (k, slot) in guard.iter() {
-                if slot.is_idle_past(watch_ttl).await {
+                let slot_ttl = providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .and_then(|p| p.idle_session_ttl())
+                    .map(|t| t.min(watch_ttl))
+                    .unwrap_or(watch_ttl);
+                if slot.is_idle_past(slot_ttl).await {
                     to_remove.push(k.clone());
                 }
             }
@@ -1164,9 +1300,7 @@ impl DaemonPool {
                 .filter_map(|k| guard.remove(&k))
                 .collect()
         };
-        for slot in expired_slots {
-            slot.shutdown().await;
-        }
+        Self::shutdown_slots_with_providers(&providers, expired_slots).await;
 
         let active_hashes: std::collections::HashSet<String> = {
             let slots = self.slots.lock().await;
@@ -1187,9 +1321,7 @@ impl DaemonPool {
             let mut guard = self.slots.lock().await;
             guard.drain().map(|(_, v)| v).collect()
         };
-        for slot in slots {
-            slot.shutdown().await;
-        }
+        self.shutdown_slots(slots).await;
         self.rig_providers.lock().await.clear();
         self.watches.lock().await.clear();
     }

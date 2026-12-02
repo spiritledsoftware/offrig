@@ -21,7 +21,7 @@ Each local git **Worktree** (or standalone non-git directory) maps deterministic
 
 To keep remote compute costs predictable without slowing down back-to-back commands:
 
-- **Idle timeout (`idle_minutes`):** After a **Sandbox** finishes its last active **Run** or shell, the **Rig** stops it once idle for `idle_minutes`. Defaults vary by **Provider** (`30` min for `local`, `15` min for remote `ssh`/`daytona`/`boat`/`e2b`, `5` min for `modal`, `2` min for `cloudflare`).
+- **Idle timeout (`idle_minutes`):** After a **Sandbox** finishes its last active **Run** or shell, the **Rig** stops it once idle for `idle_minutes`. Defaults vary by **Provider** (`30` min for `local`, `15` min for remote `ssh`/`daytona`/`boat`/`e2b`, `5` min for `modal`, `2` min for `cloudflare`, automatic scale-to-zero sleep with a `15s` daemon pool TTL on `sprites`).
 - **Hold cap (`hold_cap_minutes`):** Active port forwards (`offrig sandbox forward`) or background holds keep a **Sandbox** alive at most `hold_cap_minutes` (default `60` minutes) without an active **Run** or shell before idle shutdown triggers.
 
 Manage persistent **Sandboxes** directly with `offrig sandbox`:

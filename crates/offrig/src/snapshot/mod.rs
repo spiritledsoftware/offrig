@@ -707,6 +707,14 @@ impl<'a> SnapshotStore<'a> {
             });
         };
 
+        if !self.provider.supports_shared_snapshots() {
+            return Ok(NewSandboxParent {
+                snapshot: base_ref.clone(),
+                initial_lock_hash: String::new(),
+                needs_incremental_deps: true,
+            });
+        }
+
         match self
             .lookup_deps_for_resources(
                 base_ref.arch,

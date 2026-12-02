@@ -8,8 +8,10 @@ pub mod e2b_connect;
 pub mod fake;
 pub mod modal;
 pub mod sidecar;
+pub mod sprites;
 pub mod ssh;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -25,7 +27,7 @@ use crate::config::{
     DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_MODAL_APP, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG,
     ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ENV_E2B_API_URL, ENV_E2B_DOMAIN, ENV_E2B_SANDBOX_URL,
     ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT, ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL,
-    RigConfig, RigProviderConfig,
+    ENV_SPRITES_API_URL, RigConfig, RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::boat::{BoatProvider, BoatProviderConfig};
@@ -35,6 +37,7 @@ use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::e2b::{E2bProvider, E2bProviderConfig};
 use crate::provider::modal::auth::{ModalAuthInput, resolve_modal_auth};
 use crate::provider::modal::{ModalProvider, ModalProviderConfig};
+use crate::provider::sprites::{SpritesProvider, SpritesProviderConfig};
 use crate::provider::ssh::SshDockerTransport;
 pub use crate::provider::ssh::{
     RemoteSocketProbeResult, check_ssh_binary, check_ssh_connectivity, check_ssh_keygen_binary,
@@ -44,7 +47,7 @@ pub use crate::provider::ssh::{
 use crate::secrets::{
     LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
     effective_cloudflare_token_source, effective_daytona_api_key_source,
-    effective_e2b_api_key_source,
+    effective_e2b_api_key_source, effective_sprites_token_source,
 };
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
@@ -81,7 +84,7 @@ pub enum ProviderError {
     #[error("unsupported operation on Provider `{provider}`: {operation}")]
     Unsupported {
         provider: &'static str,
-        operation: &'static str,
+        operation: Cow<'static, str>,
     },
 
     #[error("Provider daemon unreachable: {0}")]
@@ -188,6 +191,7 @@ pub enum ContainerRuntimeKind {
     Cloudflare,
     Modal,
     E2b,
+    Sprites,
     #[default]
     Unknown,
 }
@@ -202,6 +206,7 @@ impl ContainerRuntimeKind {
             Self::Cloudflare => "cloudflare",
             Self::Modal => "modal",
             Self::E2b => "e2b",
+            Self::Sprites => "sprites",
             Self::Unknown => "unknown",
         }
     }
@@ -217,6 +222,10 @@ pub struct RigCapabilities {
     pub supports_host_docker: bool,
     pub supports_resize: bool,
     pub supports_live_snapshot: bool,
+    /// Whether this **Provider** supports forking shared Layer-0/Layer-1 **Snapshots**
+    /// one-to-many across **Sandboxes** (`true` on `local`, `ssh`, `daytona`, `boat`,
+    /// `cloudflare`, `modal`; `false` on `sprites` where checkpoints are per-Sandbox, `ADR-0020`).
+    pub supports_shared_snapshots: bool,
     pub max_cpu: Option<u32>,
     pub max_memory_mib: Option<u64>,
     pub max_disk_mib: Option<u64>,
@@ -542,20 +551,73 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether this **Provider** supports shared Layer-0/Layer-1 **Snapshots** forked
+    /// across **Sandboxes** (`ADR-0020`). Must match [`RigCapabilities::supports_shared_snapshots`].
+    fn supports_shared_snapshots(&self) -> bool {
+        true
+    }
+
+    /// Optional provider-specific warning emitted before deleting a **Sandbox**
+    /// (for example on `SpritesProvider` when owned **Saved Snapshots** will be
+    /// removed alongside the Sprite; `ADR-0020`).
+    fn delete_sandbox_warning(&self, _sandbox: &SandboxInfo) -> Option<String> {
+        None
+    }
+
+    /// Roll back the current **Worktree**'s persistent **Sandbox** to a **Saved Snapshot**.
+    ///
+    /// Default implementation deletes `existing_sandbox` (when present), creates a fresh
+    /// **Sandbox** from `req`, and starts it. **Providers** with strictly per-Sandbox
+    /// in-place snapshots (`SpritesProvider`, `ADR-0020`) override this to restore in place
+    /// without deleting the **Sandbox** first.
+    async fn rollback_sandbox(
+        &self,
+        existing_sandbox: Option<&SandboxId>,
+        _snapshot: &SnapshotInfo,
+        req: &CreateSandboxReq,
+    ) -> Result<SandboxInfo, ProviderError> {
+        if let Some(old_id) = existing_sandbox {
+            self.delete_sandbox(old_id).await?;
+        }
+        let created = self.create_sandbox(req).await?;
+        self.start_sandbox(&created.id).await?;
+        Ok(created)
+    }
+
+    /// Optional shorter idle TTL for pooled **Local daemon** `WorkerSession` streams on
+    /// **Providers** where an open exec WebSocket keeps a **Sandbox** billed as `running`
+    /// (`SpritesProvider`, `ADR-0020`). Local **Worktree** watchers remain governed by
+    /// the daemon's `watch_ttl`.
+    fn idle_session_ttl(&self) -> Option<Duration> {
+        None
+    }
+
     /// Optional periodic interval at which active-hold owners (**Local daemon** active
     /// `Run`/tunnel slots, `--no-daemon`/`--isolated` **Runs**, `offrig shell`,
     /// `offrig sandbox forward`, and Layer-1 **Deps Snapshot** builders) should call
-    /// [`Provider::refresh_lease`] to keep fixed-deadline cloud VMs alive (`ADR-0016`).
+    /// [`Provider::refresh_lease`] to keep fixed-deadline cloud VMs alive (`ADR-0016`, `ADR-0020`).
     ///
     /// Returns `None` by default (`local`, `ssh`, `daytona`, `cloudflare`) for zero runtime overhead.
     fn lease_refresh_interval(&self) -> Option<Duration> {
         None
     }
 
+    /// Optional initial delay before the first [`Provider::refresh_lease`] call on an active
+    /// **Run** or tunnel (`ADR-0020`). Defaults to `None` (uses [`Self::lease_refresh_interval`]).
+    fn initial_lease_delay(&self) -> Option<Duration> {
+        None
+    }
+
     /// Extend an active **Sandbox**'s fixed archival/auto-stop deadline while a **Run**,
-    /// tunnel, or builder is actively using it (`ADR-0016`). Never called on warm idle
+    /// tunnel, or builder is actively using it (`ADR-0016`, `ADR-0020`). Never called on warm idle
     /// **Local daemon** pooled connections.
     async fn refresh_lease(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    /// Release an active-hold lease previously acquired by [`Self::refresh_lease`] once
+    /// no **Runs** or tunnels remain active (`ADR-0020`). Best-effort; default is a no-op.
+    async fn release_lease(&self, _id: &SandboxId) -> Result<(), ProviderError> {
         Ok(())
     }
 
@@ -651,6 +713,8 @@ where
     drive_lease_refresh_loop(provider, &sandbox_id, interval, quiet, &mut fut).await
 }
 
+const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn drive_lease_refresh_loop<F, T>(
     provider: &dyn Provider,
     sandbox_id: &SandboxId,
@@ -661,42 +725,59 @@ async fn drive_lease_refresh_loop<F, T>(
 where
     F: std::future::Future<Output = T>,
 {
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let initial_delay = provider.initial_lease_delay().unwrap_or(interval);
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + initial_delay, interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     type LeaseRefreshFut<'a> =
         Pin<Box<dyn std::future::Future<Output = Result<(), ProviderError>> + Send + 'a>>;
     let mut in_flight: Option<LeaseRefreshFut<'_>> = None;
     let mut last_warn: Option<std::time::Instant> = None;
+    let mut lease_acquired = false;
 
-    loop {
+    let result = loop {
         if let Some(ref mut refresh_fut) = in_flight {
             tokio::select! {
                 biased;
-                res = fut.as_mut() => return res,
+                res = fut.as_mut() => break res,
                 refresh_res = refresh_fut.as_mut() => {
                     in_flight = None;
-                    if let Err(err) = refresh_res
-                        && !quiet
-                        && last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-                    {
-                        eprintln!(
-                            "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
-                            sandbox_id.0
-                        );
-                        last_warn = Some(std::time::Instant::now());
+                    match refresh_res {
+                        Ok(()) => {
+                            lease_acquired = true;
+                        }
+                        Err(err) => {
+                            if !quiet
+                                && last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                            {
+                                eprintln!(
+                                    "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
+                                    sandbox_id.0
+                                );
+                                last_warn = Some(std::time::Instant::now());
+                            }
+                        }
                     }
                 }
             }
         } else {
             tokio::select! {
                 biased;
-                res = fut.as_mut() => return res,
+                res = fut.as_mut() => break res,
                 _ = ticker.tick() => {
                     in_flight = Some(provider.refresh_lease(sandbox_id));
                 }
             }
         }
+    };
+
+    let interrupted_in_flight = in_flight.is_some();
+    drop(in_flight);
+    if lease_acquired || interrupted_in_flight {
+        let _ =
+            tokio::time::timeout(LEASE_RELEASE_TIMEOUT, provider.release_lease(sandbox_id)).await;
     }
+    result
 }
 
 /// Domain-separated 8-hex-char hash of a canonical `repo_id` used by **Providers** with
@@ -842,6 +923,10 @@ pub struct ProviderRuntimeEnv {
     pub e2b_sandbox_url_env: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub e2b_api_key: Option<SecretValue>,
+    #[serde(default)]
+    pub sprites_api_url_env: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub sprites_token: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -868,6 +953,8 @@ impl ProviderRuntimeEnv {
             e2b_api_url_env: std::env::var(ENV_E2B_API_URL).ok(),
             e2b_sandbox_url_env: std::env::var(ENV_E2B_SANDBOX_URL).ok(),
             e2b_api_key: None,
+            sprites_api_url_env: std::env::var(ENV_SPRITES_API_URL).ok(),
+            sprites_token: None,
         }
     }
 
@@ -960,6 +1047,13 @@ impl ProviderRuntimeEnv {
                     .resolve(&format!("rigs.{}.api_key", rig.name), &source)
                     .await?;
                 env.e2b_api_key = Some(resolved);
+            }
+            RigProviderConfig::Sprites { token, .. } => {
+                let tok_source = effective_sprites_token_source(token.as_ref());
+                let resolved_tok = resolver
+                    .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                    .await?;
+                env.sprites_token = Some(resolved_tok);
             }
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
@@ -1326,6 +1420,30 @@ pub async fn build_provider_for_rig_with_test_overrides(
             })?;
             Ok(Arc::new(provider))
         }
+        RigProviderConfig::Sprites { token, api_url } => {
+            let eff_url = crate::config::resolve_sprites_endpoint(api_url.as_deref(), runtime_env)?;
+            let tok_source = effective_sprites_token_source(token.as_ref());
+            let resolved_tok = match &runtime_env.sprites_token {
+                Some(t) => t.clone(),
+                None => {
+                    let resolver = LocalSecretResolver::new();
+                    resolver
+                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                        .await?
+                }
+            };
+            let provider = SpritesProvider::new(SpritesProviderConfig {
+                rig_name: rig.name.clone(),
+                api_url: eff_url,
+                token: resolved_tok,
+                token_descriptor: tok_source.descriptor(),
+                worker_bin: worker_bin.map(PathBuf::from),
+                lease_initial_delay_override: None,
+                lease_refresh_override: None,
+                idle_session_ttl_override: None,
+            })?;
+            Ok(Arc::new(provider))
+        }
     }
 }
 
@@ -1384,6 +1502,7 @@ mod tests {
             supports_host_docker: false,
             supports_resize: false,
             supports_live_snapshot: true,
+            supports_shared_snapshots: true,
             max_cpu: Some(16),
             max_memory_mib: Some(32_768),
             max_disk_mib: Some(262_144),

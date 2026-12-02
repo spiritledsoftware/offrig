@@ -96,7 +96,8 @@ pub fn validate_modal_docker_mode(
         DockerMode::Off => Ok(()),
         DockerMode::Host => Err(ProviderError::Unsupported {
             provider: "modal",
-            operation: "`run.docker = \"host\"` (hosted Modal Sandboxes have no host Docker socket)",
+            operation:
+                "`run.docker = \"host\"` (hosted Modal Sandboxes have no host Docker socket)".into(),
         }),
         DockerMode::Dind => {
             if runtime != ModalRuntime::Vm {

@@ -1454,6 +1454,16 @@ async fn acquire_sandbox_for_run(
         pool.is_some() && !isolated,
     ));
     if isolated {
+        if !quiet
+            && !provider.supports_shared_snapshots()
+            && matches!(deps_plan, DepsPlan::Active { .. })
+        {
+            sink.warning(
+                "Provider does not share Deps Snapshots across Sandboxes; `--isolated` will install dependencies inside the ephemeral Sandbox"
+                    .to_string(),
+            )
+            .await?;
+        }
         let parent = store
             .resolve_parent_for_new_sandbox_with_progress(
                 layout,
@@ -1555,6 +1565,9 @@ async fn acquire_sandbox_for_run(
             )
             .await?;
         for old in existing {
+            if !quiet && let Some(warn) = provider.delete_sandbox_warning(&old) {
+                sink.warning(warn).await?;
+            }
             if let Some(p) = pool {
                 p.invalidate_sandbox(rig, Some(&old.id.0), None).await;
             }

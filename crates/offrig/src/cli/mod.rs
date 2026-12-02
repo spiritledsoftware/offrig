@@ -527,7 +527,7 @@ pub enum SyncCommand {
     },
 }
 
-/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal|e2b>`.
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal|e2b|sprites>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
     Local,
@@ -537,6 +537,7 @@ pub enum RigProviderArg {
     Cloudflare,
     Modal,
     E2b,
+    Sprites,
 }
 
 impl RigProviderArg {
@@ -549,6 +550,7 @@ impl RigProviderArg {
             Self::Cloudflare => "cloudflare",
             Self::Modal => "modal",
             Self::E2b => "e2b",
+            Self::Sprites => "sprites",
         }
     }
 }
@@ -557,7 +559,7 @@ impl RigProviderArg {
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig rig",
-    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, Modal, and E2B Rigs in ~/.config/offrig/config.toml"
+    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, Modal, E2B, and Fly Sprites Rigs in ~/.config/offrig/config.toml"
 )]
 pub struct RigCli {
     #[command(subcommand)]
@@ -577,7 +579,7 @@ pub enum RigCommand {
     Add {
         /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
         name: String,
-        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, or `e2b`).
+        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, or `sprites`).
         #[arg(long, value_enum)]
         provider: RigProviderArg,
         /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
@@ -598,7 +600,7 @@ pub enum RigCommand {
         /// File path holding API key (`--provider daytona`, `boat`, or `e2b`).
         #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
         api_key_file: Option<String>,
-        /// REST API base URL (`--provider daytona`, `boat`, or `e2b`).
+        /// REST API base URL (`--provider daytona`, `boat`, `e2b`, or `sprites`).
         #[arg(long = "api-url")]
         api_url: Option<String>,
         /// E2B deployment domain (`--provider e2b`, default `e2b.app`).
@@ -631,10 +633,10 @@ pub enum RigCommand {
         /// Cloudflare Gateway base URL (`--provider cloudflare`, e.g. `https://offrig-gw.workers.dev`).
         #[arg(long)]
         url: Option<String>,
-        /// Environment variable holding Cloudflare Gateway bearer token (`--provider cloudflare`).
+        /// Environment variable holding bearer token (`--provider cloudflare` or `--provider sprites`).
         #[arg(long = "token-env", conflicts_with = "token_file")]
         token_env: Option<String>,
-        /// File path holding Cloudflare Gateway bearer token (`--provider cloudflare`).
+        /// File path holding bearer token (`--provider cloudflare` or `--provider sprites`).
         #[arg(long = "token-file", conflicts_with = "token_env")]
         token_file: Option<String>,
         /// Environment variable holding Cloudflare Access client ID (`--provider cloudflare`).
