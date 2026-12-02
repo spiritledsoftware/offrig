@@ -723,8 +723,10 @@ impl ProcessIdDto {
         match self {
             Self::Int(n) if n > 0 => Some(n.to_string()),
             Self::Int(_) => None,
-            Self::Str(s) if !s.is_empty() => Some(s),
-            Self::Str(_) => None,
+            Self::Str(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
         }
     }
 }
@@ -869,11 +871,11 @@ impl BoatProvider {
     fn record_sandbox_ttl(&self, sandbox_id: &str, ttl: Option<u64>) {
         if let Ok(mut map) = self.sandbox_ttls.lock() {
             map.insert(sandbox_id.to_string(), ttl);
-        }
-        if let Some(secs) = ttl
-            && secs > 0
-        {
-            self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
+            if let Some(secs) = ttl
+                && secs > 0
+            {
+                self.min_active_ttl_secs.fetch_min(secs, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1022,6 +1024,7 @@ impl BoatProvider {
 
                     if retryable && attempt + 1 < max_attempts {
                         let delay = retry_after_secs
+                            .filter(|&s| s > 0)
                             .map(|s| Duration::from_secs(s.min(MAX_RETRYABLE_RETRY_AFTER_SECS)))
                             .unwrap_or_else(|| {
                                 Duration::from_millis(
@@ -2777,7 +2780,10 @@ impl Provider for BoatProvider {
                 let Some(info) = self.sandbox_dto_to_info(dto) else {
                     continue;
                 };
-                if !filter.include_ephemeral && info.kind != SandboxKind::Sandbox {
+                if !filter.include_ephemeral
+                    && filter.kind.is_none()
+                    && info.kind != SandboxKind::Sandbox
+                {
                     continue;
                 }
                 if let Some(k) = filter.kind
@@ -2891,32 +2897,29 @@ impl Provider for BoatProvider {
                 }
                 if need_supervisor || (enable_dind && need_docker) {
                     let wait_for_docker = enable_dind && need_docker;
+                    let ssh_timeout_secs = self.timeouts.ssh.as_secs();
+                    let dind_timeout_secs = self.timeouts.dind.as_secs();
                     let sup_docker_cmd = build_boat_ensure_supervisor_and_docker_cmd(
                         wait_for_docker,
-                        self.timeouts.ssh.as_secs(),
-                        self.timeouts.dind.as_secs(),
+                        ssh_timeout_secs,
+                        dind_timeout_secs,
                     );
-                    let (budget, inner_timeout_secs) = if wait_for_docker {
-                        (
-                            TimeoutBudget {
-                                duration: self
-                                    .timeouts
-                                    .dind
-                                    .saturating_add(Duration::from_secs(10)),
-                                limit_name: "boat_dind_timeout",
-                                env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
-                            },
-                            self.timeouts.dind.as_secs(),
-                        )
+                    let budget = if wait_for_docker {
+                        TimeoutBudget {
+                            duration: self
+                                .timeouts
+                                .dind
+                                .saturating_add(self.timeouts.ssh)
+                                .saturating_add(Duration::from_secs(10)),
+                            limit_name: "boat_dind_timeout",
+                            env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
+                        }
                     } else {
-                        (
-                            TimeoutBudget {
-                                duration: self.timeouts.ssh.max(Duration::from_secs(30)),
-                                limit_name: "boat_ssh_timeout",
-                                env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
-                            },
-                            self.timeouts.ssh.as_secs(),
-                        )
+                        TimeoutBudget {
+                            duration: self.timeouts.ssh.max(Duration::from_secs(30)),
+                            limit_name: "boat_ssh_timeout",
+                            env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
+                        }
                     };
                     self.run_ssh_setup_step(
                         &cfg_guard.config_path,
@@ -2930,7 +2933,12 @@ impl Provider for BoatProvider {
                     )
                     .await
                     .map_err(|err| {
-                        map_boat_readiness_error(err, wait_for_docker, inner_timeout_secs)
+                        map_boat_readiness_error(
+                            err,
+                            wait_for_docker,
+                            ssh_timeout_secs,
+                            dind_timeout_secs,
+                        )
                     })?;
                 }
                 let exec_cmd = build_boat_exec_worker_cmd();
@@ -3839,32 +3847,35 @@ fn map_boat_sandbox_state(state_lower: &str, data_expired: bool) -> SandboxState
 fn map_boat_readiness_error(
     err: ProviderError,
     wait_for_docker: bool,
-    timeout_secs: u64,
+    ssh_timeout_secs: u64,
+    dind_timeout_secs: u64,
 ) -> ProviderError {
-    let (limit, env_var) = if wait_for_docker {
-        ("boat_dind_timeout", ENV_BOAT_DIND_TIMEOUT_SECS)
+    let default_env_var = if wait_for_docker {
+        ENV_BOAT_DIND_TIMEOUT_SECS
     } else {
-        ("boat_ssh_timeout", ENV_BOAT_SSH_TIMEOUT_SECS)
+        ENV_BOAT_SSH_TIMEOUT_SECS
     };
     match err {
-        ProviderError::Timeout { .. } => ProviderError::Timeout {
-            limit,
-            timeout_secs,
-            env_var,
-        },
+        ProviderError::Timeout { .. } => err,
+        ProviderError::Transport(msg) if msg.contains("supervisor_ready_timeout") => {
+            ProviderError::Timeout {
+                limit: "boat_ssh_timeout",
+                timeout_secs: ssh_timeout_secs,
+                env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
+            }
+        }
         ProviderError::Transport(msg)
             if msg.contains("docker_ready_timeout")
-                || msg.contains("did not become ready in time")
-                || msg.contains("timed out waiting for") =>
+                || msg.contains("did not become ready in time") =>
         {
             ProviderError::Timeout {
-                limit,
-                timeout_secs,
-                env_var,
+                limit: "boat_dind_timeout",
+                timeout_secs: dind_timeout_secs,
+                env_var: ENV_BOAT_DIND_TIMEOUT_SECS,
             }
         }
         ProviderError::Transport(msg) if msg.contains("OFFRIG_DOCKER_TIMEOUT_SECS") => {
-            ProviderError::Transport(msg.replace("OFFRIG_DOCKER_TIMEOUT_SECS", env_var))
+            ProviderError::Transport(msg.replace("OFFRIG_DOCKER_TIMEOUT_SECS", default_env_var))
         }
         other => other,
     }
@@ -4503,6 +4514,7 @@ mod tests {
                     .to_string(),
             ),
             true,
+            30,
             120,
         );
         assert!(
@@ -4517,31 +4529,33 @@ mod tests {
             "{dind_err}"
         );
 
-        let sup_err = map_boat_readiness_error(
-            ProviderError::Transport(
-                "offrigd wait-ready timed out waiting for supervisor (OFFRIG_DOCKER_TIMEOUT_SECS)"
-                    .to_string(),
-            ),
-            false,
-            30,
-        );
-        assert!(
-            matches!(
-                sup_err,
-                ProviderError::Timeout {
-                    limit: "boat_ssh_timeout",
-                    timeout_secs: 30,
-                    env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
-                }
-            ),
-            "{sup_err}"
-        );
+        let real_sup_msg = "Boat supervisor bootstrap failed (exit status: 1): supervisor_ready_timeout exceeded after 30s waiting for /run/offrig/supervisor.sock (raise via '--timeout-secs' or provider timeout env var such as 'OFFRIG_DOCKER_TIMEOUT_SECS')";
+        for wait_for_docker in [false, true] {
+            let sup_err = map_boat_readiness_error(
+                ProviderError::Transport(real_sup_msg.to_string()),
+                wait_for_docker,
+                30,
+                120,
+            );
+            assert!(
+                matches!(
+                    sup_err,
+                    ProviderError::Timeout {
+                        limit: "boat_ssh_timeout",
+                        timeout_secs: 30,
+                        env_var: ENV_BOAT_SSH_TIMEOUT_SECS,
+                    }
+                ),
+                "wait_for_docker={wait_for_docker}: {sup_err}"
+            );
+        }
 
         let rewritten = map_boat_readiness_error(
             ProviderError::Transport(
                 "supervisor failed; increase OFFRIG_DOCKER_TIMEOUT_SECS".to_string(),
             ),
             true,
+            30,
             120,
         );
         assert!(

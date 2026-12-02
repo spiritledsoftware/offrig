@@ -1206,6 +1206,46 @@ async fn boat_curated_base_snapshot_build_cleanup_and_custom_oci_rejection() {
         .await
         .unwrap();
     assert!(force_miss.is_none());
+    let missing_miss = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert!(missing_miss.is_none());
+    state.lock().unwrap().snapshots.insert(
+        "offrig-base-amd64-faceb00c1234".to_string(),
+        MockSnapshot {
+            name: "offrig-base-amd64-faceb00c1234".to_string(),
+            status: "saving".to_string(),
+            saving_polls_left: 5,
+            source_sandbox_id: "sb_b".to_string(),
+            created_at: "2026-12-01T12:00:00Z".to_string(),
+        },
+    );
+    let saving_miss = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "faceb00c1234567890abcdef0123456789abcdef0123456789abcdef01234567"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert!(saving_miss.is_none());
     let host_docker_err = provider
         .lookup_base_snapshot(&BaseSnapshotSpec {
             arch: TargetArch::X86_64,
@@ -1816,9 +1856,33 @@ async fn boat_sandbox_inventory_owner_filter_hydration_expiry_stop_safety_and_de
                 data_expired_at: Some("2026-11-15T00:00:00Z".to_string()),
                 access: "owner".to_string(),
                 machine_type: "default".to_string(),
-                labels: managed,
+                labels: managed.clone(),
                 ttl_seconds: Some(900),
                 created_at: "2026-11-01T12:00:00Z".to_string(),
+            },
+        );
+        // Ephemeral builder sandbox: hidden by default, returned when `filter.kind` explicitly requests Builder.
+        let mut builder_labels = managed;
+        builder_labels.insert("dev.offrig.kind".to_string(), "builder".to_string());
+        builder_labels.insert(
+            "dev.offrig.name".to_string(),
+            "offrig-builder-1".to_string(),
+        );
+        st.sandboxes.insert(
+            "sb_builder".to_string(),
+            MockSandbox {
+                id: "sb_builder".to_string(),
+                name: "offrig-builder-1".to_string(),
+                state: "ready".to_string(),
+                hydrated: true,
+                hydrate_polls_left: 0,
+                stop_failing_polls_left: 0,
+                data_expired_at: None,
+                access: "owner".to_string(),
+                machine_type: "default".to_string(),
+                labels: builder_labels,
+                ttl_seconds: Some(900),
+                created_at: "2026-12-01T12:00:00Z".to_string(),
             },
         );
     }
@@ -1848,6 +1912,16 @@ async fn boat_sandbox_inventory_owner_filter_hydration_expiry_stop_safety_and_de
     );
     assert!(ids.contains(&"sb_owner"));
     assert!(ids.contains(&"sb_expired"));
+    let builders = provider
+        .list_sandboxes(&SandboxFilter {
+            include_ephemeral: false,
+            kind: Some(SandboxKind::Builder),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(builders.len(), 1);
+    assert_eq!(builders[0].id.0, "sb_builder");
     let exp = listed.iter().find(|s| s.id.0 == "sb_expired").unwrap();
     assert_eq!(exp.state, SandboxState::Other("expired".to_string()));
 
