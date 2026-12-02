@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/spiritledsoftware/offrig/compare/v0.3.0...v0.3.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cloudflare:** use uniform OCI PATCH chunks for R2 registry and add repo offrig.toml ([#53](https://github.com/spiritledsoftware/offrig/issues/53)) ([0c27d42](https://github.com/spiritledsoftware/offrig/commit/0c27d4248cef36833e1eb000d4b77c55f408fb78))
+
 ## [0.3.0](https://github.com/spiritledsoftware/offrig/compare/v0.2.0...v0.3.0) (2026-12-02)
 
 
