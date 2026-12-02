@@ -48,7 +48,7 @@ Private git dependencies (`cargo`, `go`, `npm`) can authenticate inside a **Sand
 
 ## Pre-snapshot `ctime` secret scan
 
-Before committing any **Saved Snapshot** or persistent Layer-2 **Snapshot**, `offrigd` scans files whose `ctime` changed against high-signal credential patterns (cloud keys, tokens, private key headers) and aborts the snapshot if a leak is detected.
+Before committing a **Deps Snapshot**, a **Saved Snapshot**, or a Cloudflare idle-stop/resize Layer-2 **Snapshot**, `offrigd` scans files whose `ctime` changed since the **Sandbox** started for raw and alignment-invariant Base64 forms of every injected secret (`[run].secrets` / `--secret`) and minted ephemeral git token tracked in `supervisor` RAM, and aborts the snapshot if any value was written to disk. **Deps Snapshots** never skip this scan; `offrig snap save --allow-secrets` is the only explicit override.
 
 ## Reporting security issues
 

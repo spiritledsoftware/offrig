@@ -34,7 +34,7 @@ At any time you can capture an immutable user-named **Saved Snapshot** of the cu
 offrig snap save golden-db
 ```
 
-Before any **Snapshot** is committed, the **Worker** runs a pre-snapshot `ctime` secret scan and blocks capture if a credential pattern was written to disk. (Passing `--allow-secrets` bypasses the scan with an explicit warning.)
+Before committing a **Deps Snapshot**, **Saved Snapshot**, or Cloudflare Layer-2 **Snapshot**, the **Worker** runs a pre-snapshot `ctime` secret scan against the injected secrets and ephemeral git tokens tracked in RAM (raw and alignment-invariant Base64 forms) and aborts capture if any value was written to disk. **Deps Snapshots** cannot skip the scan; only `offrig snap save --allow-secrets` bypasses it with an explicit warning.
 
 ## Managing Snapshots
 
