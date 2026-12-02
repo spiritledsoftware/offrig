@@ -1,0 +1,55 @@
+---
+title: Boat
+description: Offload builds onto isolated boat.dev KVM microVMs over REST API v1 and SSH.
+---
+
+The `boat` **Provider** runs **Sandboxes** inside isolated KVM microVMs on [`boat.dev`](https://boat.dev) over Public API v1 (`https://boat.dev/api/v1`) and isolated SSH.
+
+## Machine classes
+
+`boat.dev` exposes four discrete VM machine classes selectable with `--machine-type` or `[rigs.<name>].machine_type`:
+
+| Class | vCPU | Memory | Disk |
+| --- | --- | --- | --- |
+| `small` | 2 | 4 GiB | 51 GiB |
+| `default` | 4 | 8 GiB | 51 GiB |
+| `large` | 8 | 16 GiB | 111 GiB |
+| `xlarge` | 16 | 32 GiB | 251 GiB |
+
+## Add a Boat Rig
+
+```bash
+export BOAT_API_KEY="boat_..."
+
+offrig rig add vm --provider boat \
+  --api-key-env BOAT_API_KEY \
+  --machine-type large \
+  --idle-minutes 30 \
+  --default
+```
+
+### Additional options
+
+- **`--org <org>`:** Selects the organization wallet (`X-Boat-Org` header — org ID `team_...`, org name, or `"personal"`).
+- **`--no-env`:** Withholds Boat account secrets/credentials from provisioned VMs (enabled by default: `no_env = true`).
+- **`--idle-minutes <N>`:** VM idle TTL up to `43200` minutes (30 days); pass `0` to disable auto-stop.
+
+Equivalent `~/.config/offrig/config.toml`:
+
+```toml
+[rigs.vm]
+provider = "boat"
+api_url = "https://boat.dev/api/v1"
+machine_type = "large"
+no_env = true
+idle_minutes = 30
+
+[rigs.vm.api_key]
+env = "BOAT_API_KEY"
+```
+
+## Verify
+
+```bash
+offrig rig doctor vm
+```

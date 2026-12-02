@@ -1,0 +1,95 @@
+:root {
+  --font-display: "Miranda Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Miranda Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Risograph Scientific Plate — Light Stock */
+  --riso-paper: #f8f8f8;
+  --riso-surface: #ffffff;
+  --riso-surface-alt: #f0f2f6;
+  --riso-ink: #101319;
+  --riso-ink-muted: #525763;
+  --riso-rule: #d5d9e2;
+  --riso-rule-strong: #101319;
+
+  /* Committed two-ink registers */
+  --riso-cobalt-field: #0e4cf5;
+  --riso-cobalt: #1b4dff;
+  --riso-cobalt-bar: #1b4dff;
+  --riso-cobalt-soft: rgba(27, 77, 255, 0.08);
+  --riso-coral: #c8321e;
+  --riso-coral-bright: #ff4f38;
+  --riso-coral-ink-on: #101319;
+  --riso-coral-soft: rgba(255, 79, 56, 0.08);
+  --riso-overprint: #141b52;
+  --riso-chalk: #f8f9fc;
+  --riso-chalk-muted: rgba(248, 249, 252, 0.85);
+
+  /* Strata logo registers */
+  --strata-base: #1b4dff;
+  --strata-overprint: #141b52;
+  --strata-sandbox: #ff4f38;
+
+  /* Focus, caret & selection */
+  --riso-focus: #1b4dff;
+  --riso-selection-bg: rgba(27, 77, 255, 0.18);
+  --riso-selection-fg: #101319;
+}
+
+:root[data-theme="dark"] {
+  /* Risograph Scientific Plate — Matte Print-Black Dark Stock */
+  --riso-paper: #111318;
+  --riso-surface: #171b23;
+  --riso-surface-alt: #1d222d;
+  --riso-ink: #f4f6f9;
+  --riso-ink-muted: #a4acc0;
+  --riso-rule: #2a3040;
+  --riso-rule-strong: #f4f6f9;
+
+  /* Dark-stock two-ink registers */
+  --riso-cobalt-field: #0e2457;
+  --riso-cobalt: #6c94ff;
+  --riso-cobalt-bar: #1b4dff;
+  --riso-cobalt-soft: rgba(108, 148, 255, 0.14);
+  --riso-coral: #ff7a68;
+  --riso-coral-bright: #ff5e47;
+  --riso-coral-ink-on: #101319;
+  --riso-coral-soft: rgba(255, 94, 71, 0.14);
+  --riso-overprint: #17245e;
+  --riso-chalk: #eef2fa;
+  --riso-chalk-muted: rgba(238, 242, 250, 0.84);
+
+  /* Strata logo registers */
+  --strata-base: #4d7cff;
+  --strata-overprint: #17245e;
+  --strata-sandbox: #ff5e47;
+
+  /* Focus, caret & selection */
+  --riso-focus: #6c94ff;
+  --riso-selection-bg: rgba(108, 148, 255, 0.28);
+  --riso-selection-fg: #f4f6f9;
+}
+
+html {
+  caret-color: var(--riso-cobalt);
+  scrollbar-color: var(--riso-rule) transparent;
+}
+
+a {
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+}
+
+::selection {
+  background: var(--riso-selection-bg);
+  color: var(--riso-selection-fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

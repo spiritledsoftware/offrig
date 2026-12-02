@@ -1,0 +1,97 @@
+:root {
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+  --sl-content-width: 48rem;
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: none;
+}
+
+:root[data-theme="light"] {
+  --sl-color-bg: var(--riso-paper);
+  --sl-color-bg-nav: var(--riso-paper);
+  --sl-color-bg-sidebar: #f2f4f8;
+  --sl-color-bg-inline-code: #eceff5;
+  --sl-color-bg-accent: var(--riso-cobalt);
+  --sl-color-hairline-light: var(--riso-rule);
+  --sl-color-hairline: var(--riso-rule);
+  --sl-color-white: var(--riso-ink);
+  --sl-color-gray-1: #1f2430;
+  --sl-color-gray-2: #383f4f;
+  --sl-color-gray-3: #575e6f;
+  --sl-color-gray-4: #8a92a4;
+  --sl-color-gray-5: #d5d9e2;
+  --sl-color-gray-6: #ebeef4;
+  --sl-color-gray-7: #f4f6fa;
+  --sl-color-black: #ffffff;
+  --sl-color-accent-low: #e4ecff;
+  --sl-color-accent: var(--riso-cobalt);
+  --sl-color-accent-high: var(--riso-overprint);
+}
+
+:root[data-theme="dark"] {
+  --sl-color-bg: var(--riso-paper);
+  --sl-color-bg-nav: var(--riso-paper);
+  --sl-color-bg-sidebar: #141820;
+  --sl-color-bg-inline-code: #1d222d;
+  --sl-color-bg-accent: var(--riso-cobalt);
+  --sl-color-hairline-light: var(--riso-rule);
+  --sl-color-hairline: var(--riso-rule);
+  --sl-color-white: var(--riso-ink);
+  --sl-color-gray-1: #e4e8f0;
+  --sl-color-gray-2: #c0c7d6;
+  --sl-color-gray-3: #8c95aa;
+  --sl-color-gray-4: #565f73;
+  --sl-color-gray-5: #2c3344;
+  --sl-color-gray-6: #1c212c;
+  --sl-color-gray-7: #151922;
+  --sl-color-black: #0e1015;
+  --sl-color-accent-low: var(--riso-overprint);
+  --sl-color-accent: var(--riso-cobalt);
+  --sl-color-accent-high: #cddcff;
+}
+
+.sl-markdown-content {
+  font-size: 1rem;
+  line-height: 1.68;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3 {
+  letter-spacing: -0.02em;
+}
+
+.sl-markdown-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content :not(pre) > code {
+  border-radius: 4px;
+  border: 1px solid var(--sl-color-hairline-light);
+  font-size: 0.875em;
+}
+
+/* Strictly two-ink Risograph asides (no Starlight purple/amber defaults) */
+.starlight-aside--note,
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--riso-cobalt);
+  border-color: var(--riso-cobalt);
+  background-color: var(--riso-cobalt-soft);
+}
+
+.starlight-aside--caution,
+.starlight-aside--danger {
+  --sl-color-asides-text-accent: var(--riso-coral);
+  border-color: var(--riso-coral);
+  background-color: var(--riso-coral-soft);
+}
+
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--riso-focus);
+  outline-offset: 2px;
+}
