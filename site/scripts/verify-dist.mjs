@@ -15,6 +15,7 @@ for (const rel of [
   "docs/quickstart/index.html",
   "docs/providers/cloudflare/index.html",
   "docs/providers/modal/index.html",
+  "docs/providers/e2b/index.html",
   "docs/reference/cli/index.html",
   "docs/reference/configuration/index.html",
   "docs/reference/glossary/index.html",
@@ -55,6 +56,7 @@ const llmsTxt = readFileSync(resolve(distDir, "llms.txt"), "utf8");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/quickstart/"), "llms.txt missing quickstart");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/cloudflare/"), "llms.txt missing cloudflare");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/modal/"), "llms.txt missing modal");
+assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/e2b/"), "llms.txt missing e2b");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/reference/cli/"), "llms.txt missing cli reference");
 
 const llmsFull = readFileSync(resolve(distDir, "llms-full.txt"), "utf8");

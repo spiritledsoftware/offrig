@@ -2,6 +2,7 @@ mod boat_contract;
 mod cloudflare_contract;
 mod daemon_writeback_m3;
 mod daytona_contract;
+mod e2b_contract;
 mod fake_e2e;
 mod loopback;
 mod m4a_rigs_and_docker;

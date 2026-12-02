@@ -17,7 +17,7 @@ use crate::error::OffrigError;
 use crate::provider::{ProviderRuntimeEnv, ResourceSpec, TargetArch};
 use crate::secrets::{
     effective_boat_api_key_source, effective_cloudflare_token_source,
-    effective_daytona_api_key_source,
+    effective_daytona_api_key_source, effective_e2b_api_key_source,
 };
 
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
@@ -59,6 +59,17 @@ pub const ENV_MODAL_SERVER_URL: &str = "MODAL_SERVER_URL";
 pub const ENV_MODAL_ENVIRONMENT: &str = "MODAL_ENVIRONMENT";
 pub const ENV_MODAL_PROFILE: &str = "MODAL_PROFILE";
 pub const ENV_MODAL_CONFIG_PATH: &str = "MODAL_CONFIG_PATH";
+pub const DEFAULT_E2B_DOMAIN: &str = "e2b.app";
+pub const DEFAULT_E2B_API_URL: &str = "https://api.e2b.app";
+pub const ENV_E2B_DOMAIN: &str = "E2B_DOMAIN";
+pub const ENV_E2B_API_URL: &str = "E2B_API_URL";
+pub const ENV_E2B_SANDBOX_URL: &str = "E2B_SANDBOX_URL";
+/// Maximum `idle_minutes` accepted by E2B (`24 h` on Pro; `1 h` on Hobby; `0` is unsupported).
+pub const MAX_E2B_IDLE_MINUTES: u64 = 1_440;
+/// Minimum `paused_retention_days` for E2B (`1` day = `86_400` s; omit for indefinite).
+pub const MIN_E2B_PAUSED_RETENTION_DAYS: u64 = 1;
+/// Maximum `paused_retention_days` for E2B (`36_500` days = 100 yr = `3_153_600_000` s).
+pub const MAX_E2B_PAUSED_RETENTION_DAYS: u64 = 36_500;
 pub const DEFAULT_SHIM_MAX_LOCAL_CONCURRENT: usize = 2;
 pub const MAX_SHIM_LOCAL_CONCURRENT: usize = 256;
 pub const DEFAULT_SHIM_MAX_LOAD_RATIO: f64 = 0.75;
@@ -242,6 +253,92 @@ pub fn validate_cloudflare_default_disk_mib(disk_mib: u64) -> Result<u64, String
 /// Validate and normalize a `boat.dev` REST API base URL.
 pub fn normalize_boat_api_url(raw: &str) -> Result<String, String> {
     normalize_api_url(raw)
+}
+
+/// Validate and normalize an E2B REST control-plane API base URL.
+pub fn normalize_e2b_api_url(raw: &str) -> Result<String, String> {
+    normalize_api_url(raw)
+}
+
+/// Validate and normalize an E2B `sandbox_url` data-plane base URL.
+pub fn normalize_e2b_sandbox_url(raw: &str) -> Result<String, String> {
+    normalize_http_url(raw, "sandbox_url", "api_key", false)
+}
+
+/// Validate and normalize an E2B deployment domain (e.g. `e2b.app` or BYOC `sandbox.corp.internal`).
+pub fn validate_e2b_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`domain` must not be empty".to_string());
+    }
+    if trimmed.len() > 253 {
+        return Err("`domain` must be at most 253 characters".to_string());
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.contains(':')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(format!(
+            "invalid E2B `domain` `{trimmed}`: specify a bare hostname (for example `e2b.app`), not a URL or path"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`domain` must not contain whitespace or control characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
+        return Err(format!(
+            "invalid E2B `domain` `{trimmed}`: must not contain empty DNS labels"
+        ));
+    }
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!(
+                "invalid E2B `domain` `{trimmed}`: DNS labels must use ASCII letters, digits, and hyphens"
+            ));
+        }
+    }
+    Ok(lower)
+}
+
+/// Validate `idle_minutes` for an E2B **Rig** (`1..=1440`; `0` is unsupported because E2B
+/// enforces hard continuous-runtime ceilings of 1 h on Hobby and 24 h on Pro).
+pub fn validate_e2b_idle_minutes(idle_minutes: u64, rig_name: &str) -> Result<(), String> {
+    if idle_minutes == 0 {
+        return Err(format!(
+            "`idle_minutes = 0` is not supported on E2B Rig `{rig_name}`: E2B enforces a hard \
+             continuous-runtime ceiling (1 h on Hobby / 24 h on Pro); set `idle_minutes` in \
+             `1..={MAX_E2B_IDLE_MINUTES}` under `[resources].idle_minutes` or `[rigs.{rig_name}].idle_minutes`"
+        ));
+    }
+    if idle_minutes > MAX_E2B_IDLE_MINUTES {
+        return Err(format!(
+            "`idle_minutes = {idle_minutes}` exceeds E2B maximum of {MAX_E2B_IDLE_MINUTES} minutes \
+             (24 h on Pro / 1 h on Hobby; adjust `[resources].idle_minutes` or `[rigs.{rig_name}].idle_minutes`)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `[rigs.<name>].paused_retention_days` for E2B **Rigs** (`1..=36500` days; omit for indefinite).
+pub fn validate_e2b_paused_retention_days(days: u64) -> Result<u64, String> {
+    if !(MIN_E2B_PAUSED_RETENTION_DAYS..=MAX_E2B_PAUSED_RETENTION_DAYS).contains(&days) {
+        return Err(format!(
+            "`paused_retention_days` ({days}) must be between {MIN_E2B_PAUSED_RETENTION_DAYS} \
+             and {MAX_E2B_PAUSED_RETENTION_DAYS} days (omit for indefinite retention)"
+        ));
+    }
+    Ok(days)
 }
 
 /// Validate a `boat.dev` organization selector (`X-Boat-Org` header value: org id `team_...`,
@@ -639,6 +736,17 @@ pub enum RigProviderConfig {
         #[serde(default)]
         snapshot_ttl_days: Option<u64>,
     },
+    E2b {
+        api_key: Option<SecretSource>,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        api_url: Option<String>,
+        #[serde(default)]
+        sandbox_url: Option<String>,
+        #[serde(default)]
+        paused_retention_days: Option<u64>,
+    },
 }
 
 /// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
@@ -672,6 +780,7 @@ impl RigConfig {
             RigProviderConfig::Boat { .. } => "boat",
             RigProviderConfig::Cloudflare { .. } => "cloudflare",
             RigProviderConfig::Modal { .. } => "modal",
+            RigProviderConfig::E2b { .. } => "e2b",
         }
     }
 
@@ -688,6 +797,7 @@ impl RigConfig {
                 | RigProviderConfig::Boat { .. }
                 | RigProviderConfig::Cloudflare { .. }
                 | RigProviderConfig::Modal { .. }
+                | RigProviderConfig::E2b { .. }
         )
     }
 
@@ -796,6 +906,31 @@ impl RigConfig {
                 } else {
                     parts.push(format!("{id_desc},{sec_desc}"));
                 }
+                format!("{url} ({})", parts.join(", "))
+            }
+            RigProviderConfig::E2b {
+                api_key,
+                domain,
+                api_url,
+                sandbox_url,
+                paused_retention_days,
+            } => {
+                let dom = domain.as_deref().unwrap_or(DEFAULT_E2B_DOMAIN);
+                let url = api_url
+                    .clone()
+                    .unwrap_or_else(|| format!("https://api.{dom}"));
+                let key_desc = effective_e2b_api_key_source(api_key.as_ref()).descriptor();
+                let mut parts = Vec::new();
+                if domain.is_some() {
+                    parts.push(format!("domain={dom}"));
+                }
+                if let Some(sb) = sandbox_url {
+                    parts.push(format!("sandbox_url={sb}"));
+                }
+                if let Some(days) = paused_retention_days {
+                    parts.push(format!("retention={days}d"));
+                }
+                parts.push(key_desc);
                 format!("{url} ({})", parts.join(", "))
             }
         }
@@ -961,8 +1096,107 @@ impl RigConfig {
                     runtime.as_str(),
                 )
             }
+            RigProviderConfig::E2b {
+                api_key,
+                domain,
+                api_url,
+                sandbox_url,
+                paused_retention_days,
+            } => {
+                let (eff_domain, eff_api_url, eff_sandbox_url) = resolve_e2b_endpoint(
+                    domain.as_deref(),
+                    api_url.as_deref(),
+                    sandbox_url.as_deref(),
+                    runtime_env,
+                )
+                .unwrap_or_else(|_| {
+                    let d = domain
+                        .as_deref()
+                        .or(runtime_env.e2b_domain_env.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_E2B_DOMAIN)
+                        .to_string();
+                    let a = api_url
+                        .as_deref()
+                        .or(runtime_env.e2b_api_url_env.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("https://api.{d}"));
+                    let s = sandbox_url
+                        .as_deref()
+                        .or(runtime_env.e2b_sandbox_url_env.as_deref())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    (d, a, s)
+                });
+                let sb = eff_sandbox_url.as_deref().unwrap_or("default");
+                let ret = paused_retention_days
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "indefinite".to_string());
+                let idle = self
+                    .idle_minutes
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let key_desc = effective_e2b_api_key_source(api_key.as_ref()).descriptor();
+                format!("e2b:{eff_domain}:{eff_api_url}:{sb}:ret={ret}:idle={idle}:{key_desc}")
+            }
         }
     }
+}
+
+/// Resolve and validate effective E2B `(domain, api_url, sandbox_url)` applying explicit Rig
+/// fields, caller environment fallbacks (`E2B_DOMAIN` / `E2B_API_URL` / `E2B_SANDBOX_URL`),
+/// and defaults.
+pub fn resolve_e2b_endpoint(
+    domain: Option<&str>,
+    api_url: Option<&str>,
+    sandbox_url: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<(String, String, Option<String>), OffrigError> {
+    let eff_domain = match domain {
+        Some(d) => validate_e2b_domain(d).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .e2b_domain_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => validate_e2b_domain(raw)
+                .map_err(|msg| OffrigError::Config(format!("invalid {ENV_E2B_DOMAIN}: {msg}")))?,
+            None => DEFAULT_E2B_DOMAIN.to_string(),
+        },
+    };
+    let eff_api_url = match api_url {
+        Some(u) => normalize_e2b_api_url(u).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .e2b_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_e2b_api_url(raw)
+                .map_err(|msg| OffrigError::Config(format!("invalid {ENV_E2B_API_URL}: {msg}")))?,
+            None => format!("https://api.{eff_domain}"),
+        },
+    };
+    let eff_sandbox_url = match sandbox_url {
+        Some(u) => Some(normalize_e2b_sandbox_url(u).map_err(OffrigError::Config)?),
+        None => match runtime_env
+            .e2b_sandbox_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(normalize_e2b_sandbox_url(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_E2B_SANDBOX_URL}: {msg}"))
+            })?),
+            None => None,
+        },
+    };
+    Ok((eff_domain, eff_api_url, eff_sandbox_url))
 }
 
 /// Resolve and validate effective `boat.dev` `(api_url, org)` applying explicit Rig fields,
@@ -1439,6 +1673,7 @@ impl ResolvedConfig {
                     RigProviderConfig::Boat { .. } => "Boat",
                     RigProviderConfig::Cloudflare { .. } => "Cloudflare",
                     RigProviderConfig::Modal { .. } => "Modal",
+                    RigProviderConfig::E2b { .. } => "E2B",
                     _ => rig.provider_kind(),
                 };
                 return Err(OffrigError::Config(format!(
@@ -1477,6 +1712,10 @@ impl ResolvedConfig {
                 )));
             }
         }
+        if matches!(rig.provider, RigProviderConfig::E2b { .. }) {
+            let eff_idle = self.effective_idle_minutes(&rig);
+            validate_e2b_idle_minutes(eff_idle, &rig.name).map_err(OffrigError::Config)?;
+        }
         Ok(rig)
     }
 
@@ -1487,7 +1726,8 @@ impl ResolvedConfig {
             RigProviderConfig::Local { .. } => DEFAULT_LOCAL_IDLE_MINUTES,
             RigProviderConfig::Ssh { .. }
             | RigProviderConfig::Daytona { .. }
-            | RigProviderConfig::Boat { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
+            | RigProviderConfig::Boat { .. }
+            | RigProviderConfig::E2b { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
             RigProviderConfig::Cloudflare { .. } => DEFAULT_CLOUDFLARE_IDLE_MINUTES,
             RigProviderConfig::Modal { .. } => DEFAULT_MODAL_IDLE_MINUTES,
         };
@@ -1700,6 +1940,9 @@ struct RigConfigFile {
     regions: Option<Spanned<Vec<Spanned<String>>>>,
     arch: Option<Spanned<String>>,
     snapshot_ttl_days: Option<Spanned<u64>>,
+    domain: Option<Spanned<String>>,
+    sandbox_url: Option<Spanned<String>>,
+    paused_retention_days: Option<Spanned<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2101,12 +2344,45 @@ fn reject_hosted_only_fields(
                 path,
                 src,
                 pos,
-                format!("`rigs.{name}.{field}` is only valid for providers `daytona` and `boat`"),
+                format!(
+                    "`rigs.{name}.{field}` is only valid for providers `daytona`, `boat`, and `e2b`"
+                ),
             ));
         }
     }
     reject_daytona_only_fields(path, src, name, inner)?;
     reject_boat_only_fields(path, src, name, inner)?;
+    reject_e2b_only_fields(path, src, name, inner)?;
+    Ok(())
+}
+
+fn reject_e2b_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let checks: [(&str, Option<usize>); 3] = [
+        ("domain", inner.domain.as_ref().map(|v| v.span().start)),
+        (
+            "sandbox_url",
+            inner.sandbox_url.as_ref().map(|v| v.span().start),
+        ),
+        (
+            "paused_retention_days",
+            inner.paused_retention_days.as_ref().map(|v| v.span().start),
+        ),
+    ];
+    for (field, span_start) in checks {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for provider `e2b`"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2357,6 +2633,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
                 reject_boat_only_fields(path, src, name, inner)?;
+                reject_e2b_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -2411,6 +2688,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_daytona_only_fields(path, src, name, inner)?;
                 reject_cloudflare_only_fields(path, src, name, inner)?;
                 reject_modal_only_fields(path, src, name, inner)?;
+                reject_e2b_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -2742,13 +3020,98 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
             }
+            "e2b" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!("`rigs.{name}.allow_host_docker` is not valid for provider `e2b`"),
+                    ));
+                }
+                reject_daytona_only_fields(path, src, name, inner)?;
+                reject_boat_only_fields(path, src, name, inner)?;
+                reject_cloudflare_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
+                if let Some(api_key) = &inner.api_key {
+                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
+                }
+                if let Some(domain) = &inner.domain
+                    && let Err(msg) = validate_e2b_domain(domain.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        domain.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(api_url) = &inner.api_url
+                    && let Err(msg) = normalize_e2b_api_url(api_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(sb_url) = &inner.sandbox_url
+                    && let Err(msg) = normalize_e2b_sandbox_url(sb_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        sb_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(days) = &inner.paused_retention_days
+                    && let Err(msg) = validate_e2b_paused_retention_days(*days.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        days.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(idle) = &inner.idle_minutes
+                    && let Err(msg) = validate_e2b_idle_minutes(*idle.get_ref(), name)
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        idle.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+            }
             other => {
                 return Err(spanned_error(
                     path,
                     src,
                     inner.provider.span().start,
                     format!(
-                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", or \"modal\")"
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", or \"e2b\")"
                     ),
                 ));
             }
@@ -3162,6 +3525,19 @@ impl ConfigLayerMerger {
                         .unwrap_or_default(),
                     arch: rig.arch.and_then(|s| TargetArch::parse(s.get_ref())),
                     snapshot_ttl_days: rig.snapshot_ttl_days.map(Spanned::into_inner),
+                },
+                "e2b" => RigProviderConfig::E2b {
+                    api_key: rig.api_key.map(|s| secret_def_to_source(s.into_inner())),
+                    domain: rig.domain.map(|s| {
+                        validate_e2b_domain(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    api_url: rig.api_url.map(|s| {
+                        normalize_e2b_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    sandbox_url: rig.sandbox_url.map(|s| {
+                        normalize_e2b_sandbox_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    paused_retention_days: rig.paused_retention_days.map(Spanned::into_inner),
                 },
                 other => {
                     return Err(spanned_error(
@@ -4262,11 +4638,11 @@ LOCAL_ONLY = true
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_key = { env = \"K\" }\n",
-            "only valid for providers `daytona` and `boat`",
+            "only valid for providers `daytona`, `boat`, and `e2b`",
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_url = \"https://daytona.example/api\"\n",
-            "only valid for providers `daytona` and `boat`",
+            "only valid for providers `daytona`, `boat`, and `e2b`",
         );
         check_err(
             "[rigs.local]\nprovider = \"local\"\ntarget = \"us\"\n",
@@ -4275,6 +4651,42 @@ LOCAL_ONLY = true
         check_err(
             "[rigs.daytona]\nprovider = \"daytona\"\norg = \"personal\"\n",
             "only valid for provider `boat`",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\ndomain = \"e2b.internal\"\n",
+            "only valid for provider `e2b`",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\nsandbox_url = \"https://sbx.e2b.internal\"\n",
+            "only valid for provider `e2b`",
+        );
+        check_err(
+            "[rigs.daytona]\nprovider = \"daytona\"\npaused_retention_days = 14\n",
+            "only valid for provider `e2b`",
+        );
+        check_err(
+            "[rigs.e2b]\nprovider = \"e2b\"\nallow_host_docker = true\n",
+            "not valid for provider `e2b`",
+        );
+        check_err(
+            "[rigs.e2b]\nprovider = \"e2b\"\nidle_minutes = 0\n",
+            "1..=1440",
+        );
+        check_err(
+            "[rigs.e2b]\nprovider = \"e2b\"\nidle_minutes = 1441\n",
+            "1440",
+        );
+        check_err(
+            "[rigs.e2b]\nprovider = \"e2b\"\npaused_retention_days = 0\n",
+            "between 1 and 36500",
+        );
+        check_err(
+            "[rigs.e2b]\nprovider = \"e2b\"\ndomain = \"https://e2b.app\"\n",
+            "bare hostname",
+        );
+        check_err(
+            "[rigs.e2b]\nprovider = \"e2b\"\nsandbox_url = \"ftp://sbx.example.com\"\n",
+            "https://",
         );
         check_err(
             "[rigs.boat]\nprovider = \"boat\"\nallow_host_docker = true\n",

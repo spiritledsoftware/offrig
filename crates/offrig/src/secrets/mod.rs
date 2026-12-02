@@ -30,6 +30,9 @@ pub const DEFAULT_MODAL_TOKEN_ID_ENV: &str = "MODAL_TOKEN_ID";
 /// Default Modal token secret environment variable when `[rigs.<name>].token_secret` is omitted.
 pub const DEFAULT_MODAL_TOKEN_SECRET_ENV: &str = "MODAL_TOKEN_SECRET";
 
+/// Default E2B API key environment variable when `[rigs.<name>].api_key` is omitted.
+pub const DEFAULT_E2B_API_KEY_ENV: &str = "E2B_API_KEY";
+
 /// Default maximum secret payload size in bytes (`64 KiB`).
 pub const DEFAULT_MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_SECRET_BYTES`].
@@ -290,6 +293,13 @@ pub fn effective_boat_api_key_source(configured: Option<&SecretSource>) -> Secre
 pub fn effective_cloudflare_token_source(configured: Option<&SecretSource>) -> SecretSource {
     configured.cloned().unwrap_or_else(|| SecretSource::Env {
         var: DEFAULT_CLOUDFLARE_TOKEN_ENV.to_string(),
+    })
+}
+
+/// Resolve the default [`SecretSource`] for an E2B **Rig**'s `api_key`.
+pub fn effective_e2b_api_key_source(configured: Option<&SecretSource>) -> SecretSource {
+    configured.cloned().unwrap_or_else(|| SecretSource::Env {
+        var: DEFAULT_E2B_API_KEY_ENV.to_string(),
     })
 }
 

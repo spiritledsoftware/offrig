@@ -108,7 +108,7 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        let slots: [Option<&crate::secrets::SecretValue>; 7] = [
+        let slots: [Option<&crate::secrets::SecretValue>; 8] = [
             runtime_env.daytona_api_key.as_ref(),
             runtime_env.boat_api_key.as_ref(),
             runtime_env.cloudflare_token.as_ref(),
@@ -116,6 +116,7 @@ impl DefaultProviderFactory {
             runtime_env.cloudflare_cf_access_client_secret.as_ref(),
             runtime_env.modal_token_id.as_ref(),
             runtime_env.modal_token_secret.as_ref(),
+            runtime_env.e2b_api_key.as_ref(),
         ];
         if slots.iter().all(Option::is_none) {
             return None;

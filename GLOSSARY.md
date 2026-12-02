@@ -9,7 +9,7 @@ One configured remote or local compute target (`daytona`, `homelab`, `local`), c
 _Avoid_: target, backend, host, cluster
 
 **Provider**:
-The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
+The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
 _Avoid_: driver, adapter, platform
 
 **Sandbox**:

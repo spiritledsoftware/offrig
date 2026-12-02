@@ -13,9 +13,10 @@ use crate::config::{
     BoatMachineType, DEFAULT_SSH_DOCKER_SOCKET, MAX_BOAT_IDLE_MINUTES, MAX_MODAL_IDLE_MINUTES,
     ModalRuntime, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
     normalize_boat_api_url, normalize_cloudflare_url, normalize_daytona_api_url,
-    normalize_modal_server_url, validate_boat_org, validate_cloudflare_default_disk_mib,
-    validate_daytona_target, validate_modal_environment, validate_rig_name, validate_socket_path,
-    validate_ssh_host,
+    normalize_e2b_api_url, normalize_e2b_sandbox_url, normalize_modal_server_url,
+    validate_boat_org, validate_cloudflare_default_disk_mib, validate_daytona_target,
+    validate_e2b_domain, validate_e2b_idle_minutes, validate_e2b_paused_retention_days,
+    validate_modal_environment, validate_rig_name, validate_socket_path, validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::deploy::cloudflare::CloudflareGatewayDeployer;
@@ -101,6 +102,12 @@ pub struct RigListEntry {
     pub arch: Option<TargetArch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_ttl_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_retention_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,6 +352,9 @@ pub async fn run_rig_with_state_dir(
             api_key_env,
             api_key_file,
             api_url,
+            domain,
+            sandbox_url,
+            paused_retention_days,
             target,
             auto_stop_minutes,
             auto_archive_days,
@@ -391,6 +401,9 @@ pub async fn run_rig_with_state_dir(
                     api_key_env: api_key_env.as_deref(),
                     api_key_file: api_key_file.as_deref(),
                     api_url: api_url.as_deref(),
+                    domain: domain.as_deref(),
+                    sandbox_url: sandbox_url.as_deref(),
+                    paused_retention_days: *paused_retention_days,
                     target: target.as_deref(),
                     auto_stop_minutes: *auto_stop_minutes,
                     auto_archive_days: *auto_archive_days,
@@ -913,6 +926,9 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
         regions: None,
         arch: None,
         snapshot_ttl_days: None,
+        domain: None,
+        sandbox_url: None,
+        paused_retention_days: None,
     };
     match rig.provider {
         RigProviderConfig::Daytona {
@@ -980,6 +996,19 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
             entry.arch = arch;
             entry.snapshot_ttl_days = snapshot_ttl_days;
         }
+        RigProviderConfig::E2b {
+            api_key,
+            domain,
+            api_url,
+            sandbox_url,
+            paused_retention_days,
+        } => {
+            entry.api_key_source = api_key.as_ref().map(SecretSource::descriptor);
+            entry.domain = domain;
+            entry.api_url = api_url;
+            entry.sandbox_url = sandbox_url;
+            entry.paused_retention_days = paused_retention_days;
+        }
         RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
     }
     entry
@@ -995,6 +1024,9 @@ struct RigAddParams<'a> {
     api_key_env: Option<&'a str>,
     api_key_file: Option<&'a str>,
     api_url: Option<&'a str>,
+    domain: Option<&'a str>,
+    sandbox_url: Option<&'a str>,
+    paused_retention_days: Option<u64>,
     target: Option<&'a str>,
     auto_stop_minutes: Option<u64>,
     auto_archive_days: Option<u64>,
@@ -1221,6 +1253,7 @@ async fn run_rig_add(
                 ));
             }
             reject_boat_only_flags(&p, "daytona")?;
+            reject_e2b_only_flags(&p, "daytona")?;
             let api_key = parse_optional_secret_flag(
                 p.api_key_env,
                 p.api_key_file,
@@ -1281,6 +1314,7 @@ async fn run_rig_add(
             reject_daytona_only_flags(&p, "boat")?;
             reject_cloudflare_only_flags(&p, "boat")?;
             reject_modal_only_flags(&p, "boat")?;
+            reject_e2b_only_flags(&p, "boat")?;
             if let Some(idle) = p.idle_minutes
                 && idle > MAX_BOAT_IDLE_MINUTES
             {
@@ -1539,6 +1573,77 @@ async fn run_rig_add(
             }
             rig
         }
+        RigProviderArg::E2b => {
+            if p.host.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--host` is only valid with `--provider ssh`".to_string(),
+                ));
+            }
+            if p.socket.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
+                        .to_string(),
+                ));
+            }
+            if p.allow_host_docker {
+                return Err(OffrigError::Cli(
+                    "`--allow-host-docker` is not valid with `--provider e2b`".to_string(),
+                ));
+            }
+            reject_daytona_only_flags(&p, "e2b")?;
+            reject_boat_only_flags(&p, "e2b")?;
+            reject_cloudflare_only_flags(&p, "e2b")?;
+            reject_modal_only_flags(&p, "e2b")?;
+            if let Some(idle) = p.idle_minutes {
+                validate_e2b_idle_minutes(idle, p.name).map_err(OffrigError::Config)?;
+            }
+            let api_key = parse_optional_secret_flag(
+                p.api_key_env,
+                p.api_key_file,
+                "--api-key-env",
+                "--api-key-file",
+            )?;
+            let domain = match p.domain {
+                Some(raw) => Some(validate_e2b_domain(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let api_url = match p.api_url {
+                Some(raw) => Some(normalize_e2b_api_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let sandbox_url = match p.sandbox_url {
+                Some(raw) => Some(normalize_e2b_sandbox_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            if let Some(days) = p.paused_retention_days {
+                validate_e2b_paused_retention_days(days).map_err(OffrigError::Config)?;
+            }
+            let rig = RigConfig {
+                name: p.name.to_string(),
+                provider: RigProviderConfig::E2b {
+                    api_key,
+                    domain,
+                    api_url,
+                    sandbox_url,
+                    paused_retention_days: p.paused_retention_days,
+                },
+                allow_host_docker: false,
+                idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
+            }
+            rig
+        }
     };
 
     let outcome = upsert_rig(config_path, &rig, p.set_default, p.force)?;
@@ -1684,16 +1789,36 @@ fn reject_modal_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), O
 fn reject_hosted_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
     if p.api_key_env.is_some() || p.api_key_file.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona` or `--provider boat`, not `{provider}`"
+            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, or `e2b`, not `{provider}`"
         )));
     }
     if p.api_url.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-url` is only valid with `--provider daytona` or `--provider boat`, not `{provider}`"
+            "`--api-url` is only valid with `--provider daytona`, `boat`, or `e2b`, not `{provider}`"
         )));
     }
     reject_daytona_only_flags(p, provider)?;
     reject_boat_only_flags(p, provider)?;
+    reject_e2b_only_flags(p, provider)?;
+    Ok(())
+}
+
+fn reject_e2b_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+    if p.domain.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--domain` is only valid with `--provider e2b`, not `{provider}`"
+        )));
+    }
+    if p.sandbox_url.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--sandbox-url` is only valid with `--provider e2b`, not `{provider}`"
+        )));
+    }
+    if p.paused_retention_days.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--paused-retention-days` is only valid with `--provider e2b`, not `{provider}`"
+        )));
+    }
     Ok(())
 }
 
@@ -2277,6 +2402,26 @@ pub async fn diagnose_rig_with_state_dir(
                 hint: None,
             });
         }
+        RigProviderConfig::E2b { .. } => {
+            checks.push(DoctorCheck {
+                id: "ssh_binary".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)".to_string(),
+                hint: None,
+            });
+        }
         RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
@@ -2304,6 +2449,7 @@ pub async fn diagnose_rig_with_state_dir(
     let is_boat = matches!(rig.provider, RigProviderConfig::Boat { .. });
     let is_cloudflare = matches!(rig.provider, RigProviderConfig::Cloudflare { .. });
     let is_modal = matches!(rig.provider, RigProviderConfig::Modal { .. });
+    let is_e2b = matches!(rig.provider, RigProviderConfig::E2b { .. });
     let mut provider_diag = ProviderDiagnostics::default();
     let caps_res = if ssh_ready {
         match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
@@ -2361,6 +2507,8 @@ pub async fn diagnose_rig_with_state_dir(
                 "Verify your Cloudflare Gateway `url`, bearer token (`OFFRIG_CLOUDFLARE_TOKEN` or `[rigs.<name>].token`), and optional Cloudflare Access credentials."
             } else if is_modal {
                 "Verify your Modal credentials (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `[rigs.<name>].token_id`/`token_secret`, or `~/.modal.toml`), `modal_environment`, and `server_url`."
+            } else if is_e2b {
+                "Verify your E2B API key (`E2B_API_KEY` or `[rigs.<name>].api_key`), `domain`, `api_url`, and `sandbox_url`."
             } else {
                 "Ensure Docker/Podman is running and accessible at the configured endpoint."
             };
@@ -2460,6 +2608,9 @@ pub async fn diagnose_rig_with_state_dir(
                     "host=unsupported (hosted cloud Sandbox)".to_string()
                 } else if c.runtime_kind == ContainerRuntimeKind::Boat {
                     "host=unsupported (hosted KVM VM; uses VM-native Docker for dind)".to_string()
+                } else if c.runtime_kind == ContainerRuntimeKind::E2b {
+                    "host=unsupported (hosted Firecracker microVM; uses VM-native Docker for dind)"
+                        .to_string()
                 } else {
                     "host=unsupported (non-Unix transport)".to_string()
                 }
@@ -2707,6 +2858,9 @@ mod tests {
                 api_key_env: Some("OFFRIG_UNSET_DAYTONA_TEST_KEY".to_string()),
                 api_key_file: None,
                 api_url: Some("https://daytona.example/api/".to_string()),
+                domain: None,
+                sandbox_url: None,
+                paused_retention_days: None,
                 target: Some("us".to_string()),
                 auto_stop_minutes: Some(15),
                 auto_archive_days: Some(7),
@@ -2989,6 +3143,9 @@ echo "OK:{mock_sock}"
                 api_key_env: None,
                 api_key_file: None,
                 api_url: None,
+                domain: None,
+                sandbox_url: None,
+                paused_retention_days: None,
                 target: None,
                 auto_stop_minutes: None,
                 auto_archive_days: None,

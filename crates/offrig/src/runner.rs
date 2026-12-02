@@ -1761,7 +1761,9 @@ fn detect_resource_drift_warning(
         ));
         wanted_parts.push(format!("memory_mib={want_mem}"));
     }
-    let tracks_disk = caps.max_disk_mib.is_some() || sb.resources.disk_mib.is_some();
+    let tracks_disk = caps.max_disk_mib.is_some()
+        || sb.resources.disk_mib.is_some()
+        || provider.tracks_disk_resources();
     if tracks_disk
         && let Some(want_disk) = normalized.disk_mib
         && sb.resources.disk_mib != Some(want_disk)
