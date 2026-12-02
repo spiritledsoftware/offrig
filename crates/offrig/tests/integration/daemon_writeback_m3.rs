@@ -1020,3 +1020,376 @@ async fn daemon_pool_watch_lru_never_evicts_active_worktrees_and_digest_hook_wor
         "new Worktree wt3 must be registered: {watched_hashes:?}"
     );
 }
+
+#[tokio::test]
+async fn daemon_client_idle_stop_drains_before_self_exit_and_pushes_supervisor_headstart() {
+    let tmp = TempDir::new("client-idle-stop");
+    let wt = tmp.path().join("wt");
+    let fake_root = tmp.path().join("fake");
+    let daemon_dir = tmp.path().join("daemon");
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&fake_root).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::write(wt.join("offrig.toml"), "[resources]\nidle_minutes = 5\n").unwrap();
+
+    // 1. `--no-daemon` pushes exact `idle_minutes = 5` to CreateSandboxReq / supervisor.
+    let no_daemon_provider =
+        FakeProvider::new(offrigd_bin(), fake_root.join("nodaemon")).with_client_idle_stop(true);
+    let cfg = load_isolated_config(&wt);
+    let layout = WorktreeLayout::discover(&wt).unwrap();
+    let mut args = base_run_args();
+    args.no_daemon = true;
+    let out = run_with_provider_and_config(
+        &no_daemon_provider,
+        &cfg,
+        &layout,
+        &args,
+        &["true".into()],
+        non_interactive_io(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        no_daemon_provider.recorded_create_idle_minutes(),
+        vec![Some(5)],
+        "--no-daemon must push exact idle_minutes"
+    );
+
+    // 2. Daemon-proxied Run pushes `idle_minutes + 1` (6) to supervisor, keeps daemon alive
+    //    past its own short idle_timeout until `stop_sandbox_on_idle` fires, then self-exits.
+    let provider = Arc::new(
+        FakeProvider::new(offrigd_bin(), fake_root.join("daemon")).with_client_idle_stop(true),
+    );
+    let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
+        &provider,
+    )
+        as Arc<dyn Provider>));
+    let mut dcfg = make_daemon_config(&daemon_dir, "idle-stop-digest", 1);
+    dcfg.idle_timeout = Duration::from_millis(120);
+    let server = BoundDaemonServer::bind(dcfg.clone(), factory)
+        .unwrap()
+        .expect("bind daemon");
+    // Scale 1 "minute" = 50ms -> idle_minutes=5 => 250ms (> daemon idle_timeout 120ms).
+    server
+        .pool()
+        .set_client_idle_test_timings(Duration::from_millis(50), Duration::from_millis(20));
+    let serve_task = tokio::spawn(async move { server.serve().await });
+
+    let mut run_args = base_run_args();
+    run_args.no_daemon = false;
+    let stream = match connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon"),
+    };
+    let req = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args,
+        &["true".into()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res = run_via_daemon_stream(stream, &run_args, req, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(
+        provider.recorded_create_idle_minutes(),
+        vec![Some(6)],
+        "daemon-proxied Run must push idle_minutes + 1 head start"
+    );
+
+    // After 160ms (> daemon idle_timeout 120ms, < client idle stop 250ms), daemon must STILL be alive!
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        !serve_task.is_finished(),
+        "daemon must stay alive while client-idle-stop slot is armed"
+    );
+    assert!(
+        provider.idle_stop_calls().is_empty(),
+        "stop_sandbox_on_idle should not have fired yet"
+    );
+
+    // Wait for client idle stop to fire AND daemon to cleanly self-exit once drained.
+    tokio::time::timeout(Duration::from_secs(3), serve_task)
+        .await
+        .expect("daemon should self-exit after client idle-stop drains")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        provider.idle_stop_calls().len(),
+        1,
+        "stop_sandbox_on_idle should have fired once"
+    );
+    let sandboxes = provider
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(sandboxes.len(), 1);
+    assert_eq!(sandboxes[0].state, offrig::provider::SandboxState::Stopped);
+}
+
+#[tokio::test]
+async fn daemon_client_idle_stop_backoff_disarms_and_explicit_stop_exits_immediately() {
+    let tmp = TempDir::new("cib");
+    let wt = tmp.path().join("wt");
+    let fake_root = tmp.path().join("f");
+    let daemon_dir1 = tmp.path().join("d1");
+    let daemon_dir2 = tmp.path().join("d2");
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&fake_root).unwrap();
+    fs::create_dir_all(&daemon_dir1).unwrap();
+    fs::create_dir_all(&daemon_dir2).unwrap();
+    fs::write(wt.join("offrig.toml"), "[resources]\nidle_minutes = 1\n").unwrap();
+
+    let cfg = load_isolated_config(&wt);
+    let layout = WorktreeLayout::discover(&wt).unwrap();
+
+    // 1. 5 consecutive failures disarm the timer so the daemon self-exits instead of pinning forever.
+    let provider1 = Arc::new(
+        FakeProvider::new(offrigd_bin(), fake_root.join("d1")).with_client_idle_stop(true),
+    );
+    provider1.set_idle_stop_failures(10);
+    let factory1: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
+        &provider1,
+    )
+        as Arc<dyn Provider>));
+    let mut dcfg1 = make_daemon_config(&daemon_dir1, "backoff-digest", 1);
+    dcfg1.idle_timeout = Duration::from_millis(80);
+    let server1 = BoundDaemonServer::bind(dcfg1.clone(), factory1)
+        .unwrap()
+        .expect("bind daemon1");
+    server1
+        .pool()
+        .set_client_idle_test_timings(Duration::from_millis(30), Duration::from_millis(10));
+    let task1 = tokio::spawn(async move { server1.serve().await });
+
+    let run_args1 = base_run_args();
+    let stream1 = match connect_or_start_with_spawner(&dcfg1, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon1"),
+    };
+    let req1 = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args1,
+        &["true".into()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res1 = run_via_daemon_stream(stream1, &run_args1, req1, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res1.exit_code, 0);
+
+    tokio::time::timeout(Duration::from_secs(4), task1)
+        .await
+        .expect("daemon should disarm after 5 failures and self-exit")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        provider1.idle_stop_calls().len(),
+        5,
+        "must stop retrying and disarm after 5 consecutive failures"
+    );
+
+    // 2. Explicit `offrig daemon stop` exits immediately even with a long armed client-idle-stop slot.
+    let provider2 = Arc::new(
+        FakeProvider::new(offrigd_bin(), fake_root.join("d2")).with_client_idle_stop(true),
+    );
+    let factory2: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
+        &provider2,
+    )
+        as Arc<dyn Provider>));
+    let dcfg2 = make_daemon_config(&daemon_dir2, "stop-digest", 30);
+    let server2 = BoundDaemonServer::bind(dcfg2.clone(), factory2)
+        .unwrap()
+        .expect("bind daemon2");
+    // Normal 60s unit => armed for 60s.
+    let task2 = tokio::spawn(async move { server2.serve().await });
+
+    let run_args2 = base_run_args();
+    let stream2 = match connect_or_start_with_spawner(&dcfg2, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon2"),
+    };
+    let req2 = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args2,
+        &["true".into()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res2 = run_via_daemon_stream(stream2, &run_args2, req2, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res2.exit_code, 0);
+
+    assert!(stop_daemon(&dcfg2).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), task2)
+        .await
+        .expect("explicit daemon stop must exit immediately even when client-idle-stop is armed")
+        .unwrap()
+        .unwrap();
+    assert!(provider2.idle_stop_calls().is_empty());
+}
+
+#[tokio::test]
+async fn daemon_client_idle_stop_serializes_concurrent_run_and_reconcile_retains_active_provider() {
+    use offrig::daemon::pool::DaemonPool;
+
+    let tmp = TempDir::new("cis");
+    let wt = tmp.path().join("wt");
+    let fake_root = tmp.path().join("f");
+    let daemon_dir = tmp.path().join("d");
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&fake_root).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::write(wt.join("offrig.toml"), "[resources]\nidle_minutes = 1\n").unwrap();
+
+    // 1. `reconcile_rig_endpoint` retains `rig_providers` for an active slot on an old fingerprint
+    //    so its client-idle-stop timer still fires once the active Run completes.
+    let pool = DaemonPool::new(4);
+    pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(10));
+    let old_prov = Arc::new(
+        FakeProvider::new(offrigd_bin(), fake_root.join("rec")).with_client_idle_stop(true),
+    );
+    pool.register_rig_provider("m", "fp-old", Arc::clone(&old_prov) as Arc<dyn Provider>)
+        .await;
+    let slot = pool
+        .get_or_create_slot("m", "fp-old", "sb-old", "wt1")
+        .await;
+    slot.configure_client_idle_stop(Some(Duration::from_millis(10)))
+        .await;
+    let run_guard = pool.begin_run(Some(Arc::clone(&slot)));
+    pool.reconcile_rig_endpoint("m", "fp-new").await;
+    drop(run_guard);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    pool.drive_client_idle_stops().await;
+    // Wait briefly for the spawned stop_sandbox_on_idle task to run.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while old_prov.idle_stop_calls().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        old_prov.idle_stop_calls(),
+        vec!["sb-old".to_string()],
+        "reconcile_rig_endpoint must retain rig_providers for active slots"
+    );
+
+    // 2. Concurrent incoming Run for the same Worktree while `stop_sandbox_on_idle` is in flight
+    //    serializes behind the in-flight idle stop, restarts the Sandbox, and succeeds!
+    let provider = Arc::new(
+        FakeProvider::new(offrigd_bin(), fake_root.join("ser")).with_client_idle_stop(true),
+    );
+    provider.set_idle_stop_delay(Some(Duration::from_millis(300)));
+    let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
+        &provider,
+    )
+        as Arc<dyn Provider>));
+    let dcfg = make_daemon_config(&daemon_dir, "ser-digest", 30);
+    let server = BoundDaemonServer::bind(dcfg.clone(), factory)
+        .unwrap()
+        .expect("bind daemon");
+    server
+        .pool()
+        .set_client_idle_test_timings(Duration::from_millis(40), Duration::from_millis(10));
+    let serve_task = tokio::spawn(async move { server.serve().await });
+
+    let cfg = load_isolated_config(&wt);
+    let layout = WorktreeLayout::discover(&wt).unwrap();
+    let run_args = base_run_args();
+
+    // Run 1 starts the Sandbox and arms client-idle-stop (40ms).
+    let stream1 = match connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon"),
+    };
+    let req1 = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args,
+        &["true".into()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res1 = run_via_daemon_stream(stream1, &run_args, req1, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res1.exit_code, 0);
+
+    // Wait until `stop_sandbox_on_idle` is actively in flight (inside its 300ms delay).
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while provider.idle_stop_calls().is_empty() && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        provider.idle_stop_calls().len(),
+        1,
+        "expected stop_sandbox_on_idle to be in flight"
+    );
+
+    // Dispatch Run 2 immediately while idle stop is still mid-flight!
+    let t_run2 = std::time::Instant::now();
+    let stream2 = match connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon for Run 2"),
+    };
+    let req2 = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args,
+        &["/bin/sh".into(), "-c".into(), "echo concurrent-ok".into()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res2 = run_via_daemon_stream(stream2, &run_args, req2, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res2.exit_code, 0, "stderr={:?}", res2.report.stderr);
+    assert!(
+        t_run2.elapsed() >= Duration::from_millis(150),
+        "Run 2 should serialize behind in-flight stop_sandbox_on_idle (elapsed={:?})",
+        t_run2.elapsed()
+    );
+    let sandboxes = provider
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(sandboxes.len(), 1);
+    assert_eq!(
+        sandboxes[0].state,
+        offrig::provider::SandboxState::Running,
+        "Sandbox must be Running after serialized Run 2 completes"
+    );
+
+    assert!(stop_daemon(&dcfg).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("daemon stop")
+        .unwrap()
+        .unwrap();
+}

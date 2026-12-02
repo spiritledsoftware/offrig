@@ -303,6 +303,68 @@ fn build_rig_table(rig: &RigConfig) -> Table {
                 table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
             }
         }
+        RigProviderConfig::Modal {
+            app,
+            modal_environment,
+            profile,
+            server_url,
+            token_id,
+            token_secret,
+            runtime,
+            gpu,
+            regions,
+            arch,
+            snapshot_ttl_days,
+        } => {
+            table["provider"] = value("modal");
+            if let Some(a) = app {
+                table["app"] = value(a.as_str());
+            }
+            if let Some(env_name) = modal_environment {
+                table["modal_environment"] = value(env_name.as_str());
+            }
+            if let Some(p) = profile {
+                table["profile"] = value(p.as_str());
+            }
+            if let Some(url) = server_url {
+                table["server_url"] = value(url.as_str());
+            }
+            if let Some(id) = token_id {
+                table["token_id"] = Item::Value(Value::InlineTable(secret_source_inline_table(id)));
+            }
+            if let Some(sec) = token_secret {
+                table["token_secret"] =
+                    Item::Value(Value::InlineTable(secret_source_inline_table(sec)));
+            }
+            if *runtime != crate::config::ModalRuntime::Gvisor {
+                table["runtime"] = value(runtime.as_str());
+            }
+            if gpu.len() == 1 {
+                table["gpu"] = value(gpu[0].as_str());
+            } else if gpu.len() > 1 {
+                let mut arr = Array::new();
+                for g in gpu {
+                    arr.push(g.as_str());
+                }
+                table["gpu"] = Item::Value(Value::Array(arr));
+            }
+            if !regions.is_empty() {
+                let mut arr = Array::new();
+                for r in regions {
+                    arr.push(r.as_str());
+                }
+                table["regions"] = Item::Value(Value::Array(arr));
+            }
+            if let Some(a) = arch {
+                table["arch"] = value(a.as_str());
+            }
+            if let Some(ttl) = snapshot_ttl_days {
+                table["snapshot_ttl_days"] = value(i64::try_from(*ttl).unwrap_or(i64::MAX));
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
     }
     table
 }
@@ -650,5 +712,41 @@ cpu = 4 # inline comment
         let real_contents = fs::read_to_string(&real_path).unwrap();
         assert!(real_contents.contains("# real file"));
         assert!(real_contents.contains("default_rig = \"local\""));
+    }
+
+    #[test]
+    fn round_trips_modal_rig_with_gpu_list_and_secret_sources() {
+        let tmp = TempDir::new("modal-roundtrip");
+        let cfg_path = tmp.path.join("config.toml");
+
+        let modal_rig = RigConfig {
+            name: "ml".to_string(),
+            provider: RigProviderConfig::Modal {
+                app: Some("ml-offrig".to_string()),
+                modal_environment: Some("staging".to_string()),
+                profile: Some("team".to_string()),
+                server_url: Some("https://api.modal.com:443".to_string()),
+                token_id: Some(SecretSource::Env {
+                    var: "MODAL_ID_ML".to_string(),
+                }),
+                token_secret: Some(SecretSource::File {
+                    path: "~/.secrets/modal-ml".to_string(),
+                }),
+                runtime: crate::config::ModalRuntime::Gvisor,
+                gpu: vec!["H100".to_string(), "A100-80GB".to_string()],
+                regions: vec!["us-east".to_string()],
+                arch: Some(crate::provider::TargetArch::Aarch64),
+                snapshot_ttl_days: Some(30),
+            },
+            allow_host_docker: false,
+            idle_minutes: Some(10),
+            hold_cap_minutes: None,
+        };
+
+        upsert_rig(&cfg_path, &modal_rig, true, false).unwrap();
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let loaded = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+        assert_eq!(loaded.default_rig.as_deref(), Some("ml"));
+        assert_eq!(loaded.resolve_rig("ml").unwrap(), modal_rig);
     }
 }

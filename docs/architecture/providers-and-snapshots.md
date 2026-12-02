@@ -1,6 +1,6 @@
 # Providers, Three-Layer Snapshots, and Sandbox Lifecycle
 
-This document defines the `Provider` seam, the three v1 **Providers** (`local`, `ssh`, `daytona`), the three-layer copy-on-write **Snapshot** stack, drift/rebuild rules, nested Docker, and idle shutdown. See [`ADR-0003`](../adr/0003-oci-image-commits-and-provider-native-snapshots-for-three-layer-cow.md) and [`ADR-0006`](../adr/0006-cgroup-aware-memory-guard-and-self-stopping-idle-lifecycle-in-worker.md).
+This document defines the `Provider` seam, the **Providers** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`), the three-layer copy-on-write **Snapshot** stack, drift/rebuild rules, nested Docker, and idle shutdown. See [`ADR-0003`](../adr/0003-oci-image-commits-and-provider-native-snapshots-for-three-layer-cow.md), [`ADR-0006`](../adr/0006-cgroup-aware-memory-guard-and-self-stopping-idle-lifecycle-in-worker.md), and [`ADR-0018`](../adr/0018-modal-provider-grpc-tcr-snapshots-and-client-idle-stop.md).
 
 ## The `Provider` Seam
 
@@ -54,6 +54,15 @@ Direct Rust HTTP client (`reqwest`) against the Daytona REST API (`DAYTONA_API_U
 - **Sandbox (Layer 2):** Created from the matching **Deps Snapshot** (or **Base Snapshot**) with labels carrying `offrig.*` inventory metadata, configured CPU/memory/disk, and Daytona's native `autoStopInterval` and `autoArchiveInterval`.
 - **Worker stream (`open_worker_stream`):** Requests a short-lived SSH token via `POST /api/sandbox/{id}/ssh-access`, connects over `ssh -T -e none -o BatchMode=yes` to Daytona's SSH gateway, injects static `offrigd` if missing/mismatched, and runs `offrigd worker`.
 
+### `ModalProvider` (`modal`)
+
+Pure-Rust `tonic` gRPC client (`tls-ring`, zero user-deployed cloud code, zero `protoc`) speaking directly to Modal's control plane (`api.modal.com:443` with automatic fallback to `api.modal2.com:443`) and per-task Task Command Router (TCR). See [`../research/modal.md`](../research/modal.md) and [`ADR-0018`](../adr/0018-modal-provider-grpc-tcr-snapshots-and-client-idle-stop.md).
+
+- **Base Snapshot (Layer 0), Deps Snapshot (Layer 1), and Saved Snapshot:** Published as **Modal Named Images** (`offrig-base:<arch>-<env12>`, `offrig-deps-<repo8>:<arch>-<env12>-<lock12>`, `offrig-saved-<name>:<arch>-<env12|none>-<lock12|none>-<repo8|none>` with `1..=51` char **Saved Snapshot** names, defaulting to `ttl_seconds = -1`). All four `BaseImageSpec` variants (`CuratedDefault`, `CuratedDerived`, `CustomImage`, and self-contained/multi-stage `CustomDockerfile`) are supported on `linux/amd64` and `linux/arm64`.
+- **Sandbox (Layer 2) & Cross-Laptop Inventory:** Persistent **Sandboxes** use stable logical IDs (`offrig-sb-<worktree12>`) stored as per-Sandbox JSON files (`/sandboxes/<id>.json`) inside an unmounted Modal Volume v2 (`offrig-state-<app>`). Ephemeral `--isolated` and builder **Sandboxes** carry compact live tags only with zero Volume writes. CPU **Rigs** route to Modal V2 (`SandboxCreateV2`); user-local `[rigs.<name>].gpu` **Rigs** route to Modal V1 (`SandboxCreate`); `runtime = "vm"` enables stock `dockerd` (`supports_dind = true`, forbids `gpu`).
+- **Worker stream (`open_worker_stream`):** Bridges `BoxedStream` directly to TCR `TaskExecStart` + `TaskExecStdinWriteStream` + `TaskExecStdioRead` with offset-based recovery across JWT refreshes and Modal's 120-second idle stdin stream timeout (`TaskExecStdinStatus` + 1 MiB sliding replay ring), lazily streaming static `offrigd` via `--replace` as root and dropping privileges into the recorded runtime user.
+- **Client-orchestrated idle stop:** `uses_client_idle_stop()` returns `true` (default `idle_minutes = 5`). When the laptop is awake, the **Local daemon** runs `stop_sandbox_on_idle` (`probe-supervisor` → `secret-scan` → `TaskSnapshotFilesystem` → mid-snapshot activity re-check → `SandboxTerminate`). Unattended **Sandboxes** when the laptop sleeps are terminated by entrypoint `offrigd supervisor` (`idle_minutes + 1`) backed by Modal's `idle_timeout_secs = (idle_minutes + 2) * 60`.
+
 ## Three-Layer CoW Model and Drift Rules
 
 ```
@@ -82,8 +91,8 @@ Active **Worktree** **Sandboxes** are never silently wiped beneath an agent or d
 ## Nested Docker (`docker = "off" | "dind" | "host"`)
 
 - **`"off"` (default):** No Docker daemon or socket inside the **Sandbox**.
-- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (Daytona DinD snapshot profile on `daytona`; privileged/rootless DinD container setup on `local`/`ssh`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
-- **`"host"`:** Opt-in on `local` and `ssh` **Rigs** only, and only when the user's `~/.config/offrig/config.toml` explicitly sets `allow_host_docker = true` on that **Rig** ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)). Bind-mounts the host Docker socket and injects a unique `COMPOSE_PROJECT_NAME=offrig-<worktree_hash>` to avoid compose collisions. Refused cleanly with an actionable error on `daytona` or unpermitted **Rigs**.
+- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (`local`/`ssh`, Daytona DinD snapshot profile on `daytona`, VM-native Docker on `boat`, `--network=host` on `cloudflare`, and `runtime = "vm"` on `modal`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
+- **`"host"`:** Opt-in on `local` and `ssh` **Rigs** only, and only when the user's `~/.config/offrig/config.toml` explicitly sets `allow_host_docker = true` on that **Rig** ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)). Bind-mounts the host Docker socket and injects a unique `COMPOSE_PROJECT_NAME=offrig-<worktree_hash>` to avoid compose collisions. Refused cleanly with an actionable error on hosted cloud **Providers** or unpermitted **Rigs**.
 
 ## Idle Self-Stop and Hold Cap
 

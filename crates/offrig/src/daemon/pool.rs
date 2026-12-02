@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use offrig_protocol::{
     ClientHello, ClientInboundHandler, PROTOCOL_VERSION, ProtocolLimits, WorkerSession,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::config::RigConfig;
 use crate::daemon::ipc::PooledSessionStatus;
@@ -108,12 +108,14 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        let slots: [Option<&crate::secrets::SecretValue>; 5] = [
+        let slots: [Option<&crate::secrets::SecretValue>; 7] = [
             runtime_env.daytona_api_key.as_ref(),
             runtime_env.boat_api_key.as_ref(),
             runtime_env.cloudflare_token.as_ref(),
             runtime_env.cloudflare_cf_access_client_id.as_ref(),
             runtime_env.cloudflare_cf_access_client_secret.as_ref(),
+            runtime_env.modal_token_id.as_ref(),
+            runtime_env.modal_token_secret.as_ref(),
         ];
         if slots.iter().all(Option::is_none) {
             return None;
@@ -239,6 +241,10 @@ impl ProviderFactory for StaticProviderFactory {
     }
 }
 
+const CLIENT_IDLE_STOP_MAX_FAILURES: u32 = 5;
+const DEFAULT_CLIENT_IDLE_UNIT: Duration = Duration::from_secs(60);
+const DEFAULT_CLIENT_IDLE_BACKOFF_BASE: Duration = Duration::from_secs(15);
+
 struct SlotInner {
     session: Option<Arc<WorkerSession>>,
     remote_manifest_digest: Option<[u8; 32]>,
@@ -246,6 +252,9 @@ struct SlotInner {
     last_used_at: Instant,
     last_lease_refresh_at: Instant,
     lease_backoff_until: Option<Instant>,
+    client_idle_stop_timeout: Option<Duration>,
+    idle_stop_failures: u32,
+    idle_stop_backoff_until: Option<Instant>,
 }
 
 /// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
@@ -256,13 +265,16 @@ pub struct PooledSlot {
     pub worktree_hash: String,
     tunnels: Arc<TunnelManager>,
     git_bridge: Arc<DaemonGitCredentialBridge>,
-    /// Serializes establishing/reconnecting the underlying `WorkerSession`.
+    /// Serializes establishing/reconnecting the underlying `WorkerSession` (and client idle-stop teardown).
     connect_lock: Mutex<()>,
     /// Held ONLY across delta push and **Write-back** — NEVER during command execution.
     sync_gate: Mutex<()>,
     active_runs: AtomicUsize,
+    last_activity_at: Arc<StdMutex<Instant>>,
     lease_refresh_in_flight: Arc<AtomicBool>,
     last_lease_warn: Arc<StdMutex<Option<Instant>>>,
+    idle_stop_in_flight: Arc<AtomicBool>,
+    idle_stop_done: Arc<Notify>,
     inner: Mutex<SlotInner>,
 }
 
@@ -286,8 +298,11 @@ impl PooledSlot {
             connect_lock: Mutex::new(()),
             sync_gate: Mutex::new(()),
             active_runs: AtomicUsize::new(0),
+            last_activity_at: Arc::new(StdMutex::new(now)),
             lease_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             last_lease_warn: Arc::new(StdMutex::new(None)),
+            idle_stop_in_flight: Arc::new(AtomicBool::new(false)),
+            idle_stop_done: Arc::new(Notify::new()),
             inner: Mutex::new(SlotInner {
                 session: None,
                 remote_manifest_digest: None,
@@ -295,8 +310,53 @@ impl PooledSlot {
                 last_used_at: now,
                 last_lease_refresh_at: now,
                 lease_backoff_until: None,
+                client_idle_stop_timeout: None,
+                idle_stop_failures: 0,
+                idle_stop_backoff_until: None,
             }),
         }
+    }
+
+    pub fn touch_activity_now(&self) {
+        *self.last_activity_at.lock().expect("slot activity mutex") = Instant::now();
+    }
+
+    /// Arm, update, or disarm this slot's client-orchestrated idle-stop timer (`ADR-0018`).
+    pub async fn configure_client_idle_stop(&self, timeout: Option<Duration>) {
+        self.touch_activity_now();
+        let mut guard = self.inner.lock().await;
+        guard.client_idle_stop_timeout = timeout;
+        guard.idle_stop_failures = 0;
+        guard.idle_stop_backoff_until = None;
+        guard.last_used_at = Instant::now();
+    }
+
+    /// Return `true` when this slot has an armed client-idle-stop timer or an in-flight stop.
+    pub async fn has_armed_client_idle_stop(&self) -> bool {
+        if self.idle_stop_in_flight.load(Ordering::Acquire) {
+            return true;
+        }
+        let guard = self.inner.lock().await;
+        guard.client_idle_stop_timeout.is_some()
+    }
+
+    async fn wait_idle_stop_if_in_flight(&self) {
+        while self.idle_stop_in_flight.load(Ordering::Acquire) {
+            let notified = self.idle_stop_done.notified();
+            if !self.idle_stop_in_flight.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    fn effective_idle_elapsed_with_guard(&self, guard: &SlotInner) -> Duration {
+        let act_elapsed = self
+            .last_activity_at
+            .lock()
+            .expect("slot activity mutex")
+            .elapsed();
+        guard.last_used_at.elapsed().min(act_elapsed)
     }
 
     pub fn sandbox_key(&self) -> String {
@@ -478,8 +538,14 @@ impl PooledSlot {
         if self.active_runs() > 0 || self.active_tunnels() > 0 {
             return false;
         }
+        if self.idle_stop_in_flight.load(Ordering::Acquire) {
+            return false;
+        }
         let guard = self.inner.lock().await;
-        guard.last_used_at.elapsed() >= ttl
+        if guard.client_idle_stop_timeout.is_some() {
+            return false;
+        }
+        self.effective_idle_elapsed_with_guard(&guard) >= ttl
     }
 }
 
@@ -492,17 +558,20 @@ pub struct ActiveRunGuard {
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
         if let Some(ref slot) = self.slot {
+            slot.touch_activity_now();
             slot.active_runs.fetch_sub(1, Ordering::AcqRel);
         }
         self.global_active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+type SlotMap = HashMap<(String, String, String), Arc<PooledSlot>>;
+
 /// Shared daemon state holding warm `WorkerSession` slots, watched `WorktreeIndex` LRU,
 /// git object hash caches, shared tunnel manager, git credential bridge, and activity counters.
 pub struct DaemonPool {
     max_watches: usize,
-    slots: Mutex<HashMap<(String, String, String), Arc<PooledSlot>>>,
+    slots: Arc<Mutex<SlotMap>>,
     rig_providers: Mutex<HashMap<(String, String), Arc<dyn Provider>>>,
     watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
     git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
@@ -512,6 +581,8 @@ pub struct DaemonPool {
     active_runs: Arc<AtomicUsize>,
     last_activity_at: StdMutex<Instant>,
     started_at: Instant,
+    client_idle_unit: StdMutex<Duration>,
+    client_idle_backoff_base: StdMutex<Duration>,
 }
 
 impl DaemonPool {
@@ -519,7 +590,7 @@ impl DaemonPool {
         let now = Instant::now();
         Self {
             max_watches: max_watches.max(1),
-            slots: Mutex::new(HashMap::new()),
+            slots: Arc::new(Mutex::new(HashMap::new())),
             rig_providers: Mutex::new(HashMap::new()),
             watches: Mutex::new(HashMap::new()),
             git_caches: Mutex::new(HashMap::new()),
@@ -529,6 +600,212 @@ impl DaemonPool {
             active_runs: Arc::new(AtomicUsize::new(0)),
             last_activity_at: StdMutex::new(now),
             started_at: now,
+            client_idle_unit: StdMutex::new(DEFAULT_CLIENT_IDLE_UNIT),
+            client_idle_backoff_base: StdMutex::new(DEFAULT_CLIENT_IDLE_BACKOFF_BASE),
+        }
+    }
+
+    /// Override the unit duration per `idle_minutes` and base retry backoff for deterministic
+    /// offline tests of client-orchestrated idle stop (`ADR-0018`).
+    #[doc(hidden)]
+    pub fn set_client_idle_test_timings(&self, minute_unit: Duration, backoff_base: Duration) {
+        *self
+            .client_idle_unit
+            .lock()
+            .expect("client idle unit mutex") = minute_unit;
+        *self
+            .client_idle_backoff_base
+            .lock()
+            .expect("client idle backoff mutex") = backoff_base;
+    }
+
+    /// Convert a resolved `idle_minutes` value into a client-idle-stop [`Duration`] (`None` for `0`).
+    pub fn client_idle_duration(&self, idle_minutes: u64) -> Option<Duration> {
+        if idle_minutes == 0 {
+            return None;
+        }
+        let unit = *self
+            .client_idle_unit
+            .lock()
+            .expect("client idle unit mutex");
+        let mult = u32::try_from(idle_minutes).unwrap_or(u32::MAX);
+        Some(unit.saturating_mul(mult))
+    }
+
+    /// Return `true` if any pooled slot currently has an armed client-idle-stop timer or
+    /// an in-flight `stop_sandbox_on_idle` call (`ADR-0018`).
+    pub async fn has_armed_client_idle_stops(&self) -> bool {
+        let slot_list: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard.values().cloned().collect()
+        };
+        for slot in slot_list {
+            if slot.has_armed_client_idle_stop().await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Wait for any in-flight client-idle-stop on `(rig, worktree_hash)` to settle and
+    /// refresh idle timestamps on any remaining slots for that Worktree so a new Run
+    /// never races with a background idle stop (`ADR-0018`).
+    pub async fn wait_idle_stops_for_worktree(&self, rig: &str, worktree_hash: &str) {
+        let matching: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard
+                .values()
+                .filter(|s| s.rig == rig && s.worktree_hash == worktree_hash)
+                .cloned()
+                .collect()
+        };
+        for slot in matching {
+            slot.wait_idle_stop_if_in_flight().await;
+            slot.touch_activity_now();
+            let mut inner = slot.inner.lock().await;
+            inner.last_used_at = Instant::now();
+        }
+    }
+
+    /// Drive client-orchestrated idle stops for any pooled slots whose Provider advertises
+    /// [`Provider::uses_client_idle_stop`] and whose idle timer has elapsed (`ADR-0018`).
+    pub async fn drive_client_idle_stops(&self) {
+        let slot_list: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard.values().cloned().collect()
+        };
+        if slot_list.is_empty() {
+            return;
+        }
+        let providers: HashMap<(String, String), Arc<dyn Provider>> = {
+            let guard = self.rig_providers.lock().await;
+            guard.clone()
+        };
+        let backoff_base = *self
+            .client_idle_backoff_base
+            .lock()
+            .expect("client idle backoff mutex");
+        let backoff_cap = backoff_base.saturating_mul(8);
+
+        for slot in slot_list {
+            if slot.active_runs() > 0 || slot.active_tunnels() > 0 {
+                // Keep idle countdown anchored to when the last tunnel/Run actually closed.
+                slot.touch_activity_now();
+                continue;
+            }
+            let Some(provider) = providers
+                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                .cloned()
+            else {
+                // Defensive cleanup: if the provider entry was somehow cleared while a slot
+                // still had an armed idle timer, disarm it so it cannot pin DaemonServer alive.
+                let mut guard = slot.inner.lock().await;
+                guard.client_idle_stop_timeout = None;
+                continue;
+            };
+            if !provider.uses_client_idle_stop() {
+                continue;
+            }
+            let due_ttl = {
+                let guard = slot.inner.lock().await;
+                match guard.client_idle_stop_timeout {
+                    Some(ttl)
+                        if slot.effective_idle_elapsed_with_guard(&guard) >= ttl
+                            && guard
+                                .idle_stop_backoff_until
+                                .is_none_or(|until| Instant::now() >= until) =>
+                    {
+                        Some(ttl)
+                    }
+                    _ => None,
+                }
+            };
+            let Some(ttl) = due_ttl else {
+                continue;
+            };
+            if slot
+                .idle_stop_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+
+            let slot_clone = Arc::clone(&slot);
+            let slots_map = Arc::clone(&self.slots);
+            tokio::spawn(async move {
+                let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
+                let slot_key = (
+                    slot_clone.rig.clone(),
+                    slot_clone.endpoint_fingerprint.clone(),
+                    slot_clone.sandbox_id.clone(),
+                );
+
+                // Serialize against concurrent `get_or_connect` while closing the warm stream.
+                let still_idle = {
+                    let _conn_guard = slot_clone.connect_lock.lock().await;
+                    let still_due = {
+                        let guard = slot_clone.inner.lock().await;
+                        slot_clone.active_runs() == 0
+                            && slot_clone.active_tunnels() == 0
+                            && guard.client_idle_stop_timeout.is_some()
+                            && slot_clone.effective_idle_elapsed_with_guard(&guard) >= ttl
+                    };
+                    if still_due {
+                        slot_clone.shutdown().await;
+                    }
+                    still_due
+                };
+
+                if still_idle {
+                    match provider.stop_sandbox_on_idle(&sandbox_id).await {
+                        Ok(()) | Err(crate::provider::ProviderError::SandboxNotFound(_)) => {
+                            let mut map = slots_map.lock().await;
+                            if let Some(current) = map.get(&slot_key)
+                                && Arc::ptr_eq(current, &slot_clone)
+                                && slot_clone.active_runs() == 0
+                                && slot_clone.active_tunnels() == 0
+                            {
+                                map.remove(&slot_key);
+                            }
+                            let mut inner = slot_clone.inner.lock().await;
+                            inner.client_idle_stop_timeout = None;
+                            inner.idle_stop_failures = 0;
+                            inner.idle_stop_backoff_until = None;
+                        }
+                        Err(err) => {
+                            let mut inner = slot_clone.inner.lock().await;
+                            inner.idle_stop_failures = inner.idle_stop_failures.saturating_add(1);
+                            let failures = inner.idle_stop_failures;
+                            if failures >= CLIENT_IDLE_STOP_MAX_FAILURES {
+                                eprintln!(
+                                    "offrig: warning: client idle-stop for Sandbox `{}` failed {failures} \
+                                     consecutive times ({err}); disarming Local daemon timer (in-Sandbox \
+                                     supervisor safety net remains active)",
+                                    sandbox_id.0
+                                );
+                                inner.client_idle_stop_timeout = None;
+                                inner.idle_stop_backoff_until = None;
+                            } else {
+                                let shift = failures.saturating_sub(1).min(3);
+                                let delay =
+                                    backoff_base.saturating_mul(1u32 << shift).min(backoff_cap);
+                                inner.idle_stop_backoff_until = Some(Instant::now() + delay);
+                                eprintln!(
+                                    "offrig: warning: client idle-stop for Sandbox `{}` failed \
+                                     (attempt {failures}/{CLIENT_IDLE_STOP_MAX_FAILURES}): {err}",
+                                    sandbox_id.0
+                                );
+                            }
+                        }
+                    }
+                }
+
+                slot_clone
+                    .idle_stop_in_flight
+                    .store(false, Ordering::Release);
+                slot_clone.idle_stop_done.notify_waiters();
+            });
         }
     }
 
@@ -726,7 +1003,10 @@ impl DaemonPool {
     /// Evict idle pooled slots for `rig` whose `endpoint_fingerprint` no longer matches
     /// the current caller's resolved endpoint (`config.toml` / `OFFRIG_CONFIG` / `DOCKER_HOST`).
     pub async fn reconcile_rig_endpoint(&self, rig: &str, active_fingerprint: &str) {
-        let removed: Vec<Arc<PooledSlot>> = {
+        let (removed, remaining_provider_keys): (
+            Vec<Arc<PooledSlot>>,
+            std::collections::HashSet<(String, String)>,
+        ) = {
             let mut guard = self.slots.lock().await;
             let stale_keys: Vec<(String, String, String)> = guard
                 .iter()
@@ -738,16 +1018,26 @@ impl DaemonPool {
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            stale_keys
+            let removed = stale_keys
                 .into_iter()
                 .filter_map(|k| guard.remove(&k))
-                .collect()
+                .collect();
+            let remaining = guard
+                .keys()
+                .map(|(slot_rig, slot_fp, _)| (slot_rig.clone(), slot_fp.clone()))
+                .collect();
+            (removed, remaining)
         };
         for slot in removed {
             slot.shutdown().await;
+            slot.wait_idle_stop_if_in_flight().await;
         }
         let mut provs = self.rig_providers.lock().await;
-        provs.retain(|(r, fp), _| r != rig || fp == active_fingerprint);
+        provs.retain(|(r, fp), _| {
+            r != rig
+                || fp == active_fingerprint
+                || remaining_provider_keys.contains(&(r.clone(), fp.clone()))
+        });
     }
 
     /// Return the live watched index for `layout`, LRU-evicting the oldest **idle**
@@ -839,6 +1129,7 @@ impl DaemonPool {
 
         for slot in removed {
             slot.shutdown().await;
+            slot.wait_idle_stop_if_in_flight().await;
         }
         if sandbox_id.is_none() && worktree_hash.is_none() {
             let mut provs = self.rig_providers.lock().await;

@@ -52,6 +52,18 @@ default_disk_mib = 16384 # 2048..=20480
 [rigs.edge.token]
 env = "OFFRIG_CLOUDFLARE_TOKEN"
 
+[rigs.modal]
+provider = "modal"
+app = "offrig" # <= 51 chars
+modal_environment = "main"
+runtime = "gvisor" # gvisor | vm (enables dind; forbids gpu)
+# gpu = ["H100", "A100-80GB"]
+idle_minutes = 5 # default 5; max 1440 (24h); 0 disables idle stop
+# [rigs.modal.token_id]
+# env = "MODAL_TOKEN_ID"
+# [rigs.modal.token_secret]
+# env = "MODAL_TOKEN_SECRET"
+
 [secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
 

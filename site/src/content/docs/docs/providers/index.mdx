@@ -1,6 +1,6 @@
 ---
 title: Provider Comparison
-description: Compare local, ssh, daytona, boat, and cloudflare Providers behind offrig's single Provider seam.
+description: Compare local, ssh, daytona, boat, cloudflare, and modal Providers behind offrig's single Provider seam.
 ---
 
 Every **Rig** in `offrig` is backed by a **Provider**. Because there is no hosted `offrig` control plane, you can mix local Docker, your own SSH servers, and cloud sandboxes side by side—and switch between them with `--rig <name>`.
@@ -12,6 +12,7 @@ Every **Rig** in `offrig` is backed by a **Provider**. Because there is no hoste
 | [`daytona`](/docs/providers/daytona/) | Managed Daytona cloud Sandboxes | `offrig rig add cloud --provider daytona` | `15m` | Yes | Yes (`dind`) |
 | [`boat`](/docs/providers/boat/) | `boat.dev` KVM microVMs | `offrig rig add vm --provider boat` | `15m` (up to `30d` / `0`) | Curated / setup | Yes |
 | [`cloudflare`](/docs/providers/cloudflare/) | Self-hosted Cloudflare Containers Gateway | `offrig rig deploy edge --provider cloudflare` | `2m` | No (use `packages` / `mise` / `setup`) | Yes (`dind`, `--network=host`) |
+| [`modal`](/docs/providers/modal/) | Modal serverless Sandboxes (CPU, GPU, KVM) | `offrig rig add modal --provider modal` | `5m` (up to `24h` / `0`) | Self-contained / multi-stage | Yes (`runtime = "vm"`) |
 
 ## Managing Rigs
 

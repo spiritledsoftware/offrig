@@ -37,7 +37,7 @@ Configure Docker access inside a **Sandbox** with `[run].docker`:
 | Value | Behavior | Trust & Provider support |
 | --- | --- | --- |
 | `"off"` *(default)* | No Docker daemon inside the **Sandbox**. | All **Providers** |
-| `"dind"` | Isolated Docker-in-Docker inside the **Sandbox**. | Allowed in `offrig.toml`; supported on `local`, `ssh`, `daytona`, `boat`, and `cloudflare` (`--network=host` for egress on Cloudflare). |
+| `"dind"` | Isolated Docker-in-Docker inside the **Sandbox**. | Allowed in `offrig.toml`; supported on `local`, `ssh`, `daytona`, `boat`, `cloudflare` (`--network=host` for egress on Cloudflare), and `modal` (`runtime = "vm"`). |
 | `"host"` | Mounts the **Rig** host's Docker socket into the **Sandbox**. | **User-local opt-in required** (`allow_host_docker = true` on `local` or `ssh` **Rig**); never available on hosted cloud **Providers**. |
 
 ```toml

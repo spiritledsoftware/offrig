@@ -14,7 +14,7 @@ use toml::Spanned;
 
 use crate::cli::resolve_env_flags;
 use crate::error::OffrigError;
-use crate::provider::{ProviderRuntimeEnv, ResourceSpec};
+use crate::provider::{ProviderRuntimeEnv, ResourceSpec, TargetArch};
 use crate::secrets::{
     effective_boat_api_key_source, effective_cloudflare_token_source,
     effective_daytona_api_key_source,
@@ -43,6 +43,22 @@ pub const ENV_BOAT_API_URL: &str = "BOAT_API_URL";
 pub const ENV_BOAT_ORG: &str = "BOAT_ORG";
 /// Maximum `idle_minutes` accepted by `boat.dev` (`ttlSeconds <= 2_592_000`, 30 days).
 pub const MAX_BOAT_IDLE_MINUTES: u64 = 43_200;
+/// Default Modal App name when `[rigs.<name>].app` is omitted (`ADR-0018`).
+pub const DEFAULT_MODAL_APP: &str = "offrig";
+/// Maximum Modal App name length (`<= 51` so `offrig-state-<app>` fits Modal's 64-char Volume cap).
+pub const MAX_MODAL_APP_LEN: usize = 51;
+/// Default primary Modal gRPC control-plane URL.
+pub const DEFAULT_MODAL_SERVER_URL: &str = "https://api.modal.com:443";
+/// Default fallback Modal gRPC control-plane URL when primary DNS/TLS/connect fails.
+pub const FALLBACK_MODAL_SERVER_URL: &str = "https://api.modal2.com:443";
+/// Default Modal **Rig** idle timeout in minutes (`ADR-0018`).
+pub const DEFAULT_MODAL_IDLE_MINUTES: u64 = 5;
+/// Maximum `idle_minutes` accepted by Modal (`timeout <= 86_400` s / 24 hours).
+pub const MAX_MODAL_IDLE_MINUTES: u64 = 1_440;
+pub const ENV_MODAL_SERVER_URL: &str = "MODAL_SERVER_URL";
+pub const ENV_MODAL_ENVIRONMENT: &str = "MODAL_ENVIRONMENT";
+pub const ENV_MODAL_PROFILE: &str = "MODAL_PROFILE";
+pub const ENV_MODAL_CONFIG_PATH: &str = "MODAL_CONFIG_PATH";
 pub const DEFAULT_SHIM_MAX_LOCAL_CONCURRENT: usize = 2;
 pub const MAX_SHIM_LOCAL_CONCURRENT: usize = 256;
 pub const DEFAULT_SHIM_MAX_LOAD_RATIO: f64 = 0.75;
@@ -151,6 +167,61 @@ pub fn validate_daytona_target(raw: &str) -> Result<String, String> {
 /// no whitespace/control chars, no embedded `user:pass@`, no query or fragment, trailing `/` trimmed).
 pub fn normalize_cloudflare_url(raw: &str) -> Result<String, String> {
     normalize_http_url(raw, "url", "token", true)
+}
+
+/// Validate and normalize a Modal gRPC control-plane `server_url` (`https://` required for
+/// non-loopback hosts; `http://` allowed only for loopback test servers).
+pub fn normalize_modal_server_url(raw: &str) -> Result<String, String> {
+    normalize_http_url(raw, "server_url", "token_id/token_secret", true)
+}
+
+/// Validate a Modal workspace environment name (`[rigs.<name>].modal_environment` or `MODAL_ENVIRONMENT`).
+pub fn validate_modal_environment(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`modal_environment` must not be empty".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("`modal_environment` must be at most 128 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "`modal_environment` must not contain whitespace or control characters".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Modal Sandbox isolation runtime selected on `[rigs.<name>].runtime` (`ADR-0018`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalRuntime {
+    /// Default gVisor container runtime (`supports_dind = false`, supports GPUs).
+    #[default]
+    Gvisor,
+    /// KVM microVM runtime (`supports_dind = true` with stock `dockerd`, forbids `gpu`).
+    Vm,
+}
+
+impl ModalRuntime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gvisor => "gvisor",
+            Self::Vm => "vm",
+        }
+    }
+
+    pub fn parse_config_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gvisor" => Ok(Self::Gvisor),
+            "vm" => Ok(Self::Vm),
+            other => Err(format!(
+                "invalid Modal `runtime` `{other}` (expected \"gvisor\" or \"vm\")"
+            )),
+        }
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -544,6 +615,30 @@ pub enum RigProviderConfig {
         #[serde(default)]
         default_disk_mib: Option<u64>,
     },
+    Modal {
+        #[serde(default)]
+        app: Option<String>,
+        #[serde(default)]
+        modal_environment: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        server_url: Option<String>,
+        #[serde(default)]
+        token_id: Option<SecretSource>,
+        #[serde(default)]
+        token_secret: Option<SecretSource>,
+        #[serde(default)]
+        runtime: ModalRuntime,
+        #[serde(default)]
+        gpu: Vec<String>,
+        #[serde(default)]
+        regions: Vec<String>,
+        #[serde(default)]
+        arch: Option<TargetArch>,
+        #[serde(default)]
+        snapshot_ttl_days: Option<u64>,
+    },
 }
 
 /// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
@@ -576,6 +671,7 @@ impl RigConfig {
             RigProviderConfig::Daytona { .. } => "daytona",
             RigProviderConfig::Boat { .. } => "boat",
             RigProviderConfig::Cloudflare { .. } => "cloudflare",
+            RigProviderConfig::Modal { .. } => "modal",
         }
     }
 
@@ -591,6 +687,7 @@ impl RigConfig {
             RigProviderConfig::Daytona { .. }
                 | RigProviderConfig::Boat { .. }
                 | RigProviderConfig::Cloudflare { .. }
+                | RigProviderConfig::Modal { .. }
         )
     }
 
@@ -657,6 +754,49 @@ impl RigConfig {
                 } else {
                     format!("{url} ({token_desc})")
                 }
+            }
+            RigProviderConfig::Modal {
+                app,
+                modal_environment,
+                profile,
+                server_url,
+                token_id,
+                token_secret,
+                runtime,
+                gpu,
+                arch,
+                ..
+            } => {
+                let url = server_url.as_deref().unwrap_or(DEFAULT_MODAL_SERVER_URL);
+                let eff_app = app.as_deref().unwrap_or(DEFAULT_MODAL_APP);
+                let mut parts = vec![format!("app={eff_app}")];
+                if let Some(env_name) = modal_environment {
+                    parts.push(format!("env={env_name}"));
+                }
+                if let Some(p) = profile {
+                    parts.push(format!("profile={p}"));
+                }
+                if *runtime != ModalRuntime::Gvisor {
+                    parts.push(format!("runtime={}", runtime.as_str()));
+                }
+                if !gpu.is_empty() {
+                    parts.push(format!("gpu={}", gpu.join("|")));
+                }
+                if let Some(a) = arch {
+                    parts.push(format!("arch={}", a.as_str()));
+                }
+                let (id_desc, sec_desc) =
+                    crate::provider::modal::auth::describe_modal_credential_sources(
+                        token_id.as_ref(),
+                        token_secret.as_ref(),
+                        profile.as_deref(),
+                    );
+                if id_desc == sec_desc {
+                    parts.push(id_desc);
+                } else {
+                    parts.push(format!("{id_desc},{sec_desc}"));
+                }
+                format!("{url} ({})", parts.join(", "))
             }
         }
     }
@@ -765,6 +905,61 @@ impl RigConfig {
                     .unwrap_or_else(|| "none".to_string());
                 let disk = default_disk_mib.unwrap_or(DEFAULT_CLOUDFLARE_DISK_MIB);
                 format!("cloudflare:{url}:{token_desc}:{id_desc}:{sec_desc}:d{disk}")
+            }
+            RigProviderConfig::Modal {
+                app,
+                modal_environment,
+                profile,
+                server_url,
+                token_id,
+                token_secret,
+                runtime,
+                gpu,
+                regions,
+                arch,
+                snapshot_ttl_days,
+            } => {
+                let eff_app = app.as_deref().unwrap_or(DEFAULT_MODAL_APP);
+                let (eff_url, eff_env_opt, eff_profile_opt) =
+                    crate::provider::modal::auth::resolve_modal_non_secret_endpoint(
+                        server_url.as_deref(),
+                        modal_environment.as_deref(),
+                        profile.as_deref(),
+                        runtime_env,
+                    );
+                let eff_env = eff_env_opt.as_deref().unwrap_or("default");
+                let eff_profile = eff_profile_opt.as_deref();
+                let eff_cfg_path = runtime_env
+                    .modal_config_path_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                let (id_desc, sec_desc) =
+                    crate::provider::modal::auth::describe_modal_credential_sources(
+                        token_id.as_ref(),
+                        token_secret.as_ref(),
+                        eff_profile,
+                    );
+                let gpus = gpu.join(",");
+                let regs = regions.join(",");
+                let arch_str = arch.map(TargetArch::as_str).unwrap_or("x86_64");
+                let ttl_str = snapshot_ttl_days
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                let idle_str = self
+                    .idle_minutes
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let hold_str = self
+                    .hold_cap_minutes
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                format!(
+                    "modal:{eff_url}:app={eff_app}:env={eff_env}:prof={}:cfg={eff_cfg_path}:rt={}:gpu={gpus}:reg={regs}:arch={arch_str}:ttl={ttl_str}:idle={idle_str}:hold={hold_str}:{id_desc}:{sec_desc}",
+                    eff_profile.unwrap_or("default"),
+                    runtime.as_str(),
+                )
             }
         }
     }
@@ -1243,6 +1438,7 @@ impl ResolvedConfig {
                     RigProviderConfig::Daytona { .. } => "Daytona",
                     RigProviderConfig::Boat { .. } => "Boat",
                     RigProviderConfig::Cloudflare { .. } => "Cloudflare",
+                    RigProviderConfig::Modal { .. } => "Modal",
                     _ => rig.provider_kind(),
                 };
                 return Err(OffrigError::Config(format!(
@@ -1271,11 +1467,21 @@ impl ResolvedConfig {
                 )));
             }
         }
+        if matches!(rig.provider, RigProviderConfig::Modal { .. }) {
+            let eff_idle = self.effective_idle_minutes(&rig);
+            if eff_idle > MAX_MODAL_IDLE_MINUTES {
+                return Err(OffrigError::Config(format!(
+                    "`idle_minutes = {eff_idle}` exceeds Modal maximum of {MAX_MODAL_IDLE_MINUTES} minutes \
+                     (24 hours; adjust `[resources].idle_minutes` or `[rigs.{}].idle_minutes`, or set `0` to disable idle stop)",
+                    rig.name
+                )));
+            }
+        }
         Ok(rig)
     }
 
-    /// Compute effective `idle_minutes` following ADR-0014 / ADR-0017 precedence:
-    /// `[resources].idle_minutes` → `[rigs.<name>].idle_minutes` → Rig default (`30` local / `15` remote / `2` cloudflare).
+    /// Compute effective `idle_minutes` following ADR-0014 / ADR-0017 / ADR-0018 precedence:
+    /// `[resources].idle_minutes` → `[rigs.<name>].idle_minutes` → Rig default (`30` local / `15` remote / `5` modal / `2` cloudflare).
     pub fn effective_idle_minutes(&self, rig: &RigConfig) -> u64 {
         let default = match rig.provider {
             RigProviderConfig::Local { .. } => DEFAULT_LOCAL_IDLE_MINUTES,
@@ -1283,6 +1489,7 @@ impl ResolvedConfig {
             | RigProviderConfig::Daytona { .. }
             | RigProviderConfig::Boat { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
             RigProviderConfig::Cloudflare { .. } => DEFAULT_CLOUDFLARE_IDLE_MINUTES,
+            RigProviderConfig::Modal { .. } => DEFAULT_MODAL_IDLE_MINUTES,
         };
         self.resources
             .idle_minutes
@@ -1445,6 +1652,22 @@ struct ShimCommandSection {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    Single(String),
+    List(Vec<String>),
+}
+
+impl StringOrVec {
+    fn as_vec(&self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s.clone()],
+            Self::List(v) => v.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RigConfigFile {
     provider: Spanned<String>,
@@ -1466,6 +1689,17 @@ struct RigConfigFile {
     cf_access_client_id: Option<Spanned<SecretDefFile>>,
     cf_access_client_secret: Option<Spanned<SecretDefFile>>,
     default_disk_mib: Option<Spanned<u64>>,
+    app: Option<Spanned<String>>,
+    modal_environment: Option<Spanned<String>>,
+    profile: Option<Spanned<String>>,
+    server_url: Option<Spanned<String>>,
+    token_id: Option<Spanned<SecretDefFile>>,
+    token_secret: Option<Spanned<SecretDefFile>>,
+    runtime: Option<Spanned<String>>,
+    gpu: Option<Spanned<StringOrVec>>,
+    regions: Option<Spanned<Vec<Spanned<String>>>>,
+    arch: Option<Spanned<String>>,
+    snapshot_ttl_days: Option<Spanned<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1971,6 +2205,50 @@ fn reject_cloudflare_only_fields(
     Ok(())
 }
 
+fn reject_modal_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let checks: [(&str, Option<usize>); 11] = [
+        ("app", inner.app.as_ref().map(|v| v.span().start)),
+        (
+            "modal_environment",
+            inner.modal_environment.as_ref().map(|v| v.span().start),
+        ),
+        ("profile", inner.profile.as_ref().map(|v| v.span().start)),
+        (
+            "server_url",
+            inner.server_url.as_ref().map(|v| v.span().start),
+        ),
+        ("token_id", inner.token_id.as_ref().map(|v| v.span().start)),
+        (
+            "token_secret",
+            inner.token_secret.as_ref().map(|v| v.span().start),
+        ),
+        ("runtime", inner.runtime.as_ref().map(|v| v.span().start)),
+        ("gpu", inner.gpu.as_ref().map(|v| v.span().start)),
+        ("regions", inner.regions.as_ref().map(|v| v.span().start)),
+        ("arch", inner.arch.as_ref().map(|v| v.span().start)),
+        (
+            "snapshot_ttl_days",
+            inner.snapshot_ttl_days.as_ref().map(|v| v.span().start),
+        ),
+    ];
+    for (field, span_start) in checks {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for provider `modal`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<(), OffrigError> {
     if let Some(rig) = &cfg.default_rig
         && rig.get_ref().trim().is_empty()
@@ -2000,6 +2278,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
                 reject_hosted_only_fields(path, src, name, inner)?;
                 reject_cloudflare_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
                 if let Some(socket) = &inner.socket
                     && let Err(msg) = validate_socket_path(socket.get_ref())
                 {
@@ -2044,9 +2323,11 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
                 reject_hosted_only_fields(path, src, name, inner)?;
                 reject_cloudflare_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
             }
             "daytona" => {
                 reject_cloudflare_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
                 if let Some(host) = &inner.host {
                     return Err(spanned_error(
                         path,
@@ -2129,6 +2410,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
                 reject_daytona_only_fields(path, src, name, inner)?;
                 reject_cloudflare_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -2177,6 +2459,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
             }
             "cloudflare" => {
                 reject_hosted_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
                 if let Some(host) = &inner.host {
                     return Err(spanned_error(
                         path,
@@ -2276,13 +2559,196 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
             }
+            "modal" => {
+                reject_hosted_only_fields(path, src, name, inner)?;
+                reject_cloudflare_only_fields(path, src, name, inner)?;
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!(
+                            "`rigs.{name}.allow_host_docker` is not valid for provider `modal`"
+                        ),
+                    ));
+                }
+                if let Some(app) = &inner.app
+                    && let Err(msg) =
+                        crate::provider::modal::auth::validate_modal_app_name(app.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        app.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(env_name) = &inner.modal_environment
+                    && let Err(msg) = validate_modal_environment(env_name.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        env_name.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(prof) = &inner.profile
+                    && let Err(msg) =
+                        crate::provider::modal::auth::validate_modal_profile(prof.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        prof.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(url) = &inner.server_url
+                    && let Err(msg) = normalize_modal_server_url(url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                match (&inner.token_id, &inner.token_secret) {
+                    (Some(id), Some(sec)) => {
+                        validate_secret_def(path, src, &format!("rigs.{name}.token_id"), id)?;
+                        validate_secret_def(path, src, &format!("rigs.{name}.token_secret"), sec)?;
+                    }
+                    (Some(id), None) => {
+                        return Err(spanned_error(
+                            path,
+                            src,
+                            id.span().start,
+                            format!("`rigs.{name}.token_id` requires `rigs.{name}.token_secret`"),
+                        ));
+                    }
+                    (None, Some(sec)) => {
+                        return Err(spanned_error(
+                            path,
+                            src,
+                            sec.span().start,
+                            format!("`rigs.{name}.token_secret` requires `rigs.{name}.token_id`"),
+                        ));
+                    }
+                    (None, None) => {}
+                }
+                let parsed_runtime = match &inner.runtime {
+                    Some(rt) => match ModalRuntime::parse_config_str(rt.get_ref()) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return Err(spanned_error(
+                                path,
+                                src,
+                                rt.span().start,
+                                format!("`rigs.{name}`: {msg}"),
+                            ));
+                        }
+                    },
+                    None => ModalRuntime::Gvisor,
+                };
+                if let Some(gpu) = &inner.gpu {
+                    let entries = gpu.get_ref().as_vec();
+                    if entries.is_empty() {
+                        return Err(spanned_error(
+                            path,
+                            src,
+                            gpu.span().start,
+                            format!("`rigs.{name}.gpu` must not be empty"),
+                        ));
+                    }
+                    if parsed_runtime == ModalRuntime::Vm {
+                        return Err(spanned_error(
+                            path,
+                            src,
+                            gpu.span().start,
+                            format!(
+                                "`rigs.{name}.gpu` cannot be combined with `runtime = \"vm\"` \
+                                 (Modal GPUs require `runtime = \"gvisor\"`)"
+                            ),
+                        ));
+                    }
+                    for spec in &entries {
+                        if let Err(msg) = crate::provider::modal::auth::parse_modal_gpu_config(spec)
+                        {
+                            return Err(spanned_error(
+                                path,
+                                src,
+                                gpu.span().start,
+                                format!("`rigs.{name}.gpu`: {msg}"),
+                            ));
+                        }
+                    }
+                }
+                if let Some(regions) = &inner.regions {
+                    for reg in regions.get_ref() {
+                        if let Err(msg) =
+                            crate::provider::modal::auth::validate_modal_region(reg.get_ref())
+                        {
+                            return Err(spanned_error(
+                                path,
+                                src,
+                                reg.span().start,
+                                format!("`rigs.{name}.regions`: {msg}"),
+                            ));
+                        }
+                    }
+                }
+                if let Some(arch) = &inner.arch
+                    && TargetArch::parse(arch.get_ref()).is_none()
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        arch.span().start,
+                        format!(
+                            "`rigs.{name}.arch`: invalid target architecture `{}` (expected \"x86_64\" or \"aarch64\")",
+                            arch.get_ref()
+                        ),
+                    ));
+                }
+                if let Some(idle) = &inner.idle_minutes
+                    && *idle.get_ref() > MAX_MODAL_IDLE_MINUTES
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        idle.span().start,
+                        format!(
+                            "`rigs.{name}.idle_minutes` exceeds Modal maximum of {MAX_MODAL_IDLE_MINUTES} minutes (24 hours; set `0` to disable idle stop)"
+                        ),
+                    ));
+                }
+            }
             other => {
                 return Err(spanned_error(
                     path,
                     src,
                     inner.provider.span().start,
                     format!(
-                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", or \"cloudflare\")"
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", or \"modal\")"
                     ),
                 ));
             }
@@ -2649,6 +3115,54 @@ impl ConfigLayerMerger {
                         default_disk_mib: rig.default_disk_mib.map(Spanned::into_inner),
                     }
                 }
+                "modal" => RigProviderConfig::Modal {
+                    app: rig.app.map(|s| {
+                        crate::provider::modal::auth::validate_modal_app_name(s.get_ref())
+                            .unwrap_or_else(|_| s.into_inner())
+                    }),
+                    modal_environment: rig.modal_environment.map(|s| {
+                        validate_modal_environment(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    profile: rig.profile.map(|s| {
+                        crate::provider::modal::auth::validate_modal_profile(s.get_ref())
+                            .unwrap_or_else(|_| s.into_inner())
+                    }),
+                    server_url: rig.server_url.map(|s| {
+                        normalize_modal_server_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    token_id: rig.token_id.map(|s| secret_def_to_source(s.into_inner())),
+                    token_secret: rig
+                        .token_secret
+                        .map(|s| secret_def_to_source(s.into_inner())),
+                    runtime: rig
+                        .runtime
+                        .map(|s| ModalRuntime::parse_config_str(s.get_ref()).unwrap_or_default())
+                        .unwrap_or_default(),
+                    gpu: rig
+                        .gpu
+                        .map(|s| {
+                            s.get_ref()
+                                .as_vec()
+                                .into_iter()
+                                .map(|g| g.trim().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    regions: rig
+                        .regions
+                        .map(|r| {
+                            r.into_inner()
+                                .into_iter()
+                                .map(|s| {
+                                    crate::provider::modal::auth::validate_modal_region(s.get_ref())
+                                        .unwrap_or_else(|_| s.into_inner())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    arch: rig.arch.and_then(|s| TargetArch::parse(s.get_ref())),
+                    snapshot_ttl_days: rig.snapshot_ttl_days.map(Spanned::into_inner),
+                },
                 other => {
                     return Err(spanned_error(
                         path,
@@ -3979,5 +4493,152 @@ mode = "off"
         .unwrap();
         let git_err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
         assert!(git_err.to_string().contains("forbidden command `git`"));
+    }
+
+    #[test]
+    fn modal_rig_validation_gpu_fallback_idle_cap_and_fingerprint_sensitivity() {
+        let tmp = TempDir::new("modal-rig");
+        let cfg_path = tmp.path.join("config.toml");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let check_err = |toml_body: &str, needle: &str| {
+            fs::write(&cfg_path, toml_body).unwrap();
+            let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+            let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "expected `{needle}` in error: {err}"
+            );
+        };
+
+        // Cross-provider rejection.
+        check_err(
+            "[rigs.local]\nprovider = \"local\"\napp = \"offrig\"\n",
+            "only valid for provider `modal`",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\nallow_host_docker = true\n",
+            "not valid for provider `modal`",
+        );
+        // Validation guards.
+        check_err(
+            &format!(
+                "[rigs.m]\nprovider = \"modal\"\napp = \"{}\"\n",
+                "a".repeat(52)
+            ),
+            "1..=51",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\nserver_url = \"http://api.modal.com:443\"\n",
+            "https://",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\ntoken_id = { env = \"ID\" }\n",
+            "token_secret",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\nruntime = \"vm\"\ngpu = \"L4\"\n",
+            "cannot be combined",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\ngpu = []\n",
+            "must not be empty",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\nidle_minutes = 1441\n",
+            "1440",
+        );
+        check_err(
+            "[rigs.m]\nprovider = \"modal\"\narch = \"riscv64\"\n",
+            "invalid target architecture",
+        );
+
+        // Valid Modal Rigs: single-string GPU + fallback array GPU + VM DinD + loopback http.
+        fs::write(
+            &cfg_path,
+            r#"
+[rigs.m_cpu]
+provider = "modal"
+app = "team-offrig"
+modal_environment = "dev"
+server_url = "http://127.0.0.1:50051"
+runtime = "vm"
+arch = "aarch64"
+regions = ["us-east"]
+snapshot_ttl_days = 14
+
+[rigs.m_gpu_one]
+provider = "modal"
+gpu = "L4"
+profile = "work"
+
+[rigs.m_gpu_list]
+provider = "modal"
+gpu = ["H100", "A100-80GB:2"]
+token_id = { env = "MY_ID" }
+token_secret = { file = "~/.modal-secret" }
+"#,
+        )
+        .unwrap();
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+
+        let m_cpu = cfg.resolve_rig("m_cpu").unwrap();
+        assert_eq!(m_cpu.provider_kind(), "modal");
+        assert!(m_cpu.is_hosted_cloud());
+        assert!(!m_cpu.requires_ssh_client());
+        assert_eq!(
+            cfg.effective_idle_minutes(&m_cpu),
+            DEFAULT_MODAL_IDLE_MINUTES
+        );
+
+        let m_gpu_one = cfg.resolve_rig("m_gpu_one").unwrap();
+        assert!(matches!(
+            &m_gpu_one.provider,
+            RigProviderConfig::Modal { gpu, .. } if gpu == &vec!["L4".to_string()]
+        ));
+        let m_gpu_list = cfg.resolve_rig("m_gpu_list").unwrap();
+        assert!(matches!(
+            &m_gpu_list.provider,
+            RigProviderConfig::Modal { gpu, .. } if gpu == &vec!["H100".to_string(), "A100-80GB:2".to_string()]
+        ));
+
+        // Fingerprint reacts to non-secret Modal env changes & never embeds secret values.
+        let env_a = ProviderRuntimeEnv {
+            modal_profile_env: Some("alpha".into()),
+            modal_token_id: Some(crate::secrets::SecretValue::new("ak-secret-id-123".into())),
+            modal_token_secret: Some(crate::secrets::SecretValue::new("as-secret-val-456".into())),
+            ..ProviderRuntimeEnv::default()
+        };
+        let env_b = ProviderRuntimeEnv {
+            modal_profile_env: Some("beta".into()),
+            ..env_a.clone()
+        };
+        let fp_a = m_cpu.endpoint_fingerprint(&env_a);
+        let fp_b = m_cpu.endpoint_fingerprint(&env_b);
+        assert_ne!(fp_a, fp_b);
+        assert!(!fp_a.contains("ak-secret-id-123"));
+        assert!(!fp_a.contains("as-secret-val-456"));
+
+        // rmp_serde round-trip succeeds with RigProviderConfig::Modal.
+        let encoded = rmp_serde::to_vec_named(&cfg).unwrap();
+        let decoded: ResolvedConfig = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, cfg);
+
+        // Activation guard rejects host docker and >1440 repo idle_minutes.
+        fs::write(repo.join("offrig.toml"), "[run]\ndocker = \"host\"\n").unwrap();
+        let cfg_hd = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        let hd_err = cfg_hd.validate_run_activation("m_cpu").unwrap_err();
+        assert!(hd_err.to_string().contains("Modal"), "{hd_err}");
+
+        fs::write(
+            repo.join("offrig.toml"),
+            "[resources]\nidle_minutes = 1500\n",
+        )
+        .unwrap();
+        let cfg_idle = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        let idle_err = cfg_idle.validate_run_activation("m_cpu").unwrap_err();
+        assert!(idle_err.to_string().contains("1440"), "{idle_err}");
     }
 }

@@ -10,10 +10,12 @@ use serde::Serialize;
 use crate::cli::{RigCommand, RigProviderArg};
 use crate::config::rig_store::{remove_rig, set_default_rig, upsert_rig};
 use crate::config::{
-    BoatMachineType, DEFAULT_SSH_DOCKER_SOCKET, MAX_BOAT_IDLE_MINUTES, ResolvedConfig, RigConfig,
-    RigProviderConfig, SecretSource, normalize_boat_api_url, normalize_cloudflare_url,
-    normalize_daytona_api_url, validate_boat_org, validate_cloudflare_default_disk_mib,
-    validate_daytona_target, validate_rig_name, validate_socket_path, validate_ssh_host,
+    BoatMachineType, DEFAULT_SSH_DOCKER_SOCKET, MAX_BOAT_IDLE_MINUTES, MAX_MODAL_IDLE_MINUTES,
+    ModalRuntime, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
+    normalize_boat_api_url, normalize_cloudflare_url, normalize_daytona_api_url,
+    normalize_modal_server_url, validate_boat_org, validate_cloudflare_default_disk_mib,
+    validate_daytona_target, validate_modal_environment, validate_rig_name, validate_socket_path,
+    validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::deploy::cloudflare::CloudflareGatewayDeployer;
@@ -77,6 +79,28 @@ pub struct RigListEntry {
     pub token_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_disk_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modal_environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_id_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_secret_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<TargetArch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,6 +359,19 @@ pub async fn run_rig_with_state_dir(
             cf_access_client_secret_env,
             cf_access_client_secret_file,
             default_disk_mib,
+            app,
+            modal_environment,
+            profile,
+            server_url,
+            token_id_env,
+            token_id_file,
+            token_secret_env,
+            token_secret_file,
+            runtime,
+            gpu,
+            region,
+            arch,
+            snapshot_ttl_days,
             default,
             no_probe,
             force,
@@ -368,6 +405,19 @@ pub async fn run_rig_with_state_dir(
                     cf_access_client_secret_env: cf_access_client_secret_env.as_deref(),
                     cf_access_client_secret_file: cf_access_client_secret_file.as_deref(),
                     default_disk_mib: *default_disk_mib,
+                    app: app.as_deref(),
+                    modal_environment: modal_environment.as_deref(),
+                    profile: profile.as_deref(),
+                    server_url: server_url.as_deref(),
+                    token_id_env: token_id_env.as_deref(),
+                    token_id_file: token_id_file.as_deref(),
+                    token_secret_env: token_secret_env.as_deref(),
+                    token_secret_file: token_secret_file.as_deref(),
+                    runtime: runtime.as_deref(),
+                    gpu: gpu.as_slice(),
+                    regions: region.as_slice(),
+                    arch: arch.as_deref(),
+                    snapshot_ttl_days: *snapshot_ttl_days,
                     set_default: *default,
                     no_probe: *no_probe,
                     force: *force,
@@ -852,6 +902,17 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
         url: None,
         token_source: None,
         default_disk_mib: None,
+        app: None,
+        modal_environment: None,
+        profile: None,
+        server_url: None,
+        token_id_source: None,
+        token_secret_source: None,
+        runtime: None,
+        gpu: None,
+        regions: None,
+        arch: None,
+        snapshot_ttl_days: None,
     };
     match rig.provider {
         RigProviderConfig::Daytona {
@@ -890,6 +951,35 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
             entry.token_source = token.as_ref().map(SecretSource::descriptor);
             entry.default_disk_mib = default_disk_mib;
         }
+        RigProviderConfig::Modal {
+            app,
+            modal_environment,
+            profile,
+            server_url,
+            token_id,
+            token_secret,
+            runtime,
+            gpu,
+            regions,
+            arch,
+            snapshot_ttl_days,
+        } => {
+            entry.app = app;
+            entry.modal_environment = modal_environment;
+            entry.profile = profile;
+            entry.server_url = server_url;
+            entry.token_id_source = token_id.as_ref().map(SecretSource::descriptor);
+            entry.token_secret_source = token_secret.as_ref().map(SecretSource::descriptor);
+            entry.runtime = Some(runtime.as_str().to_string());
+            if !gpu.is_empty() {
+                entry.gpu = Some(gpu);
+            }
+            if !regions.is_empty() {
+                entry.regions = Some(regions);
+            }
+            entry.arch = arch;
+            entry.snapshot_ttl_days = snapshot_ttl_days;
+        }
         RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
     }
     entry
@@ -919,6 +1009,19 @@ struct RigAddParams<'a> {
     cf_access_client_secret_env: Option<&'a str>,
     cf_access_client_secret_file: Option<&'a str>,
     default_disk_mib: Option<u64>,
+    app: Option<&'a str>,
+    modal_environment: Option<&'a str>,
+    profile: Option<&'a str>,
+    server_url: Option<&'a str>,
+    token_id_env: Option<&'a str>,
+    token_id_file: Option<&'a str>,
+    token_secret_env: Option<&'a str>,
+    token_secret_file: Option<&'a str>,
+    runtime: Option<&'a str>,
+    gpu: &'a [String],
+    regions: &'a [String],
+    arch: Option<&'a str>,
+    snapshot_ttl_days: Option<u64>,
     set_default: bool,
     no_probe: bool,
     force: bool,
@@ -955,6 +1058,7 @@ async fn run_rig_add(
             }
             reject_hosted_only_flags(&p, "local")?;
             reject_cloudflare_only_flags(&p, "local")?;
+            reject_modal_only_flags(&p, "local")?;
             if let Some(sock) = p.socket {
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
@@ -983,6 +1087,7 @@ async fn run_rig_add(
         RigProviderArg::Ssh => {
             reject_hosted_only_flags(&p, "ssh")?;
             reject_cloudflare_only_flags(&p, "ssh")?;
+            reject_modal_only_flags(&p, "ssh")?;
             let host = p.host.ok_or_else(|| {
                 OffrigError::Cli("`--host <HOST>` is required with `--provider ssh`".to_string())
             })?;
@@ -1098,6 +1203,7 @@ async fn run_rig_add(
         }
         RigProviderArg::Daytona => {
             reject_cloudflare_only_flags(&p, "daytona")?;
+            reject_modal_only_flags(&p, "daytona")?;
             if p.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
@@ -1174,6 +1280,7 @@ async fn run_rig_add(
             }
             reject_daytona_only_flags(&p, "boat")?;
             reject_cloudflare_only_flags(&p, "boat")?;
+            reject_modal_only_flags(&p, "boat")?;
             if let Some(idle) = p.idle_minutes
                 && idle > MAX_BOAT_IDLE_MINUTES
             {
@@ -1245,6 +1352,7 @@ async fn run_rig_add(
                 ));
             }
             reject_hosted_only_flags(&p, "cloudflare")?;
+            reject_modal_only_flags(&p, "cloudflare")?;
             let raw_url = p.url.ok_or_else(|| {
                 OffrigError::Cli(format!(
                     "`--url <URL>` is required with `offrig rig add --provider cloudflare` \
@@ -1287,6 +1395,132 @@ async fn run_rig_add(
                     cf_access_client_id,
                     cf_access_client_secret,
                     default_disk_mib: p.default_disk_mib,
+                },
+                allow_host_docker: false,
+                idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
+            }
+            rig
+        }
+        RigProviderArg::Modal => {
+            if p.host.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--host` is only valid with `--provider ssh`".to_string(),
+                ));
+            }
+            if p.socket.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
+                        .to_string(),
+                ));
+            }
+            if p.allow_host_docker {
+                return Err(OffrigError::Cli(
+                    "`--allow-host-docker` is not valid with `--provider modal`".to_string(),
+                ));
+            }
+            reject_hosted_only_flags(&p, "modal")?;
+            reject_cloudflare_only_flags(&p, "modal")?;
+            if let Some(idle) = p.idle_minutes
+                && idle > MAX_MODAL_IDLE_MINUTES
+            {
+                return Err(OffrigError::Config(format!(
+                    "`--idle-minutes {idle}` exceeds Modal maximum of {MAX_MODAL_IDLE_MINUTES} minutes (24 hours; pass `0` to disable idle stop)"
+                )));
+            }
+            let app = match p.app {
+                Some(raw) => Some(
+                    crate::provider::modal::auth::validate_modal_app_name(raw)
+                        .map_err(OffrigError::Config)?,
+                ),
+                None => None,
+            };
+            let modal_environment = match p.modal_environment {
+                Some(raw) => Some(validate_modal_environment(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let profile = match p.profile {
+                Some(raw) => Some(
+                    crate::provider::modal::auth::validate_modal_profile(raw)
+                        .map_err(OffrigError::Config)?,
+                ),
+                None => None,
+            };
+            let server_url = match p.server_url {
+                Some(raw) => Some(normalize_modal_server_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let token_id = parse_optional_secret_flag(
+                p.token_id_env,
+                p.token_id_file,
+                "--token-id-env",
+                "--token-id-file",
+            )?;
+            let token_secret = parse_optional_secret_flag(
+                p.token_secret_env,
+                p.token_secret_file,
+                "--token-secret-env",
+                "--token-secret-file",
+            )?;
+            if token_id.is_some() != token_secret.is_some() {
+                return Err(OffrigError::Config(
+                    "Modal explicit token credentials require both `--token-id-{env|file}` and `--token-secret-{env|file}`".to_string(),
+                ));
+            }
+            let runtime = match p.runtime {
+                Some(raw) => ModalRuntime::parse_config_str(raw).map_err(OffrigError::Config)?,
+                None => ModalRuntime::Gvisor,
+            };
+            let mut gpu = Vec::with_capacity(p.gpu.len());
+            for raw in p.gpu {
+                crate::provider::modal::auth::parse_modal_gpu_config(raw)
+                    .map_err(OffrigError::Config)?;
+                gpu.push(raw.trim().to_string());
+            }
+            if !gpu.is_empty() && runtime == ModalRuntime::Vm {
+                return Err(OffrigError::Config(
+                    "`--gpu` cannot be combined with `--runtime vm` (Modal GPUs require `--runtime gvisor`)".to_string(),
+                ));
+            }
+            let mut regions = Vec::with_capacity(p.regions.len());
+            for raw in p.regions {
+                let valid = crate::provider::modal::auth::validate_modal_region(raw)
+                    .map_err(OffrigError::Config)?;
+                regions.push(valid);
+            }
+            let arch = match p.arch {
+                Some(raw) => Some(TargetArch::parse(raw).ok_or_else(|| {
+                    OffrigError::Config(format!(
+                        "invalid `--arch` `{raw}` (expected \"x86_64\" or \"aarch64\")"
+                    ))
+                })?),
+                None => None,
+            };
+            let rig = RigConfig {
+                name: p.name.to_string(),
+                provider: RigProviderConfig::Modal {
+                    app,
+                    modal_environment,
+                    profile,
+                    server_url,
+                    token_id,
+                    token_secret,
+                    runtime,
+                    gpu,
+                    regions,
+                    arch,
+                    snapshot_ttl_days: p.snapshot_ttl_days,
                 },
                 allow_host_docker: false,
                 idle_minutes: p.idle_minutes,
@@ -1384,6 +1618,64 @@ fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<
     if p.default_disk_mib.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--default-disk-mib` is only valid with `--provider cloudflare`, not `{provider}`"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_modal_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+    if p.app.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--app` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.modal_environment.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--modal-environment` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.profile.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--profile` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.server_url.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--server-url` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.token_id_env.is_some()
+        || p.token_id_file.is_some()
+        || p.token_secret_env.is_some()
+        || p.token_secret_file.is_some()
+    {
+        return Err(OffrigError::Cli(format!(
+            "`--token-id-*` / `--token-secret-*` flags are only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.runtime.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--runtime` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if !p.gpu.is_empty() {
+        return Err(OffrigError::Cli(format!(
+            "`--gpu` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if !p.regions.is_empty() {
+        return Err(OffrigError::Cli(format!(
+            "`--region` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.arch.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--arch` is only valid with `--provider modal`, not `{provider}`"
+        )));
+    }
+    if p.snapshot_ttl_days.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--snapshot-ttl-days` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
     Ok(())
@@ -1965,6 +2257,26 @@ pub async fn diagnose_rig_with_state_dir(
                 hint: None,
             });
         }
+        RigProviderConfig::Modal { .. } => {
+            checks.push(DoctorCheck {
+                id: "ssh_binary".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for modal Rig (uses gRPC + Task Command Router)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for modal Rig (uses gRPC + Task Command Router)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not required for modal Rig (uses gRPC + Task Command Router)".to_string(),
+                hint: None,
+            });
+        }
         RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
@@ -1991,6 +2303,7 @@ pub async fn diagnose_rig_with_state_dir(
     let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
     let is_boat = matches!(rig.provider, RigProviderConfig::Boat { .. });
     let is_cloudflare = matches!(rig.provider, RigProviderConfig::Cloudflare { .. });
+    let is_modal = matches!(rig.provider, RigProviderConfig::Modal { .. });
     let mut provider_diag = ProviderDiagnostics::default();
     let caps_res = if ssh_ready {
         match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
@@ -2046,6 +2359,8 @@ pub async fn diagnose_rig_with_state_dir(
                 "Verify your Boat API key (`BOAT_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `org`."
             } else if is_cloudflare {
                 "Verify your Cloudflare Gateway `url`, bearer token (`OFFRIG_CLOUDFLARE_TOKEN` or `[rigs.<name>].token`), and optional Cloudflare Access credentials."
+            } else if is_modal {
+                "Verify your Modal credentials (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `[rigs.<name>].token_id`/`token_secret`, or `~/.modal.toml`), `modal_environment`, and `server_url`."
             } else {
                 "Ensure Docker/Podman is running and accessible at the configured endpoint."
             };
@@ -2130,13 +2445,17 @@ pub async fn diagnose_rig_with_state_dir(
             let mut parts = Vec::new();
             parts.push(if c.supports_dind {
                 "dind=supported".to_string()
+            } else if c.runtime_kind == ContainerRuntimeKind::Modal {
+                "dind=unsupported (gvisor)".to_string()
             } else {
                 "dind=unsupported (rootless)".to_string()
             });
             parts.push(if !c.supports_host_docker {
                 if matches!(
                     c.runtime_kind,
-                    ContainerRuntimeKind::Daytona | ContainerRuntimeKind::Cloudflare
+                    ContainerRuntimeKind::Daytona
+                        | ContainerRuntimeKind::Cloudflare
+                        | ContainerRuntimeKind::Modal
                 ) {
                     "host=unsupported (hosted cloud Sandbox)".to_string()
                 } else if c.runtime_kind == ContainerRuntimeKind::Boat {
@@ -2154,13 +2473,24 @@ pub async fn diagnose_rig_with_state_dir(
             } else {
                 DoctorCheckStatus::Pass
             };
+            let hint = if !c.supports_dind {
+                if c.runtime_kind == ContainerRuntimeKind::Modal {
+                    Some(
+                        "Modal gVisor Sandboxes cannot run Docker-in-Docker; set `runtime = \"vm\"` on this Rig if you need `run.docker = \"dind\"`.".to_string(),
+                    )
+                } else {
+                    Some(
+                        "Rootless runtimes cannot run privileged DinD; opt into `allow_host_docker = true` if you need `run.docker = \"host\"`.".to_string(),
+                    )
+                }
+            } else {
+                None
+            };
             checks.push(DoctorCheck {
                 id: "docker_modes".to_string(),
                 status,
                 detail: parts.join(", "),
-                hint: (!c.supports_dind).then(|| {
-                    "Rootless runtimes cannot run privileged DinD; opt into `allow_host_docker = true` if you need `run.docker = \"host\"`.".to_string()
-                }),
+                hint,
             });
         }
         None => checks.push(DoctorCheck {
@@ -2185,9 +2515,12 @@ pub async fn diagnose_rig_with_state_dir(
                     detail,
                     hint,
                 });
-            } else if c.runtime_kind == ContainerRuntimeKind::Daytona
-                || c.runtime_kind == ContainerRuntimeKind::Cloudflare
-            {
+            } else if matches!(
+                c.runtime_kind,
+                ContainerRuntimeKind::Daytona
+                    | ContainerRuntimeKind::Cloudflare
+                    | ContainerRuntimeKind::Modal
+            ) {
                 let live_snap = if c.supports_live_snapshot {
                     "yes"
                 } else {
@@ -2388,6 +2721,19 @@ mod tests {
                 cf_access_client_secret_env: None,
                 cf_access_client_secret_file: None,
                 default_disk_mib: None,
+                app: None,
+                modal_environment: None,
+                profile: None,
+                server_url: None,
+                token_id_env: None,
+                token_id_file: None,
+                token_secret_env: None,
+                token_secret_file: None,
+                runtime: None,
+                gpu: Vec::new(),
+                region: Vec::new(),
+                arch: None,
+                snapshot_ttl_days: None,
                 default: false,
                 no_probe: true,
                 force: false,
@@ -2657,6 +3003,19 @@ echo "OK:{mock_sock}"
                 cf_access_client_secret_env: None,
                 cf_access_client_secret_file: None,
                 default_disk_mib: None,
+                app: None,
+                modal_environment: None,
+                profile: None,
+                server_url: None,
+                token_id_env: None,
+                token_id_file: None,
+                token_secret_env: None,
+                token_secret_file: None,
+                runtime: None,
+                gpu: Vec::new(),
+                region: Vec::new(),
+                arch: None,
+                snapshot_ttl_days: None,
                 default: false,
                 no_probe: false,
                 force: false,
