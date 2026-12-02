@@ -2,7 +2,7 @@
 # Installs offrig and its bundled Linux offrigd sidecars from a GitHub release,
 # on macOS or Linux:
 #
-#   curl -fsSL https://raw.githubusercontent.com/spiritledsoftware/offrig/main/install.sh | bash
+#   curl -fsSL https://offrig.dev/install.sh | bash
 #
 # OFFRIG_VERSION   a release tag, such as v0.2.0 (default: the latest)
 # OFFRIG_PREFIX    prefix where bin/offrig and libexec/offrigd-* go (default: ~/.local)

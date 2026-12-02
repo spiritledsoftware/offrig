@@ -34,7 +34,7 @@ Two co-equal primary audiences arriving at `offrig.dev`:
 ## Operating Context
 
 - **Developer environment:** macOS (Apple Silicon / Intel) and Linux (`x86_64` / `aarch64`) terminals; git repositories and linked git **Worktrees** (plus standalone non-git directories); interactive terminals and non-interactive coding-agent harnesses.
-- **Distribution channels:** Homebrew (`brew install spiritledsoftware/tap/offrig`), shell installer (`curl -fsSL https://offrig.dev/install.sh | bash` once `offrig.dev` is live, served directly from the repo's root `install.sh` with SHA-256-verified Linux `offrigd` sidecars; currently `raw.githubusercontent.com/spiritledsoftware/offrig/main/install.sh`), Cargo (`cargo install --locked offrig`), and GitHub Release tarballs.
+- **Distribution channels:** Shell installer (`curl -fsSL https://offrig.dev/install.sh | bash`, served directly from the repo's root `install.sh` with SHA-256-verified Linux `offrigd` sidecars), Homebrew (`brew install spiritledsoftware/tap/offrig`), Cargo (`cargo install --locked offrig`), and GitHub Release tarballs.
 - **Configuration lifecycle:** Strict 3-layer TOML (`~/.config/offrig/config.toml` ← `<worktree>/offrig.toml` ← `<worktree>/offrig.local.toml`), scaffoldable via `offrig init` and verifiable via `offrig doctor`.
 - **Compute & provider setup:** Zero-daemon local Docker/OrbStack/Podman (`local`), BYO Linux hosts over OpenSSH `-W` (`ssh`), managed cloud sandboxes (`daytona`), KVM VMs (`boat`), and self-hosted Cloudflare Containers Gateways deployable in one command (`offrig rig deploy <name> --provider cloudflare`).
 

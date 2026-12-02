@@ -1,10 +1,35 @@
-# offrig
+<p align="center">
+  <a href="https://offrig.dev">
+    <img src="https://offrig.dev/og-image.png" alt="offrig — Offload compute. Keep your Worktree." width="760" />
+  </a>
+</p>
 
-Provider-agnostic CLI for offloading local developer and coding-agent commands onto snapshotted remote containers and VMs while keeping your local **Worktree** as the source of truth.
+<h1 align="center">offrig</h1>
 
-> **Status:** Active early development (`v0.2.0`+); releases are automated via GitHub Releases, Homebrew, `install.sh`, and crates.io.
+<p align="center">
+  Provider-agnostic CLI for offloading local developer and coding-agent commands onto snapshotted remote containers and VMs while keeping your local <strong>Worktree</strong> as the source of truth.
+</p>
+
+<p align="center">
+  <a href="https://offrig.dev">Website</a> ·
+  <a href="https://offrig.dev/docs/">Documentation</a> ·
+  <a href="https://offrig.dev/docs/quickstart/">Quickstart</a> ·
+  <a href="https://offrig.dev/docs/providers/">Providers</a> ·
+  <a href="https://offrig.dev/llms.txt">llms.txt</a>
+</p>
+
+> **Status:** Active early development (`v0.2.0`+); releases are automated via GitHub Releases, `install.sh`, Homebrew, and crates.io.
 
 ## Installation
+
+### Shell installer (macOS & Linux)
+
+```sh
+curl -fsSL https://offrig.dev/install.sh | bash
+offrig doctor
+```
+
+Installs `bin/offrig` and verified Linux `offrigd` sidecars into `~/.local` by default (override with `OFFRIG_PREFIX` or pin a tag with `OFFRIG_VERSION=v0.2.0`).
 
 ### Homebrew (macOS & Linux)
 
@@ -13,22 +38,13 @@ brew install spiritledsoftware/tap/offrig
 offrig doctor
 ```
 
-### Shell installer (macOS & Linux)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/spiritledsoftware/offrig/main/install.sh | bash
-offrig doctor
-```
-
-Installs `bin/offrig` and verified Linux `offrigd` sidecars into `~/.local` by default (override with `OFFRIG_PREFIX` or pin a tag with `OFFRIG_VERSION=v0.2.0`).
-
 ### Cargo (crates.io)
 
 ```sh
 cargo install --locked offrig
 ```
 
-Note: `cargo install` builds the CLI binary without bundled Linux `offrigd` sidecars; use Homebrew or `install.sh` for ready-to-run bundled sidecars, or build sidecars locally with `just workers`.
+Note: `cargo install` builds the CLI binary without bundled Linux `offrigd` sidecars; use `install.sh` or Homebrew for ready-to-run bundled sidecars, or build sidecars locally with `just workers`.
 
 ### Prebuilt Release Archives
 
