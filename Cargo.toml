@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -30,7 +30,7 @@ clap = { version = "4.6", features = ["derive"] }
 futures-util = "0.3"
 ignore = "0.4"
 notify = "8.2"
-offrig-protocol = { version = "0.3.0", path = "crates/offrig-protocol" }
+offrig-protocol = { version = "0.3.1", path = "crates/offrig-protocol" }
 prost = "0.14"
 pty-process = { version = "0.5", features = ["async"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2"] }
