@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0](https://github.com/spiritledsoftware/offrig/compare/v0.2.0...v0.3.0) (2026-12-02)
+
+
+### Features
+
+* **e2b:** add E2bProvider with Connect-RPC Worker stream, memory:false Snapshots, and ADR-0019 ([#47](https://github.com/spiritledsoftware/offrig/issues/47)) ([6b13517](https://github.com/spiritledsoftware/offrig/commit/6b13517086379f9aaef8682a3962c85f8da9d9d9))
+* **provider:** add Fly Sprites Provider, ADR-0020, and contract tests ([#42](https://github.com/spiritledsoftware/offrig/issues/42)) ([#52](https://github.com/spiritledsoftware/offrig/issues/52)) ([b73292f](https://github.com/spiritledsoftware/offrig/commit/b73292f37f8974d91f72a83032e7a22a2275926d))
+* **provider:** add Modal Sandboxes Provider ([#44](https://github.com/spiritledsoftware/offrig/issues/44)) ([#48](https://github.com/spiritledsoftware/offrig/issues/48)) ([bd42dfb](https://github.com/spiritledsoftware/offrig/commit/bd42dfba89ef92fe1a2653820a290aa8c55c807c))
+
+
+### Documentation
+
+* move issue tracking from linear to github issues ([fa6a798](https://github.com/spiritledsoftware/offrig/commit/fa6a798688dc63e39f25013da998f09a54311e18))
+* **readme:** add offrig.dev branding and switch install.sh URL ([#26](https://github.com/spiritledsoftware/offrig/issues/26)) ([40d32bd](https://github.com/spiritledsoftware/offrig/commit/40d32bd110384df0171057dab0c47f925a47e6ee))
+* **site:** add offrig.dev landing page, Starlight docs, and Alchemy deploy config ([#24](https://github.com/spiritledsoftware/offrig/issues/24)) ([23a837d](https://github.com/spiritledsoftware/offrig/commit/23a837dad3aa954be26a6b66e6d3a21a87a90d11))
+
 ## [0.2.0](https://github.com/spiritledsoftware/offrig/compare/v0.1.0...v0.2.0) (2026-12-02)
 
 
