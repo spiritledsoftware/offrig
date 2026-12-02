@@ -22,6 +22,9 @@ pub const DEFAULT_DAYTONA_API_KEY_ENV: &str = "DAYTONA_API_KEY";
 /// Default Cloudflare Gateway bearer token environment variable when `[rigs.<name>].token` is omitted.
 pub const DEFAULT_CLOUDFLARE_TOKEN_ENV: &str = "OFFRIG_CLOUDFLARE_TOKEN";
 
+/// Default boat.dev API key environment variable when `[rigs.<name>].api_key` is omitted.
+pub const DEFAULT_BOAT_API_KEY_ENV: &str = "BOAT_API_KEY";
+
 /// Default maximum secret payload size in bytes (`64 KiB`).
 pub const DEFAULT_MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_SECRET_BYTES`].
@@ -268,6 +271,13 @@ impl LocalSecretResolver {
 pub fn effective_daytona_api_key_source(configured: Option<&SecretSource>) -> SecretSource {
     configured.cloned().unwrap_or_else(|| SecretSource::Env {
         var: DEFAULT_DAYTONA_API_KEY_ENV.to_string(),
+    })
+}
+
+/// Resolve the default [`SecretSource`] for a `boat.dev` **Rig**'s `api_key`.
+pub fn effective_boat_api_key_source(configured: Option<&SecretSource>) -> SecretSource {
+    configured.cloned().unwrap_or_else(|| SecretSource::Env {
+        var: DEFAULT_BOAT_API_KEY_ENV.to_string(),
     })
 }
 

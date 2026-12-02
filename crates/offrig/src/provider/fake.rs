@@ -140,6 +140,18 @@ impl FakeProvider {
         }
     }
 
+    /// Override a Sandbox's reported state (for deterministic `StartSandbox` / `UnarchiveSandbox` tests).
+    pub fn set_sandbox_state(&self, id: &SandboxId, state: SandboxState) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(sb) = guard.sandboxes.get_mut(&id.0)
+        {
+            if state != SandboxState::Running {
+                sb.stop_supervisor();
+            }
+            sb.info.state = state;
+        }
+    }
+
     fn caps(&self) -> RigCapabilities {
         RigCapabilities {
             arch: self.arch,
@@ -161,6 +173,31 @@ impl FakeProvider {
 impl Provider for FakeProvider {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
         Ok(self.caps())
+    }
+
+    async fn lookup_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        validate_resource_spec("FakeProvider", &self.caps(), &spec.resources, false)?;
+        if spec.force_rebuild {
+            return Ok(None);
+        }
+        let guard = self.state.lock().expect("fake provider mutex poisoned");
+        Ok(guard
+            .snapshots
+            .values()
+            .find(|s| {
+                s.info.kind == SnapshotKind::Base
+                    && s.info.env_hash == spec.env_hash
+                    && s.info.arch == Some(spec.arch)
+            })
+            .map(|existing| SnapshotRef {
+                id: existing.info.id.clone(),
+                tag: existing.info.tag.clone(),
+                env_hash: existing.info.env_hash.clone(),
+                arch: spec.arch,
+            }))
     }
 
     async fn ensure_base_snapshot(

@@ -25,6 +25,7 @@ use crate::daemon::ipc::{
 use crate::daemon::pool::{DaemonPool, ProviderFactory};
 use crate::daemon::{DaemonConfig, PidLockGuard, unlink_socket_if_same_inode};
 use crate::error::OffrigError;
+use crate::progress::ProgressEvent;
 use crate::runner::{
     ExecutionSink, ForwardSink, ForwardStopSignal, RunInputControl, execute_forward_core,
     execute_run_core_with_git_callbacks, execute_sync_pull_core,
@@ -150,6 +151,7 @@ impl BoundDaemonServer {
                 }
                 _ = maintenance_tick.tick() => {
                     pool.coalesce_all_watches().await;
+                    pool.refresh_active_leases().await;
                     pool.evict_idle(watch_ttl).await;
                     if pool.active_runs() == 0
                         && pool.active_tunnels() == 0
@@ -215,7 +217,10 @@ async fn resolve_request_provider(
     let endpoint_fp = rig_cfg.endpoint_fingerprint(runtime_env);
     pool.reconcile_rig_endpoint(&rig_cfg.name, &endpoint_fp)
         .await;
-    factory.provider_for_rig(&rig_cfg, runtime_env).await
+    let provider = factory.provider_for_rig(&rig_cfg, runtime_env).await?;
+    pool.register_rig_provider(&rig_cfg.name, &endpoint_fp, Arc::clone(&provider))
+        .await;
+    Ok(provider)
 }
 
 async fn handle_connection(
@@ -680,6 +685,11 @@ struct DaemonIpcSink {
 
 #[async_trait]
 impl ExecutionSink for DaemonIpcSink {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonEvent::Progress { event }, &self.limits).await
+    }
+
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         let mut w = self.writer.lock().await;
         write_ipc_control(&mut *w, &DaemonEvent::Warning { message }, &self.limits).await
@@ -759,6 +769,11 @@ struct DaemonForwardSink {
 
 #[async_trait]
 impl ForwardSink for DaemonForwardSink {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        let mut w = self.writer.lock().await;
+        write_ipc_control(&mut *w, &DaemonEvent::Progress { event }, &self.limits).await
+    }
+
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         let mut w = self.writer.lock().await;
         write_ipc_control(&mut *w, &DaemonEvent::Warning { message }, &self.limits).await

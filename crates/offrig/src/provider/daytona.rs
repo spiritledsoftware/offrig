@@ -1696,6 +1696,28 @@ impl DaytonaProvider {
             "unexpected Daytona SSH bootstrap output `{clean_line}` (stderr: {err_tail})"
         )))
     }
+    async fn validate_base_snapshot_spec(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<(DaytonaResourceProfile, String), ProviderError> {
+        let docker_mode = match &spec.build {
+            BaseSnapshotBuild::CuratedDefault { .. } => DockerMode::Off,
+            BaseSnapshotBuild::CuratedDerived { docker_mode, .. }
+            | BaseSnapshotBuild::CustomImage { docker_mode, .. }
+            | BaseSnapshotBuild::CustomDockerfile { docker_mode, .. } => *docker_mode,
+        };
+        if docker_mode == DockerMode::Host {
+            return Err(ProviderError::Other(
+                "`run.docker = \"host\"` is not supported on DaytonaProvider".to_string(),
+            ));
+        }
+
+        let caps = self.probe().await?;
+        validate_resource_spec("DaytonaProvider", &caps, &spec.resources, false)?;
+        let profile = DaytonaResourceProfile::from_spec(&spec.resources)?;
+        let name = format_base_snapshot_name(spec.arch, &spec.env_hash, profile);
+        Ok((profile, name))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1759,26 +1781,32 @@ impl Provider for DaytonaProvider {
         })
     }
 
+    async fn lookup_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        let (_profile, name) = self.validate_base_snapshot_spec(spec).await?;
+        if spec.force_rebuild {
+            return Ok(None);
+        }
+        if let Some(existing) = self.get_snapshot_by_name_or_id(&name).await?
+            && existing.state.eq_ignore_ascii_case("active")
+        {
+            return Ok(Some(SnapshotRef {
+                id: SnapshotId(existing.id),
+                tag: existing.name,
+                env_hash: spec.env_hash.clone(),
+                arch: spec.arch,
+            }));
+        }
+        Ok(None)
+    }
+
     async fn ensure_base_snapshot(
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
-        let docker_mode = match &spec.build {
-            BaseSnapshotBuild::CuratedDefault { .. } => DockerMode::Off,
-            BaseSnapshotBuild::CuratedDerived { docker_mode, .. }
-            | BaseSnapshotBuild::CustomImage { docker_mode, .. }
-            | BaseSnapshotBuild::CustomDockerfile { docker_mode, .. } => *docker_mode,
-        };
-        if docker_mode == DockerMode::Host {
-            return Err(ProviderError::Other(
-                "`run.docker = \"host\"` is not supported on DaytonaProvider".to_string(),
-            ));
-        }
-
-        let caps = self.probe().await?;
-        validate_resource_spec("DaytonaProvider", &caps, &spec.resources, false)?;
-        let profile = DaytonaResourceProfile::from_spec(&spec.resources)?;
-        let name = format_base_snapshot_name(spec.arch, &spec.env_hash, profile);
+        let (profile, name) = self.validate_base_snapshot_spec(spec).await?;
 
         if let Some(existing) = self.get_snapshot_by_name_or_id(&name).await? {
             let st = existing.state.to_ascii_lowercase();

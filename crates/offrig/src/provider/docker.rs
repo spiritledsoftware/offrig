@@ -949,32 +949,43 @@ impl Provider for DockerProvider {
         Ok(self.probed_daemon().await?.caps.clone())
     }
 
+    async fn lookup_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        let probed = self.probed_daemon().await?;
+        validate_resource_spec("DockerProvider", &probed.caps, &spec.resources, false)?;
+        if spec.force_rebuild {
+            return Ok(None);
+        }
+        let control = self.control().await?;
+        let tag = base_snapshot_tag(spec.arch, &spec.env_hash);
+        match control.inspect_image(&tag).await {
+            Ok(existing) => {
+                let id = existing.id.unwrap_or_else(|| tag.clone());
+                Ok(Some(SnapshotRef {
+                    id: SnapshotId(id),
+                    tag,
+                    env_hash: spec.env_hash.clone(),
+                    arch: spec.arch,
+                }))
+            }
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(None),
+            Err(err) => Err(self.map_control_err("failed inspecting Base Snapshot", err)),
+        }
+    }
+
     async fn ensure_base_snapshot(
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
+        if let Some(existing) = self.lookup_base_snapshot(spec).await? {
+            return Ok(existing);
+        }
         let control = self.control().await?;
         let tag = base_snapshot_tag(spec.arch, &spec.env_hash);
-
-        if !spec.force_rebuild {
-            match control.inspect_image(&tag).await {
-                Ok(existing) => {
-                    let id = existing.id.unwrap_or_else(|| tag.clone());
-                    return Ok(SnapshotRef {
-                        id: SnapshotId(id),
-                        tag,
-                        env_hash: spec.env_hash.clone(),
-                        arch: spec.arch,
-                    });
-                }
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                }) => {}
-                Err(err) => {
-                    return Err(self.map_control_err("failed inspecting Base Snapshot", err));
-                }
-            }
-        }
 
         match &spec.build {
             BaseSnapshotBuild::CuratedDefault { dockerfile } => {

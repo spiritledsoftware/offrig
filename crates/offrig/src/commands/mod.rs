@@ -6,6 +6,7 @@ pub mod rig;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -14,17 +15,20 @@ use crate::cli::{InitArgs, SandboxCommand, SnapBuildTarget, SnapCommand, SnapKin
 use crate::config::{BaseImageSource, DockerMode, LoadedConfigLayers, ResolvedConfig};
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::error::OffrigError;
+use crate::progress::{
+    ProgressPhase, ProgressSink, ProgressTiming, StderrProgressSink, run_phase_with_heartbeat,
+};
 use crate::provider::{
     CreateSandboxReq, Provider, ProviderError, ResourceSpec, SandboxFilter, SandboxInfo,
     SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta, TargetArch,
     hash_prefix_matches,
 };
 use crate::snapshot::{
-    DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore, apply_incremental_deps_on_sandbox,
-    detect_mise_files, detect_root_lockfiles, ensure_snapshot_not_in_use, parse_older_than,
-    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_local_deps_auth,
-    resolve_snapshot_target, scan_sandbox_before_save, snapshot_info_to_ref,
-    validate_saved_snapshot_name,
+    DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore,
+    apply_incremental_deps_on_sandbox_with_progress, detect_mise_files, detect_root_lockfiles,
+    ensure_snapshot_not_in_use, parse_older_than, plan_base_snapshot, plan_prune,
+    resolve_deps_plan, resolve_local_deps_auth, resolve_snapshot_target,
+    scan_sandbox_before_save_with_progress, snapshot_info_to_ref, validate_saved_snapshot_name,
 };
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
@@ -480,6 +484,33 @@ pub async fn run_snap_with_config(
     layout: &WorktreeLayout,
     cmd: &SnapCommand,
 ) -> Result<String, OffrigError> {
+    let wants_json = matches!(
+        cmd,
+        SnapCommand::Ls { json: true, .. }
+            | SnapCommand::Inspect { json: true, .. }
+            | SnapCommand::Prune { json: true, .. }
+    );
+    let mut sink = StderrProgressSink::new(wants_json);
+    run_snap_with_progress(
+        provider,
+        cfg,
+        layout,
+        cmd,
+        ProgressTiming::default(),
+        &mut sink,
+    )
+    .await
+}
+
+/// Same as [`run_snap_with_config`], accepting an explicit [`ProgressTiming`] and [`ProgressSink`].
+pub async fn run_snap_with_progress(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    cmd: &SnapCommand,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<String, OffrigError> {
     let rig = cfg.effective_rig(cmd.rig());
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
 
@@ -502,9 +533,10 @@ pub async fn run_snap_with_config(
             if !*all {
                 snaps.retain(|s| match s.kind {
                     SnapshotKind::Base => true,
-                    SnapshotKind::Deps | SnapshotKind::Saved => {
-                        s.repo.as_deref().is_none_or(|r| r == layout.repo_id)
-                    }
+                    SnapshotKind::Deps | SnapshotKind::Saved => s
+                        .repo
+                        .as_deref()
+                        .is_none_or(|r| crate::provider::repo_id_matches(r, &layout.repo_id)),
                     SnapshotKind::BaseIntermediate => false,
                 });
             }
@@ -551,7 +583,7 @@ pub async fn run_snap_with_config(
         } => {
             let _rig_cfg = cfg.validate_run_activation(&rig)?;
             let caps = provider.probe().await?;
-            let store = SnapshotStore::new(provider);
+            let store = SnapshotStore::with_timing(provider, timing);
             let base_force =
                 *force && matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All);
             let base_spec =
@@ -560,7 +592,7 @@ pub async fn run_snap_with_config(
                 let plan =
                     resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
                 for w in plan.warnings() {
-                    eprintln!("offrig: warning: {w}");
+                    sink.warning(w.to_string()).await?;
                 }
                 if *target == SnapBuildTarget::Deps
                     && matches!(plan, DepsPlan::Disabled | DepsPlan::None)
@@ -575,7 +607,7 @@ pub async fn run_snap_with_config(
                 None
             };
 
-            let base_ref = store.ensure_base(&base_spec).await?;
+            let base_ref = store.ensure_base_with_progress(&base_spec, sink).await?;
 
             let mut out = String::new();
             if matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All) {
@@ -611,8 +643,20 @@ pub async fn run_snap_with_config(
                         let deps_ref = match existing {
                             Some(hit) => hit,
                             None => {
+                                let (resolved_secrets, git_provider) =
+                                    resolve_local_deps_auth(cfg, false).await?;
                                 store
-                                    .build_deps_snapshot(layout, cfg, &base_ref, &deps_plan, false)
+                                    .build_deps_snapshot_with_progress(
+                                        layout,
+                                        cfg,
+                                        &base_ref,
+                                        &deps_plan,
+                                        None,
+                                        Some(&resolved_secrets),
+                                        git_provider,
+                                        false,
+                                        sink,
+                                    )
                                     .await?
                             }
                         };
@@ -640,6 +684,7 @@ pub async fn run_snap_with_config(
             ..
         } => {
             validate_saved_snapshot_name(name)?;
+            provider.validate_saved_snapshot_name(name)?;
             let existing = provider
                 .list_snapshots(&SnapshotFilter {
                     kind: Some(SnapshotKind::Saved),
@@ -657,8 +702,15 @@ pub async fn run_snap_with_config(
             }
 
             let sb = find_current_worktree_sandbox(provider, layout).await?;
-            let woke_for_scan =
-                scan_sandbox_before_save(provider, &sb, cfg, *allow_secrets, false).await?;
+            let woke_for_scan = scan_sandbox_before_save_with_progress(
+                provider,
+                &sb,
+                cfg,
+                *allow_secrets,
+                timing,
+                sink,
+            )
+            .await?;
 
             let capture_res = async {
                 let caps = provider.probe().await?;
@@ -672,10 +724,20 @@ pub async fn run_snap_with_config(
                     arch,
                     source_sandbox: Some(sb.name.clone()),
                 };
-                provider
-                    .capture_snapshot(&sb.id, &meta)
-                    .await
-                    .map_err(OffrigError::from)
+                run_phase_with_heartbeat(
+                    sink,
+                    ProgressPhase::CaptureSavedSnapshot,
+                    Some(name.clone()),
+                    Duration::ZERO,
+                    timing.heartbeat,
+                    async {
+                        provider
+                            .capture_snapshot(&sb.id, &meta)
+                            .await
+                            .map_err(OffrigError::from)
+                    },
+                )
+                .await
             }
             .await;
 
@@ -773,23 +835,33 @@ pub async fn run_snap_with_config(
                 provider.delete_sandbox(&old.id).await?;
             }
 
-            let created = provider
-                .create_sandbox(&CreateSandboxReq {
-                    kind: SandboxKind::Sandbox,
-                    snapshot: snap_ref,
-                    worktree_hash: layout.worktree_hash.clone(),
-                    worktree_path: layout.root.to_string_lossy().into_owned(),
-                    repo_id: layout.repo_id.clone(),
-                    repo_slug: layout.repo_slug.clone(),
-                    lock_hash: saved.lock_hash.clone().unwrap_or_default(),
-                    resources: cfg.resources.to_resource_spec(),
-                    docker_mode: cfg.run.docker,
-                    allow_host_docker: rig_cfg.allow_host_docker,
-                    quiet_warnings: false,
-                    runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
-                })
-                .await?;
-            provider.start_sandbox(&created.id).await?;
+            let create_req = CreateSandboxReq {
+                kind: SandboxKind::Sandbox,
+                snapshot: snap_ref,
+                worktree_hash: layout.worktree_hash.clone(),
+                worktree_path: layout.root.to_string_lossy().into_owned(),
+                repo_id: layout.repo_id.clone(),
+                repo_slug: layout.repo_slug.clone(),
+                lock_hash: saved.lock_hash.clone().unwrap_or_default(),
+                resources: cfg.resources.to_resource_spec(),
+                docker_mode: cfg.run.docker,
+                allow_host_docker: rig_cfg.allow_host_docker,
+                quiet_warnings: false,
+                runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
+            };
+            let created = run_phase_with_heartbeat(
+                sink,
+                ProgressPhase::CreateSandbox,
+                None,
+                Duration::ZERO,
+                timing.heartbeat,
+                async {
+                    let created = provider.create_sandbox(&create_req).await?;
+                    provider.start_sandbox(&created.id).await?;
+                    Ok(created)
+                },
+            )
+            .await?;
             Ok(format!(
                 "Rolled back Sandbox `{}` to Saved Snapshot `{}`\n",
                 created.name, saved.tag
@@ -908,6 +980,33 @@ pub async fn run_sandbox_with_config(
     cfg: &ResolvedConfig,
     layout: &WorktreeLayout,
     cmd: &SandboxCommand,
+) -> Result<String, OffrigError> {
+    let wants_json = matches!(
+        cmd,
+        SandboxCommand::Ls { json: true, .. }
+            | SandboxCommand::Status { json: true, .. }
+            | SandboxCommand::Forward { json: true, .. }
+    );
+    let mut sink = StderrProgressSink::new(wants_json);
+    run_sandbox_with_progress(
+        provider,
+        cfg,
+        layout,
+        cmd,
+        ProgressTiming::default(),
+        &mut sink,
+    )
+    .await
+}
+
+/// Same as [`run_sandbox_with_config`], accepting an explicit [`ProgressTiming`] and [`ProgressSink`].
+pub async fn run_sandbox_with_progress(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    cmd: &SandboxCommand,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
 ) -> Result<String, OffrigError> {
     let rig = cfg.effective_rig(cmd.rig());
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
@@ -1085,13 +1184,13 @@ pub async fn run_sandbox_with_config(
         SandboxCommand::Reset { .. } => {
             let rig_cfg = cfg.validate_run_activation(&rig)?;
             let caps = provider.probe().await?;
-            let store = SnapshotStore::new(provider);
+            let store = SnapshotStore::with_timing(provider, timing);
             let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
-            let base_ref = store.ensure_base(&base_spec).await?;
+            let base_ref = store.ensure_base_with_progress(&base_spec, sink).await?;
             let deps_plan =
                 resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_ref.env_hash)?;
             for w in deps_plan.warnings() {
-                eprintln!("offrig: warning: {w}");
+                sink.warning(w.to_string()).await?;
             }
 
             let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. })
@@ -1103,7 +1202,7 @@ pub async fn run_sandbox_with_config(
 
             // Build/ensure target Snapshots BEFORE deleting the old persistent Sandbox.
             let parent = store
-                .resolve_parent_for_new_sandbox_full(
+                .resolve_parent_for_new_sandbox_with_progress(
                     layout,
                     cfg,
                     &base_ref,
@@ -1112,6 +1211,7 @@ pub async fn run_sandbox_with_config(
                     Some(&deps_secrets),
                     deps_git_provider.clone(),
                     false,
+                    sink,
                 )
                 .await?;
 
@@ -1130,23 +1230,33 @@ pub async fn run_sandbox_with_config(
             }
 
             let parent_tag = parent.snapshot.tag.clone();
-            let created = provider
-                .create_sandbox(&CreateSandboxReq {
-                    kind: SandboxKind::Sandbox,
-                    snapshot: parent.snapshot,
-                    worktree_hash: layout.worktree_hash.clone(),
-                    worktree_path: layout.root.to_string_lossy().into_owned(),
-                    repo_id: layout.repo_id.clone(),
-                    repo_slug: layout.repo_slug.clone(),
-                    lock_hash: parent.initial_lock_hash,
-                    resources: cfg.resources.to_resource_spec(),
-                    docker_mode: cfg.run.docker,
-                    allow_host_docker: rig_cfg.allow_host_docker,
-                    quiet_warnings: false,
-                    runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
-                })
-                .await?;
-            provider.start_sandbox(&created.id).await?;
+            let create_req = CreateSandboxReq {
+                kind: SandboxKind::Sandbox,
+                snapshot: parent.snapshot,
+                worktree_hash: layout.worktree_hash.clone(),
+                worktree_path: layout.root.to_string_lossy().into_owned(),
+                repo_id: layout.repo_id.clone(),
+                repo_slug: layout.repo_slug.clone(),
+                lock_hash: parent.initial_lock_hash,
+                resources: cfg.resources.to_resource_spec(),
+                docker_mode: cfg.run.docker,
+                allow_host_docker: rig_cfg.allow_host_docker,
+                quiet_warnings: false,
+                runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
+            };
+            let created = run_phase_with_heartbeat(
+                sink,
+                ProgressPhase::CreateSandbox,
+                None,
+                Duration::ZERO,
+                timing.heartbeat,
+                async {
+                    let created = provider.create_sandbox(&create_req).await?;
+                    provider.start_sandbox(&created.id).await?;
+                    Ok(created)
+                },
+            )
+            .await?;
 
             // If we forked from a closest Deps Snapshot, sync and apply incremental deps now.
             if parent.needs_incremental_deps
@@ -1154,16 +1264,18 @@ pub async fn run_sandbox_with_config(
                     command, lock_hash, ..
                 } = &deps_plan
             {
-                apply_incremental_deps_on_sandbox(
+                apply_incremental_deps_on_sandbox_with_progress(
                     provider,
                     &created.id,
+                    &created.name,
                     layout,
                     cfg,
                     command,
                     lock_hash,
                     Some(&deps_secrets),
                     deps_git_provider,
-                    false,
+                    timing,
+                    sink,
                 )
                 .await?;
             }
@@ -1197,6 +1309,7 @@ pub async fn run_sandbox_with_config(
                     },
                 )
                 .await?;
+            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
             Ok(format!(
                 "Resized Sandbox `{}` (cpu={}, memory_mib={})\n",
                 updated.name,
