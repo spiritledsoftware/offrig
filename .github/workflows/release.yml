@@ -38,6 +38,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/offrig/Cargo.toml"
+      - "crates/offrig/build.rs"
+      - "crates/offrig/assets/cloudflare-gateway/**"
       - "crates/offrigd/Cargo.toml"
       - "crates/offrig-protocol/Cargo.toml"
       - "providers/cloudflare-gateway/Dockerfile"
@@ -177,12 +179,16 @@ jobs:
           tags: |
             ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base:${{ needs.prepare.outputs.tag }}
           cache-from: type=gha,scope=cloudflare-gateway-base
-          cache-to: type=gha,mode=max,scope=cloudflare-gateway-base
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true) && 'type=gha,mode=max,scope=cloudflare-gateway-base' || '' }}
       - name: Export immutable GHCR image ref for release CLI builds
         id: ref
         run: |
           set -euo pipefail
-          if [ "${SHOULD_PUBLISH}" = "true" ] && [ "${OWNER}" = "spiritledsoftware" ] && [ -n "${DIGEST}" ]; then
+          if [ "${SHOULD_PUBLISH}" = "true" ] && [ "${OWNER}" = "spiritledsoftware" ]; then
+            if [ -z "${DIGEST}" ]; then
+              echo "::error::Cloudflare Gateway base image push succeeded without an immutable digest"
+              exit 1
+            fi
             echo "image_ref=ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@${DIGEST}" >> "${GITHUB_OUTPUT}"
           else
             echo "image_ref=" >> "${GITHUB_OUTPUT}"

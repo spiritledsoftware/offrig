@@ -537,6 +537,18 @@ pub enum RigProviderArg {
     Cloudflare,
 }
 
+impl RigProviderArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Ssh => "ssh",
+            Self::Daytona => "daytona",
+            Self::Boat => "boat",
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+}
+
 /// Arguments for `offrig rig`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(

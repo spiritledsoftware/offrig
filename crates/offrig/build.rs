@@ -159,14 +159,12 @@ fn validate_wrangler_template(raw: &str, path: &Path) {
 }
 
 fn strip_jsonc_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    let mut chars = input.chars().peekable();
     let mut in_string = false;
     let mut escape = false;
 
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
+    while let Some(ch) = chars.next() {
         if in_string {
             out.push(ch);
             if escape {
@@ -176,32 +174,34 @@ fn strip_jsonc_comments(input: &str) -> String {
             } else if ch == '"' {
                 in_string = false;
             }
-            i += 1;
             continue;
         }
         if ch == '"' {
             in_string = true;
             out.push(ch);
-            i += 1;
             continue;
         }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
             }
             continue;
         }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
         out.push(ch);
-        i += 1;
     }
     out
 }

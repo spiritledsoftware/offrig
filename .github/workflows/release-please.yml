@@ -100,6 +100,7 @@ jobs:
     if: needs.release-please.outputs.release_created == 'true'
     permissions:
       contents: write
+      packages: write
       id-token: write
       attestations: write
     uses: ./.github/workflows/release.yml

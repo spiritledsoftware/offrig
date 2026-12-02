@@ -284,6 +284,28 @@ pub async fn run_rig_with_runtime_env(
     ssh_bin: &str,
     notify_daemon: bool,
 ) -> Result<RigCommandOutcome, OffrigError> {
+    let state_dir = resolve_state_dir().ok();
+    run_rig_with_state_dir(
+        cmd,
+        config_path,
+        runtime_env,
+        ssh_bin,
+        notify_daemon,
+        state_dir.as_deref(),
+    )
+    .await
+}
+
+/// Fully injectable `offrig rig` entrypoint accepting an explicit managed-Gateway `state_dir`
+/// (insulating tests from host `~/.local/state/offrig/gateways/`).
+pub async fn run_rig_with_state_dir(
+    cmd: &RigCommand,
+    config_path: &Path,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: &str,
+    notify_daemon: bool,
+    state_dir: Option<&Path>,
+) -> Result<RigCommandOutcome, OffrigError> {
     match cmd {
         RigCommand::Ls { json } => {
             let cfg = load_user_config_allowing_missing(config_path)?;
@@ -369,8 +391,8 @@ pub async fn run_rig_with_runtime_env(
             if outcome.cleared_default {
                 out.push_str("Cleared `default_rig` (effective default is now `local`).\n");
             }
-            if let Ok(state_dir) = resolve_state_dir()
-                && let Ok(Some(state)) = load_gateway_state(&state_dir, name)
+            if let Some(dir) = state_dir
+                && let Ok(Some(state)) = load_gateway_state(dir, name)
             {
                 out.push_str(&format!(
                     "Warning: managed Cloudflare Gateway `{}` is still deployed and billing on Cloudflare; \
@@ -405,17 +427,37 @@ pub async fn run_rig_with_runtime_env(
         },
         RigCommand::Status { name, all, json } => {
             let cfg = load_user_config_allowing_missing(config_path)?;
-            run_rig_status(&cfg, name.as_deref(), *all, *json, runtime_env, ssh_bin).await
+            run_rig_status(
+                &cfg,
+                name.as_deref(),
+                *all,
+                *json,
+                runtime_env,
+                ssh_bin,
+                state_dir,
+            )
+            .await
         }
         RigCommand::Doctor { name, json } => {
             let cfg = load_user_config_allowing_missing(config_path)?;
-            run_rig_doctor(&cfg, name.as_deref(), *json, runtime_env, ssh_bin).await
+            run_rig_doctor(
+                &cfg,
+                name.as_deref(),
+                *json,
+                runtime_env,
+                ssh_bin,
+                state_dir,
+            )
+            .await
         }
         RigCommand::Deploy { .. }
         | RigCommand::Upgrade { .. }
         | RigCommand::RotateToken { .. }
         | RigCommand::Destroy { .. } => {
-            let state_dir = resolve_state_dir()?;
+            let resolved_dir = match state_dir {
+                Some(d) => d.to_path_buf(),
+                None => resolve_state_dir()?,
+            };
             let deployer = CloudflareGatewayDeployer::production()?;
             let wants_json = matches!(
                 cmd,
@@ -428,7 +470,7 @@ pub async fn run_rig_with_runtime_env(
             run_rig_lifecycle_with_deployer(
                 cmd,
                 config_path,
-                &state_dir,
+                &resolved_dir,
                 notify_daemon,
                 &deployer,
                 &mut sink,
@@ -473,8 +515,8 @@ pub async fn run_rig_lifecycle_with_deployer(
         } => {
             if *provider != RigProviderArg::Cloudflare {
                 return Err(OffrigError::Cli(format!(
-                    "`offrig rig deploy` currently supports `--provider cloudflare` only (got `{:?}`)",
-                    provider
+                    "`offrig rig deploy` currently supports `--provider cloudflare` only (got `{}`)",
+                    provider.as_str()
                 )));
             }
             let token_source = parse_optional_secret_flag(
@@ -1408,6 +1450,7 @@ async fn run_rig_status(
     json: bool,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
+    state_dir: Option<&Path>,
 ) -> Result<RigCommandOutcome, OffrigError> {
     let default_rig = cfg
         .default_rig
@@ -1425,7 +1468,8 @@ async fn run_rig_status(
 
     for rig in selected_rigs {
         let is_default = rig.name == default_rig;
-        let entry = probe_single_rig_status(&rig, is_default, runtime_env, ssh_bin).await;
+        let entry =
+            probe_single_rig_status(&rig, is_default, runtime_env, ssh_bin, state_dir).await;
         if !entry.reachable {
             all_reachable = false;
         }
@@ -1491,32 +1535,39 @@ async fn run_rig_status(
             ));
         }
         if let Some(ref gw) = e.managed_gateway {
-            let mut flags = Vec::new();
-            if gw.worker_drifted {
-                flags.push("Worker code outdated");
-            }
-            if gw.dockerfile_drifted {
-                flags.push("Container image outdated");
-            }
-            if gw.pending_token_rotation {
-                flags.push("interrupted token rotation pending");
-            }
-            if flags.is_empty() {
+            if gw.worker_deleted {
                 out.push_str(&format!(
-                    "Gateway:     managed (worker={}, up-to-date)\n",
-                    gw.worker_name
+                    "Gateway:     managed (cloudflare_worker={}, half-destroyed; run `offrig rig destroy {} --yes`)\n",
+                    gw.worker_name, e.name
                 ));
             } else {
-                let hint = if gw.pending_token_rotation {
-                    format!("run `offrig rig rotate-token {}`", e.name)
+                let mut flags = Vec::new();
+                if gw.worker_drifted {
+                    flags.push("Cloudflare Worker code outdated");
+                }
+                if gw.dockerfile_drifted {
+                    flags.push("Container image outdated");
+                }
+                if gw.pending_token_rotation {
+                    flags.push("interrupted token rotation pending");
+                }
+                if flags.is_empty() {
+                    out.push_str(&format!(
+                        "Gateway:     managed (cloudflare_worker={}, up-to-date)\n",
+                        gw.worker_name
+                    ));
                 } else {
-                    format!("run `offrig rig upgrade {}`", e.name)
-                };
-                out.push_str(&format!(
-                    "Gateway:     managed (worker={}, {}; {hint})\n",
-                    gw.worker_name,
-                    flags.join(", ")
-                ));
+                    let hint = if gw.pending_token_rotation {
+                        format!("run `offrig rig rotate-token {}`", e.name)
+                    } else {
+                        format!("run `offrig rig upgrade {}`", e.name)
+                    };
+                    out.push_str(&format!(
+                        "Gateway:     managed (cloudflare_worker={}, {}; {hint})\n",
+                        gw.worker_name,
+                        flags.join(", ")
+                    ));
+                }
             }
         }
         if let Some(ref err) = e.error {
@@ -1534,10 +1585,9 @@ async fn probe_single_rig_status(
     is_default: bool,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
+    state_dir: Option<&Path>,
 ) -> RigStatusEntry {
-    let managed_gateway = resolve_state_dir()
-        .ok()
-        .and_then(|dir| inspect_managed_gateway_status(&dir, &rig.name));
+    let managed_gateway = state_dir.and_then(|dir| inspect_managed_gateway_status(dir, &rig.name));
     let base_entry = |error: Option<String>| RigStatusEntry {
         name: rig.name.clone(),
         provider: rig.provider_kind().to_string(),
@@ -1660,6 +1710,7 @@ async fn run_rig_doctor(
     json: bool,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
+    state_dir: Option<&Path>,
 ) -> Result<RigCommandOutcome, OffrigError> {
     let default_rig = cfg
         .default_rig
@@ -1670,7 +1721,7 @@ async fn run_rig_doctor(
     // Keep dangling `default_rig` diagnostic-friendly in `rig doctor` (flagging it in
     // `config_valid` instead of aborting before emitting `RigDoctorEnvelope`).
     let report = match cfg.resolve_rig(rig_name) {
-        Ok(rig) => diagnose_rig(cfg, &rig, runtime_env, ssh_bin).await?,
+        Ok(rig) => diagnose_rig_with_state_dir(cfg, &rig, runtime_env, ssh_bin, state_dir).await?,
         Err(_) if name.is_none() => diagnose_dangling_default_rig(rig_name),
         Err(err) => return Err(err),
     };
@@ -1684,6 +1735,18 @@ pub async fn diagnose_rig(
     rig: &RigConfig,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
+) -> Result<RigDoctorReport, OffrigError> {
+    let state_dir = resolve_state_dir().ok();
+    diagnose_rig_with_state_dir(cfg, rig, runtime_env, ssh_bin, state_dir.as_deref()).await
+}
+
+/// Injectable variant of [`diagnose_rig`] accepting an explicit managed-Gateway `state_dir`.
+pub async fn diagnose_rig_with_state_dir(
+    cfg: &ResolvedConfig,
+    rig: &RigConfig,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: &str,
+    state_dir: Option<&Path>,
 ) -> Result<RigDoctorReport, OffrigError> {
     let probe_timeout = ssh_probe_timeout()?;
     let mut checks: Vec<DoctorCheck> = Vec::with_capacity(10);
@@ -2179,12 +2242,9 @@ pub async fn diagnose_rig(
     }
 
     // 11. managed_gateway (read-only, emitted ONLY when managed Gateway state exists for this Rig).
-    if let Ok(state_dir) = resolve_state_dir()
-        && let Some(check) = diagnose_managed_gateway(
-            &state_dir,
-            rig,
-            provider_diag.gateway_image_digest.as_deref(),
-        )
+    if let Some(dir) = state_dir
+        && let Some(check) =
+            diagnose_managed_gateway(dir, rig, provider_diag.gateway_image_digest.as_deref())
     {
         checks.push(check);
     }

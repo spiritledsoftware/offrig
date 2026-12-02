@@ -88,7 +88,10 @@ impl ParsedOciRef {
             || repository.is_empty()
             || name_part
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\'))
+            || repository
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         {
             return Err(OffrigError::Config(format!(
                 "invalid OCI image reference `{raw}`"
@@ -100,6 +103,13 @@ impl ParsedOciRef {
             digest: format!("sha256:{digest_hex}"),
         })
     }
+}
+
+pub fn is_valid_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validate a Cloudflare managed registry digest-pinned ref (per R3.2):
@@ -163,6 +173,7 @@ impl ReqwestOciMirror {
     fn build_http_client(&self) -> Result<Client, OffrigError> {
         http_client_builder()
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .map_err(|err| OffrigError::Config(format!("failed building OCI HTTP client: {err}")))
     }
@@ -206,7 +217,8 @@ impl ReqwestOciMirror {
                     .get(header::WWW_AUTHENTICATE)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned)
-                && let Some(token) = fetch_anonymous_bearer_token(client, &www).await?
+                && let Some(token) =
+                    fetch_anonymous_bearer_token(client, &www, &self.source_scheme).await?
             {
                 *bearer = Some(token);
                 continue;
@@ -225,41 +237,67 @@ impl ReqwestOciMirror {
         digest: &str,
         bearer: &mut Option<SecretValue>,
     ) -> Result<(String, Vec<u8>), OffrigError> {
+        if !is_valid_sha256_digest(digest) {
+            return Err(OffrigError::Config(format!(
+                "invalid OCI manifest digest `{digest}`"
+            )));
+        }
         let url = format!(
             "{}/v2/{}/manifests/{digest}",
             self.source_base_url(&src.registry),
             src.repository
         );
-        let resp = self
-            .source_get_with_bearer(client, &url, Some(ACCEPT_MANIFEST_HEADER), bearer)
-            .await?;
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(MEDIA_OCI_MANIFEST)
-            .split(';')
-            .next()
-            .unwrap_or(MEDIA_OCI_MANIFEST)
-            .trim()
-            .to_string();
-        if !status.is_success() {
-            return Err(OffrigError::Config(format!(
-                "failed fetching OCI manifest `{}` (HTTP {})",
-                url,
-                status.as_u16()
-            )));
+        let mut last_err = None;
+        for _attempt in 0..BLOB_RETRY_ATTEMPTS {
+            let resp = match self
+                .source_get_with_bearer(client, &url, Some(ACCEPT_MANIFEST_HEADER), bearer)
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(MEDIA_OCI_MANIFEST)
+                .split(';')
+                .next()
+                .unwrap_or(MEDIA_OCI_MANIFEST)
+                .trim()
+                .to_string();
+            if status.is_server_error() {
+                last_err = Some(OffrigError::Config(format!(
+                    "failed fetching OCI manifest `{}` (HTTP {})",
+                    url,
+                    status.as_u16()
+                )));
+                continue;
+            }
+            if !status.is_success() {
+                return Err(OffrigError::Config(format!(
+                    "failed fetching OCI manifest `{}` (HTTP {})",
+                    url,
+                    status.as_u16()
+                )));
+            }
+            let body = read_bounded_bytes(resp, MAX_MANIFEST_BYTES, "OCI manifest").await?;
+            let actual_digest = sha256_digest(&body);
+            if actual_digest != digest {
+                return Err(OffrigError::Config(format!(
+                    "OCI manifest digest mismatch for `{}`: expected `{digest}`, got `{actual_digest}`",
+                    src.repository
+                )));
+            }
+            return Ok((content_type, body));
         }
-        let body = read_bounded_bytes(resp, MAX_MANIFEST_BYTES, "OCI manifest").await?;
-        let actual_digest = sha256_digest(&body);
-        if actual_digest != digest {
-            return Err(OffrigError::Config(format!(
-                "OCI manifest digest mismatch for `{}`: expected `{digest}`, got `{actual_digest}`",
-                src.repository
-            )));
-        }
-        Ok((content_type, body))
+        Err(last_err.unwrap_or_else(|| {
+            OffrigError::Config(format!("failed fetching OCI manifest `{url}`"))
+        }))
     }
 
     async fn verify_config_platform(
@@ -269,38 +307,63 @@ impl ReqwestOciMirror {
         config_digest: &str,
         bearer: &mut Option<SecretValue>,
     ) -> Result<(), OffrigError> {
+        if !is_valid_sha256_digest(config_digest) {
+            return Err(OffrigError::Config(format!(
+                "invalid OCI config digest `{config_digest}`"
+            )));
+        }
         let url = format!(
             "{}/v2/{}/blobs/{config_digest}",
             self.source_base_url(&src.registry),
             src.repository
         );
-        let resp = self
-            .source_get_with_bearer(client, &url, None, bearer)
-            .await?;
-        if !resp.status().is_success() {
-            return Err(OffrigError::Config(format!(
-                "failed fetching OCI config blob `{config_digest}` (HTTP {})",
-                resp.status().as_u16()
-            )));
+        let mut last_err = None;
+        for _attempt in 0..BLOB_RETRY_ATTEMPTS {
+            let resp = match self
+                .source_get_with_bearer(client, &url, None, bearer)
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            if resp.status().is_server_error() {
+                last_err = Some(OffrigError::Config(format!(
+                    "failed fetching OCI config blob `{config_digest}` (HTTP {})",
+                    resp.status().as_u16()
+                )));
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(OffrigError::Config(format!(
+                    "failed fetching OCI config blob `{config_digest}` (HTTP {})",
+                    resp.status().as_u16()
+                )));
+            }
+            let body = read_bounded_bytes(resp, MAX_CONFIG_BYTES, "OCI image config").await?;
+            let actual = sha256_digest(&body);
+            if actual != config_digest {
+                return Err(OffrigError::Config(format!(
+                    "OCI config blob digest mismatch: expected `{config_digest}`, got `{actual}`"
+                )));
+            }
+            let cfg: ImageConfigDto = serde_json::from_slice(&body).map_err(|err| {
+                OffrigError::Config(format!("failed parsing OCI image config JSON: {err}"))
+            })?;
+            if cfg.os.as_deref() != Some("linux") || cfg.architecture.as_deref() != Some("amd64") {
+                return Err(OffrigError::Config(format!(
+                    "base image platform must be `linux/amd64`, got `{}/{}`",
+                    cfg.os.as_deref().unwrap_or("unknown"),
+                    cfg.architecture.as_deref().unwrap_or("unknown")
+                )));
+            }
+            return Ok(());
         }
-        let body = read_bounded_bytes(resp, MAX_CONFIG_BYTES, "OCI image config").await?;
-        let actual = sha256_digest(&body);
-        if actual != config_digest {
-            return Err(OffrigError::Config(format!(
-                "OCI config blob digest mismatch: expected `{config_digest}`, got `{actual}`"
-            )));
-        }
-        let cfg: ImageConfigDto = serde_json::from_slice(&body).map_err(|err| {
-            OffrigError::Config(format!("failed parsing OCI image config JSON: {err}"))
-        })?;
-        if cfg.os.as_deref() != Some("linux") || cfg.architecture.as_deref() != Some("amd64") {
-            return Err(OffrigError::Config(format!(
-                "base image platform must be `linux/amd64`, got `{}/{}`",
-                cfg.os.as_deref().unwrap_or("unknown"),
-                cfg.architecture.as_deref().unwrap_or("unknown")
-            )));
-        }
-        Ok(())
+        Err(last_err.unwrap_or_else(|| {
+            OffrigError::Config(format!("failed fetching OCI config blob `{config_digest}`"))
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -430,9 +493,7 @@ impl ReqwestOciMirror {
                     "invalid destination registry URL `{dest_base}`: {err}"
                 ))
             })?;
-            let mut upload_url = base_parsed.join(location).map_err(|err| {
-                OffrigError::Config(format!("invalid upload Location `{location}`: {err}"))
-            })?;
+            let mut upload_url = join_same_origin_url(&base_parsed, location)?;
 
             // Open source blob stream.
             let src_blob_url = format!(
@@ -508,11 +569,7 @@ impl ReqwestOciMirror {
                                 .get(header::LOCATION)
                                 .and_then(|v| v.to_str().ok())
                             {
-                                upload_url = base_parsed.join(loc).map_err(|err| {
-                                    OffrigError::Config(format!(
-                                        "invalid PATCH Location `{loc}`: {err}"
-                                    ))
-                                })?;
+                                upload_url = join_same_origin_url(&base_parsed, loc)?;
                             }
                             uploaded_offset = end + 1;
                         }
@@ -648,11 +705,7 @@ impl ReqwestOciMirror {
                                 .get(header::LOCATION)
                                 .and_then(|v| v.to_str().ok())
                             {
-                                upload_url = base_parsed.join(loc).map_err(|err| {
-                                    OffrigError::Config(format!(
-                                        "invalid final PATCH Location `{loc}`: {err}"
-                                    ))
-                                })?;
+                                upload_url = join_same_origin_url(&base_parsed, loc)?;
                             }
                         }
                         Ok(r) if r.status() == StatusCode::UNAUTHORIZED && !refreshed_creds => {
@@ -823,6 +876,12 @@ impl OciMirror for ReqwestOciMirror {
         let mut blobs_uploaded = 0usize;
         let mut blobs_skipped = 0usize;
         for desc in &descriptors {
+            if !is_valid_sha256_digest(&desc.digest) {
+                return Err(OffrigError::Config(format!(
+                    "invalid OCI descriptor digest `{}`",
+                    desc.digest
+                )));
+            }
             let res = self
                 .mirror_single_blob(
                     &client,
@@ -849,44 +908,98 @@ impl OciMirror for ReqwestOciMirror {
             }
         }
 
-        // 4. HEAD then digest-only PUT manifest preserving exact bytes & media type.
-        let dest_base = self.dest_base_url(&creds);
-        let manifest_url = format!("{dest_base}/v2/{dest_repo}/manifests/{target_manifest_digest}");
-        let head_m = client
-            .head(&manifest_url)
-            .basic_auth(&creds.username, Some(creds.password.expose()))
-            .header(header::ACCEPT, &manifest_media_type)
-            .send()
-            .await
-            .map_err(|err| {
-                let msg = redact_secrets(
-                    &format!("Cloudflare registry HEAD manifest failed: {err}"),
-                    &[creds.password.expose()],
-                );
-                OffrigError::Config(msg)
-            })?;
+        // 4. HEAD then digest-only PUT manifest preserving exact bytes & media type,
+        // with 401 credential refresh and transient 5xx/network retries.
+        let mut manifest_refreshed_creds = false;
+        let mut manifest_err: Option<OffrigError> = None;
+        let mut manifest_done = false;
+        for _attempt in 0..BLOB_RETRY_ATTEMPTS {
+            let dest_base = self.dest_base_url(&creds);
+            let manifest_url =
+                format!("{dest_base}/v2/{dest_repo}/manifests/{target_manifest_digest}");
 
-        if !head_m.status().is_success() {
-            let put_m = client
+            let head_m = match client
+                .head(&manifest_url)
+                .basic_auth(&creds.username, Some(creds.password.expose()))
+                .header(header::ACCEPT, &manifest_media_type)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    manifest_err = Some(OffrigError::Config(redact_secrets(
+                        &format!("Cloudflare registry HEAD manifest failed: {err}"),
+                        &[creds.password.expose()],
+                    )));
+                    continue;
+                }
+            };
+
+            if head_m.status().is_success() {
+                manifest_done = true;
+                break;
+            }
+            if head_m.status() == StatusCode::UNAUTHORIZED && !manifest_refreshed_creds {
+                creds = wrangler
+                    .registry_credentials(account_id, CLOUDFLARE_MANAGED_REGISTRY_HOST, 15)
+                    .await?;
+                manifest_refreshed_creds = true;
+                continue;
+            }
+            if head_m.status().is_server_error() {
+                manifest_err = Some(OffrigError::Config(format!(
+                    "Cloudflare registry HEAD manifest `{target_manifest_digest}` returned HTTP {}",
+                    head_m.status().as_u16()
+                )));
+                continue;
+            }
+
+            let put_m = match client
                 .put(&manifest_url)
                 .basic_auth(&creds.username, Some(creds.password.expose()))
                 .header(header::CONTENT_TYPE, &manifest_media_type)
-                .body(manifest_bytes)
+                .body(manifest_bytes.clone())
                 .send()
                 .await
-                .map_err(|err| {
-                    let msg = redact_secrets(
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    manifest_err = Some(OffrigError::Config(redact_secrets(
                         &format!("Cloudflare registry PUT manifest failed: {err}"),
                         &[creds.password.expose()],
-                    );
-                    OffrigError::Config(msg)
-                })?;
-            if !put_m.status().is_success() {
-                return Err(OffrigError::Config(format!(
-                    "Cloudflare registry PUT manifest `{target_manifest_digest}` failed with HTTP {}",
+                    )));
+                    continue;
+                }
+            };
+            if put_m.status().is_success() {
+                manifest_done = true;
+                break;
+            }
+            if put_m.status() == StatusCode::UNAUTHORIZED && !manifest_refreshed_creds {
+                creds = wrangler
+                    .registry_credentials(account_id, CLOUDFLARE_MANAGED_REGISTRY_HOST, 15)
+                    .await?;
+                manifest_refreshed_creds = true;
+                continue;
+            }
+            if put_m.status().is_server_error() {
+                manifest_err = Some(OffrigError::Config(format!(
+                    "Cloudflare registry PUT manifest `{target_manifest_digest}` returned HTTP {}",
                     put_m.status().as_u16()
                 )));
+                continue;
             }
+            return Err(OffrigError::Config(format!(
+                "Cloudflare registry PUT manifest `{target_manifest_digest}` failed with HTTP {}",
+                put_m.status().as_u16()
+            )));
+        }
+        if !manifest_done {
+            return Err(manifest_err.unwrap_or_else(|| {
+                OffrigError::Config(format!(
+                    "Cloudflare registry PUT manifest `{target_manifest_digest}` failed after {BLOB_RETRY_ATTEMPTS} attempts"
+                ))
+            }));
         }
 
         let managed_image_ref =
@@ -944,10 +1057,25 @@ fn is_manifest_index(content_type: &str, body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+fn join_same_origin_url(base: &Url, location: &str) -> Result<Url, OffrigError> {
+    let joined = base.join(location).map_err(|err| {
+        OffrigError::Config(format!("invalid registry Location `{location}`: {err}"))
+    })?;
+    if joined.origin() != base.origin() {
+        return Err(OffrigError::Config(format!(
+            "refusing cross-origin registry upload redirect from `{}` to `{}`",
+            base.origin().ascii_serialization(),
+            joined.origin().ascii_serialization()
+        )));
+    }
+    Ok(joined)
+}
+
 /// Exchange an anonymous OCI `WWW-Authenticate: Bearer realm=...,service=...,scope=...` challenge.
 async fn fetch_anonymous_bearer_token(
     client: &Client,
     www_authenticate: &str,
+    expected_scheme: &str,
 ) -> Result<Option<SecretValue>, OffrigError> {
     let trimmed = www_authenticate.trim();
     let Some(rest) = trimmed
@@ -978,6 +1106,12 @@ async fn fetch_anonymous_bearer_token(
 
     let mut url = Url::parse(&realm)
         .map_err(|err| OffrigError::Config(format!("invalid OCI auth realm `{realm}`: {err}")))?;
+    if url.scheme() != expected_scheme {
+        return Err(OffrigError::Config(format!(
+            "refusing OCI auth realm `{realm}` with scheme `{}` (expected `{expected_scheme}`)",
+            url.scheme()
+        )));
+    }
     {
         let mut qp = url.query_pairs_mut();
         if let Some(svc) = service {

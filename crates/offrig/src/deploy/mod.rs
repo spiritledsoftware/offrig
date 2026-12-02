@@ -325,6 +325,8 @@ pub struct ManagedGatewayStatus {
     pub worker_drifted: bool,
     pub dockerfile_drifted: bool,
     pub pending_token_rotation: bool,
+    #[serde(default)]
+    pub worker_deleted: bool,
 }
 
 /// Resolve the XDG state root for managed **Gateway** metadata, credentials, and temp dirs:
@@ -515,12 +517,73 @@ pub fn open_new_private_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-/// Atomically write `bytes` with `0600` permissions + `sync_all` + parent directory `fsync`.
+/// Expand leading `~/` against `HOME` (rejecting `~user`, matching `LocalSecretResolver`).
+pub fn expand_user_token_path(raw: &str) -> Result<PathBuf, OffrigError> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .ok_or_else(|| {
+                OffrigError::Config(format!(
+                    "cannot expand `~` in `--token-file {raw}`: `HOME` is not set"
+                ))
+            })?;
+        let rest = raw.strip_prefix("~/").unwrap_or("");
+        return Ok(if rest.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
+        });
+    }
+    if raw.starts_with('~') {
+        return Err(OffrigError::Config(format!(
+            "unsupported `~user` expansion in `--token-file {raw}`; pass an explicit path or `~/...`"
+        )));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Atomically write `bytes` with `0600` permissions + `sync_all` + parent directory `fsync`
+/// into an `offrig`-owned state directory (enforcing `0700` on the parent directory).
 pub fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), OffrigError> {
-    let parent = path.parent().ok_or_else(|| {
-        OffrigError::Config(format!("path `{}` has no parent directory", path.display()))
-    })?;
-    ensure_private_dir(parent)?;
+    write_private_file_atomically_inner(path, bytes, true)
+}
+
+/// Atomically write `bytes` with `0600` permissions for a user-supplied `--token-file` path:
+/// only sets `0700` on *newly created* parent directories (never chmodding existing `$HOME` or `/tmp`).
+pub fn write_private_file_atomically_for_user_path(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), OffrigError> {
+    write_private_file_atomically_inner(path, bytes, false)
+}
+
+fn write_private_file_atomically_inner(
+    path: &Path,
+    bytes: &[u8],
+    enforce_existing_parent_0700: bool,
+) -> Result<(), OffrigError> {
+    let raw_parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    if enforce_existing_parent_0700 {
+        ensure_private_dir(parent)?;
+    } else if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|err| {
+            OffrigError::Config(format!(
+                "failed creating parent directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
 
     let file_name = path
         .file_name()
@@ -604,23 +667,40 @@ pub fn fsync_dir(dir: &Path) {
     }
 }
 
-/// Overwrite a secret file with zero bytes, flush, and remove it (best-effort).
+/// Overwrite a regular secret file with zero bytes, flush, and remove it (best-effort).
+/// Never follows symlinks before overwriting.
 pub fn scrub_and_remove_file(path: &Path) -> bool {
-    let existed = path.exists();
-    if existed
-        && let Ok(meta) = fs::metadata(path)
-        && meta.is_file()
-        && let Ok(mut f) = OpenOptions::new().write(true).open(path)
-    {
-        let len = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
-        if len > 0 {
-            let zeros = vec![0u8; len];
-            let _ = f.write_all(&zeros);
-            let _ = f.sync_all();
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_file() {
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc_o_nofollow());
+        }
+        if let Ok(mut f) = opts.open(path) {
+            let len = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+            if len > 0 {
+                let zeros = vec![0u8; len];
+                let _ = f.write_all(&zeros);
+                let _ = f.sync_all();
+            }
         }
     }
-    let removed = fs::remove_file(path).is_ok();
-    existed && removed
+    fs::remove_file(path).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn libc_o_nofollow() -> i32 {
+    0x0100
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn libc_o_nofollow() -> i32 {
+    0x20000
 }
 
 /// Generate `n` cryptographically secure random bytes from OS entropy (`/dev/urandom`).
@@ -730,6 +810,7 @@ pub fn inspect_managed_gateway_status(
         dockerfile_drifted: state.gateway_dockerfile_digest
             != cloudflare::bundle::GATEWAY_DOCKERFILE_DIGEST,
         pending_token_rotation: pending,
+        worker_deleted: state.worker_deleted,
     })
 }
 

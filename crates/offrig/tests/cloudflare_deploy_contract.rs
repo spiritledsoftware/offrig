@@ -12,13 +12,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use offrig::cli::{ParsedCommand, RigCommand, RigProviderArg, parse_argv};
 use offrig::commands::rig::{
-    DoctorCheckStatus, diagnose_rig, run_rig_lifecycle_with_deployer, run_rig_with_paths,
+    DoctorCheckStatus, diagnose_rig_with_state_dir, run_rig_lifecycle_with_deployer,
+    run_rig_with_paths, run_rig_with_state_dir,
 };
 use offrig::config::rig_store::upsert_rig;
 use offrig::config::{ResolvedConfig, RigConfig, RigProviderConfig, SecretSource};
 use offrig::deploy::cloudflare::bundle::{GATEWAY_BUNDLE_DIGEST, GATEWAY_DOCKERFILE_DIGEST};
 use offrig::deploy::cloudflare::oci_mirror::{OciMirror, ReqwestOciMirror};
-use offrig::deploy::cloudflare::probe::{ActiveSandboxSummary, GatewayProbeOutcome};
+use offrig::deploy::cloudflare::probe::{
+    ActiveSandboxSummary, GatewayProbeOutcome, GatewayProber, ReqwestGatewayProber,
+};
 use offrig::deploy::cloudflare::wrangler::{
     ProcessWranglerRunner, RegistryCredentials, WorkerCollisionStatus, WranglerAccount,
     WranglerContainerApp, WranglerDeployOutput, WranglerInvocation, WranglerRunner, WranglerWhoami,
@@ -1670,11 +1673,12 @@ async fn managed_gateway_status_and_doctor_check_11_leave_unmanaged_rigs_at_10_c
 
     // Unmanaged Rig -> `diagnose_managed_gateway` returns None (keeps exact 10 checks!).
     assert!(diagnose_managed_gateway(&dirs.state_dir, &rig, None).is_none());
-    let unmanaged_report = diagnose_rig(
+    let unmanaged_report = diagnose_rig_with_state_dir(
         &ResolvedConfig::default(),
         &RigConfig::implicit_local(),
         &offrig::provider::ProviderRuntimeEnv::with_docker_host(None),
         "ssh",
+        Some(&dirs.state_dir),
     )
     .await
     .unwrap();
@@ -1755,4 +1759,718 @@ async fn managed_gateway_status_and_doctor_check_11_leave_unmanaged_rigs_at_10_c
             .unwrap()
             .contains("offrig rig destroy doc --yes")
     );
+    assert!(
+        inspect_managed_gateway_status(&dirs.state_dir, "doc")
+            .unwrap()
+            .worker_deleted
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. ReqwestGatewayProber HTTP wire contract (`{"sandboxes": [...]}` + `?include_ephemeral=true`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reqwest_gateway_prober_parses_sandboxes_object_envelope_and_probe_statuses() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let Some((_method, path, headers, _body)) = read_http_request(&mut stream).await
+                else {
+                    return;
+                };
+                seen.lock().unwrap().push(path.clone());
+                let auth = headers.get("authorization").cloned().unwrap_or_default();
+                if auth == "Bearer access-redirect-token" {
+                    write_http_response(
+                        &mut stream,
+                        302,
+                        &[(
+                            "Location",
+                            "https://team.cloudflareaccess.com/cdn-cgi/access/login?tok=access-redirect-token",
+                        )],
+                        b"",
+                    )
+                    .await;
+                    return;
+                }
+                if auth != "Bearer live-valid-token-0123456789" {
+                    write_http_response(&mut stream, 401, &[], b"unauthorized").await;
+                    return;
+                }
+                if path == "/v1/probe" {
+                    let body = br#"{"image_digest":"registry.cloudflare.com/acct/repo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+                    write_http_response(
+                        &mut stream,
+                        200,
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("x-offrig-gateway-version", "1"),
+                        ],
+                        body,
+                    )
+                    .await;
+                } else if path == "/v1/sandboxes?include_ephemeral=true" {
+                    let body = br#"{"sandboxes":[{"id":"sb-1","state":"running"},{"id":"sb-iso","state":"running"}]}"#;
+                    write_http_response(
+                        &mut stream,
+                        200,
+                        &[("Content-Type", "application/json")],
+                        body,
+                    )
+                    .await;
+                } else {
+                    write_http_response(&mut stream, 404, &[], b"not found").await;
+                }
+            });
+        }
+    });
+
+    let prober = ReqwestGatewayProber::new().unwrap();
+    let good_tok = SecretValue::new("live-valid-token-0123456789".to_string());
+    let ready = prober
+        .probe(&base_url, &good_tok, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ready,
+        GatewayProbeOutcome::Ready {
+            gateway_version: Some(ref v),
+            image_digest: Some(_),
+        } if v == "1"
+    ));
+
+    let sandboxes = prober
+        .list_sandboxes(&base_url, &good_tok, None, None)
+        .await
+        .unwrap();
+    assert_eq!(sandboxes.len(), 2);
+    assert_eq!(sandboxes[1].id, "sb-iso");
+    assert!(
+        seen_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/v1/sandboxes?include_ephemeral=true")
+    );
+
+    let bad_tok = SecretValue::new("wrong-token-0123456789".to_string());
+    assert_eq!(
+        prober.probe(&base_url, &bad_tok, None, None).await.unwrap(),
+        GatewayProbeOutcome::Unauthorized
+    );
+
+    // Cloudflare Access redirect is detected AND secret in Location is redacted.
+    let access_tok = SecretValue::new("access-redirect-token".to_string());
+    let access = prober
+        .probe(&base_url, &access_tok, None, None)
+        .await
+        .unwrap();
+    match access {
+        GatewayProbeOutcome::AccessDenied(msg) => {
+            assert!(msg.contains("cloudflareaccess.com"));
+            assert!(!msg.contains("access-redirect-token"));
+        }
+        other => panic!("expected AccessDenied, got {other:?}"),
+    }
+
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 10. `rig rm` warning + Guard 4 active Sandbox / unresolvable-secret fail-closed + headless multi-account + saved account precedence
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rig_rm_warns_preserves_state_guard4_blocks_active_sandboxes_and_saved_account_beats_env() {
+    let dirs = TestSandboxDirs::new("rm-guard4-acct");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let cred_path = managed_credential_path(&dirs.state_dir, "rmtest");
+    fs::create_dir_all(cred_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cred_path,
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+    )
+    .unwrap();
+
+    let rig = RigConfig {
+        name: "rmtest".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://offrig-gw-rmtest.acct.workers.dev".to_string(),
+            token: Some(SecretSource::File {
+                path: cred_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+
+    let mut state = ManagedGatewayState {
+        schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        rig_name: "rmtest".to_string(),
+        provider: "cloudflare".to_string(),
+        account_id: acct.to_string(),
+        account_name: None,
+        worker_name: "offrig-gw-rmtest".to_string(),
+        url: "https://offrig-gw-rmtest.acct.workers.dev".to_string(),
+        workers_dev: true,
+        custom_domain: None,
+        route: None,
+        container_app_name: "offrig-gw-rmtest-sandboxdo".to_string(),
+        container_app_id: Some("app-rmtest".to_string()),
+        deployed_offrig_version: "0.1.0".to_string(),
+        worker_version_id: Some("v1".to_string()),
+        gateway_bundle_digest: "old-bundle".to_string(),
+        gateway_worker_digest: "old-worker".to_string(),
+        gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+        image_ref: Some(format!(
+            "registry.cloudflare.com/{acct}/offrig-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )),
+        image_source: ImageSourceKind::OciMirror,
+        token_managed: true,
+        managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
+        worker_deleted: false,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    // Verify `saved_account_id` beats ambient `CLOUDFLARE_ACCOUNT_ID` on `upgrade`.
+    let up_wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let up_deployer = CloudflareGatewayDeployer::with_components(
+        up_wrangler.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_env_overrides(HashMap::from([(
+        "CLOUDFLARE_ACCOUNT_ID".to_string(),
+        "wrong-other-account-id".to_string(),
+    )]));
+    let mut sink = NullProgressSink;
+    run_rig_lifecycle_with_deployer(
+        &RigCommand::Upgrade {
+            name: "rmtest".to_string(),
+            base_image: None,
+            build_local: false,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &up_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        up_wrangler.state.lock().unwrap().deploy_calls[0].account_id,
+        acct
+    );
+
+    // `offrig rig rm rmtest` stays local, prints warning, and preserves state + credential.
+    let rm_out = run_rig_with_state_dir(
+        &RigCommand::Rm {
+            name: "rmtest".to_string(),
+            force: false,
+        },
+        &dirs.config_path,
+        &offrig::provider::ProviderRuntimeEnv::with_docker_host(None),
+        "ssh",
+        false,
+        Some(&dirs.state_dir),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rm_out.exit_code, 0);
+    assert!(
+        rm_out
+            .output
+            .contains("Warning: managed Cloudflare Gateway")
+    );
+    assert!(rm_out.output.contains("offrig rig destroy rmtest"));
+    assert!(
+        load_gateway_state(&dirs.state_dir, "rmtest")
+            .unwrap()
+            .is_some()
+    );
+    assert!(cred_path.exists());
+
+    // After `rig rm`, `rig destroy --yes` (without `--force`) STILL runs Guard 4 via managed token
+    // and blocks when an active Sandbox exists!
+    let dest_wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let dest_prober = FakeGatewayProber::always_ready(None);
+    *dest_prober.sandboxes.lock().unwrap() = Ok(vec![ActiveSandboxSummary {
+        id: "sb-live".to_string(),
+        state: "running".to_string(),
+    }]);
+    let dest_deployer = CloudflareGatewayDeployer::with_components(
+        dest_wrangler.clone(),
+        FakeOciMirror::default(),
+        dest_prober.clone(),
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let err_active = run_rig_lifecycle_with_deployer(
+        &RigCommand::Destroy {
+            name: "rmtest".to_string(),
+            container_app_id: None,
+            yes: true,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &dest_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_active.exit_code(), 125);
+    assert!(err_active.to_string().contains("active Sandbox"));
+
+    // Once active Sandboxes are empty, `rig destroy --yes` completes cleanly even after `rig rm`!
+    *dest_prober.sandboxes.lock().unwrap() = Ok(Vec::new());
+    let done = run_rig_lifecycle_with_deployer(
+        &RigCommand::Destroy {
+            name: "rmtest".to_string(),
+            container_app_id: None,
+            yes: true,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &dest_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let done_val: serde_json::Value = serde_json::from_str(&done.output).unwrap();
+    assert_eq!(done_val["config_removed"], false);
+    assert_eq!(done_val["credential_removed"], true);
+    assert_eq!(done_val["state_removed"], true);
+    assert!(!cred_path.exists());
+
+    // Headless multi-account deploy fails with exit 125 listing accounts.
+    let multi = FakeWranglerRunner::default();
+    multi
+        .state
+        .lock()
+        .unwrap()
+        .whoami_queue
+        .push_back(WranglerWhoami {
+            logged_in: true,
+            auth_type: Some("oauth".to_string()),
+            email: None,
+            accounts: vec![
+                WranglerAccount {
+                    id: "acct-a".to_string(),
+                    name: "Alpha".to_string(),
+                },
+                WranglerAccount {
+                    id: "acct-b".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+        });
+    let multi_deployer = CloudflareGatewayDeployer::with_components(
+        multi,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt {
+            tty: false,
+            ..Default::default()
+        },
+        fast_timings(),
+    )
+    .with_env_overrides(HashMap::new());
+    let err_multi = run_rig_lifecycle_with_deployer(
+        &RigCommand::Deploy {
+            name: "multi".to_string(),
+            provider: RigProviderArg::Cloudflare,
+            default: false,
+            worker_name: None,
+            account_id: None,
+            custom_domain: None,
+            route: None,
+            token_env: None,
+            token_file: None,
+            cf_access_client_id_env: None,
+            cf_access_client_id_file: None,
+            cf_access_client_secret_env: None,
+            cf_access_client_secret_file: None,
+            default_disk_mib: None,
+            idle_minutes: None,
+            base_image: None,
+            build_local: true,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &multi_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_multi.exit_code(), 125);
+    assert!(
+        err_multi
+            .to_string()
+            .contains("multiple Cloudflare accounts")
+    );
+
+    // Guard 4 fails closed when credentials cannot be resolved (`token_managed = false` after `rig rm`).
+    state.rig_name = "unres".to_string();
+    state.token_managed = false;
+    state.managed_token_path = None;
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+    let err_unres = run_rig_lifecycle_with_deployer(
+        &RigCommand::Destroy {
+            name: "unres".to_string(),
+            container_app_id: None,
+            yes: true,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &dest_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_unres.exit_code(), 125);
+    assert!(
+        err_unres
+            .to_string()
+            .contains("could not resolve credentials")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. External `rotate-token` `.pending` crash recovery + timeout preservation
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn rotate_token_timeout_preserves_pending_and_external_recovery_updates_config_toml() {
+    let dirs = TestSandboxDirs::new("rot-ext");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let old_file = dirs.root.join("old.token");
+    let new_file = dirs.root.join("new.token");
+    let old_tok = "1111111111111111111111111111111111111111111111111111111111111111";
+    let new_tok = "2222222222222222222222222222222222222222222222222222222222222222";
+    fs::write(&old_file, format!("{old_tok}\n")).unwrap();
+    fs::write(&new_file, format!("{new_tok}\n")).unwrap();
+
+    let rig = RigConfig {
+        name: "ext".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://offrig-gw-ext.acct.workers.dev".to_string(),
+            token: Some(SecretSource::File {
+                path: old_file.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+
+    let state = ManagedGatewayState {
+        schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        rig_name: "ext".to_string(),
+        provider: "cloudflare".to_string(),
+        account_id: acct.to_string(),
+        account_name: None,
+        worker_name: "offrig-gw-ext".to_string(),
+        url: "https://offrig-gw-ext.acct.workers.dev".to_string(),
+        workers_dev: true,
+        custom_domain: None,
+        route: None,
+        container_app_name: "offrig-gw-ext-sandboxdo".to_string(),
+        container_app_id: Some("app-ext".to_string()),
+        deployed_offrig_version: "0.1.0".to_string(),
+        worker_version_id: Some("v1".to_string()),
+        gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
+        gateway_worker_digest: offrig::deploy::cloudflare::bundle::GATEWAY_WORKER_DIGEST
+            .to_string(),
+        gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+        image_ref: None,
+        image_source: ImageSourceKind::OciMirror,
+        token_managed: false,
+        managed_token_path: None,
+        worker_deleted: false,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    // First attempt times out during settlement -> `.pending` MUST be preserved!
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let timeout_prober = FakeGatewayProber::default();
+    timeout_prober
+        .outcomes
+        .lock()
+        .unwrap()
+        .push_back(GatewayProbeOutcome::Unauthorized);
+    let deployer = CloudflareGatewayDeployer::with_components(
+        wrangler,
+        FakeOciMirror::default(),
+        timeout_prober,
+        FakePrompt::default(),
+        CloudflareDeployTimings {
+            rotate_settle: Duration::from_secs(2),
+            rotate_timeout: Duration::from_secs(5),
+            ..fast_timings()
+        },
+    );
+    let mut sink = NullProgressSink;
+    let err = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "ext".to_string(),
+            token_env: None,
+            token_file: Some(new_file.to_string_lossy().into_owned()),
+            no_wait: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 125);
+    assert!(pending_credential_path(&dirs.state_dir, "ext").exists());
+
+    // Retry WITHOUT `--token-file` fails closed instead of silently dropping `.pending`!
+    let rec_prober = FakeGatewayProber::default();
+    let expected_new = new_tok.to_string();
+    *rec_prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
+        if tok == expected_new {
+            GatewayProbeOutcome::Ready {
+                gateway_version: Some("1".to_string()),
+                image_digest: None,
+            }
+        } else {
+            GatewayProbeOutcome::Unauthorized
+        }
+    }));
+    let rec_deployer = CloudflareGatewayDeployer::with_components(
+        FakeWranglerRunner::authenticated(acct, "Main"),
+        FakeOciMirror::default(),
+        rec_prober,
+        FakePrompt::default(),
+        CloudflareDeployTimings {
+            rotate_settle: Duration::from_secs(2),
+            rotate_timeout: Duration::from_secs(15),
+            ..fast_timings()
+        },
+    );
+    let err_missing_src = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "ext".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &rec_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_missing_src.exit_code(), 125);
+    assert!(pending_credential_path(&dirs.state_dir, "ext").exists());
+
+    // Retry WITH `--token-file new.token` recovers `.pending` AND updates `config.toml`!
+    let ok = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "ext".to_string(),
+            token_env: None,
+            token_file: Some(new_file.to_string_lossy().into_owned()),
+            no_wait: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &rec_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let ok_val: serde_json::Value = serde_json::from_str(&ok.output).unwrap();
+    assert_eq!(ok_val["recovered_pending"], true);
+    assert!(!pending_credential_path(&dirs.state_dir, "ext").exists());
+    let cfg_after = fs::read_to_string(&dirs.config_path).unwrap();
+    assert!(cfg_after.contains("new.token"), "cfg={cfg_after}");
+}
+
+// ---------------------------------------------------------------------------
+// 12. `ReqwestOciMirror` resilience: manifest 401 refresh, wrong arch rejection, SHA-256 mismatch
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reqwest_oci_mirror_rejects_wrong_arch_and_refreshes_401_on_manifest_put() {
+    // (a) Wrong arch (`arm64`) is rejected before touching destination registry.
+    let arm_cfg = br#"{"architecture":"arm64","os":"linux"}"#.to_vec();
+    let arm_cfg_digest = sha256_digest(&arm_cfg);
+    let arm_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": arm_cfg_digest, "size": arm_cfg.len() },
+        "layers": []
+    }))
+    .unwrap();
+    let arm_digest = sha256_digest(&arm_manifest);
+    let mut arm_blobs = HashMap::new();
+    arm_blobs.insert(arm_cfg_digest.clone(), arm_cfg);
+
+    let (src_host, src_h) = spawn_mock_source_registry(
+        Vec::new(),
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        arm_manifest,
+        arm_digest.clone(),
+        arm_blobs,
+    )
+    .await;
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let mirror = ReqwestOciMirror::for_local_test("http://127.0.0.1:9".into(), 4096, 8192);
+    let err = mirror
+        .mirror_to_cloudflare(
+            &format!("{src_host}/org/base@{arm_digest}"),
+            acct,
+            &wrangler,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("linux/arm64") && err.to_string().contains("linux/amd64"),
+        "err={err}"
+    );
+    assert_eq!(wrangler.state.lock().unwrap().registry_credentials_calls, 0);
+    src_h.abort();
+
+    // (b) Step 4 manifest HEAD/PUT 401 triggers credential refresh and succeeds!
+    let amd_cfg = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+    let amd_cfg_digest = sha256_digest(&amd_cfg);
+    let amd_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": amd_cfg_digest, "size": amd_cfg.len() },
+        "layers": []
+    }))
+    .unwrap();
+    let amd_digest = sha256_digest(&amd_manifest);
+    let mut amd_blobs = HashMap::new();
+    amd_blobs.insert(amd_cfg_digest.clone(), amd_cfg);
+    let (src_host2, src_h2) = spawn_mock_source_registry(
+        Vec::new(),
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        amd_manifest,
+        amd_digest.clone(),
+        amd_blobs,
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let manifest_401_injected = Arc::new(Mutex::new(false));
+    let m401_clone = Arc::clone(&manifest_401_injected);
+    let dest_h = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let m401 = Arc::clone(&m401_clone);
+            tokio::spawn(async move {
+                let Some((method, path, _headers, _body)) = read_http_request(&mut stream).await
+                else {
+                    return;
+                };
+                if method == "HEAD" && path.contains("/blobs/") {
+                    // Blob already present -> goes straight to Step 4 manifest HEAD/PUT.
+                    write_http_response(&mut stream, 200, &[], b"").await;
+                } else if method == "HEAD" && path.contains("/manifests/") {
+                    let should_inject_401 = {
+                        let mut injected = m401.lock().unwrap();
+                        if !*injected {
+                            *injected = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_inject_401 {
+                        write_http_response(&mut stream, 401, &[], b"expired").await;
+                    } else {
+                        write_http_response(&mut stream, 404, &[], b"").await;
+                    }
+                } else if method == "PUT" && path.contains("/manifests/") {
+                    write_http_response(&mut stream, 201, &[], b"").await;
+                } else {
+                    write_http_response(&mut stream, 404, &[], b"").await;
+                }
+            });
+        }
+    });
+
+    let wrangler2 = FakeWranglerRunner::authenticated(acct, "Main");
+    let mirror2 = ReqwestOciMirror::for_local_test(dest_url, 4096, 8192);
+    let res = mirror2
+        .mirror_to_cloudflare(
+            &format!("{src_host2}/org/base@{amd_digest}"),
+            acct,
+            &wrangler2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.blobs_skipped, 1);
+    assert_eq!(
+        wrangler2.state.lock().unwrap().registry_credentials_calls,
+        2
+    );
+
+    src_h2.abort();
+    dest_h.abort();
 }

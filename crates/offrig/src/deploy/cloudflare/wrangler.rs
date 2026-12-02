@@ -241,9 +241,16 @@ impl ProcessWranglerRunner {
 
         let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !secrets_to_redact.is_empty() {
-            stdout = redact_secrets(&stdout, secrets_to_redact);
-            stderr = redact_secrets(&stderr, secrets_to_redact);
+        let api_token_env = std::env::var("CLOUDFLARE_API_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let mut all_secrets: Vec<&str> = secrets_to_redact.to_vec();
+        if let Some(ref tok) = api_token_env {
+            all_secrets.push(tok.as_str());
+        }
+        if !all_secrets.is_empty() {
+            stdout = redact_secrets(&stdout, &all_secrets);
+            stderr = redact_secrets(&stderr, &all_secrets);
         }
         Ok(CapturedOutput {
             success: output.status.success(),
@@ -598,7 +605,7 @@ pub fn classify_deployments_list(
         return Ok(WorkerCollisionStatus::Absent);
     }
     Err(OffrigError::Config(format!(
-        "pre-deploy Worker collision check failed for `{worker_name}`: {}",
+        "pre-deploy Cloudflare Worker collision check failed for `{worker_name}`: {}",
         summarize_wrangler_error(stdout, stderr)
     )))
 }
@@ -724,11 +731,29 @@ fn find_on_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]

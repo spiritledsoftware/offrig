@@ -33,21 +33,22 @@ pub struct WranglerRenderSpec<'a> {
     pub route: Option<&'a str>,
 }
 
-/// Validate a Cloudflare Worker name (`^[a-z0-9][a-z0-9-]{0,62}$`).
+/// Validate a Cloudflare Worker name (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`, no leading/trailing `-`).
 pub fn validate_worker_name(name: &str) -> Result<(), OffrigError> {
     if name.is_empty() || name.len() > 63 {
         return Err(OffrigError::Config(format!(
-            "invalid Cloudflare Worker name `{name}`: must be 1..=63 characters matching `^[a-z0-9][a-z0-9-]{{0,62}}$`"
+            "invalid Cloudflare Worker name `{name}`: must be 1..=63 characters matching `^[a-z0-9]([a-z0-9-]{{0,61}}[a-z0-9])?$`"
         )));
     }
     let bytes = name.as_bytes();
     if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        || !matches!(bytes[bytes.len() - 1], b'a'..=b'z' | b'0'..=b'9')
         || !bytes
             .iter()
             .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
     {
         return Err(OffrigError::Config(format!(
-            "invalid Cloudflare Worker name `{name}`: must contain only lowercase ASCII letters, digits, and `-`, starting with a letter or digit"
+            "invalid Cloudflare Worker name `{name}`: must contain only lowercase ASCII letters, digits, and `-`, starting and ending with a letter or digit"
         )));
     }
     Ok(())
@@ -306,14 +307,12 @@ fn write_private_staged_file(path: &Path, bytes: &[u8]) -> Result<(), OffrigErro
 }
 
 fn strip_jsonc_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    let mut chars = input.chars().peekable();
     let mut in_string = false;
     let mut escape = false;
 
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
+    while let Some(ch) = chars.next() {
         if in_string {
             out.push(ch);
             if escape {
@@ -323,32 +322,34 @@ fn strip_jsonc_comments(input: &str) -> String {
             } else if ch == '"' {
                 in_string = false;
             }
-            i += 1;
             continue;
         }
         if ch == '"' {
             in_string = true;
             out.push(ch);
-            i += 1;
             continue;
         }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
             }
             continue;
         }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
         out.push(ch);
-        i += 1;
     }
     out
 }

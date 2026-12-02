@@ -100,6 +100,12 @@ struct ProbeBodyDto {
 }
 
 #[derive(Debug, Deserialize)]
+struct SandboxesListDto {
+    #[serde(default)]
+    sandboxes: Vec<SandboxDto>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SandboxDto {
     id: String,
     #[serde(default)]
@@ -138,11 +144,13 @@ impl GatewayProber for ReqwestGatewayProber {
 
         let status = resp.status();
         if status.is_redirection() {
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
+            let loc = redact_secrets(
+                resp.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+                &secret_refs,
+            );
             if loc.contains("cloudflareaccess.com") {
                 return Ok(GatewayProbeOutcome::AccessDenied(format!(
                     "Cloudflare Access intercepted `/v1/probe` (redirect to `{loc}`)"
@@ -194,7 +202,10 @@ impl GatewayProber for ReqwestGatewayProber {
         cf_access_id: Option<&SecretValue>,
         cf_access_secret: Option<&SecretValue>,
     ) -> Result<Vec<ActiveSandboxSummary>, OffrigError> {
-        let url = format!("{}/v1/sandboxes", base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/sandboxes?include_ephemeral=true",
+            base_url.trim_end_matches('/')
+        );
         let req = Self::apply_headers(self.client.get(&url), token, cf_access_id, cf_access_secret);
 
         let mut secret_refs = vec![token.expose()];
@@ -219,10 +230,11 @@ impl GatewayProber for ReqwestGatewayProber {
                 &secret_refs,
             )));
         }
-        let dtos: Vec<SandboxDto> = resp.json().await.map_err(|err| {
+        let dto: SandboxesListDto = resp.json().await.map_err(|err| {
             OffrigError::Config(format!("failed parsing `/v1/sandboxes` JSON: {err}"))
         })?;
-        Ok(dtos
+        Ok(dto
+            .sandboxes
             .into_iter()
             .map(|d| ActiveSandboxSummary {
                 id: d.id,
