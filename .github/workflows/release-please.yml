@@ -65,7 +65,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_JSON: ${{ steps.release.outputs.pr }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.release-pr.outputs.branch != ''
         with:
           ref: ${{ steps.release-pr.outputs.branch }}
