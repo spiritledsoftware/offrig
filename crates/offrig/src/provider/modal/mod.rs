@@ -379,6 +379,7 @@ impl ModalProvider {
             supports_host_docker: false,
             supports_resize: true,
             supports_live_snapshot: true,
+            supports_shared_snapshots: true,
             max_cpu: Some(MODAL_MAX_CPU),
             max_memory_mib: Some(MODAL_MAX_MEMORY_MIB),
             max_disk_mib: Some(MODAL_FIXED_DISK_MIB),

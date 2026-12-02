@@ -200,6 +200,7 @@ impl FakeProvider {
             supports_host_docker: true,
             supports_resize: true,
             supports_live_snapshot: false,
+            supports_shared_snapshots: true,
             max_cpu: self.max_cpu,
             max_memory_mib: self.max_memory_mib,
             max_disk_mib: None,

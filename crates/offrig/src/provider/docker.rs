@@ -410,6 +410,7 @@ impl DockerProvider {
                         supports_host_docker: self.transport.host_docker_socket_path().is_some(),
                         supports_resize: true,
                         supports_live_snapshot: false,
+                        supports_shared_snapshots: true,
                         max_cpu,
                         max_memory_mib,
                         max_disk_mib: None,

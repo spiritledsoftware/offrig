@@ -1775,6 +1775,7 @@ impl Provider for DaytonaProvider {
             supports_host_docker: false,
             supports_resize: false,
             supports_live_snapshot: true,
+            supports_shared_snapshots: true,
             max_cpu,
             max_memory_mib,
             max_disk_mib,
@@ -2300,7 +2301,7 @@ impl Provider for DaytonaProvider {
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
             return Err(ProviderError::Unsupported {
                 provider: "daytona",
-                operation: "resize_sandbox (update `[resources]` in `offrig.toml` and run `offrig sandbox reset` or pass `--recreate`)",
+                operation: "resize_sandbox (update `[resources]` in `offrig.toml` and run `offrig sandbox reset` or pass `--recreate`)".into(),
             });
         }
         if !status.is_success() {

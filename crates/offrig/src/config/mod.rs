@@ -17,7 +17,7 @@ use crate::error::OffrigError;
 use crate::provider::{ProviderRuntimeEnv, ResourceSpec, TargetArch};
 use crate::secrets::{
     effective_boat_api_key_source, effective_cloudflare_token_source,
-    effective_daytona_api_key_source, effective_e2b_api_key_source,
+    effective_daytona_api_key_source, effective_e2b_api_key_source, effective_sprites_token_source,
 };
 
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
@@ -41,6 +41,8 @@ pub const ENV_DAYTONA_TARGET: &str = "DAYTONA_TARGET";
 pub const DEFAULT_BOAT_API_URL: &str = "https://boat.dev/api/v1";
 pub const ENV_BOAT_API_URL: &str = "BOAT_API_URL";
 pub const ENV_BOAT_ORG: &str = "BOAT_ORG";
+pub const DEFAULT_SPRITES_API_URL: &str = "https://api.sprites.dev";
+pub const ENV_SPRITES_API_URL: &str = "SPRITES_API_URL";
 /// Maximum `idle_minutes` accepted by `boat.dev` (`ttlSeconds <= 2_592_000`, 30 days).
 pub const MAX_BOAT_IDLE_MINUTES: u64 = 43_200;
 /// Default Modal App name when `[rigs.<name>].app` is omitted (`ADR-0018`).
@@ -339,6 +341,12 @@ pub fn validate_e2b_paused_retention_days(days: u64) -> Result<u64, String> {
         ));
     }
     Ok(days)
+}
+
+/// Validate and normalize a Fly Sprites REST API base URL (`https://` required for
+/// non-loopback hosts; `http://` allowed only for loopback `localhost`, `127.0.0.1`, `[::1]`).
+pub fn normalize_sprites_api_url(raw: &str) -> Result<String, String> {
+    normalize_http_url(raw, "api_url", "token", true)
 }
 
 /// Validate a `boat.dev` organization selector (`X-Boat-Org` header value: org id `team_...`,
@@ -747,6 +755,12 @@ pub enum RigProviderConfig {
         #[serde(default)]
         paused_retention_days: Option<u64>,
     },
+    Sprites {
+        #[serde(default)]
+        token: Option<SecretSource>,
+        #[serde(default)]
+        api_url: Option<String>,
+    },
 }
 
 /// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
@@ -781,6 +795,7 @@ impl RigConfig {
             RigProviderConfig::Cloudflare { .. } => "cloudflare",
             RigProviderConfig::Modal { .. } => "modal",
             RigProviderConfig::E2b { .. } => "e2b",
+            RigProviderConfig::Sprites { .. } => "sprites",
         }
     }
 
@@ -798,6 +813,7 @@ impl RigConfig {
                 | RigProviderConfig::Cloudflare { .. }
                 | RigProviderConfig::Modal { .. }
                 | RigProviderConfig::E2b { .. }
+                | RigProviderConfig::Sprites { .. }
         )
     }
 
@@ -932,6 +948,11 @@ impl RigConfig {
                 }
                 parts.push(key_desc);
                 format!("{url} ({})", parts.join(", "))
+            }
+            RigProviderConfig::Sprites { token, api_url } => {
+                let url = api_url.as_deref().unwrap_or(DEFAULT_SPRITES_API_URL);
+                let token_desc = effective_sprites_token_source(token.as_ref()).descriptor();
+                format!("{url} ({token_desc})")
             }
         }
     }
@@ -1143,6 +1164,20 @@ impl RigConfig {
                 let key_desc = effective_e2b_api_key_source(api_key.as_ref()).descriptor();
                 format!("e2b:{eff_domain}:{eff_api_url}:{sb}:ret={ret}:idle={idle}:{key_desc}")
             }
+            RigProviderConfig::Sprites { token, api_url } => {
+                let eff_url = resolve_sprites_endpoint(api_url.as_deref(), runtime_env)
+                    .unwrap_or_else(|_| {
+                        api_url
+                            .as_deref()
+                            .or(runtime_env.sprites_api_url_env.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(DEFAULT_SPRITES_API_URL)
+                            .to_string()
+                    });
+                let token_desc = effective_sprites_token_source(token.as_ref()).descriptor();
+                format!("sprites:{eff_url}:{token_desc}")
+            }
         }
     }
 }
@@ -1197,6 +1232,28 @@ pub fn resolve_e2b_endpoint(
         },
     };
     Ok((eff_domain, eff_api_url, eff_sandbox_url))
+}
+
+/// Resolve and validate effective Fly Sprites `api_url` applying explicit Rig fields,
+/// caller environment fallback (`SPRITES_API_URL`), and default (`https://api.sprites.dev`).
+pub fn resolve_sprites_endpoint(
+    api_url: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<String, OffrigError> {
+    match api_url {
+        Some(u) => normalize_sprites_api_url(u).map_err(OffrigError::Config),
+        None => match runtime_env
+            .sprites_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_sprites_api_url(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_SPRITES_API_URL}: {msg}"))
+            }),
+            None => Ok(DEFAULT_SPRITES_API_URL.to_string()),
+        },
+    }
 }
 
 /// Resolve and validate effective `boat.dev` `(api_url, org)` applying explicit Rig fields,
@@ -1674,6 +1731,7 @@ impl ResolvedConfig {
                     RigProviderConfig::Cloudflare { .. } => "Cloudflare",
                     RigProviderConfig::Modal { .. } => "Modal",
                     RigProviderConfig::E2b { .. } => "E2B",
+                    RigProviderConfig::Sprites { .. } => "Sprites",
                     _ => rig.provider_kind(),
                 };
                 return Err(OffrigError::Config(format!(
@@ -1727,7 +1785,8 @@ impl ResolvedConfig {
             RigProviderConfig::Ssh { .. }
             | RigProviderConfig::Daytona { .. }
             | RigProviderConfig::Boat { .. }
-            | RigProviderConfig::E2b { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
+            | RigProviderConfig::E2b { .. }
+            | RigProviderConfig::Sprites { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
             RigProviderConfig::Cloudflare { .. } => DEFAULT_CLOUDFLARE_IDLE_MINUTES,
             RigProviderConfig::Modal { .. } => DEFAULT_MODAL_IDLE_MINUTES,
         };
@@ -2334,21 +2393,25 @@ fn reject_hosted_only_fields(
     name: &str,
     inner: &RigConfigFile,
 ) -> Result<(), OffrigError> {
-    let shared: [(&str, Option<usize>); 2] = [
-        ("api_key", inner.api_key.as_ref().map(|v| v.span().start)),
-        ("api_url", inner.api_url.as_ref().map(|v| v.span().start)),
-    ];
-    for (field, span_start) in shared {
-        if let Some(pos) = span_start {
-            return Err(spanned_error(
-                path,
-                src,
-                pos,
-                format!(
-                    "`rigs.{name}.{field}` is only valid for providers `daytona`, `boat`, and `e2b`"
-                ),
-            ));
-        }
+    if let Some(api_key) = &inner.api_key {
+        return Err(spanned_error(
+            path,
+            src,
+            api_key.span().start,
+            format!(
+                "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, and `e2b`"
+            ),
+        ));
+    }
+    if let Some(api_url) = &inner.api_url {
+        return Err(spanned_error(
+            path,
+            src,
+            api_url.span().start,
+            format!(
+                "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, and `sprites`"
+            ),
+        ));
     }
     reject_daytona_only_fields(path, src, name, inner)?;
     reject_boat_only_fields(path, src, name, inner)?;
@@ -2443,15 +2506,14 @@ fn reject_boat_only_fields(
     Ok(())
 }
 
-fn reject_cloudflare_only_fields(
+fn reject_cloudflare_exclusive_fields(
     path: &Path,
     src: &str,
     name: &str,
     inner: &RigConfigFile,
 ) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 5] = [
+    let checks: [(&str, Option<usize>); 4] = [
         ("url", inner.url.as_ref().map(|v| v.span().start)),
-        ("token", inner.token.as_ref().map(|v| v.span().start)),
         (
             "cf_access_client_id",
             inner.cf_access_client_id.as_ref().map(|v| v.span().start),
@@ -2477,6 +2539,24 @@ fn reject_cloudflare_only_fields(
                 format!("`rigs.{name}.{field}` is only valid for provider `cloudflare`"),
             ));
         }
+    }
+    Ok(())
+}
+
+fn reject_cloudflare_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    reject_cloudflare_exclusive_fields(path, src, name, inner)?;
+    if let Some(tok) = &inner.token {
+        return Err(spanned_error(
+            path,
+            src,
+            tok.span().start,
+            format!("`rigs.{name}.token` is only valid for providers `cloudflare` and `sprites`"),
+        ));
     }
     Ok(())
 }
@@ -3105,13 +3185,71 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
             }
+            "sprites" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!(
+                            "`rigs.{name}.allow_host_docker` is not valid for provider `sprites`"
+                        ),
+                    ));
+                }
+                if let Some(api_key) = &inner.api_key {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_key.span().start,
+                        format!(
+                            "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, and `e2b` (use `token` for `sprites`)"
+                        ),
+                    ));
+                }
+                reject_daytona_only_fields(path, src, name, inner)?;
+                reject_boat_only_fields(path, src, name, inner)?;
+                reject_cloudflare_exclusive_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
+                reject_e2b_only_fields(path, src, name, inner)?;
+                if let Some(tok) = &inner.token {
+                    validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
+                }
+                if let Some(api_url) = &inner.api_url
+                    && let Err(msg) = normalize_sprites_api_url(api_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+            }
             other => {
                 return Err(spanned_error(
                     path,
                     src,
                     inner.provider.span().start,
                     format!(
-                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", or \"e2b\")"
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", \"e2b\", or \"sprites\")"
                     ),
                 ));
             }
@@ -3538,6 +3676,12 @@ impl ConfigLayerMerger {
                         normalize_e2b_sandbox_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
                     }),
                     paused_retention_days: rig.paused_retention_days.map(Spanned::into_inner),
+                },
+                "sprites" => RigProviderConfig::Sprites {
+                    token: rig.token.map(|s| secret_def_to_source(s.into_inner())),
+                    api_url: rig.api_url.map(|s| {
+                        normalize_sprites_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
                 },
                 other => {
                     return Err(spanned_error(
@@ -4642,7 +4786,11 @@ LOCAL_ONLY = true
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_url = \"https://daytona.example/api\"\n",
-            "only valid for providers `daytona`, `boat`, and `e2b`",
+            "only valid for providers `daytona`, `boat`, `e2b`, and `sprites`",
+        );
+        check_err(
+            "[rigs.local]\nprovider = \"local\"\ntoken = { env = \"T\" }\n",
+            "only valid for providers `cloudflare` and `sprites`",
         );
         check_err(
             "[rigs.local]\nprovider = \"local\"\ntarget = \"us\"\n",

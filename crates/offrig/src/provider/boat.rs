@@ -1208,6 +1208,7 @@ impl BoatProvider {
             supports_host_docker: false,
             supports_resize: true,
             supports_live_snapshot: true,
+            supports_shared_snapshots: true,
             max_cpu: Some(max_tier.vcpu()),
             max_memory_mib: Some(max_tier.memory_mib()),
             max_disk_mib: Some(max_tier.disk_mib()),
@@ -2034,7 +2035,7 @@ impl BoatProvider {
         if spec.arch != TargetArch::X86_64 {
             return Err(ProviderError::Unsupported {
                 provider: "boat",
-                operation: "non-x86_64 Base Snapshots (boat.dev VMs are x86_64 only)",
+                operation: "non-x86_64 Base Snapshots (boat.dev VMs are x86_64 only)".into(),
             });
         }
 
@@ -2042,13 +2043,13 @@ impl BoatProvider {
             BaseSnapshotBuild::CustomImage { .. } => {
                 return Err(ProviderError::Unsupported {
                     provider: "boat",
-                    operation: "custom `env.image` Base Snapshots (boat.dev provisions full KVM VMs without OCI image builds; use `env.packages`, `mise`, and `env.setup`)",
+                    operation: "custom `env.image` Base Snapshots (boat.dev provisions full KVM VMs without OCI image builds; use `env.packages`, `mise`, and `env.setup`)".into(),
                 });
             }
             BaseSnapshotBuild::CustomDockerfile { .. } => {
                 return Err(ProviderError::Unsupported {
                     provider: "boat",
-                    operation: "custom `env.dockerfile` Base Snapshots (boat.dev provisions full KVM VMs without Dockerfile builds; use `env.packages`, `mise`, and `env.setup`)",
+                    operation: "custom `env.dockerfile` Base Snapshots (boat.dev provisions full KVM VMs without Dockerfile builds; use `env.packages`, `mise`, and `env.setup`)".into(),
                 });
             }
             BaseSnapshotBuild::CuratedDerived {

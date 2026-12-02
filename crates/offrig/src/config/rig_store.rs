@@ -392,6 +392,18 @@ fn build_rig_table(rig: &RigConfig) -> Table {
                 table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
             }
         }
+        RigProviderConfig::Sprites { token, api_url } => {
+            table["provider"] = value("sprites");
+            if let Some(tok) = token {
+                table["token"] = Item::Value(Value::InlineTable(secret_source_inline_table(tok)));
+            }
+            if let Some(url) = api_url {
+                table["api_url"] = value(url.as_str());
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
     }
     table
 }

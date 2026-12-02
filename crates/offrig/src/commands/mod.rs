@@ -584,11 +584,21 @@ pub async fn run_snap_with_progress(
             let _rig_cfg = cfg.validate_run_activation(&rig)?;
             let caps = provider.probe().await?;
             let store = SnapshotStore::with_timing(provider, timing);
+            if !caps.supports_shared_snapshots && *target == SnapBuildTarget::Deps {
+                return Err(OffrigError::Provider(ProviderError::Unsupported {
+                    provider: caps.runtime_kind.as_str(),
+                    operation:
+                        "shared Deps Snapshots (dependencies are applied per-Sandbox on first Run)"
+                            .into(),
+                }));
+            }
             let base_force =
                 *force && matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All);
             let base_spec =
                 plan_base_snapshot(&layout.root, cfg, caps.arch, base_force, *no_cache)?;
-            let deps_plan = if matches!(target, SnapBuildTarget::Deps | SnapBuildTarget::All) {
+            let deps_plan = if caps.supports_shared_snapshots
+                && matches!(target, SnapBuildTarget::Deps | SnapBuildTarget::All)
+            {
                 let plan =
                     resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
                 for w in plan.warnings() {
@@ -611,11 +621,25 @@ pub async fn run_snap_with_progress(
 
             let mut out = String::new();
             if matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All) {
-                out.push_str(&format!(
-                    "Base Snapshot: {} ({})\n",
-                    base_ref.tag,
-                    short_id(&base_ref.id.0)
-                ));
+                if caps.supports_shared_snapshots {
+                    out.push_str(&format!(
+                        "Base Snapshot: {} ({})\n",
+                        base_ref.tag,
+                        short_id(&base_ref.id.0)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "Base Snapshot: {} ({}) [virtual; applied per-Sandbox on creation]\n",
+                        base_ref.tag,
+                        short_id(&base_ref.id.0)
+                    ));
+                }
+            }
+            if !caps.supports_shared_snapshots && *target == SnapBuildTarget::All {
+                eprintln!(
+                    "offrig: skipping shared Deps Snapshot (Provider `{}` applies `[deps]` per-Sandbox on first Run)",
+                    caps.runtime_kind.as_str()
+                );
             }
 
             if let Some(deps_plan) = deps_plan {
@@ -820,7 +844,7 @@ pub async fn run_snap_with_progress(
             let caps = provider.probe().await?;
             let snap_ref = snapshot_info_to_ref(&saved, caps.arch);
 
-            // Replace current Worktree's persistent Sandbox non-interactively.
+            // Replace or restore current Worktree's persistent Sandbox non-interactively.
             let existing = provider
                 .list_sandboxes(&SandboxFilter {
                     kind: Some(SandboxKind::Sandbox),
@@ -829,10 +853,30 @@ pub async fn run_snap_with_progress(
                     include_ephemeral: false,
                 })
                 .await?;
-            for old in existing {
+            for old in &existing {
                 best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash))
                     .await;
-                provider.delete_sandbox(&old.id).await?;
+            }
+            // Pick the owning (or first) Sandbox as the rollback target; defer removing any
+            // duplicate persistent Sandboxes until rollback succeeds so a rejected cross-Sandbox
+            // rollback never deletes anything.
+            let primary_idx = existing
+                .iter()
+                .position(|sb| {
+                    saved
+                        .source_sandbox
+                        .as_deref()
+                        .is_some_and(|src| src == sb.id.0 || src == sb.name)
+                })
+                .unwrap_or(0);
+            let mut primary_id: Option<crate::provider::SandboxId> = None;
+            let mut extras = Vec::new();
+            for (idx, old) in existing.into_iter().enumerate() {
+                if idx == primary_idx {
+                    primary_id = Some(old.id);
+                } else {
+                    extras.push(old);
+                }
             }
 
             let create_req = CreateSandboxReq {
@@ -856,12 +900,19 @@ pub async fn run_snap_with_progress(
                 Duration::ZERO,
                 timing.heartbeat,
                 async {
-                    let created = provider.create_sandbox(&create_req).await?;
-                    provider.start_sandbox(&created.id).await?;
-                    Ok(created)
+                    provider
+                        .rollback_sandbox(primary_id.as_ref(), &saved, &create_req)
+                        .await
+                        .map_err(OffrigError::from)
                 },
             )
             .await?;
+            for extra in extras {
+                if let Some(msg) = provider.delete_sandbox_warning(&extra) {
+                    eprintln!("offrig: warning: {msg}");
+                }
+                provider.delete_sandbox(&extra.id).await?;
+            }
             Ok(format!(
                 "Rolled back Sandbox `{}` to Saved Snapshot `{}`\n",
                 created.name, saved.tag
@@ -1054,23 +1105,24 @@ pub async fn run_sandbox_with_progress(
 
         SandboxCommand::Status { target, json, .. } => {
             let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            let (env_drifted, lock_drifted, docker_drifted) =
-                if sb.worktree_hash == layout.worktree_hash {
-                    let caps = provider.probe().await?;
-                    let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
-                    let deps_plan =
-                        resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
-                    let ed = !sb.env_hash.is_empty()
-                        && !hash_prefix_matches(&sb.env_hash, &base_spec.env_hash);
-                    let ld = deps_plan.lock_hash().is_some_and(|h| {
-                        !sb.effective_lock_hash()
-                            .is_some_and(|applied| hash_prefix_matches(applied, h))
-                    });
-                    let dd = sb.docker_mode != cfg.run.docker;
-                    (Some(ed), Some(ld), Some(dd))
-                } else {
-                    (None, None, None)
-                };
+            let (env_drifted, lock_drifted, docker_drifted) = if !sb.worktree_hash.is_empty()
+                && hash_prefix_matches(&sb.worktree_hash, &layout.worktree_hash)
+            {
+                let caps = provider.probe().await?;
+                let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
+                let deps_plan =
+                    resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
+                let ed = !sb.env_hash.is_empty()
+                    && !hash_prefix_matches(&sb.env_hash, &base_spec.env_hash);
+                let ld = deps_plan.lock_hash().is_some_and(|h| {
+                    !sb.effective_lock_hash()
+                        .is_some_and(|applied| hash_prefix_matches(applied, h))
+                });
+                let dd = sb.docker_mode != cfg.run.docker;
+                (Some(ed), Some(ld), Some(dd))
+            } else {
+                (None, None, None)
+            };
             let effective_lock_hash = sb.effective_lock_hash().map(str::to_owned);
 
             if *json {
@@ -1169,6 +1221,9 @@ pub async fn run_sandbox_with_progress(
                     .await?;
                 let mut count = 0usize;
                 for sb in sandboxes {
+                    if let Some(msg) = provider.delete_sandbox_warning(&sb) {
+                        eprintln!("offrig: warning: {msg}");
+                    }
                     best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
                     provider.delete_sandbox(&sb.id).await?;
                     count += 1;
@@ -1176,6 +1231,9 @@ pub async fn run_sandbox_with_progress(
                 return Ok(format!("Removed {count} Sandbox(es).\n"));
             }
             let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
+            if let Some(msg) = provider.delete_sandbox_warning(&sb) {
+                eprintln!("offrig: warning: {msg}");
+            }
             best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
             provider.delete_sandbox(&sb.id).await?;
             Ok(format!("Removed Sandbox `{}`\n", sb.name))
@@ -1224,6 +1282,9 @@ pub async fn run_sandbox_with_progress(
                 })
                 .await?;
             for old in existing {
+                if let Some(msg) = provider.delete_sandbox_warning(&old) {
+                    eprintln!("offrig: warning: {msg}");
+                }
                 best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash))
                     .await;
                 provider.delete_sandbox(&old.id).await?;

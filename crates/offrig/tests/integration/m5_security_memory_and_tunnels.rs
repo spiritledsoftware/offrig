@@ -1015,6 +1015,7 @@ impl Provider for OomMockProvider {
             max_disk_mib: None,
             supports_resize: true,
             supports_live_snapshot: true,
+            supports_shared_snapshots: true,
             supports_dind: false,
             supports_host_docker: false,
         })

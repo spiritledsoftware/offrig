@@ -29,6 +29,8 @@ pub const DEFAULT_BOAT_API_KEY_ENV: &str = "BOAT_API_KEY";
 pub const DEFAULT_MODAL_TOKEN_ID_ENV: &str = "MODAL_TOKEN_ID";
 /// Default Modal token secret environment variable when `[rigs.<name>].token_secret` is omitted.
 pub const DEFAULT_MODAL_TOKEN_SECRET_ENV: &str = "MODAL_TOKEN_SECRET";
+/// Default Fly Sprites API token environment variable when `[rigs.<name>].token` is omitted.
+pub const DEFAULT_SPRITES_TOKEN_ENV: &str = "SPRITES_TOKEN";
 
 /// Default E2B API key environment variable when `[rigs.<name>].api_key` is omitted.
 pub const DEFAULT_E2B_API_KEY_ENV: &str = "E2B_API_KEY";
@@ -300,6 +302,13 @@ pub fn effective_cloudflare_token_source(configured: Option<&SecretSource>) -> S
 pub fn effective_e2b_api_key_source(configured: Option<&SecretSource>) -> SecretSource {
     configured.cloned().unwrap_or_else(|| SecretSource::Env {
         var: DEFAULT_E2B_API_KEY_ENV.to_string(),
+    })
+}
+
+/// Resolve the default [`SecretSource`] for a Fly Sprites **Rig**'s bearer `token`.
+pub fn effective_sprites_token_source(configured: Option<&SecretSource>) -> SecretSource {
+    configured.cloned().unwrap_or_else(|| SecretSource::Env {
+        var: DEFAULT_SPRITES_TOKEN_ENV.to_string(),
     })
 }
 

@@ -9,11 +9,11 @@ One configured remote or local compute target (`daytona`, `homelab`, `local`), c
 _Avoid_: target, backend, host, cluster
 
 **Provider**:
-The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
+The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
 _Avoid_: driver, adapter, platform
 
 **Sandbox**:
-One persistent, isolated copy-on-write container or machine bound to a single local **Worktree** on a **Rig**, forked from a **Deps Snapshot** or **Base Snapshot**.
+One persistent, isolated copy-on-write container or machine bound to a single local **Worktree** on a **Rig**, forked from a **Deps Snapshot** or **Base Snapshot** (or bootstrapped per-**Sandbox** on **Providers** without shared cross-**Sandbox** snapshots such as `sprites`).
 _Avoid_: workspace, container, instance, box
 
 **Worker**:
@@ -43,7 +43,7 @@ A content-addressed Layer-1 **Snapshot** forked from a **Base Snapshot**, holdin
 _Avoid_: workspace snapshot, layer 1, cache snapshot
 
 **Saved Snapshot**:
-A user-named **Snapshot** captured explicitly from an existing **Sandbox** (for example after an interactive `offrig shell` session) via `offrig snap save`.
+A user-named **Snapshot** captured explicitly from an existing **Sandbox** (for example after an interactive `offrig shell` session) via `offrig snap save` (scoped per-**Sandbox** and restored in place on `sprites`).
 _Avoid_: manual snapshot, imperative snapshot, checkpoint
 
 **Hold cap**:

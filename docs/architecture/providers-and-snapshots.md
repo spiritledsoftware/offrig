@@ -1,6 +1,6 @@
 # Providers, Three-Layer Snapshots, and Sandbox Lifecycle
 
-This document defines the `Provider` seam, the **Providers** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`), the three-layer copy-on-write **Snapshot** stack, drift/rebuild rules, nested Docker, and idle shutdown. See [`ADR-0003`](../adr/0003-oci-image-commits-and-provider-native-snapshots-for-three-layer-cow.md), [`ADR-0006`](../adr/0006-cgroup-aware-memory-guard-and-self-stopping-idle-lifecycle-in-worker.md), [`ADR-0013`](../adr/0013-daytona-provider-name-encoded-snapshots-and-lazy-worker-lifecycle.md), [`ADR-0016`](../adr/0016-boat-provider-vm-snapshots-lease-refresh-and-ssh-key-isolation.md), [`ADR-0017`](../adr/0017-cloudflare-containers-gateway-and-provider.md), [`ADR-0018`](../adr/0018-modal-provider-grpc-tcr-snapshots-and-client-idle-stop.md), and [`ADR-0019`](../adr/0019-e2b-provider-connect-rpc-worker-stream-and-template-snapshots.md).
+This document defines the `Provider` seam, the **Providers** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`), the three-layer copy-on-write **Snapshot** stack, drift/rebuild rules, nested Docker, and idle shutdown. See [`ADR-0003`](../adr/0003-oci-image-commits-and-provider-native-snapshots-for-three-layer-cow.md), [`ADR-0006`](../adr/0006-cgroup-aware-memory-guard-and-self-stopping-idle-lifecycle-in-worker.md), [`ADR-0013`](../adr/0013-daytona-provider-name-encoded-snapshots-and-lazy-worker-lifecycle.md), [`ADR-0016`](../adr/0016-boat-provider-vm-snapshots-lease-refresh-and-ssh-key-isolation.md), [`ADR-0017`](../adr/0017-cloudflare-containers-gateway-and-provider.md), [`ADR-0018`](../adr/0018-modal-provider-grpc-tcr-snapshots-and-client-idle-stop.md), [`ADR-0019`](../adr/0019-e2b-provider-connect-rpc-worker-stream-and-template-snapshots.md), and [`ADR-0020`](../adr/0020-fly-sprites-provider-per-sandbox-snapshots-and-ws-worker-stream.md).
 
 ## The `Provider` Seam
 
@@ -27,8 +27,8 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-- `RigCapabilities` advertises `arch` (`x86_64` / `aarch64`), `supports_dind`, `supports_host_docker`, `supports_resize`, `supports_live_snapshot`, and resource bounds so `offrig` validates requests before mutating remote state.
-- Future **Providers** (Hetzner VM, Fly/Sprites, AWS Spot, Modal, Cloudflare Containers) implement this same trait; cloud VM provisioners such as Hetzner can compose VM lifecycle (ensure VM + re-attach persistent Volume) directly over `DockerProvider`'s SSH transport.
+- `RigCapabilities` advertises `arch` (`x86_64` / `aarch64`), `supports_dind`, `supports_host_docker`, `supports_resize`, `supports_live_snapshot`, `supports_shared_snapshots`, and resource bounds so `offrig` validates requests before mutating remote state.
+- Future **Providers** (Hetzner VM, AWS Spot) implement this same trait; cloud VM provisioners such as Hetzner can compose VM lifecycle (ensure VM + re-attach persistent Volume) directly over `DockerProvider`'s SSH transport.
 
 ## v1 Provider Adapters
 
@@ -73,6 +73,14 @@ Direct Rust HTTP/2 client (`reqwest`) against E2B's control-plane REST API (`htt
 - **Worker stream (`open_worker_stream`):** Streams `offrigd worker` over `envd` server-streaming Connect-RPC `POST /process.Process/Start` (`application/connect+proto`, `Keepalive-Ping-Interval: 25`) paired with serialized, write-coalesced (`<= 1 MiB`) unary `POST /process.Process/SendInput`, raw HTTP/1.1 `POST /files` binary upload on cold start, and non-blocking 5 s `Drop` teardown (`CloseStdin` -> 500 ms grace -> `SIGTERM`). `offrigd` resolves `/proc/self/cgroup` dynamically to sample E2B's nested `/sys/fs/cgroup/user` hierarchy.
 - **Nested Docker (`dind`):** Runs `dockerd` directly inside the Firecracker microVM with `overlayfs` and `cgroupfs` v2; `docker = "host"` is always refused.
 
+### `SpritesProvider` (`sprites`)
+
+Direct Rust HTTP + WebSocket client (`reqwest` + `tokio-tungstenite`) against Fly Sprites (`https://api.sprites.dev`, `Authorization: Bearer <token>`, `SPRITES_TOKEN`), targeting `linux/amd64` Firecracker microVMs running Ubuntu 26.04 LTS (`resolute`). See [`../research/fly-sprites.md`](../research/fly-sprites.md) and [`ADR-0020`](../adr/0020-fly-sprites-provider-per-sandbox-snapshots-and-ws-worker-stream.md).
+
+- **Per-Sandbox `[env]`/`[deps]` & in-place Saved Snapshots (`supports_shared_snapshots: false`):** Because upstream Fly Sprites checkpoints are strictly per-Sprite and restored in place with no public cross-Sprite fork API, `SpritesProvider` bootstraps `[env]` (packages, on-demand `mise`, `setup`, and GPG-verified `docker-ce` for `docker = "dind"`) and Layer-2 incremental `[deps]` directly inside each **Sandbox**. `offrig snap save`, `list`, `delete`, and `rollback` operate natively on per-Sprite checkpoints (`POST /checkpoint`, `GET /checkpoints`, `DELETE /checkpoints/{id}`, and in-place `POST /checkpoints/{id}/restore` via `Provider::rollback_sandbox`).
+- **Worker stream (`open_worker_stream`):** Dials non-TTY `WSS /v1/sprites/{name}/exec` (1-byte stream multiplexer `0x00`–`0x04`) with a 1-RTT warm path (`OFFRIG_STREAM_GO` → `exec offrigd worker`), cold binary injection via `PUT /fs/write`, detached `sudo setsid offrigd supervisor --background`, and immediate stream drop on `0x03` to avoid the 5 s peer Close linger.
+- **Scale-to-zero idle hygiene:** Sets `Provider::idle_session_ttl = Some(15s)` so `DaemonPool` closes idle pooled WebSockets (allowing Sprites to drop to `$0`-compute `warm` in ~0.2 s while preserving local **Worktree** watchers), paired with lazy in-Sprite Tasks API holds (`15s` delay / `180s` refresh / async `release_lease`) for long silent **Runs** and tunnels.
+
 ## Three-Layer CoW Model and Drift Rules
 
 ```
@@ -101,7 +109,7 @@ Active **Worktree** **Sandboxes** are never silently wiped beneath an agent or d
 ## Nested Docker (`docker = "off" | "dind" | "host"`)
 
 - **`"off"` (default):** No Docker daemon or socket inside the **Sandbox**.
-- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (`local`/`ssh`, Daytona DinD snapshot profile on `daytona`, VM-native Docker on `boat`, `--network=host` on `cloudflare`, `runtime = "vm"` on `modal`, and Firecracker VM-native `dockerd` on `e2b`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
+- **`"dind"`:** Starts an isolated Docker-in-Docker daemon inside the **Sandbox** (`local`/`ssh`, Daytona DinD snapshot profile on `daytona`, VM-native Docker on `boat`, `--network=host` on `cloudflare`, `runtime = "vm"` on `modal`, Firecracker VM-native `dockerd` on `e2b`, and native `docker-ce` inside Firecracker microVMs on `sprites`). Guarantees zero container-name or port collisions across concurrent **Worktrees**.
 - **`"host"`:** Opt-in on `local` and `ssh` **Rigs** only, and only when the user's `~/.config/offrig/config.toml` explicitly sets `allow_host_docker = true` on that **Rig** ([ADR-0005](../adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)). Bind-mounts the host Docker socket and injects a unique `COMPOSE_PROJECT_NAME=offrig-<worktree_hash>` to avoid compose collisions. Refused cleanly with an actionable error on hosted cloud **Providers** or unpermitted **Rigs**.
 
 ## Idle Self-Stop and Hold Cap

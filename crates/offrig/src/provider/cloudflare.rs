@@ -571,7 +571,7 @@ impl CloudflareProvider {
             (StatusCode::BAD_REQUEST, "invalid_resource") => ProviderError::InvalidResource(msg),
             (StatusCode::BAD_REQUEST, "unsupported") => ProviderError::Unsupported {
                 provider: "cloudflare",
-                operation: "requested Cloudflare Gateway operation is unsupported",
+                operation: "requested Cloudflare Gateway operation is unsupported".into(),
             },
             (StatusCode::GONE, "snapshot_expired") => ProviderError::Other(msg),
             (StatusCode::UNPROCESSABLE_ENTITY, _) => ProviderError::Other(msg),
@@ -850,7 +850,9 @@ impl CloudflareProvider {
         if spec.arch != TargetArch::X86_64 {
             return Err(ProviderError::Unsupported {
                 provider: "cloudflare",
-                operation: "non-x86_64 architecture (Cloudflare Containers supports linux/amd64 only)",
+                operation:
+                    "non-x86_64 architecture (Cloudflare Containers supports linux/amd64 only)"
+                        .into(),
             });
         }
         let _ = resolve_cloudflare_resources(&spec.resources, self.config.default_disk_mib)?;
@@ -860,18 +862,18 @@ impl CloudflareProvider {
                 if *docker_mode == DockerMode::Host {
                     return Err(ProviderError::Unsupported {
                         provider: "cloudflare",
-                        operation: "run.docker = \"host\" (hosted cloud Sandboxes have no host Docker socket; use docker = \"dind\")",
+                        operation: "run.docker = \"host\" (hosted cloud Sandboxes have no host Docker socket; use docker = \"dind\")".into(),
                     });
                 }
                 Ok(())
             }
             BaseSnapshotBuild::CustomImage { .. } => Err(ProviderError::Unsupported {
                 provider: "cloudflare",
-                operation: "env.image (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)",
+                operation: "env.image (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)".into(),
             }),
             BaseSnapshotBuild::CustomDockerfile { .. } => Err(ProviderError::Unsupported {
                 provider: "cloudflare",
-                operation: "env.dockerfile (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)",
+                operation: "env.dockerfile (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)".into(),
             }),
         }
     }
@@ -1063,6 +1065,7 @@ impl Provider for CloudflareProvider {
             supports_host_docker: resp.supports_host_docker.unwrap_or(false),
             supports_resize: resp.supports_resize.unwrap_or(true),
             supports_live_snapshot: resp.supports_live_snapshot.unwrap_or(true),
+            supports_shared_snapshots: true,
             max_cpu: resp.max_cpu.or(Some(CLOUDFLARE_MAX_CPU)),
             max_memory_mib: resp.max_memory_mib.or(Some(CLOUDFLARE_MAX_MEMORY_MIB)),
             max_disk_mib: resp.max_disk_mib.or(Some(CLOUDFLARE_MAX_DISK_MIB)),
@@ -1296,7 +1299,7 @@ impl Provider for CloudflareProvider {
         if req.docker_mode == DockerMode::Host {
             return Err(ProviderError::Unsupported {
                 provider: "cloudflare",
-                operation: "run.docker = \"host\" (hosted cloud Sandboxes have no host Docker socket; use docker = \"dind\")",
+                operation: "run.docker = \"host\" (hosted cloud Sandboxes have no host Docker socket; use docker = \"dind\")".into(),
             });
         }
         let resolved = resolve_cloudflare_resources(&req.resources, self.config.default_disk_mib)?;
