@@ -84,24 +84,27 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: "12.25.1"
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
-          cache: "npm"
-          cache-dependency-path: site/package-lock.json
+          cache: "pnpm"
+          cache-dependency-path: site/pnpm-lock.yaml
       - name: Install dependencies
         working-directory: site
-        run: npm ci
+        run: pnpm install --frozen-lockfile
       - name: Check & typecheck
         working-directory: site
         run: |
-          npm run check
-          npm run typecheck
+          pnpm run check
+          pnpm run typecheck
       - name: Build & verify static site
         working-directory: site
         run: |
-          npm run build
-          npm test
+          pnpm run build
+          pnpm test
 
   worker-musl:
     name: static offrigd (${{ matrix.target }})

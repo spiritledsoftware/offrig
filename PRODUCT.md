@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-Astro + Starlight in `site/` (using `npm`), deployed to Cloudflare via [Alchemy](https://alchemy.run) (`alchemy.run`) at `offrig.dev`.
+Astro + Starlight in `site/` (using `pnpm`), deployed to Cloudflare via [Alchemy](https://alchemy.run) (`alchemy.run`) at `offrig.dev`.
 
 ## Users
 

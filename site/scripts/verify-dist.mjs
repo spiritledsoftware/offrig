@@ -20,6 +20,8 @@ for (const rel of [
   "install.sh",
   "llms.txt",
   "llms-full.txt",
+  "robots.txt",
+  "sitemap-index.xml",
   "favicon.svg",
   "og-image.png",
   "plates/hero-diagram.png",
@@ -57,4 +59,10 @@ const llmsFull = readFileSync(resolve(distDir, "llms-full.txt"), "utf8");
 assert.ok(llmsFull.length > 20_000, "llms-full.txt unexpectedly short");
 assert.ok(llmsFull.includes("offrig rig deploy"), "llms-full.txt missing cloudflare deploy guide");
 
-console.log("verify-dist: all static artifacts, install.sh parity, and llms endpoints verified.");
+const robotsTxt = readFileSync(resolve(distDir, "robots.txt"), "utf8");
+assert.ok(
+  robotsTxt.includes("Allow: /") && robotsTxt.includes("Sitemap: https://offrig.dev/sitemap-index.xml"),
+  "Production robots.txt must allow indexing and reference sitemap-index.xml",
+);
+
+console.log("verify-dist: all static artifacts, install.sh parity, robots.txt, and llms endpoints verified.");

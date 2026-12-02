@@ -52,13 +52,13 @@ install:
 
 # Run the offrig.dev docs and landing page dev server
 site-dev:
-    npm --prefix site run dev
+    pnpm --dir site run dev
 
 # Build the offrig.dev static site
 site-build:
-    npm --prefix site run build
+    pnpm --dir site run build
 
 # Run Astro and TypeScript checks on site/
 site-check:
-    npm --prefix site run check
-    npm --prefix site run typecheck
+    pnpm --dir site run check
+    pnpm --dir site run typecheck
