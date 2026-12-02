@@ -627,13 +627,12 @@ fn write_private_file_atomically_inner(
             tmp_path.display()
         )));
     }
-    drop(file);
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
+    drop(file);
 
     if let Err(err) = fs::rename(&tmp_path, path) {
         scrub_and_remove_file(&tmp_path);
@@ -679,9 +678,11 @@ pub fn scrub_and_remove_file(path: &Path) -> bool {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc_o_nofollow());
+            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
         }
-        if let Ok(mut f) = opts.open(path) {
+        if let Ok(mut f) = opts.open(path)
+            && f.metadata().is_ok_and(|m| m.is_file())
+        {
             let len = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
             if len > 0 {
                 let zeros = vec![0u8; len];
@@ -691,16 +692,6 @@ pub fn scrub_and_remove_file(path: &Path) -> bool {
         }
     }
     fs::remove_file(path).is_ok()
-}
-
-#[cfg(target_os = "macos")]
-fn libc_o_nofollow() -> i32 {
-    0x0100
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn libc_o_nofollow() -> i32 {
-    0x20000
 }
 
 /// Generate `n` cryptographically secure random bytes from OS entropy (`/dev/urandom`).

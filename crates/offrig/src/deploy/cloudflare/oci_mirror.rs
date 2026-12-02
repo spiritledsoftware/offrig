@@ -123,6 +123,9 @@ pub fn is_valid_cloudflare_managed_image_ref(image_ref: &str, account_id: &str) 
         return false;
     };
     if repo.is_empty()
+        || repo
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || !repo
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'/' | b'-'))
@@ -502,9 +505,17 @@ impl ReqwestOciMirror {
                 src.repository,
                 desc.digest
             );
-            let src_resp = self
+            let src_resp = match self
                 .source_get_with_bearer(client, &src_blob_url, None, source_bearer)
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let _ = abort_upload(client, &upload_url, creds).await;
+                    last_err = Some(err);
+                    continue;
+                }
+            };
             if !src_resp.status().is_success() {
                 let st = src_resp.status().as_u16();
                 let err = OffrigError::Config(format!(

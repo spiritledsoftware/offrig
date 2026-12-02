@@ -176,6 +176,7 @@ impl ProcessWranglerRunner {
     ) -> Result<Command, OffrigError> {
         let inv = self.invocation()?;
         let mut cmd = Command::new(&inv.program);
+        cmd.kill_on_drop(true);
         cmd.args(&inv.prefix_args);
         cmd.args(args);
         if let Some(acct) = account_id {
@@ -199,7 +200,6 @@ impl ProcessWranglerRunner {
         secrets_to_redact: &[&str],
     ) -> Result<CapturedOutput, OffrigError> {
         let mut cmd = self.build_command(args, account_id, output_ndjson_path, true)?;
-        cmd.kill_on_drop(true);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());

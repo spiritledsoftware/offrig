@@ -1341,7 +1341,8 @@ where
                         }
                         upsert_rig(&req.config_path, &updated_rig, false, true)?;
                         scrub_and_remove_file(&pending_path);
-                        if was_managed {
+                        if was_managed && !secret_source_points_to_path(&explicit, &live_cred_path)
+                        {
                             scrub_and_remove_file(&live_cred_path);
                         }
                         state.token_managed = false;
@@ -1489,7 +1490,7 @@ where
             }
             upsert_rig(&req.config_path, &updated_rig, false, true)?;
             scrub_and_remove_file(&pending_path);
-            if was_managed {
+            if was_managed && !secret_source_points_to_path(&explicit, &live_cred_path) {
                 scrub_and_remove_file(&live_cred_path);
             }
             state.token_managed = false;
@@ -1765,6 +1766,22 @@ where
     }
 }
 
+fn secret_source_points_to_path(source: &SecretSource, target: &Path) -> bool {
+    let SecretSource::File { path } = source else {
+        return false;
+    };
+    let Ok(expanded) = expand_user_token_path(path) else {
+        return false;
+    };
+    if expanded == target {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(&expanded), std::fs::canonicalize(target)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 fn normalize_custom_domain(raw: &str) -> Result<String, OffrigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -1781,12 +1798,25 @@ fn normalize_custom_domain(raw: &str) -> Result<String, OffrigError> {
             "invalid `--custom-domain` value `{raw}`: pass a bare hostname without scheme or path (e.g. `offrig.example.com`)"
         )));
     }
-    if !trimmed.contains('.') || trimmed.starts_with('.') || trimmed.ends_with('.') {
+    let lowered = trimmed.to_ascii_lowercase();
+    let labels: Vec<&str> = lowered.split('.').collect();
+    let valid_labels = labels.len() >= 2
+        && lowered.len() <= 253
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        });
+    if !valid_labels {
         return Err(OffrigError::Cli(format!(
-            "invalid `--custom-domain` value `{raw}`: expected a fully-qualified hostname"
+            "invalid `--custom-domain` value `{raw}`: expected a valid fully-qualified DNS hostname (e.g. `offrig.example.com`)"
         )));
     }
-    Ok(trimmed.to_ascii_lowercase())
+    Ok(lowered)
 }
 
 fn validate_route_pattern(raw: &str) -> Result<String, OffrigError> {
