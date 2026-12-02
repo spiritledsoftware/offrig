@@ -1,0 +1,33 @@
+# Project Environment specification for developing `offrig` with `offrig`.
+# Personal Rig selection and local overrides belong in gitignored `offrig.local.toml`.
+
+[env]
+setup = """
+mise use -g just@latest node@24 pnpm@12.25.1
+mise reshim
+mise exec rust@stable -- rustup component add clippy rustfmt
+mise exec rust@stable -- rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+"""
+
+[deps]
+lockfiles = [
+  "Cargo.lock",
+  "providers/cloudflare-gateway/package-lock.json",
+  "site/pnpm-lock.yaml",
+]
+command = "cargo fetch --locked && npm ci --prefix providers/cloudflare-gateway && CI=1 pnpm --dir site install --frozen-lockfile"
+
+[sync]
+remote_only = ["site/.astro", "site/dist"]
+
+[resources]
+cpu = 4
+memory_mib = 12288
+disk_mib = 20480
+
+[run.env]
+CARGO_TERM_COLOR = "always"
+# Skip heavy DWARF debuginfo in dev/test builds (matches CI): faster compile/link and smaller /target.
+CARGO_PROFILE_DEV_DEBUG = "0"
+RUST_BACKTRACE = true
+RUST_LOG = true

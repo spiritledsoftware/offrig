@@ -1,5 +1,5 @@
 //! Pure-Rust OCI Distribution v2 image mirror (`ghcr.io` -> `registry.cloudflare.com`)
-//! using bounded-memory sliding-window streaming (`W = C + M = 13 MiB`) and on-the-fly SHA-256 verification.
+//! using bounded-memory fixed-chunk streaming (8 MiB chunks) and on-the-fly SHA-256 verification.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -479,8 +479,22 @@ impl ReqwestOciMirror {
             let min_chunk = min_chunk_hdr
                 .unwrap_or(self.min_chunk_floor)
                 .max(self.min_chunk_floor);
-            let patch_chunk = self.patch_chunk_size.max(min_chunk);
-            let watermark = patch_chunk.saturating_add(min_chunk);
+            let max_chunk_hdr = start_resp
+                .headers()
+                .get("oci-chunk-max-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            if let Some(max_len) = max_chunk_hdr
+                && max_len < min_chunk
+            {
+                return Err(OffrigError::Config(format!(
+                    "Cloudflare registry `oci-chunk-max-length` ({max_len} bytes) is smaller than required minimum chunk size ({min_chunk} bytes)"
+                )));
+            }
+            let patch_chunk = match max_chunk_hdr {
+                Some(max_len) => self.patch_chunk_size.max(min_chunk).min(max_len),
+                None => self.patch_chunk_size.max(min_chunk),
+            };
 
             let location = start_resp
                 .headers()
@@ -532,7 +546,7 @@ impl ReqwestOciMirror {
 
             let mut stream = src_resp.bytes_stream();
             let mut hasher = Sha256::new();
-            let mut buf = BytesMut::with_capacity(watermark);
+            let mut buf = BytesMut::with_capacity(patch_chunk);
             let mut total_bytes: u64 = 0;
             let mut uploaded_offset: u64 = 0;
             let mut retry_blob = false;
@@ -561,7 +575,7 @@ impl ReqwestOciMirror {
                 hasher.update(&chunk);
                 buf.extend_from_slice(&chunk);
 
-                while buf.len() >= watermark {
+                while buf.len() >= patch_chunk {
                     let to_send = buf.split_to(patch_chunk).freeze();
                     let end = uploaded_offset + to_send.len() as u64 - 1;
                     let patch_resp = client
@@ -696,7 +710,8 @@ impl ReqwestOciMirror {
                     }
                 }
             } else {
-                // `buf.len()` is guaranteed in `[min_chunk, watermark)`.
+                // Cloudflare R2 requires uniform non-final chunks of `patch_chunk` and a final
+                // chunk <= `patch_chunk`; here `buf.len()` is guaranteed in `[0, patch_chunk)`.
                 let tail = buf.freeze();
                 if !tail.is_empty() {
                     let end = uploaded_offset + tail.len() as u64 - 1;
@@ -872,7 +887,7 @@ impl OciMirror for ReqwestOciMirror {
 
         let dest_repo = format!("{account_id}/{CLOUDFLARE_MIRROR_REPO_NAME}");
 
-        // 3. Mirror unique [config, ...layers] sequentially with HEAD dedup + sliding-window streaming.
+        // 3. Mirror unique [config, ...layers] sequentially with HEAD dedup + fixed-chunk streaming.
         let mut seen = HashSet::new();
         let mut descriptors = Vec::with_capacity(1 + manifest.layers.len());
         if seen.insert(manifest.config.digest.clone()) {
