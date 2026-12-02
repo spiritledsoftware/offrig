@@ -560,6 +560,9 @@ pub struct ProviderDiagnostics {
     pub start_blocked: Option<(String, Option<String>)>,
     /// Optional provider-specific `runtime_compatibility` entry: `(is_warn, detail, hint)`.
     pub compatibility_note: Option<(bool, String, Option<String>)>,
+    /// Optional base image digest reported by a **Cloudflare Gateway** on `/v1/probe`
+    /// so `offrig rig doctor` can compare live vs. recorded image without a second probe.
+    pub gateway_image_digest: Option<String>,
 }
 
 /// Run `fut` while periodically calling [`Provider::refresh_lease`] on `sandbox_id`

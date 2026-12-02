@@ -227,6 +227,8 @@ struct GatewayProbeResponse {
     max_memory_mib: Option<u64>,
     #[serde(default)]
     max_disk_mib: Option<u64>,
+    #[serde(default)]
+    image_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +409,7 @@ pub struct CloudflareProvider {
     limits: CloudflareRuntimeLimits,
     sandbox_meta_cache: Mutex<HashMap<String, CachedSandboxMeta>>,
     worker_cache: Mutex<Option<Arc<WorkerSidecar>>>,
+    last_probe_image_digest: Mutex<Option<String>>,
 }
 
 impl CloudflareProvider {
@@ -424,6 +427,7 @@ impl CloudflareProvider {
             limits,
             sandbox_meta_cache: Mutex::new(HashMap::new()),
             worker_cache: Mutex::new(None),
+            last_probe_image_digest: Mutex::new(None),
         })
     }
 
@@ -1047,6 +1051,7 @@ impl Provider for CloudflareProvider {
             .as_deref()
             .and_then(TargetArch::parse)
             .unwrap_or(TargetArch::X86_64);
+        *self.last_probe_image_digest.lock().unwrap() = resp.image_digest.clone();
         Ok(RigCapabilities {
             arch,
             runtime_kind: ContainerRuntimeKind::Cloudflare,
@@ -1496,6 +1501,16 @@ impl Provider for CloudflareProvider {
         // `[resources]` explicitly specifies a value that diverges from the Sandbox's actual
         // allocation (preventing spurious drift warnings after `offrig sandbox resize`).
         spec.clone()
+    }
+
+    async fn diagnose_runtime(
+        &self,
+    ) -> Result<crate::provider::ProviderDiagnostics, ProviderError> {
+        let digest = self.last_probe_image_digest.lock().unwrap().clone();
+        Ok(crate::provider::ProviderDiagnostics {
+            gateway_image_digest: digest,
+            ..Default::default()
+        })
     }
 }
 

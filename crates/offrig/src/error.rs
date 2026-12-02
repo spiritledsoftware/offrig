@@ -41,6 +41,9 @@ pub enum OffrigError {
 
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+
+    #[error("interrupted by signal ({signal})")]
+    Interrupted { signal: &'static str, exit_code: u8 },
 }
 
 impl OffrigError {
@@ -60,6 +63,7 @@ impl OffrigError {
                 code: ErrorCode::CommandNotExecutable,
                 ..
             }) => 126,
+            Self::Interrupted { exit_code, .. } => *exit_code,
             _ => 125,
         }
     }
@@ -88,6 +92,7 @@ impl OffrigError {
             Self::WritebackConflict { .. } => "writeback_conflict",
             Self::ReportFile(_) => "report_file_error",
             Self::Io(_) => "io_error",
+            Self::Interrupted { .. } => "interrupted",
         }
     }
 

@@ -537,6 +537,18 @@ pub enum RigProviderArg {
     Cloudflare,
 }
 
+impl RigProviderArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Ssh => "ssh",
+            Self::Daytona => "daytona",
+            Self::Boat => "boat",
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+}
+
 /// Arguments for `offrig rig`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
@@ -678,6 +690,140 @@ pub enum RigCommand {
     Doctor {
         /// Target Rig name (defaults to effective `default_rig` / `local`).
         name: Option<String>,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Provision and deploy a managed remote Gateway and register it as a Rig.
+    Deploy {
+        /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
+        name: String,
+        /// Provider kind (currently `cloudflare`).
+        #[arg(long, value_enum)]
+        provider: RigProviderArg,
+        /// Also set `default_rig` to this Rig.
+        #[arg(long)]
+        default: bool,
+        /// Cloudflare Worker name (defaults to `offrig-gw-<name>`).
+        #[arg(long = "worker-name")]
+        worker_name: Option<String>,
+        /// Explicit Cloudflare account ID (overrides `CLOUDFLARE_ACCOUNT_ID` and interactive picker).
+        #[arg(long = "account-id")]
+        account_id: Option<String>,
+        /// Custom domain routed to this Cloudflare Gateway (sets `workers_dev = false`).
+        #[arg(long = "custom-domain", conflicts_with = "route")]
+        custom_domain: Option<String>,
+        /// Explicit Workers route pattern (sets `workers_dev = false`).
+        #[arg(long, conflicts_with = "custom_domain")]
+        route: Option<String>,
+        /// Environment variable holding a pre-created Cloudflare Gateway bearer token.
+        #[arg(long = "token-env", conflicts_with = "token_file")]
+        token_env: Option<String>,
+        /// File path holding (or to receive) the Cloudflare Gateway bearer token.
+        #[arg(long = "token-file", conflicts_with = "token_env")]
+        token_file: Option<String>,
+        /// Environment variable holding Cloudflare Access client ID.
+        #[arg(
+            long = "cf-access-client-id-env",
+            conflicts_with = "cf_access_client_id_file"
+        )]
+        cf_access_client_id_env: Option<String>,
+        /// File path holding Cloudflare Access client ID.
+        #[arg(
+            long = "cf-access-client-id-file",
+            conflicts_with = "cf_access_client_id_env"
+        )]
+        cf_access_client_id_file: Option<String>,
+        /// Environment variable holding Cloudflare Access client secret.
+        #[arg(
+            long = "cf-access-client-secret-env",
+            conflicts_with = "cf_access_client_secret_file"
+        )]
+        cf_access_client_secret_env: Option<String>,
+        /// File path holding Cloudflare Access client secret.
+        #[arg(
+            long = "cf-access-client-secret-file",
+            conflicts_with = "cf_access_client_secret_env"
+        )]
+        cf_access_client_secret_file: Option<String>,
+        /// Default Sandbox disk size in MiB (`2048..=20480`).
+        #[arg(long = "default-disk-mib")]
+        default_disk_mib: Option<u64>,
+        /// Optional Rig-level idle timeout in minutes.
+        #[arg(long = "idle-minutes")]
+        idle_minutes: Option<u64>,
+        /// Explicit digest-pinned OCI base image ref (`<registry>/<repo>@sha256:<64-hex>`).
+        #[arg(long = "base-image", conflicts_with = "build_local")]
+        base_image: Option<String>,
+        /// Build and push the embedded Gateway Dockerfile locally via Docker/OrbStack/Podman.
+        #[arg(long = "build-local", conflicts_with = "base_image")]
+        build_local: bool,
+        /// Overwrite an existing `[rigs.<NAME>]` entry or managed state.
+        #[arg(long)]
+        force: bool,
+        /// Fail fast instead of opening interactive login or account prompts.
+        #[arg(long = "non-interactive")]
+        non_interactive: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upgrade a managed remote Gateway to match the installed `offrig` CLI version.
+    Upgrade {
+        /// Rig name to upgrade.
+        name: String,
+        /// Explicit digest-pinned OCI base image ref (`<registry>/<repo>@sha256:<64-hex>`).
+        #[arg(long = "base-image", conflicts_with = "build_local")]
+        base_image: Option<String>,
+        /// Rebuild and push the embedded Gateway Dockerfile locally via Docker/OrbStack/Podman.
+        #[arg(long = "build-local", conflicts_with = "base_image")]
+        build_local: bool,
+        /// Redeploy even when the embedded Gateway digests already match.
+        #[arg(long)]
+        force: bool,
+        /// Fail fast instead of opening interactive login or account prompts.
+        #[arg(long = "non-interactive")]
+        non_interactive: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate the bearer token on a managed remote Gateway with edge-convergence verification.
+    RotateToken {
+        /// Rig name whose Gateway token should be rotated.
+        name: String,
+        /// Environment variable holding the replacement bearer token.
+        #[arg(long = "token-env", conflicts_with = "token_file")]
+        token_env: Option<String>,
+        /// File path holding the replacement bearer token.
+        #[arg(long = "token-file", conflicts_with = "token_env")]
+        token_file: Option<String>,
+        /// Skip waiting for edge propagation settlement after `wrangler secret put`.
+        #[arg(long = "no-wait")]
+        no_wait: bool,
+        /// Fail fast instead of opening interactive login or account prompts.
+        #[arg(long = "non-interactive")]
+        non_interactive: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tear down a managed remote Gateway (Cloudflare Worker + Container application) and unregister the Rig.
+    Destroy {
+        /// Rig name to destroy.
+        name: String,
+        /// Explicit Cloudflare Container application ID (escape hatch if `containers list --json` omits it).
+        #[arg(long = "container-app-id")]
+        container_app_id: Option<String>,
+        /// Skip interactive typed confirmation prompt (required in non-interactive/`--json` mode).
+        #[arg(long)]
+        yes: bool,
+        /// Allow destroying the active `default_rig` or a Gateway with running Sandboxes.
+        #[arg(long)]
+        force: bool,
+        /// Fail fast instead of opening interactive prompts.
+        #[arg(long = "non-interactive")]
+        non_interactive: bool,
         /// Emit schema_version 1 JSON output.
         #[arg(long)]
         json: bool,

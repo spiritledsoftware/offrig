@@ -53,6 +53,13 @@ pub enum ProgressPhase {
     CaptureSavedSnapshot,
     BootstrapWorker,
     SyncWorktree,
+    AuthenticateCloudflare,
+    MirrorGatewayImage,
+    DeployGateway,
+    WaitGatewayReady,
+    WaitCustomDomainTls,
+    RotateGatewayToken,
+    DestroyGateway,
 }
 
 /// Structured lifecycle progress event transported locally or across `daemon.sock` (`0x01`).
@@ -237,6 +244,33 @@ pub fn render_progress_event(event: &ProgressEvent) -> String {
             }
             ProgressPhase::BootstrapWorker => "offrig: connecting to Worker...".to_string(),
             ProgressPhase::SyncWorktree => "offrig: syncing Worktree...".to_string(),
+            ProgressPhase::AuthenticateCloudflare => {
+                "offrig: authenticating with Cloudflare...".to_string()
+            }
+            ProgressPhase::MirrorGatewayImage => {
+                "offrig: mirroring Cloudflare Gateway image to Cloudflare Registry...".to_string()
+            }
+            ProgressPhase::DeployGateway => match detail.as_deref().filter(|s| !s.is_empty()) {
+                Some(d) => format!("offrig: deploying Cloudflare Gateway `{d}`..."),
+                None => "offrig: deploying Cloudflare Gateway...".to_string(),
+            },
+            ProgressPhase::WaitGatewayReady => match detail.as_deref().filter(|s| !s.is_empty()) {
+                Some(d) => format!("offrig: waiting for Cloudflare Gateway `{d}`..."),
+                None => "offrig: waiting for Cloudflare Gateway...".to_string(),
+            },
+            ProgressPhase::WaitCustomDomainTls => {
+                match detail.as_deref().filter(|s| !s.is_empty()) {
+                    Some(d) => format!("offrig: waiting for TLS certificate on `{d}`..."),
+                    None => "offrig: waiting for custom domain TLS certificate...".to_string(),
+                }
+            }
+            ProgressPhase::RotateGatewayToken => {
+                "offrig: rotating Cloudflare Gateway token...".to_string()
+            }
+            ProgressPhase::DestroyGateway => match detail.as_deref().filter(|s| !s.is_empty()) {
+                Some(d) => format!("offrig: destroying Cloudflare Gateway `{d}`..."),
+                None => "offrig: destroying Cloudflare Gateway...".to_string(),
+            },
         },
         ProgressEvent::PhaseHeartbeat {
             phase, elapsed_ms, ..
@@ -273,6 +307,27 @@ pub fn render_progress_event(event: &ProgressEvent) -> String {
                 ProgressPhase::SyncWorktree => {
                     format!("offrig: still syncing Worktree ({elapsed})...")
                 }
+                ProgressPhase::AuthenticateCloudflare => {
+                    format!("offrig: still authenticating with Cloudflare ({elapsed})...")
+                }
+                ProgressPhase::MirrorGatewayImage => {
+                    format!("offrig: still mirroring Cloudflare Gateway image ({elapsed})...")
+                }
+                ProgressPhase::DeployGateway => {
+                    format!("offrig: still deploying Cloudflare Gateway ({elapsed})...")
+                }
+                ProgressPhase::WaitGatewayReady => {
+                    format!("offrig: still waiting for Cloudflare Gateway ({elapsed})...")
+                }
+                ProgressPhase::WaitCustomDomainTls => {
+                    format!("offrig: still waiting for TLS certificate ({elapsed})...")
+                }
+                ProgressPhase::RotateGatewayToken => {
+                    format!("offrig: still waiting for edge token propagation ({elapsed})...")
+                }
+                ProgressPhase::DestroyGateway => {
+                    format!("offrig: still destroying Cloudflare Gateway ({elapsed})...")
+                }
             }
         }
         ProgressEvent::PhaseCompleted {
@@ -302,6 +357,27 @@ pub fn render_progress_event(event: &ProgressEvent) -> String {
                 }
                 ProgressPhase::BootstrapWorker => format!("offrig: Worker connected ({elapsed})"),
                 ProgressPhase::SyncWorktree => format!("offrig: Worktree synced ({elapsed})"),
+                ProgressPhase::AuthenticateCloudflare => {
+                    format!("offrig: Cloudflare authentication verified ({elapsed})")
+                }
+                ProgressPhase::MirrorGatewayImage => {
+                    format!("offrig: Cloudflare Gateway image mirrored ({elapsed})")
+                }
+                ProgressPhase::DeployGateway => {
+                    format!("offrig: Cloudflare Gateway deployed ({elapsed})")
+                }
+                ProgressPhase::WaitGatewayReady => {
+                    format!("offrig: Cloudflare Gateway ready ({elapsed})")
+                }
+                ProgressPhase::WaitCustomDomainTls => {
+                    format!("offrig: custom domain TLS ready ({elapsed})")
+                }
+                ProgressPhase::RotateGatewayToken => {
+                    format!("offrig: Cloudflare Gateway token rotated ({elapsed})")
+                }
+                ProgressPhase::DestroyGateway => {
+                    format!("offrig: Cloudflare Gateway destroyed ({elapsed})")
+                }
             }
         }
     }

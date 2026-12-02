@@ -38,8 +38,11 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/offrig/Cargo.toml"
+      - "crates/offrig/build.rs"
+      - "crates/offrig/assets/cloudflare-gateway/**"
       - "crates/offrigd/Cargo.toml"
       - "crates/offrig-protocol/Cargo.toml"
+      - "providers/cloudflare-gateway/Dockerfile"
       - "release-please-config.json"
 
 permissions:
@@ -139,9 +142,65 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
 
+  build-cloudflare-image:
+    name: Build Cloudflare Gateway base image (linux/amd64)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.ref.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          sparse-checkout: |
+            providers/cloudflare-gateway/Dockerfile
+          sparse-checkout-cone-mode: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (and push on release) Cloudflare Gateway base image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: providers/cloudflare-gateway
+          file: providers/cloudflare-gateway/Dockerfile
+          platforms: linux/amd64
+          push: ${{ needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware' }}
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base:${{ needs.prepare.outputs.tag }}
+          cache-from: type=gha,scope=cloudflare-gateway-base
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true) && 'type=gha,mode=max,scope=cloudflare-gateway-base' || '' }}
+      - name: Export immutable GHCR image ref for release CLI builds
+        id: ref
+        run: |
+          set -euo pipefail
+          if [ "${SHOULD_PUBLISH}" = "true" ] && [ "${OWNER}" = "spiritledsoftware" ]; then
+            if [ -z "${DIGEST}" ]; then
+              echo "::error::Cloudflare Gateway base image push succeeded without an immutable digest"
+              exit 1
+            fi
+            echo "image_ref=ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@${DIGEST}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "image_ref=" >> "${GITHUB_OUTPUT}"
+          fi
+        env:
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          OWNER: ${{ github.repository_owner }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+
   build-linux:
     name: Build static offrig & offrigd (${{ matrix.target }})
-    needs: prepare
+    needs: [prepare, build-cloudflare-image]
     strategy:
       fail-fast: false
       matrix:
@@ -168,6 +227,8 @@ jobs:
           target: ${{ matrix.target }}
       - name: Build static release offrigd and offrig
         run: cargo build --locked --release -p offrigd -p offrig --target ${{ matrix.target }}
+        env:
+          OFFRIG_CLOUDFLARE_BASE_IMAGE: ${{ needs.build-cloudflare-image.outputs.image_ref }}
       - name: Verify static offrigd linkage, < 5 MiB budget, and protocol version
         run: |
           set -euo pipefail
@@ -213,7 +274,7 @@ jobs:
 
   build-macos:
     name: Build release offrig (${{ matrix.target }})
-    needs: prepare
+    needs: [prepare, build-cloudflare-image]
     strategy:
       fail-fast: false
       matrix:
@@ -248,6 +309,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           TARGET: ${{ matrix.target }}
           EXPECTED_ARCH: ${{ matrix.expected_arch }}
+          OFFRIG_CLOUDFLARE_BASE_IMAGE: ${{ needs.build-cloudflare-image.outputs.image_ref }}
       - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
