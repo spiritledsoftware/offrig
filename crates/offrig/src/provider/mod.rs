@@ -1,5 +1,6 @@
 pub mod base_image;
 pub mod boat;
+pub mod cloudflare;
 pub mod daytona;
 pub mod docker;
 pub mod fake;
@@ -18,11 +19,12 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
-    DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, RigConfig,
-    RigProviderConfig,
+    DEFAULT_CLOUDFLARE_DISK_MIB, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG, ENV_DAYTONA_API_URL,
+    ENV_DAYTONA_TARGET, RigConfig, RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::boat::{BoatProvider, BoatProviderConfig};
+use crate::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::ssh::SshDockerTransport;
@@ -33,8 +35,12 @@ pub use crate::provider::ssh::{
 };
 use crate::secrets::{
     LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
-    effective_daytona_api_key_source,
+    effective_cloudflare_token_source, effective_daytona_api_key_source,
 };
+
+/// Sticky Sandbox label populated when an auto-snapshot on idle stop was skipped
+/// (for example due to a pre-snapshot secret leak or scan timeout; `ADR-0017`).
+pub const LBL_LAST_STOP_WARNING: &str = "dev.offrig.last_stop_warning";
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -151,6 +157,7 @@ pub enum ContainerRuntimeKind {
     Podman,
     Daytona,
     Boat,
+    Cloudflare,
     #[default]
     Unknown,
 }
@@ -162,6 +169,7 @@ impl ContainerRuntimeKind {
             Self::Podman => "podman",
             Self::Daytona => "daytona",
             Self::Boat => "boat",
+            Self::Cloudflare => "cloudflare",
             Self::Unknown => "unknown",
         }
     }
@@ -435,7 +443,7 @@ impl SandboxInfo {
     }
 }
 
-/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`/`boat`)
+/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`/`boat`/`cloudflare`)
 /// implementations (`docs/architecture/providers-and-snapshots.md`).
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -500,7 +508,7 @@ pub trait Provider: Send + Sync {
     /// `offrig sandbox forward`, and Layer-1 **Deps Snapshot** builders) should call
     /// [`Provider::refresh_lease`] to keep fixed-deadline cloud VMs alive (`ADR-0016`).
     ///
-    /// Returns `None` by default (`local`, `ssh`, `daytona`) for zero runtime overhead.
+    /// Returns `None` by default (`local`, `ssh`, `daytona`, `cloudflare`) for zero runtime overhead.
     fn lease_refresh_interval(&self) -> Option<Duration> {
         None
     }
@@ -750,6 +758,12 @@ pub struct ProviderRuntimeEnv {
     pub boat_org_env: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub boat_api_key: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub cloudflare_token: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub cloudflare_cf_access_client_id: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub cloudflare_cf_access_client_secret: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -763,6 +777,9 @@ impl ProviderRuntimeEnv {
             boat_api_url_env: std::env::var(ENV_BOAT_API_URL).ok(),
             boat_org_env: std::env::var(ENV_BOAT_ORG).ok(),
             boat_api_key: None,
+            cloudflare_token: None,
+            cloudflare_cf_access_client_id: None,
+            cloudflare_cf_access_client_secret: None,
         }
     }
 
@@ -774,15 +791,16 @@ impl ProviderRuntimeEnv {
         }
     }
 
-    /// Snapshot caller env fallbacks and, when `rig` uses `daytona` or `boat`, resolve its
-    /// `api_key` locally via [`LocalSecretResolver`] so the detached **Local daemon** never
-    /// depends on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`, `ADR-0016`).
+    /// Snapshot caller env fallbacks and, when `rig` uses `daytona`, `boat`, or `cloudflare`,
+    /// resolve its local credentials via [`LocalSecretResolver`] so the detached **Local daemon**
+    /// never depends on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`,
+    /// `ADR-0016`, `ADR-0017`).
     pub async fn resolve_for_rig(rig: &RigConfig) -> Result<Self, OffrigError> {
         let mut env = Self::from_process_env();
+        let resolver = LocalSecretResolver::new();
         match &rig.provider {
             RigProviderConfig::Daytona { api_key, .. } => {
                 let source = effective_daytona_api_key_source(api_key.as_ref());
-                let resolver = LocalSecretResolver::new();
                 let resolved = resolver
                     .resolve(&format!("rigs.{}.api_key", rig.name), &source)
                     .await?;
@@ -790,13 +808,39 @@ impl ProviderRuntimeEnv {
             }
             RigProviderConfig::Boat { api_key, .. } => {
                 let source = effective_boat_api_key_source(api_key.as_ref());
-                let resolver = LocalSecretResolver::new();
                 let resolved = resolver
                     .resolve(&format!("rigs.{}.api_key", rig.name), &source)
                     .await?;
                 env.boat_api_key = Some(resolved);
             }
-            _ => {}
+            RigProviderConfig::Cloudflare {
+                token,
+                cf_access_client_id,
+                cf_access_client_secret,
+                ..
+            } => {
+                let tok_source = effective_cloudflare_token_source(token.as_ref());
+                let resolved_tok = resolver
+                    .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                    .await?;
+                env.cloudflare_token = Some(resolved_tok);
+                if let (Some(id_src), Some(sec_src)) =
+                    (cf_access_client_id, cf_access_client_secret)
+                {
+                    let resolved_id = resolver
+                        .resolve(&format!("rigs.{}.cf_access_client_id", rig.name), id_src)
+                        .await?;
+                    let resolved_sec = resolver
+                        .resolve(
+                            &format!("rigs.{}.cf_access_client_secret", rig.name),
+                            sec_src,
+                        )
+                        .await?;
+                    env.cloudflare_cf_access_client_id = Some(resolved_id);
+                    env.cloudflare_cf_access_client_secret = Some(resolved_sec);
+                }
+            }
+            RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
         Ok(env)
     }
@@ -1019,6 +1063,61 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 worker_bin: worker_bin.map(PathBuf::from),
                 cache_dir: cache_dir.map(PathBuf::from),
                 lease_refresh_override: None,
+            })?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::Cloudflare {
+            url,
+            token,
+            cf_access_client_id,
+            cf_access_client_secret,
+            default_disk_mib,
+        } => {
+            let tok_source = effective_cloudflare_token_source(token.as_ref());
+            let resolver = LocalSecretResolver::new();
+            let resolved_tok = match &runtime_env.cloudflare_token {
+                Some(t) => t.clone(),
+                None => {
+                    resolver
+                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                        .await?
+                }
+            };
+            let resolved_cf_id = match (
+                &runtime_env.cloudflare_cf_access_client_id,
+                cf_access_client_id,
+            ) {
+                (Some(v), _) => Some(v.clone()),
+                (None, Some(src)) => Some(
+                    resolver
+                        .resolve(&format!("rigs.{}.cf_access_client_id", rig.name), src)
+                        .await?,
+                ),
+                (None, None) => None,
+            };
+            let resolved_cf_sec = match (
+                &runtime_env.cloudflare_cf_access_client_secret,
+                cf_access_client_secret,
+            ) {
+                (Some(v), _) => Some(v.clone()),
+                (None, Some(src)) => Some(
+                    resolver
+                        .resolve(&format!("rigs.{}.cf_access_client_secret", rig.name), src)
+                        .await?,
+                ),
+                (None, None) => None,
+            };
+            let provider = CloudflareProvider::new(CloudflareProviderConfig {
+                rig_name: rig.name.clone(),
+                url: url.clone(),
+                token: resolved_tok,
+                token_descriptor: tok_source.descriptor(),
+                cf_access_client_id: resolved_cf_id,
+                cf_access_client_secret: resolved_cf_sec,
+                default_disk_mib: default_disk_mib.unwrap_or(DEFAULT_CLOUDFLARE_DISK_MIB),
+                idle_minutes: rig.idle_minutes,
+                hold_cap_minutes: rig.hold_cap_minutes,
+                worker_bin: worker_bin.map(PathBuf::from),
             })?;
             Ok(Arc::new(provider))
         }

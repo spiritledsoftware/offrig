@@ -527,20 +527,21 @@ pub enum SyncCommand {
     },
 }
 
-/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat>`.
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
     Local,
     Ssh,
     Daytona,
     Boat,
+    Cloudflare,
 }
 
 /// Arguments for `offrig rig`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig rig",
-    about = "Manage configured local, SSH, Daytona, and Boat Rigs in ~/.config/offrig/config.toml"
+    about = "Manage configured local, SSH, Daytona, Boat, and Cloudflare Rigs in ~/.config/offrig/config.toml"
 )]
 pub struct RigCli {
     #[command(subcommand)]
@@ -560,7 +561,7 @@ pub enum RigCommand {
     Add {
         /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
         name: String,
-        /// Provider kind (`local`, `ssh`, `daytona`, or `boat`).
+        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, or `cloudflare`).
         #[arg(long, value_enum)]
         provider: RigProviderArg,
         /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
@@ -602,6 +603,42 @@ pub enum RigCommand {
         /// Withhold Boat account secrets/credentials from VMs (`--provider boat`, default `true`).
         #[arg(long = "no-env", num_args = 0..=1, default_missing_value = "true")]
         no_env: Option<bool>,
+        /// Cloudflare Gateway base URL (`--provider cloudflare`, e.g. `https://offrig-gw.workers.dev`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Environment variable holding Cloudflare Gateway bearer token (`--provider cloudflare`).
+        #[arg(long = "token-env", conflicts_with = "token_file")]
+        token_env: Option<String>,
+        /// File path holding Cloudflare Gateway bearer token (`--provider cloudflare`).
+        #[arg(long = "token-file", conflicts_with = "token_env")]
+        token_file: Option<String>,
+        /// Environment variable holding Cloudflare Access client ID (`--provider cloudflare`).
+        #[arg(
+            long = "cf-access-client-id-env",
+            conflicts_with = "cf_access_client_id_file"
+        )]
+        cf_access_client_id_env: Option<String>,
+        /// File path holding Cloudflare Access client ID (`--provider cloudflare`).
+        #[arg(
+            long = "cf-access-client-id-file",
+            conflicts_with = "cf_access_client_id_env"
+        )]
+        cf_access_client_id_file: Option<String>,
+        /// Environment variable holding Cloudflare Access client secret (`--provider cloudflare`).
+        #[arg(
+            long = "cf-access-client-secret-env",
+            conflicts_with = "cf_access_client_secret_file"
+        )]
+        cf_access_client_secret_env: Option<String>,
+        /// File path holding Cloudflare Access client secret (`--provider cloudflare`).
+        #[arg(
+            long = "cf-access-client-secret-file",
+            conflicts_with = "cf_access_client_secret_env"
+        )]
+        cf_access_client_secret_file: Option<String>,
+        /// Default Sandbox disk size in MiB (`2048..=20480`, `--provider cloudflare`).
+        #[arg(long = "default-disk-mib")]
+        default_disk_mib: Option<u64>,
         /// Also set `default_rig` to this Rig.
         #[arg(long)]
         default: bool,
@@ -731,6 +768,7 @@ pub struct DoctorArgs {
 
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ParsedCommand {
     Version,
     Help(String),
@@ -1239,7 +1277,7 @@ fn render_top_level_help() -> String {
     );
     text.push_str("  sync      Pull remote changes back to the local Worktree (pull)\n");
     text.push_str(
-        "  rig       Manage local, SSH, Daytona, and Boat Rigs (ls/add/rm/default/status/doctor)\n",
+        "  rig       Manage local, SSH, Daytona, Boat, and Cloudflare Rigs (ls/add/rm/default/status/doctor)\n",
     );
     text.push_str("  daemon    Manage the Local daemon (start/stop/status)\n");
     text.push_str(

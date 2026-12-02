@@ -108,21 +108,31 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        if runtime_env.daytona_api_key.is_none() && runtime_env.boat_api_key.is_none() {
+        let slots: [Option<&crate::secrets::SecretValue>; 5] = [
+            runtime_env.daytona_api_key.as_ref(),
+            runtime_env.boat_api_key.as_ref(),
+            runtime_env.cloudflare_token.as_ref(),
+            runtime_env.cloudflare_cf_access_client_id.as_ref(),
+            runtime_env.cloudflare_cf_access_client_secret.as_ref(),
+        ];
+        if slots.iter().all(Option::is_none) {
             return None;
         }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"offrig-daemon-cred-v2\0");
         hasher.update(&self.cred_salt);
-        if let Some(ref k) = runtime_env.daytona_api_key {
-            hasher.update(b"daytona\0");
-            hasher.update(k.expose().as_bytes());
-            hasher.update(b"\0");
-        }
-        if let Some(ref k) = runtime_env.boat_api_key {
-            hasher.update(b"boat\0");
-            hasher.update(k.expose().as_bytes());
-            hasher.update(b"\0");
+        for slot in slots {
+            match slot {
+                Some(secret) => {
+                    let bytes = secret.expose().as_bytes();
+                    hasher.update(&[1u8]);
+                    hasher.update(&(bytes.len() as u64).to_le_bytes());
+                    hasher.update(bytes);
+                }
+                None => {
+                    hasher.update(&[0u8]);
+                }
+            }
         }
         Some(*hasher.finalize().as_bytes())
     }

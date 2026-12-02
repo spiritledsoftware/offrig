@@ -90,9 +90,20 @@ fn main() -> ExitCode {
             }
         },
         Some("probe-supervisor") => match parse_probe_supervisor_args(&mut args) {
-            Ok((socket, require_dind)) => supervisor::run_probe_supervisor(&socket, require_dind),
+            Ok(p) => {
+                supervisor::run_probe_supervisor(&p.socket, p.require_dind, p.json, p.timeout_secs)
+            }
             Err(msg) => {
                 eprintln!("offrigd probe-supervisor: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some("secret-scan") => match parse_secret_scan_args(&mut args) {
+            Ok(s) => {
+                supervisor::run_secret_scan_cli(&s.socket, s.force_full, s.timeout_secs, s.json)
+            }
+            Err(msg) => {
+                eprintln!("offrigd secret-scan: {msg}");
                 ExitCode::from(2)
             }
         },
@@ -158,7 +169,12 @@ fn main() -> ExitCode {
             println!(
                 "  offrigd supervisor [--background] [--dind | --host-docker --upstream-socket <path>] [--runtime-dir <dir>] [--idle-minutes <n>] [--hold-cap-minutes <n>] [--socket-user <spec>]"
             );
-            println!("  offrigd probe-supervisor --socket <path> [--require-dind]");
+            println!(
+                "  offrigd probe-supervisor --socket <path> [--require-dind] [--json] [--timeout-secs <n>]"
+            );
+            println!(
+                "  offrigd secret-scan --socket <path> [--force-full] [--timeout-secs <n>] [--json]"
+            );
             println!(
                 "  offrigd wait-ready [--socket <path> [--require-dind]] [--ready <path> --failed <path>] [--timeout-secs <n>]"
             );
@@ -312,11 +328,20 @@ fn parse_supervisor_args(
     })
 }
 
+struct ProbeSupervisorArgs {
+    socket: PathBuf,
+    require_dind: bool,
+    json: bool,
+    timeout_secs: u64,
+}
+
 fn parse_probe_supervisor_args(
     args: &mut impl Iterator<Item = String>,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<ProbeSupervisorArgs, String> {
     let mut socket: Option<PathBuf> = None;
     let mut require_dind = false;
+    let mut json = false;
+    let mut timeout_secs: u64 = 2;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => {
@@ -326,11 +351,73 @@ fn parse_probe_supervisor_args(
                 socket = Some(PathBuf::from(val));
             }
             "--require-dind" => require_dind = true,
+            "--json" => json = true,
+            "--timeout-secs" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid `--timeout-secs` value `{val}`"))?;
+            }
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
     let socket = socket.ok_or_else(|| "missing required `--socket <path>`".to_string())?;
-    Ok((socket, require_dind))
+    Ok(ProbeSupervisorArgs {
+        socket,
+        require_dind,
+        json,
+        timeout_secs,
+    })
+}
+
+struct SecretScanCliArgs {
+    socket: PathBuf,
+    force_full: bool,
+    timeout_secs: u64,
+    json: bool,
+}
+
+fn parse_secret_scan_args(
+    args: &mut impl Iterator<Item = String>,
+) -> Result<SecretScanCliArgs, String> {
+    let mut socket: Option<PathBuf> = None;
+    let mut force_full = false;
+    let mut timeout_secs: u64 = 30;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--socket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--socket`".to_string())?;
+                socket = Some(PathBuf::from(val));
+            }
+            "--force-full" => force_full = true,
+            "--json" => json = true,
+            "--timeout-secs" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid `--timeout-secs` value `{val}`"))?;
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+    let socket = socket.ok_or_else(|| "missing required `--socket <path>`".to_string())?;
+    Ok(SecretScanCliArgs {
+        socket,
+        force_full,
+        timeout_secs,
+        json,
+    })
 }
 
 struct WaitReadyArgs {

@@ -117,6 +117,22 @@ pub(crate) enum SupervisorResponse {
         dind_ready: bool,
         dind_failed: Option<String>,
         runtime_dir: String,
+        #[serde(default)]
+        lifecycle_state: String,
+        #[serde(default)]
+        phase_elapsed_ms: u64,
+        #[serde(default)]
+        active_runs: u64,
+        #[serde(default)]
+        forward_tunnels: u64,
+        #[serde(default)]
+        reverse_tunnels: u64,
+        #[serde(default)]
+        had_run_since_boot: bool,
+        #[serde(default)]
+        idle_minutes: u64,
+        #[serde(default)]
+        hold_cap_minutes: u64,
     },
     Ok,
     RunFinished {
@@ -273,6 +289,79 @@ pub(crate) fn discover_supervisor_socket(
     })
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum SyncIpcError {
+    Timeout(String),
+    Other(String),
+}
+
+impl SyncIpcError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Timeout(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn map_sync_io_error(context: &str, err: io::Error) -> SyncIpcError {
+    let msg = format!("{context}: {err}");
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => SyncIpcError::Timeout(msg),
+        _ => SyncIpcError::Other(msg),
+    }
+}
+
+/// Synchronous single-request RPC against `supervisor.sock` (used by `offrigd probe-supervisor`,
+/// `offrigd wait-ready --socket`, and `offrigd secret-scan`).
+pub(crate) fn send_supervisor_request_sync(
+    socket_path: &Path,
+    req: SupervisorRequest,
+    timeout: Duration,
+) -> Result<SupervisorResponse, SyncIpcError> {
+    let mut stream = StdUnixStream::connect(socket_path).map_err(|err| {
+        map_sync_io_error(
+            &format!("failed connecting to `{}`", socket_path.display()),
+            err,
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let env = SupervisorEnvelope { id: 1, req };
+    let payload = rmp_serde::to_vec_named(&env)
+        .map_err(|err| SyncIpcError::Other(format!("failed encoding supervisor request: {err}")))?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| SyncIpcError::Other("supervisor request frame exceeds u32".to_string()))?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .and_then(|()| stream.write_all(&payload))
+        .and_then(|()| stream.flush())
+        .map_err(|err| map_sync_io_error("failed writing supervisor request", err))?;
+
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|err| map_sync_io_error("failed reading supervisor response length", err))?;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    if resp_len > MAX_SUPERVISOR_FRAME_BYTES {
+        return Err(SyncIpcError::Other(format!(
+            "max_supervisor_ipc_frame_bytes safety cap exceeded ({resp_len} > {MAX_SUPERVISOR_FRAME_BYTES}; fixed internal limit)"
+        )));
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    stream
+        .read_exact(&mut resp_buf)
+        .map_err(|err| map_sync_io_error("failed reading supervisor response body", err))?;
+    let frame: SupervisorFrame = rmp_serde::from_slice(&resp_buf)
+        .map_err(|err| SyncIpcError::Other(format!("failed decoding supervisor frame: {err}")))?;
+    match frame {
+        SupervisorFrame::Response { resp, .. } => Ok(resp),
+        SupervisorFrame::Push(_) => Err(SyncIpcError::Other(
+            "unexpected push frame during supervisor request".to_string(),
+        )),
+    }
+}
+
 /// Synchronous `Ping`/`Pong` probe against `supervisor.sock` (used by `offrigd probe-supervisor`
 /// and `offrigd wait-ready --socket`).
 pub(crate) fn probe_supervisor_sync(
@@ -280,47 +369,12 @@ pub(crate) fn probe_supervisor_sync(
     require_dind: bool,
     timeout: Duration,
 ) -> Result<SupervisorResponse, String> {
-    let mut stream = StdUnixStream::connect(socket_path)
-        .map_err(|err| format!("failed connecting to `{}`: {err}", socket_path.display()))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let env = SupervisorEnvelope {
-        id: 1,
-        req: SupervisorRequest::Ping { require_dind },
-    };
-    let payload = rmp_serde::to_vec_named(&env)
-        .map_err(|err| format!("failed encoding supervisor probe: {err}"))?;
-    let len = u32::try_from(payload.len())
-        .map_err(|_| "supervisor probe frame exceeds u32".to_string())?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .and_then(|()| stream.write_all(&payload))
-        .and_then(|()| stream.flush())
-        .map_err(|err| format!("failed writing supervisor probe: {err}"))?;
-
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|err| format!("failed reading supervisor probe length: {err}"))?;
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
-    if resp_len > MAX_SUPERVISOR_FRAME_BYTES {
-        return Err(format!(
-            "max_supervisor_ipc_frame_bytes safety cap exceeded ({resp_len} > {MAX_SUPERVISOR_FRAME_BYTES}; fixed internal limit)"
-        ));
-    }
-    let mut resp_buf = vec![0u8; resp_len];
-    stream
-        .read_exact(&mut resp_buf)
-        .map_err(|err| format!("failed reading supervisor probe body: {err}"))?;
-    let frame: SupervisorFrame = rmp_serde::from_slice(&resp_buf)
-        .map_err(|err| format!("failed decoding supervisor probe frame: {err}"))?;
-    match frame {
-        SupervisorFrame::Response { resp, .. } => Ok(resp),
-        SupervisorFrame::Push(_) => {
-            Err("unexpected push frame during supervisor probe".to_string())
-        }
-    }
+    send_supervisor_request_sync(
+        socket_path,
+        SupervisorRequest::Ping { require_dind },
+        timeout,
+    )
+    .map_err(|err| err.message().to_string())
 }
 
 /// Async length-prefixed MessagePack write helper for supervisor IPC.

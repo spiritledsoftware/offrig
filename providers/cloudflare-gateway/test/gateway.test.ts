@@ -1,0 +1,1466 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { authenticateRequest } from "../src/auth.js";
+import { handleGatewayRequest } from "../src/index.js";
+import { RegistryDO } from "../src/registry-do.js";
+import {
+  SandboxDO,
+  StderrRingBuffer,
+  buildMarkerKillScript,
+  computeAlarmDecision,
+  sliceChunks64k,
+  type WebSocketLike,
+  type WebSocketPairFactory,
+} from "../src/sandbox-do.js";
+import {
+  CURATED_SANDBOX_ENV,
+  DEFAULT_CPU,
+  DEFAULT_DISK_MIB,
+  DEFAULT_MEMORY_MIB,
+  GATEWAY_VERSION_HEADER,
+  LAST_STOP_WARNING_LABEL,
+  SNAPSHOT_MAX_AGE_MS,
+  diskMibToDiskMb,
+  validateAndNormalizeResources,
+  type ContainerExecOptions,
+  type ContainerHandle,
+  type ContainerSnapshotResult,
+  type ContainerStartupOptions,
+  type DurableObjectNamespaceLike,
+  type DurableObjectStateLike,
+  type ExecProcess,
+  type GatewayEnv,
+  type SandboxRecord,
+  type SnapshotRecord,
+  type SqlCursorLike,
+  type SupervisorProbeJson,
+} from "../src/types.js";
+
+// ---------------------------------------------------------------------------
+// Real `node:sqlite` harness + fake Container/WebSocket DO test doubles
+// ---------------------------------------------------------------------------
+
+function createSqliteStorage(): DurableObjectStateLike["storage"] {
+  const db = new DatabaseSync(":memory:");
+  const kv = new Map<string, unknown>();
+  let alarmAt: number | null = null;
+
+  return {
+    sql: {
+      exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlCursorLike<T> {
+        const stmt = db.prepare(query);
+        const trimmed = query.trim().toUpperCase();
+        const isSelect = trimmed.startsWith("SELECT");
+        const rows: T[] = isSelect
+          ? (stmt.all(...(bindings as never[])) as T[])
+          : (() => {
+              stmt.run(...(bindings as never[]));
+              return [];
+            })();
+        return {
+          toArray: () => rows,
+          one: () => {
+            if (rows.length !== 1) {
+              throw new Error(`expected 1 row, got ${rows.length}`);
+            }
+            return rows[0]!;
+          },
+          [Symbol.iterator]: () => rows[Symbol.iterator](),
+        };
+      },
+    },
+    transactionSync<T>(closure: () => T): T {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const res = closure();
+        db.exec("COMMIT");
+        return res;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async get<T>(key: string): Promise<T | undefined> {
+      return kv.get(key) as T | undefined;
+    },
+    async put(key: string, value: unknown): Promise<void> {
+      kv.set(key, value);
+    },
+    async delete(key: string): Promise<boolean> {
+      return kv.delete(key);
+    },
+    async getAlarm(): Promise<number | null> {
+      return alarmAt;
+    },
+    async setAlarm(scheduledTime: number | Date): Promise<void> {
+      alarmAt = typeof scheduledTime === "number" ? scheduledTime : scheduledTime.getTime();
+    },
+    async deleteAlarm(): Promise<void> {
+      alarmAt = null;
+    },
+  };
+}
+
+class FakeWebSocket implements WebSocketLike {
+  binaryType?: string;
+  bufferedAmount = 0;
+  accepted = false;
+  acceptedBinaryType?: string;
+  sent: Array<Uint8Array | string> = [];
+  closedWith?: { code?: number; reason?: string };
+  private listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+  accept(): void {
+    this.accepted = true;
+    this.acceptedBinaryType = this.binaryType;
+  }
+
+  send(data: ArrayBuffer | ArrayBufferView | string): void {
+    if (typeof data === "string") {
+      this.sent.push(data);
+    } else if (data instanceof ArrayBuffer) {
+      this.sent.push(new Uint8Array(data).slice());
+    } else {
+      this.sent.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
+    }
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closedWith = { code, reason };
+    for (const fn of this.listeners.get("close") ?? []) {
+      fn({ code, reason });
+    }
+  }
+
+  addEventListener(type: "message" | "close" | "error", listener: (ev: never) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(listener as (ev: unknown) => void);
+    this.listeners.set(type, arr);
+  }
+
+  emitMessage(data: unknown): void {
+    for (const fn of this.listeners.get("message") ?? []) {
+      fn({ data });
+    }
+  }
+}
+
+type ExecHandler = (
+  cmd: string[],
+  options?: ContainerExecOptions,
+) => Promise<{
+  exitCode: number;
+  stdout?: string | Uint8Array;
+  stderr?: string | Uint8Array;
+  process?: ExecProcess;
+}>;
+
+class FakeContainer implements ContainerHandle {
+  running = false;
+  images: Record<string, string>;
+  starts: ContainerStartupOptions[] = [];
+  execCalls: Array<{ cmd: string[]; options?: ContainerExecOptions }> = [];
+  destroyCount = 0;
+  snapshots: ContainerSnapshotResult[] = [];
+  monitorError: Error | null = null;
+  snapshotError: Error | null = null;
+  private monitorResolve?: () => void;
+  private monitorReject?: (err: Error) => void;
+  private execHandler: ExecHandler;
+
+  constructor(
+    imageDigest = "registry.cloudflare.com/acct/offrig-base@sha256:aaaa1111",
+    execHandler?: ExecHandler,
+  ) {
+    this.images = { base: imageDigest };
+    this.execHandler =
+      execHandler ??
+      (async () => ({
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+      }));
+  }
+
+  setExecHandler(handler: ExecHandler): void {
+    this.execHandler = handler;
+  }
+
+  start(options?: ContainerStartupOptions): void {
+    if (options) {
+      this.starts.push(options);
+    }
+    this.running = true;
+  }
+
+  monitor(): Promise<void> {
+    if (this.monitorError) {
+      const err = this.monitorError;
+      this.running = false;
+      return Promise.reject(err);
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.monitorResolve = resolve;
+      this.monitorReject = reject;
+    });
+  }
+
+  async destroy(): Promise<void> {
+    this.running = false;
+    this.destroyCount += 1;
+    this.monitorResolve?.();
+  }
+
+  signal(): void {
+    // no-op
+  }
+
+  async snapshotContainer(options?: { name?: string }): Promise<ContainerSnapshotResult> {
+    if (this.snapshotError) {
+      throw this.snapshotError;
+    }
+    const res: ContainerSnapshotResult = {
+      id: `cf-snap-${this.snapshots.length + 1}`,
+      size: 4096,
+      name: options?.name,
+    };
+    this.snapshots.push(res);
+    return res;
+  }
+
+  async exec(cmd: string[], options?: ContainerExecOptions): Promise<ExecProcess> {
+    this.execCalls.push({ cmd, options });
+    const handled = await this.execHandler(cmd, options);
+    if (handled.process) {
+      return handled.process;
+    }
+    const encoder = new TextEncoder();
+    const outBytes =
+      typeof handled.stdout === "string"
+        ? encoder.encode(handled.stdout)
+        : (handled.stdout ?? new Uint8Array(0));
+    const errBytes =
+      typeof handled.stderr === "string"
+        ? encoder.encode(handled.stderr)
+        : (handled.stderr ?? new Uint8Array(0));
+    return {
+      stdin: new WritableStream<Uint8Array>({
+        write() {},
+      }),
+      stdout: new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (outBytes.byteLength > 0) {
+            controller.enqueue(outBytes);
+          }
+          controller.close();
+        },
+      }),
+      stderr: new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (errBytes.byteLength > 0) {
+            controller.enqueue(errBytes);
+          }
+          controller.close();
+        },
+      }),
+      exited: Promise.resolve(handled.exitCode),
+    };
+  }
+}
+
+interface TestHarness {
+  env: GatewayEnv;
+  registry: RegistryDO;
+  sandboxes: Map<string, { doObj: SandboxDO; container: FakeContainer; state: DurableObjectStateLike; waitUntils: Promise<unknown>[] }>;
+  setNow(ms: number): void;
+  getOrCreateSandbox(name: string): { doObj: SandboxDO; container: FakeContainer; state: DurableObjectStateLike; waitUntils: Promise<unknown>[] };
+  wsPairs: Array<{ client: FakeWebSocket; server: FakeWebSocket }>;
+}
+
+function createHarness(
+  options: {
+    token?: string;
+    imageDigest?: string;
+    initialNowMs?: number;
+  } = {},
+): TestHarness {
+  let nowMs = options.initialNowMs ?? Date.parse("2026-12-01T00:00:00.000Z");
+  const getNow = () => nowMs;
+  const wsPairs: Array<{ client: FakeWebSocket; server: FakeWebSocket }> = [];
+  const wsFactory: WebSocketPairFactory = {
+    create() {
+      const client = new FakeWebSocket();
+      const server = new FakeWebSocket();
+      wsPairs.push({ client, server });
+      return [client, server];
+    },
+    createUpgradeResponse(_client, headers) {
+      // Node Fetch rejects status 101 in standard Response; use a lightweight response shim.
+      return {
+        status: 101,
+        ok: true,
+        headers,
+      } as unknown as Response;
+    },
+  };
+
+  const sandboxes = new Map<
+    string,
+    { doObj: SandboxDO; container: FakeContainer; state: DurableObjectStateLike; waitUntils: Promise<unknown>[] }
+  >();
+
+  let registry!: RegistryDO;
+
+  const sandboxNs: DurableObjectNamespaceLike = {
+    idFromName(name: string) {
+      return name;
+    },
+    get(id: unknown) {
+      const name = String(id);
+      const entry = getOrCreateSandbox(name);
+      return {
+        fetch: (input: Request | string | URL, init?: RequestInit) =>
+          entry.doObj.fetch(input instanceof Request ? input : new Request(input, init)),
+      };
+    },
+  };
+
+  const registryNs: DurableObjectNamespaceLike = {
+    idFromName(name: string) {
+      return name;
+    },
+    get() {
+      return {
+        fetch: (input: Request | string | URL, init?: RequestInit) =>
+          registry.fetch(input instanceof Request ? input : new Request(input, init)),
+      };
+    },
+  };
+
+  const env: GatewayEnv = {
+    GATEWAY_TOKEN: options.token ?? "super-secret-gateway-token-32bytes!",
+    REGISTRY: registryNs,
+    SANDBOX: sandboxNs,
+  };
+
+  const regState: DurableObjectStateLike = {
+    id: { toString: () => "singleton" },
+    storage: createSqliteStorage(),
+    waitUntil() {},
+  };
+  registry = new RegistryDO(regState, env, getNow);
+
+  function getOrCreateSandbox(name: string) {
+    let existing = sandboxes.get(name);
+    if (!existing) {
+      const container = new FakeContainer(options.imageDigest);
+      const waitUntils: Promise<unknown>[] = [];
+      const state: DurableObjectStateLike = {
+        id: { toString: () => name },
+        storage: createSqliteStorage(),
+        container,
+        waitUntil(p) {
+          waitUntils.push(p);
+        },
+      };
+      const doObj = new SandboxDO(state, env, { wsFactory, now: getNow });
+      existing = { doObj, container, state, waitUntils };
+      sandboxes.set(name, existing);
+    }
+    return existing;
+  }
+
+  return {
+    env,
+    registry,
+    sandboxes,
+    wsPairs,
+    setNow(ms: number) {
+      nowMs = ms;
+    },
+    getOrCreateSandbox,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Auth fail-closed 503 + SHA-256 constant-time + ?token= rejection
+// ---------------------------------------------------------------------------
+
+describe("Gateway auth middleware", () => {
+  it("fails closed with 503 when GATEWAY_TOKEN is missing or < 16 UTF-8 bytes", async () => {
+    const req = new Request("https://gw.example/v1/probe", {
+      headers: { authorization: "Bearer short-token" },
+    });
+    const missing = await authenticateRequest(req, { GATEWAY_TOKEN: undefined });
+    expect(missing?.status).toBe(503);
+    expect(missing?.headers.get(GATEWAY_VERSION_HEADER)).toBe("1");
+
+    const tooShort = await authenticateRequest(req, { GATEWAY_TOKEN: "123456789012345" });
+    expect(tooShort?.status).toBe(503);
+  });
+
+  it("enforces Bearer auth, rejects ?token= query param, and passes through CF Access headers", async () => {
+    const token = "valid-gateway-token-16plus-bytes";
+    const queryReq = new Request(`https://gw.example/v1/probe?token=${token}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const queryRes = await authenticateRequest(queryReq, { GATEWAY_TOKEN: token });
+    expect(queryRes?.status).toBe(401);
+
+    const wrongReq = new Request("https://gw.example/v1/probe", {
+      headers: { authorization: "Bearer wrong-token-value-16plus-bytes" },
+    });
+    expect((await authenticateRequest(wrongReq, { GATEWAY_TOKEN: token }))?.status).toBe(401);
+
+    const okReq = new Request("https://gw.example/v1/probe", {
+      headers: {
+        authorization: `Bearer ${token}`,
+        "CF-Access-Client-Id": "access-id.access",
+        "CF-Access-Client-Secret": "access-secret",
+      },
+    });
+    expect(await authenticateRequest(okReq, { GATEWAY_TOKEN: token })).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. RegistryDO schema, dedup, 29-day + digest filtering, SnapshotInUse, stale Running
+// ---------------------------------------------------------------------------
+
+describe("RegistryDO catalog & reconciliation", () => {
+  it("filters snapshots by 29-day rolling TTL, image_digest, and enforces SnapshotInUse (409)", async () => {
+    const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+    const h = createHarness({ initialNowMs: t0, imageDigest: "sha256:digest-v1" });
+
+    // Layer-0 curated default row (cf_snapshot_id = null) + captured Deps snapshot.
+    h.registry.upsertSnapshot({
+      id: "snap-base",
+      tag: "offrig/base:x86_64-aaaaaaaaaaaa",
+      kind: "base",
+      name: null,
+      env_hash: "aaaaaaaaaaaa",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: null,
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+    h.registry.upsertSnapshot({
+      id: "snap-deps",
+      tag: "offrig/deps:repo-x86_64-bbbbbbbbbbbb",
+      kind: "deps",
+      name: null,
+      env_hash: "aaaaaaaaaaaa",
+      repo: "repo",
+      lock_hash: "bbbbbbbbbbbb",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: "cf-deps-1",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+
+    // Digest mismatch filters out BOTH rows cleanly.
+    expect(h.registry.listSnapshots({ current_image_digest: "sha256:digest-v2" })).toHaveLength(0);
+    expect(h.registry.listSnapshots({ current_image_digest: "sha256:digest-v1" })).toHaveLength(2);
+
+    // Advance 30 days -> snap-deps expires while curated default (cf_snapshot_id=null) stays live.
+    h.setNow(t0 + SNAPSHOT_MAX_AGE_MS + 60_000);
+    const afterExpiry = h.registry.listSnapshots({ current_image_digest: "sha256:digest-v1" });
+    expect(afterExpiry.map((s) => s.id)).toEqual(["snap-base"]);
+
+    // Touching last_restored_at refreshes the 29-day rolling window!
+    h.registry.touchSnapshotRestored("snap-deps", new Date(t0 + SNAPSHOT_MAX_AGE_MS).toISOString());
+    const afterRefresh = h.registry.listSnapshots({ current_image_digest: "sha256:digest-v1" });
+    expect(afterRefresh.map((s) => s.id).sort()).toEqual(["snap-base", "snap-deps"]);
+
+    // Referencing snap-deps from a Sandbox blocks deleteSnapshot with 409 SnapshotInUse.
+    h.registry.createSandbox({
+      id: "sb-1",
+      name: "offrig-sb-1",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "aaaaaaaaaaaa",
+      lock_hash: "bbbbbbbbbbbb",
+      worktree_hash: "wt-1",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-deps",
+    });
+
+    expect(() => h.registry.deleteSnapshot("snap-deps")).toThrow(/currently referenced/);
+
+    // Reconciling stale Running sandbox when SandboxDO container is not running transitions to stopped.
+    h.getOrCreateSandbox("sb-1").container.running = false;
+    const reconciled = await h.registry.reconcileStaleRunningSandboxes(h.registry.listSandboxes());
+    expect(reconciled[0]?.state).toBe("stopped");
+
+    // Removing sandbox unblocks deleteSnapshot.
+    h.registry.deleteSandbox("sb-1");
+    h.registry.deleteSnapshot("snap-deps");
+    expect(h.registry.getSnapshot("snap-deps")).toBeNull();
+  });
+
+  it("deduplicates base snapshots by env_hash+arch+digest and replaces duplicate Saved snapshots by name", () => {
+    const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+    const h = createHarness({ initialNowMs: t0, imageDigest: "sha256:digest-v1" });
+
+    h.registry.upsertSnapshot({
+      id: "snap-base-1",
+      tag: "offrig/base:x86_64-111111111111",
+      kind: "base",
+      name: null,
+      env_hash: "111111111111",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: "cf-base-1",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+
+    // Fresh base hit for matching env_hash + arch + digest.
+    expect(
+      h.registry.findFreshBaseSnapshot("111111111111", "x86_64", "sha256:digest-v1")?.id,
+    ).toBe("snap-base-1");
+    // Digest mismatch misses.
+    expect(
+      h.registry.findFreshBaseSnapshot("111111111111", "x86_64", "sha256:digest-v2"),
+    ).toBeNull();
+    // Stale >29d base snapshot misses.
+    h.setNow(t0 + SNAPSHOT_MAX_AGE_MS + 60_000);
+    expect(
+      h.registry.findFreshBaseSnapshot("111111111111", "x86_64", "sha256:digest-v1"),
+    ).toBeNull();
+    h.setNow(t0);
+
+    // Saved snapshot deduplication: upserting a second `saved` snapshot with the same name
+    // replaces the earlier row cleanly.
+    h.registry.upsertSnapshot({
+      id: "snap-saved-1",
+      tag: "offrig/saved:my-checkpoint",
+      kind: "saved",
+      name: "my-checkpoint",
+      env_hash: "111111111111",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: "cf-saved-1",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+    h.registry.upsertSnapshot({
+      id: "snap-saved-2",
+      tag: "offrig/saved:my-checkpoint",
+      kind: "saved",
+      name: "my-checkpoint",
+      env_hash: "111111111111",
+      arch: "x86_64",
+      created_at: new Date(t0 + 1_000).toISOString(),
+      cf_snapshot_id: "cf-saved-2",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+
+    const savedList = h.registry.listSnapshots({
+      kind: "saved",
+      current_image_digest: "sha256:digest-v1",
+    });
+    expect(savedList.map((s) => s.id)).toEqual(["snap-saved-2"]);
+    expect(h.registry.getSnapshot("snap-saved-1")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. SandboxDO alarm (idle, Hold cap, had_run_since_boot, leak/timeout, mid-snapshot re-check)
+// ---------------------------------------------------------------------------
+
+describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
+  const baseProbe = (over: Partial<SupervisorProbeJson> = {}): SupervisorProbeJson => ({
+    pid: 10,
+    started_marker_ns: 1000,
+    dind_ready: false,
+    dind_failed: null,
+    runtime_dir: "/run/offrig",
+    lifecycle_state: "idle",
+    phase_elapsed_ms: 130_000,
+    active_runs: 0,
+    forward_tunnels: 0,
+    reverse_tunnels: 0,
+    had_run_since_boot: true,
+    idle_minutes: 2,
+    hold_cap_minutes: 60,
+    ...over,
+  });
+
+  it("evaluates run_held, tunnel_held (+15s backstop), and idle alarm policies", () => {
+    expect(computeAlarmDecision(baseProbe({ lifecycle_state: "run_held", active_runs: 1 })).action).toBe(
+      "rearm",
+    );
+    expect(
+      computeAlarmDecision(
+        baseProbe({ lifecycle_state: "tunnel_held", forward_tunnels: 1, phase_elapsed_ms: 60 * 60_000 }),
+      ).action,
+    ).toBe("rearm");
+    expect(
+      computeAlarmDecision(
+        baseProbe({
+          lifecycle_state: "tunnel_held",
+          forward_tunnels: 1,
+          phase_elapsed_ms: 60 * 60_000 + 15_000,
+        }),
+      ),
+    ).toEqual({ action: "stop", reason: "hold_cap_expired" });
+    expect(computeAlarmDecision(baseProbe({ phase_elapsed_ms: 120_000 }))).toEqual({
+      action: "stop",
+      reason: "idle_timeout",
+    });
+    // Explicit `idle_minutes === 0` disables idle auto-stop instead of falling back.
+    expect(
+      computeAlarmDecision(
+        baseProbe({ idle_minutes: 0, phase_elapsed_ms: 24 * 60 * 60_000 }),
+        30,
+        60,
+      ).action,
+    ).toBe("none");
+    // Explicit `hold_cap_minutes === 0` + `idle_minutes === 0` disables Hold-cap stop instead of
+    // falling back to `fallbackHoldCapMinutes`.
+    expect(
+      computeAlarmDecision(
+        baseProbe({
+          lifecycle_state: "tunnel_held",
+          forward_tunnels: 1,
+          hold_cap_minutes: 0,
+          idle_minutes: 0,
+          phase_elapsed_ms: 24 * 60 * 60_000,
+        }),
+        30,
+        60,
+      ).action,
+    ).toBe("rearm");
+    // `hold_cap_minutes === 0` with non-zero `idle_minutes` inherits `idle_minutes`.
+    expect(
+      computeAlarmDecision(
+        baseProbe({
+          lifecycle_state: "tunnel_held",
+          forward_tunnels: 1,
+          hold_cap_minutes: 0,
+          idle_minutes: 5,
+          phase_elapsed_ms: 5 * 60_000 + 15_000,
+        }),
+        30,
+        60,
+      ),
+    ).toEqual({ action: "stop", reason: "hold_cap_expired" });
+  });
+
+  it("handles unchanged wake, clean auto-snapshot, leak exit 10 sticky warning, and mid-snapshot activity re-check", async () => {
+    const h = createHarness();
+    const seedSandbox = (id: string) => {
+      h.registry.createSandbox({
+        id,
+        name: `offrig-${id}`,
+        kind: "sandbox",
+        state: "running",
+        env_hash: "env1",
+        lock_hash: "lock1",
+        worktree_hash: `wt-${id}`,
+        arch: "x86_64",
+        created_at: new Date().toISOString(),
+        resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+        docker_mode: "off",
+        source_snapshot_id: "snap-base",
+      });
+      const entry = h.getOrCreateSandbox(id);
+      entry.container.running = true;
+      return entry;
+    };
+
+    // Case A: Unchanged wake (`had_run_since_boot: false`) skips scan & snapshot and destroys.
+    const unchanged = seedSandbox("sb-unchanged");
+    await unchanged.state.storage.put("sandbox_id", "sb-unchanged");
+    unchanged.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: false })) };
+      }
+      throw new Error(`unexpected exec: ${cmd.join(" ")}`);
+    });
+    await unchanged.doObj.alarm();
+    expect(unchanged.container.destroyCount).toBe(1);
+    expect(unchanged.container.snapshots).toHaveLength(0);
+    expect(h.registry.getSandbox("sb-unchanged")?.state).toBe("stopped");
+
+    // Case B: Clean run -> secret-scan 0 -> snapshot -> mid-snapshot re-check idle -> destroy & save L2.
+    const clean = seedSandbox("sb-clean");
+    await clean.state.storage.put("sandbox_id", "sb-clean");
+    clean.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    await clean.doObj.alarm();
+    expect(clean.container.destroyCount).toBe(1);
+    expect(clean.container.snapshots).toHaveLength(1);
+    expect(h.registry.getSandbox("sb-clean")?.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(h.registry.getSandbox("sb-clean")?.last_stop_warning).toBeNull();
+
+    // Case C: Leak (exit 10) -> skips snapshot, STILL destroys Container, persists sticky warning!
+    const leak = seedSandbox("sb-leak");
+    await leak.state.storage.put("sandbox_id", "sb-leak");
+    leak.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 10,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [{ path: "/workspace/.env", secret_name: "API_TOKEN" }],
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    await leak.doObj.alarm();
+    expect(leak.container.destroyCount).toBe(1);
+    expect(leak.container.snapshots).toHaveLength(0);
+    const leakSb = h.registry.getSandbox("sb-leak")!;
+    expect(leakSb.state).toBe("stopped");
+    expect(leakSb.latest_cf_snapshot_id).toBeNull();
+    expect(leakSb.labels[LAST_STOP_WARNING_LABEL]).toContain("/workspace/.env (API_TOKEN)");
+
+    // Case D: Mid-snapshot activity re-check -> active run started during snapshot -> aborts destroy!
+    const activeMid = seedSandbox("sb-mid");
+    await activeMid.state.storage.put("sandbox_id", "sb-mid");
+    let probeCount = 0;
+    activeMid.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        probeCount++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            baseProbe(
+              probeCount === 1
+                ? { had_run_since_boot: true, active_runs: 0 }
+                : { had_run_since_boot: true, lifecycle_state: "run_held", active_runs: 1 },
+            ),
+          ),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    await activeMid.doObj.alarm();
+    expect(activeMid.container.destroyCount).toBe(0);
+    expect(activeMid.container.running).toBe(true);
+    expect(await activeMid.state.storage.getAlarm()).not.toBeNull();
+
+    // Case E: secret-scan timeout (exit 11) -> preserves limit/config message, skips snapshot, destroys Container.
+    const timeoutSb = seedSandbox("sb-scan-timeout");
+    await timeoutSb.state.storage.put("sandbox_id", "sb-scan-timeout");
+    timeoutSb.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 11,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [],
+            error: "timeout",
+            message:
+              "secret_scan_timeout exceeded after 30s (configure via OFFRIG_SECRET_SCAN_TIMEOUT_SECS or --timeout-secs)",
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    await timeoutSb.doObj.alarm();
+    expect(timeoutSb.container.destroyCount).toBe(1);
+    expect(timeoutSb.container.snapshots).toHaveLength(0);
+    const timeoutRec = h.registry.getSandbox("sb-scan-timeout")!;
+    expect(timeoutRec.state).toBe("stopped");
+    expect(timeoutRec.last_stop_warning).toContain("secret_scan_timeout");
+    expect(timeoutRec.last_stop_warning).toContain("OFFRIG_SECRET_SCAN_TIMEOUT_SECS");
+
+    // Case F: secret-scan runtime error (exit 1) -> records sticky warning and destroys Container.
+    const errSb = seedSandbox("sb-scan-err");
+    await errSb.state.storage.put("sandbox_id", "sb-scan-err");
+    errSb.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [],
+            error: "ipc_error",
+            message: "supervisor socket closed",
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    await errSb.doObj.alarm();
+    expect(errSb.container.destroyCount).toBe(1);
+    expect(errSb.container.snapshots).toHaveLength(0);
+    const errRec = h.registry.getSandbox("sb-scan-err")!;
+    expect(errRec.state).toBe("stopped");
+    expect(errRec.last_stop_warning).toContain("exit 1");
+    expect(errRec.last_stop_warning).toContain("supervisor socket closed");
+
+    // Case G: Startup grace before supervisor starts (e.g. `sandbox start` or slow DinD boot)
+    // keeps the Container alive during grace, and stops cleanly without sticky warning once grace expires.
+    const tStart = Date.parse("2026-12-01T01:00:00.000Z");
+    h.setNow(tStart);
+    const bootSb = seedSandbox("sb-boot-grace");
+    bootSb.container.running = false;
+    bootSb.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        return { exitCode: 0 };
+      }
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 1, stderr: "socket not ready" };
+      }
+      return { exitCode: 0 };
+    });
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-boot-grace/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+
+    // 30s after start (still inside grace window): alarm must rearm and NOT destroy!
+    h.setNow(tStart + 30_000);
+    await bootSb.doObj.alarm();
+    expect(bootSb.container.destroyCount).toBe(0);
+    expect(bootSb.container.running).toBe(true);
+
+    // After idle/grace window expires with no supervisor ever started: destroys cleanly without warning.
+    h.setNow(tStart + 31 * 60_000);
+    await bootSb.doObj.alarm();
+    expect(bootSb.container.destroyCount).toBe(1);
+    expect(bootSb.container.running).toBe(false);
+    const bootRec = h.registry.getSandbox("sb-boot-grace")!;
+    expect(bootRec.state).toBe("stopped");
+    expect(bootRec.last_stop_warning).toBeNull();
+  });
+
+  it("omits --runtime-dir when launching offrigd supervisor as root so /run/offrig stays 0755", async () => {
+    const h = createHarness();
+    h.registry.createSandbox({
+      id: "sb-sup",
+      name: "offrig-sup",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-sup",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "dind",
+      source_snapshot_id: "snap-base",
+    });
+    const entry = h.getOrCreateSandbox("sb-sup");
+    entry.container.running = true;
+
+    const supRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-sup/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "dind", idle_minutes: 15, hold_cap_minutes: 60 }),
+      }),
+      h.env,
+    );
+    expect(supRes.status).toBe(200);
+    const supCall = entry.container.execCalls.find((c) => c.cmd[2]?.includes("supervisor --background"));
+    expect(supCall).toBeDefined();
+    expect(supCall?.options?.user).toBe("root");
+    expect(supCall?.cmd[2]).toContain("--socket-user 1000:1000");
+    expect(supCall?.cmd[2]).toContain("--dind");
+    expect(supCall?.cmd[2]).not.toContain("--runtime-dir");
+
+    // Non-integer / invalid fields are rejected with 400 before shell interpolation.
+    const badRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-sup/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idle_minutes: "10; rm -rf /" }),
+      }),
+      h.env,
+    );
+    expect(badRes.status).toBe(400);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. WS-to-exec bridge (428, 101 binaryType, 64 KiB chunking, 1 MiB cap, 8 KiB stderr, marker kill)
+// ---------------------------------------------------------------------------
+
+describe("SandboxDO WebSocket-to-exec Worker stream", () => {
+  it("returns 428 on cold/mismatch, upgrades to 101 with arraybuffer binaryType, rejects text 1003, and runs marker kill", async () => {
+    const h = createHarness();
+    h.registry.createSandbox({
+      id: "sb-ws",
+      name: "offrig-ws",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-ws",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base",
+    });
+    const entry = h.getOrCreateSandbox("sb-ws");
+    entry.container.running = true;
+
+    // Cold connect -> 428 Precondition Required.
+    entry.container.setExecHandler(async () => ({ exitCode: 0, stdout: "\n0\n" }));
+    const coldRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ws/stream", {
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "x-offrig-worker-fingerprint": "1:deadbeef",
+          "x-offrig-docker-mode": "off",
+        },
+      }),
+      h.env,
+    );
+    expect(coldRes.status).toBe(428);
+    expect(coldRes.headers.get(GATEWAY_VERSION_HEADER)).toBe("1");
+    const coldBody = (await coldRes.json()) as { need_upload: boolean; need_supervisor: boolean };
+    expect(coldBody.need_upload).toBe(true);
+    expect(coldBody.need_supervisor).toBe(true);
+
+    // Warm connect -> 101 + arraybuffer binaryType + curated cwd/env + 64 KiB slicing + 1003 on text + marker kill.
+    const bigOutbound = new Uint8Array(150 * 1024).fill(0xab);
+    let resolveExit!: (code: number) => void;
+    const workerExitPromise = new Promise<number>((r) => {
+      resolveExit = r;
+    });
+    const markerKillCalls: string[] = [];
+
+    entry.container.setExecHandler(async (cmd, options) => {
+      if (cmd[0] === "/bin/sh" && cmd[2]?.includes("probe-supervisor")) {
+        return { exitCode: 0, stdout: "1:deadbeef\n1\n" };
+      }
+      if (cmd[0] === "/bin/sh" && cmd[2]?.includes("OFFRIG_EXEC_MARKER=")) {
+        markerKillCalls.push(cmd[2]);
+        resolveExit(0);
+        return { exitCode: 0, stdout: "" };
+      }
+      if (cmd[1] === "worker") {
+        expect(options?.cwd).toBe("/workspace");
+        expect(options?.env?.OFFRIG_IN_SANDBOX).toBe(CURATED_SANDBOX_ENV.OFFRIG_IN_SANDBOX);
+        expect(options?.env?.OFFRIG_EXEC_MARKER).toMatch(/^ws-/);
+        return {
+          exitCode: 0,
+          process: {
+            stdin: new WritableStream<Uint8Array>({ write() {} }),
+            stdout: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(bigOutbound);
+                controller.close();
+              },
+            }),
+            stderr: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("worker stderr diag\n"));
+                controller.close();
+              },
+            }),
+            exited: workerExitPromise,
+          },
+        };
+      }
+      return { exitCode: 0 };
+    });
+
+    const warmRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ws/stream", {
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "x-offrig-worker-fingerprint": "1:deadbeef",
+          "x-offrig-docker-mode": "off",
+        },
+      }),
+      h.env,
+    );
+    expect(warmRes.status).toBe(101);
+    expect(warmRes.headers.get(GATEWAY_VERSION_HEADER)).toBe("1");
+    expect(warmRes.headers.get("x-offrig-worker-fingerprint")).toBe("1:deadbeef");
+
+    const pair = h.wsPairs[0]!;
+    expect(pair.server.accepted).toBe(true);
+    expect(pair.server.acceptedBinaryType).toBe("arraybuffer");
+
+    // Allow stdout pump to flush 150 KiB -> 3 frames (64k + 64k + 22k).
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pair.server.sent.length).toBe(3);
+    expect((pair.server.sent[0] as Uint8Array).byteLength).toBe(64 * 1024);
+    expect((pair.server.sent[2] as Uint8Array).byteLength).toBe(150 * 1024 - 128 * 1024);
+
+    // Text frame closes with 1003 and invokes /proc/*/environ marker sweep.
+    pair.server.emitMessage("not-binary");
+    await Promise.all(entry.waitUntils);
+    expect(pair.server.closedWith?.code).toBe(1003);
+    expect(markerKillCalls.length).toBeGreaterThanOrEqual(1);
+    expect(markerKillCalls[0]).toContain("/proc/[0-9]*/environ");
+  });
+
+  it("enforces 1 MiB inbound queue cap (closes 1008) when stdin stalls", async () => {
+    const h = createHarness();
+    const entry = h.getOrCreateSandbox("sb-cap");
+    entry.container.running = true;
+    const server = new FakeWebSocket();
+    const ring = new StderrRingBuffer();
+    let unblockStdin!: () => void;
+    const proc: ExecProcess = {
+      stdin: new WritableStream<Uint8Array>({
+        write() {
+          return new Promise<void>((resolve) => {
+            unblockStdin = resolve;
+          });
+        },
+      }),
+      stdout: null,
+      stderr: null,
+      exited: new Promise<number>(() => {}),
+    };
+    entry.doObj.bridgeWebSocketToExec(server, proc, "ws-cap", ring);
+    // First 64 KiB enters writer.write and blocks; queueing > 1 MiB afterwards triggers 1008.
+    server.emitMessage(new Uint8Array(64 * 1024).buffer);
+    server.emitMessage(new Uint8Array(600 * 1024).buffer);
+    server.emitMessage(new Uint8Array(600 * 1024).buffer);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(server.closedWith?.code).toBe(1008);
+    expect(server.closedWith?.reason).toContain("WS_INBOUND_QUEUE_CAP_BYTES");
+    expect(server.closedWith?.reason).toContain("types.ts");
+    unblockStdin?.();
+  });
+
+  it("caps stderr ring at 8 KiB, slices 64 KiB chunks, and builds marker sweep script", () => {
+    const ring = new StderrRingBuffer(16);
+    ring.append(new TextEncoder().encode("0123456789"));
+    ring.append(new TextEncoder().encode("abcdefghij"));
+    expect(ring.byteLength).toBe(16);
+    expect(ring.toString()).toBe("456789abcdefghij");
+
+    expect(sliceChunks64k(new Uint8Array(140_000)).map((c) => c.byteLength)).toEqual([
+      65536,
+      65536,
+      140_000 - 131_072,
+    ]);
+    expect(buildMarkerKillScript("ws-abc123")).toContain("OFFRIG_EXEC_MARKER=ws-abc123");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. CuratedDerived builder + resource validation + resize + Layer-2 restore failure
+// ---------------------------------------------------------------------------
+
+describe("CuratedDerived builder, resource/resize validation, and Layer-2 restore errors", () => {
+  it("builds CuratedDerived in ephemeral Builder DO (202 -> alarm -> ready) and unconditionally destroys", async () => {
+    const h = createHarness();
+    const res = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "1122334455667788",
+          mode: "curated_derived",
+          packages: ["sqlite3"],
+          mise_files: [{ path: "mise.toml", content_base64: btoa("[tools]\nnode = \"22\"\n") }],
+          setup: "echo setup-ok",
+        }),
+      }),
+      h.env,
+    );
+    expect(res.status).toBe(202);
+    const pending = (await res.json()) as SnapshotRecord;
+    expect(pending.status).toBe("building");
+
+    const builder = h.sandboxes.get(`builder-${pending.id}`)!;
+    await builder.doObj.alarm();
+
+    // Builder container MUST stage mise_files under /tmp/offrig-mise, trust explicitly,
+    // reshim, clean /tmp/offrig-mise, and be destroyed after capture.
+    const miseWriteCmd = builder.container.execCalls.find((c) =>
+      c.cmd[2]?.includes("/tmp/offrig-mise/mise.toml"),
+    );
+    expect(miseWriteCmd).toBeDefined();
+    const miseInstallCmd = builder.container.execCalls.find((c) =>
+      c.cmd[2]?.includes("mise install --yes"),
+    );
+    expect(miseInstallCmd?.cmd[2]).toContain("mise trust '/tmp/offrig-mise/mise.toml'");
+    expect(miseInstallCmd?.cmd[2]).toContain("mise reshim");
+    expect(miseInstallCmd?.cmd[2]).toContain("rm -rf '/tmp/offrig-mise'");
+    expect(builder.container.destroyCount).toBe(1);
+    expect(builder.container.running).toBe(false);
+
+    const pollRes = await handleGatewayRequest(
+      new Request(`https://gw.example/v1/snapshots/${pending.id}`, {
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(pollRes.status).toBe(200);
+    const ready = (await pollRes.json()) as SnapshotRecord;
+    expect(ready.status).toBe("ready");
+    expect(ready.cf_snapshot_id).toBe("cf-snap-1");
+
+    // Failed CuratedDerived build marks snapshot failed and STILL unconditionally destroys Builder.
+    const failRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "ffeeddccbbaa9988",
+          mode: "curated_derived",
+          setup: "exit 42",
+        }),
+      }),
+      h.env,
+    );
+    expect(failRes.status).toBe(202);
+    const failPending = (await failRes.json()) as SnapshotRecord;
+    const failBuilder = h.sandboxes.get(`builder-${failPending.id}`)!;
+    failBuilder.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "/bin/sh" && cmd[1] === "-eu") {
+        return { exitCode: 42, stderr: "setup boom" };
+      }
+      return { exitCode: 0 };
+    });
+    await failBuilder.doObj.alarm();
+    expect(failBuilder.container.destroyCount).toBe(1);
+    expect(failBuilder.container.running).toBe(false);
+    const failedRow = h.registry.getSnapshot(failPending.id)!;
+    expect(failedRow.status).toBe("failed");
+    expect(failedRow.error_message).toContain("setup boom");
+  });
+
+  it("validates independent bounds, defaults to standard-3, rejects disk shrink, and aborts running resize on leak (422)", async () => {
+    expect(validateAndNormalizeResources(undefined)).toEqual({
+      cpu: DEFAULT_CPU,
+      memory_mib: DEFAULT_MEMORY_MIB,
+      disk_mib: DEFAULT_DISK_MIB,
+    });
+    // Independent bounds allow 2 vCPU / 4096 MiB (no memory/vcpu ratio limit per live spike).
+    expect(validateAndNormalizeResources({ cpu: 2, memory_mib: 4096, disk_mib: 8192 })).toEqual({
+      cpu: 2,
+      memory_mib: 4096,
+      disk_mib: 8192,
+    });
+    expect(diskMibToDiskMb(16_384)).toBe(16_000);
+    expect(diskMibToDiskMb(20_480)).toBe(20_000);
+    expect(() => validateAndNormalizeResources({ cpu: 5 })).toThrow(/out of Cloudflare/);
+    expect(() => validateAndNormalizeResources({ memory_mib: 128 })).toThrow(/out of Cloudflare/);
+    expect(() => validateAndNormalizeResources({ disk_mib: 25_000 })).toThrow(/out of Cloudflare/);
+
+    const h = createHarness();
+    h.registry.createSandbox({
+      id: "sb-rsz",
+      name: "offrig-rsz",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-rsz",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base",
+    });
+    const entry = h.getOrCreateSandbox("sb-rsz");
+    entry.container.running = true;
+    await entry.state.storage.put("supervisor_started", true);
+
+    // Disk shrink rejected with 400.
+    const shrinkRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ disk_mib: 8192 }),
+      }),
+      h.env,
+    );
+    expect(shrinkRes.status).toBe(400);
+
+    // Running resize with secret leak -> aborts with 422 AND keeps Container alive!
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            pid: 10,
+            started_marker_ns: 1,
+            dind_ready: false,
+            had_run_since_boot: true,
+          }),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 10,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [{ path: "/workspace/secret.txt", secret_name: "DB_PASS" }],
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    const leakRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 4, memory_mib: 12288 }),
+      }),
+      h.env,
+    );
+    expect(leakRes.status).toBe(422);
+    expect(entry.container.running).toBe(true);
+    expect(entry.container.destroyCount).toBe(0);
+
+    // Clean running resize -> snapshots, destroys, and restarts on new spec!
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            pid: 10,
+            started_marker_ns: 1,
+            dind_ready: false,
+            had_run_since_boot: true,
+          }),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    const okRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 4, memory_mib: 12288, disk_mib: 20480 }),
+      }),
+      h.env,
+    );
+    expect(okRes.status).toBe(200);
+    const updated = (await okRes.json()) as SandboxRecord;
+    expect(updated.resources).toEqual({ cpu: 4, memory_mib: 12288, disk_mib: 20480 });
+    expect(updated.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(entry.container.destroyCount).toBe(1);
+    expect(entry.container.snapshots).toHaveLength(1);
+    expect(entry.container.running).toBe(true);
+
+    // Back-to-back running resize before supervisor starts (`exec` rejects with ENOENT because
+    // `offrigd` is not yet uploaded or supervisor hasn't started) -> cleanly restarts on the new
+    // spec without failing 500/422 or capturing a redundant snapshot, preserving `latest_cf_snapshot_id`!
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        return { exitCode: 0 };
+      }
+      if (cmd[1] === "probe-supervisor") {
+        throw new Error("ENOENT: /usr/local/lib/offrig/offrigd not found");
+      }
+      throw new Error(`unexpected exec on pre-supervisor resize: ${cmd.join(" ")}`);
+    });
+    const secondRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 3, memory_mib: 10240 }),
+      }),
+      h.env,
+    );
+    expect(secondRes.status).toBe(200);
+    const secondUpdated = (await secondRes.json()) as SandboxRecord;
+    expect(secondUpdated.resources).toEqual({ cpu: 3, memory_mib: 10240, disk_mib: 20480 });
+    expect(secondUpdated.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(entry.container.destroyCount).toBe(2);
+    expect(entry.container.snapshots).toHaveLength(1);
+    expect(entry.container.running).toBe(true);
+
+    // Stopped resize updates resources in place without scanning, snapshotting, or starting!
+    h.registry.createSandbox({
+      id: "sb-rsz-stopped",
+      name: "offrig-rsz-stopped",
+      kind: "sandbox",
+      state: "stopped",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-rsz-stopped",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base",
+    });
+    const stoppedEntry = h.getOrCreateSandbox("sb-rsz-stopped");
+    stoppedEntry.container.running = false;
+    const stoppedRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-rsz-stopped/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 4, memory_mib: 12288, disk_mib: 20480 }),
+      }),
+      h.env,
+    );
+    expect(stoppedRes.status).toBe(200);
+    const stoppedUpdated = (await stoppedRes.json()) as SandboxRecord;
+    expect(stoppedUpdated.state).toBe("stopped");
+    expect(stoppedUpdated.resources).toEqual({ cpu: 4, memory_mib: 12288, disk_mib: 20480 });
+    expect(stoppedEntry.container.running).toBe(false);
+    expect(stoppedEntry.container.starts).toHaveLength(0);
+    expect(stoppedEntry.container.snapshots).toHaveLength(0);
+    expect(stoppedEntry.container.execCalls).toHaveLength(0);
+  });
+
+  it("fails loud with HTTP 410 and `offrig sandbox reset` hint when Layer-2 snapshot expired", async () => {
+    const h = createHarness();
+    h.registry.createSandbox({
+      id: "sb-exp",
+      name: "offrig-exp",
+      kind: "sandbox",
+      state: "stopped",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-exp",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base",
+      latest_cf_snapshot_id: "00000000-0000-0000-0000-000000000000",
+    });
+    const entry = h.getOrCreateSandbox("sb-exp");
+    entry.container.monitorError = new Error(
+      'Snapshot "00000000-0000-0000-0000-000000000000" was not found.',
+    );
+
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(410);
+    const body = (await startRes.json()) as { error: string; message: string };
+    expect(body.error).toBe("snapshot_expired");
+    expect(body.message).toContain("offrig sandbox reset");
+    // Must NEVER silently fall back to base image (`starts` only tried the snapshot once).
+    expect(entry.container.starts).toHaveLength(1);
+    expect(entry.container.starts[0]).toMatchObject({
+      containerSnapshot: { id: "00000000-0000-0000-0000-000000000000" },
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Curated Dockerfile parity test against crates/offrig/assets/base.ubuntu2404.Dockerfile
+// ---------------------------------------------------------------------------
+
+describe("Gateway Dockerfile parity with offrig curated base image", () => {
+  it("matches FROM, MISE_VERSION, MISE_SHA256_X64, DOCKER_APT_GPG_FINGERPRINT, and canonical ENV paths", () => {
+    const repoRoot = resolve(import.meta.dirname, "../../..");
+    const cfDf = readFileSync(
+      resolve(repoRoot, "providers/cloudflare-gateway/Dockerfile"),
+      "utf8",
+    );
+    const coreDf = readFileSync(
+      resolve(repoRoot, "crates/offrig/assets/base.ubuntu2404.Dockerfile"),
+      "utf8",
+    );
+    const baseImageRs = readFileSync(
+      resolve(repoRoot, "crates/offrig/src/provider/base_image.rs"),
+      "utf8",
+    );
+
+    const extract = (text: string, re: RegExp, label: string): string => {
+      const m = re.exec(text);
+      expect(m?.[1], `missing ${label}`).toBeTruthy();
+      return m![1]!;
+    };
+
+    expect(extract(cfDf, /^FROM\s+(\S+)/m, "cf FROM")).toBe(
+      extract(coreDf, /^FROM\s+(\S+)/m, "core FROM"),
+    );
+    expect(extract(cfDf, /^ARG MISE_VERSION=(\S+)/m, "cf MISE_VERSION")).toBe(
+      extract(coreDf, /^ARG MISE_VERSION=(\S+)/m, "core MISE_VERSION"),
+    );
+    expect(extract(cfDf, /^ARG MISE_SHA256_X64=(\S+)/m, "cf MISE_SHA256_X64")).toBe(
+      extract(coreDf, /^ARG MISE_SHA256_X64=(\S+)/m, "core MISE_SHA256_X64"),
+    );
+    expect(
+      extract(cfDf, /^ARG DOCKER_APT_GPG_FINGERPRINT=(\S+)/m, "cf DOCKER_APT_GPG_FINGERPRINT"),
+    ).toBe(
+      extract(
+        baseImageRs,
+        /pub const DOCKER_APT_GPG_FINGERPRINT:\s*&str\s*=\s*"([A-F0-9]+)"/,
+        "rust DOCKER_APT_GPG_FINGERPRINT",
+      ),
+    );
+
+    for (const [k, v] of Object.entries(CURATED_SANDBOX_ENV)) {
+      if (k === "HOME") {
+        continue;
+      }
+      expect(cfDf).toContain(`${k}=${v.includes(":") ? `"${v}"` : v}`);
+    }
+    // Never bake offrigd binary into the Gateway image.
+    expect(cfDf).not.toMatch(/COPY[^\n]*offrigd/);
+  });
+});

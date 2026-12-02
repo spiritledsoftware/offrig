@@ -1106,9 +1106,12 @@ pub async fn run_sandbox_with_progress(
             if let Some(ref lh) = effective_lock_hash {
                 out.push_str(&format!("Lock hash:   {lh}\n"));
             }
-            if sb.resources.cpu.is_some() || sb.resources.memory_mib.is_some() {
-                out.push_str(&format!(
-                    "Resources:   cpu={} memory_mib={}\n",
+            if sb.resources.cpu.is_some()
+                || sb.resources.memory_mib.is_some()
+                || sb.resources.disk_mib.is_some()
+            {
+                let mut res_line = format!(
+                    "Resources:   cpu={} memory_mib={}",
                     sb.resources
                         .cpu
                         .map(|c| c.to_string())
@@ -1117,7 +1120,19 @@ pub async fn run_sandbox_with_progress(
                         .memory_mib
                         .map(|m| m.to_string())
                         .unwrap_or_else(|| "-".to_string())
-                ));
+                );
+                if let Some(disk) = sb.resources.disk_mib {
+                    res_line.push_str(&format!(" disk_mib={disk}"));
+                }
+                res_line.push('\n');
+                out.push_str(&res_line);
+            }
+            if let Some(warn) = sb
+                .labels
+                .get(crate::provider::LBL_LAST_STOP_WARNING)
+                .filter(|w| !w.trim().is_empty())
+            {
+                out.push_str(&format!("Warning:     {warn}\n"));
             }
             Ok(out)
         }

@@ -47,11 +47,31 @@ jobs:
           for pkg in offrigd offrig-protocol; do
             echo "Checking dependency tree for ${pkg}..."
             tree_out="$(cargo tree --locked -p "${pkg}" -e normal --prefix none)"
-            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap|ignore|tar|serde_json|toml|toml_edit|sha2|sysinfo) '; then
+            if printf '%s\n' "${tree_out}" | grep -E '^(bollard|reqwest|notify|clap|ignore|tar|serde_json|toml|toml_edit|sha2|sysinfo|tokio-tungstenite|rustls) '; then
               echo "::error::Forbidden dependency found in ${pkg}"
               exit 1
             fi
           done
+
+  cloudflare-gateway:
+    name: Cloudflare Gateway typecheck & unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: providers/cloudflare-gateway/package-lock.json
+      - name: Install dependencies
+        working-directory: providers/cloudflare-gateway
+        run: npm ci
+      - name: Typecheck
+        working-directory: providers/cloudflare-gateway
+        run: npm run typecheck
+      - name: Unit tests
+        working-directory: providers/cloudflare-gateway
+        run: npm test
 
   worker-musl:
     name: static offrigd (${{ matrix.target }})

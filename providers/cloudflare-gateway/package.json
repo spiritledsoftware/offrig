@@ -1,0 +1,19 @@
+{
+  "name": "@offrig/cloudflare-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted Cloudflare Worker + Durable Object Gateway for offrig CloudflareProvider (ADR-0017)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.169.1"
+  }
+}
