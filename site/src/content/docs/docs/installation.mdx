@@ -1,0 +1,70 @@
+---
+title: Installation
+description: Install offrig and verified Linux offrigd Worker sidecars on macOS or Linux.
+---
+
+`offrig` ships as a single native CLI binary paired with statically linked `linux-musl` `offrigd` **Worker** sidecars (`x86_64` and `aarch64`) verified by SHA-256 before launch inside any **Sandbox**.
+
+## Shell installer (recommended — macOS & Linux)
+
+Installs `bin/offrig` and SHA-256-verified Linux `offrigd` sidecars into `~/.local` by default:
+
+```bash
+curl -fsSL https://offrig.dev/install.sh | bash
+offrig doctor
+```
+
+Override the install prefix or pin an explicit release tag with environment variables:
+
+```bash
+OFFRIG_PREFIX=/usr/local OFFRIG_VERSION=v0.2.0 \
+  curl -fsSL https://offrig.dev/install.sh | bash
+```
+
+Ensure `~/.local/bin` (or `$OFFRIG_PREFIX/bin`) is on your `PATH`.
+
+## Homebrew (macOS & Linux)
+
+Also bundles `offrig` alongside both verified Linux `offrigd` sidecars:
+
+```bash
+brew install spiritledsoftware/tap/offrig
+offrig doctor
+```
+
+## Cargo (crates.io)
+
+```bash
+cargo install --locked offrig
+```
+
+:::caution[Bundled Worker sidecars]
+`cargo install` compiles only the host `offrig` CLI binary and does **not** bundle the Linux `offrigd` **Worker** sidecars needed inside Linux **Sandboxes**. Prefer `install.sh`, Homebrew, or a GitHub Release archive for ready-to-run sidecars, or build sidecars from a source checkout with `just workers`.
+:::
+
+## Prebuilt GitHub Release Archives
+
+Download `offrig-v<version>-<target>.tar.gz` from [GitHub Releases](https://github.com/spiritledsoftware/offrig/releases) for:
+
+- `aarch64-apple-darwin`
+- `x86_64-apple-darwin`
+- `aarch64-unknown-linux-musl`
+- `x86_64-unknown-linux-musl`
+
+Each archive contains `bin/offrig`, `libexec/offrigd-x86_64-unknown-linux-musl`, `libexec/offrigd-aarch64-unknown-linux-musl`, and `libexec/offrigd.sha256`.
+
+## Verify your setup
+
+Run the read-only diagnostic checklist:
+
+```bash
+offrig doctor
+```
+
+For offline or sandboxed environments (skipping live **Rig** probes):
+
+```bash
+offrig doctor --offline --json
+```
+
+Next: continue to the [Quickstart](/docs/quickstart/).

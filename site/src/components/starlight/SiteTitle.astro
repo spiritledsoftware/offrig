@@ -1,0 +1,37 @@
+---
+import BrandMark from "../BrandMark.astro";
+---
+<a href="/" class="offrig-site-title" aria-label="offrig home">
+  <BrandMark size={24} />
+  <span class="offrig-wordmark">offrig</span>
+</a>
+<a href="/docs/" class="offrig-docs-badge">docs</a>
+
+<style>
+  .offrig-site-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.48rem;
+    text-decoration: none;
+    color: var(--sl-color-white);
+    font-weight: 700;
+    font-size: 1.18rem;
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+  .offrig-docs-badge {
+    margin-left: 0.55rem;
+    padding: 0.16rem 0.45rem;
+    border-radius: 4px;
+    border: 1px solid var(--sl-color-hairline);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+  }
+  .offrig-docs-badge:hover {
+    border-color: var(--riso-cobalt);
+    color: var(--riso-cobalt);
+  }
+</style>

@@ -2,7 +2,7 @@
 
 Provider-agnostic CLI for offloading local developer and coding-agent commands onto snapshotted remote containers and VMs while keeping your local **Worktree** as the source of truth.
 
-> **Status:** Active early development (`v0.1.0`+); releases are automated via GitHub Releases, Homebrew, `install.sh`, and crates.io.
+> **Status:** Active early development (`v0.2.0`+); releases are automated via GitHub Releases, Homebrew, `install.sh`, and crates.io.
 
 ## Installation
 
@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/spiritledsoftware/offrig/main/insta
 offrig doctor
 ```
 
-Installs `bin/offrig` and verified Linux `offrigd` sidecars into `~/.local` by default (override with `OFFRIG_PREFIX` or pin a tag with `OFFRIG_VERSION=v0.1.0`).
+Installs `bin/offrig` and verified Linux `offrigd` sidecars into `~/.local` by default (override with `OFFRIG_PREFIX` or pin a tag with `OFFRIG_VERSION=v0.2.0`).
 
 ### Cargo (crates.io)
 
@@ -37,17 +37,18 @@ Download `offrig-v<version>-<target>.tar.gz` (`aarch64-apple-darwin`, `x86_64-ap
 ## What it does
 
 - **Seamless offloading:** Run `offrig pnpm test` or `offrig cargo build` with streamed stdout/stderr/TTY, exit code parity, signal forwarding, relative `cwd`, and guarded source **Write-back**.
-- **Elastic load-aware Shims:** Opt into `offrig shim install pnpm cargo` + `eval "$(offrig shim env)"` so commands run locally while your laptop has headroom and spill transparently onto a remote **Rig** (`ssh` / `daytona` / `boat`) when local concurrency slots, CPU load, or available RAM cross `[shim.routing]` limits (with automatic pre-start local fallback if the remote Rig is unreachable).
+- **Elastic load-aware Shims:** Opt into `offrig shim install pnpm cargo` + `eval "$(offrig shim env)"` so commands run locally while your laptop has headroom and spill transparently onto a remote **Rig** (`ssh` / `daytona` / `boat` / `cloudflare`) when local concurrency slots, CPU load, or available RAM cross `[shim.routing]` limits (with automatic pre-start local fallback if the remote Rig is unreachable).
 - **Explicit environment & snapshot control:** Zero-config `mise.toml` and lockfile detection layered under repo `offrig.toml`, with three-layer copy-on-write **Snapshots** (**Base**, **Deps**, and imperative **Saved Snapshots** via `offrig shell` → `offrig snap save`).
 - **Multi-worktree concurrency:** Each local git **Worktree** maps to its own persistent Layer-2 **Sandbox** forked via CoW from shared Layer 0/1 snapshots, so parallel coding agents never collide.
-- **Provider-agnostic & client-driven:** No hosted `offrig` control plane. Ships `local` (Docker/OrbStack), `ssh` (BYO Linux VM over SSH/Tailscale), `daytona` (managed cloud **Sandboxes**), and `boat` (`boat.dev` KVM VMs over REST API v1 + isolated SSH) behind one narrow `Provider` seam.
+- **Provider-agnostic & client-driven:** No hosted `offrig` control plane. Ships `local` (Docker/OrbStack), `ssh` (BYO Linux VM over SSH/Tailscale), `daytona` (managed cloud **Sandboxes**), `boat` (`boat.dev` KVM VMs over REST API v1 + isolated SSH), and `cloudflare` (self-hosted Cloudflare Containers Gateway deployable in one command via `offrig rig deploy`) behind one narrow `Provider` seam.
 - **End-to-end diagnostics:** Run `offrig doctor` (or `offrig doctor --offline --json`) to verify CLI version, config trust boundaries, **Local daemon** health, SHA-256-verified `libexec/` `offrigd` sidecars, OpenSSH client, installed **Shims**, and configured **Rigs**.
 
 ## Documentation
 
+- **[`offrig.dev/docs`](https://offrig.dev/docs/)** — user guides, **Provider** setup, CLI & configuration reference, and [`/llms.txt`](https://offrig.dev/llms.txt) for coding agents
 - [`docs/architecture/overview.md`](docs/architecture/overview.md) — topology, 3-crate Rust workspace, deep module seams, CLI contract, M0–M6 milestones, and post-v1 backlog
 - [`GLOSSARY.md`](GLOSSARY.md) — canonical domain vocabulary
-- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0016`)
+- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0017`)
 - [`docs/research/`](docs/research/) — primary-source platform notes (Daytona, `boat.dev`, Docker/Podman/SSH/CoW, M2–M6 crates & release pipeline)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope

@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-02T12:00:00Z",
+  "title": "Design System: offrig",
+  "extensions": {
+    "colorMeta": {
+      "cobalt-field": {
+        "role": "primary",
+        "displayName": "Plate Cobalt Field",
+        "canonical": "#0e4cf5",
+        "tonalRamp": ["#06164a", "#092678", "#0c38b0", "#0e4cf5", "#4374f8", "#7da0fb", "#b8cbfd", "#e8effe"]
+      },
+      "cobalt-ink": {
+        "role": "primary",
+        "displayName": "Registration Cobalt Ink",
+        "canonical": "#1b4dff",
+        "tonalRamp": ["#0a1d66", "#102d99", "#153dcc", "#1b4dff", "#4d74ff", "#809cff", "#b8c7ff", "#ebefff"]
+      },
+      "coral-vermilion": {
+        "role": "secondary",
+        "displayName": "Fluorescent Coral-Vermilion",
+        "canonical": "#ff4f38",
+        "tonalRamp": ["#5e1309", "#942112", "#cc331f", "#ff4f38", "#ff7563", "#ff9e91", "#ffc9c2", "#ffefed"]
+      },
+      "overprint-indigo": {
+        "role": "secondary",
+        "displayName": "Overprint Indigo",
+        "canonical": "#141b52",
+        "tonalRamp": ["#0a0e2b", "#101642", "#141b52", "#263078", "#434f9c", "#6f7abf", "#a8b0de", "#e4e7f7"]
+      },
+      "paper-light": {
+        "role": "neutral",
+        "displayName": "Gallery Paper Stock",
+        "canonical": "#f8f8f8",
+        "tonalRamp": ["#101319", "#2c313d", "#525763", "#7e8594", "#afb5c2", "#d5d9e2", "#eceff4", "#f8f8f8"]
+      },
+      "paper-dark": {
+        "role": "neutral",
+        "displayName": "Matte Print-Black Stock",
+        "canonical": "#111318",
+        "tonalRamp": ["#0a0c10", "#111318", "#171b23", "#1d222d", "#2a3040", "#5a6378", "#9ea6b8", "#f4f6f9"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Opening hero thesis only." },
+      "headline": { "displayName": "Headline", "purpose": "Section openers and Starlight page titles." },
+      "title": { "displayName": "Title", "purpose": "Sub-headings and bridge columns." },
+      "body": { "displayName": "Body", "purpose": "Prose copy at 44ch-72ch measure." },
+      "code": { "displayName": "Code", "purpose": "Shell commands, CLI flags, paths, and TOML recipes." }
+    },
+    "shadows": [],
+    "motion": [
+      { "name": "ease-out-expo", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "Link arrow shifts and theme plate crossfade." },
+      { "name": "duration-fast", "value": "140ms", "purpose": "Hover, tab switch, and copy feedback transitions." }
+    ],
+    "breakpoints": [
+      { "name": "mobile", "value": "390px" },
+      { "name": "split-collapse", "value": "960px" },
+      { "name": "desktop", "value": "1440px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Install Command Switcher",
+      "kind": "input",
+      "refersTo": "command-box",
+      "description": "Primary hero command box paired with copy button.",
+      "html": "<div class=\"ds-cmd\"><code>curl -fsSL https://offrig.dev/install.sh | bash</code><button type=\"button\" class=\"ds-copy\" aria-label=\"Copy\">Copy</button></div>",
+      "css": ".ds-cmd { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px 10px 16px; background: var(--riso-surface, #ffffff); border: 1px solid var(--riso-rule, #d5d9e2); border-radius: 6px; font-family: var(--font-mono, monospace); font-size: 13px; color: var(--riso-ink, #101319); } .ds-copy { border: 0; background: var(--riso-surface-alt, #f0f2f6); color: var(--riso-ink, #101319); border-radius: 4px; padding: 6px 10px; font-weight: 600; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; } .ds-copy:hover { background: rgba(27,77,255,0.1); color: #1b4dff; } .ds-copy:focus-visible { outline: 2px solid #1b4dff; outline-offset: 2px; }"
+    },
+    {
+      "name": "Coral Quickstart CTA",
+      "kind": "button",
+      "refersTo": "button-coral-cta",
+      "description": "Primary coral-vermilion action button used on cobalt closing band.",
+      "html": "<a href=\"#\" class=\"ds-btn-coral\">Quickstart →</a>",
+      "css": ".ds-btn-coral { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 6px; background: #ff4f38; color: #ffffff; font-weight: 700; font-size: 15px; text-decoration: none; transition: opacity 140ms ease; } .ds-btn-coral:hover { opacity: 0.9; } .ds-btn-coral:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }"
+    },
+    {
+      "name": "Cantilevered Strata Brand Lockup",
+      "kind": "nav",
+      "refersTo": "nav-utility-link",
+      "description": "Locked three-slab risograph SVG emblem paired with bold lowercase offrig wordmark.",
+      "html": "<a href=\"#\" class=\"ds-brand\"><svg width=\"26\" height=\"26\" viewBox=\"0 0 64 64\" fill=\"none\"><polygon points=\"10.71,40.5 36.91,40.5 30.2,52.7 4,52.7\" fill=\"#1b4dff\"/><polygon points=\"19.9,23.8 46.1,23.8 38.4,37.8 12.2,37.8\" fill=\"#1b4dff\"/><polygon points=\"26.7,23.8 46.1,23.8 43.4,28.7 24,28.7\" fill=\"#141b52\"/><polygon points=\"33.58,11.3 59.78,11.3 52.9,23.8 26.7,23.8\" fill=\"#ff4f38\"/></svg><span>offrig</span></a>",
+      "css": ".ds-brand { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; color: var(--riso-ink, #101319); font-weight: 700; font-size: 20px; letter-spacing: -0.03em; }"
+    },
+    {
+      "name": "Guarded Write-back Trace Tab",
+      "kind": "chip",
+      "refersTo": "tab-active",
+      "description": "Monospace state tab inside the CLI Run proof header bar.",
+      "html": "<div class=\"ds-tabs\"><button class=\"ds-tab\" aria-selected=\"true\">Clean Run (exit 0)</button><button class=\"ds-tab\" aria-selected=\"false\">Conflict Guard (exit 124)</button></div>",
+      "css": ".ds-tabs { display: inline-flex; gap: 6px; padding: 6px; background: var(--riso-surface-alt, #f0f2f6); border-radius: 6px; } .ds-tab { border: 1px solid transparent; background: transparent; color: var(--riso-ink-muted, #525763); font-family: var(--font-mono, monospace); font-size: 13px; padding: 6px 12px; border-radius: 4px; cursor: pointer; } .ds-tab[aria-selected=\"true\"] { background: var(--riso-surface, #ffffff); border-color: var(--riso-rule, #d5d9e2); color: var(--riso-ink, #101319); }"
+    },
+    {
+      "name": "Provider Registry Row",
+      "kind": "custom",
+      "refersTo": "command-box",
+      "description": "Horizontal hairline ledger row presenting one Provider and its setup command.",
+      "html": "<div class=\"ds-prow\"><span class=\"ds-pname\">cloudflare</span><span>Self-hosted Cloudflare Containers Gateway</span><code>offrig rig deploy edge --provider cloudflare</code></div>",
+      "css": ".ds-prow { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-top: 1px solid var(--riso-rule, #d5d9e2); border-bottom: 1px solid var(--riso-rule, #d5d9e2); font-size: 14px; color: var(--riso-ink, #101319); } .ds-pname { font-family: var(--font-mono, monospace); font-weight: 600; color: #1b4dff; } .ds-prow code { font-family: var(--font-mono, monospace); font-size: 12px; padding: 6px 10px; border: 1px solid var(--riso-rule, #d5d9e2); border-radius: 5px; background: var(--riso-surface, #ffffff); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Risograph Scientific Plate",
+    "overview": "offrig.dev translates mid-century scientific textbook plates and Japanese two-ink risograph printing onto the modern web. Both light and dark themes are first-class print editions synced across / and /docs via Starlight's starlight-theme storage key.",
+    "keyCharacteristics": [
+      "Gallery-grade negative space and architectural two-field splits over card grids",
+      "Strictly two chromatic inks (cobalt + coral-vermilion) plus their deep-indigo multiply overprint",
+      "Self-hosted variable geometric sans (Miranda Sans) paired with JetBrains Mono reserved strictly for code",
+      "Locked Cantilevered Strata geometric brand mark expressing Base, Deps, and offloaded Sandbox"
+    ],
+    "rules": [
+      { "name": "The Two-Ink Discipline Rule", "body": "Never introduce third accent hues (no teal, purple gradients, or amber badges). Every chromatic decision resolves to cobalt, coral-vermilion, or their indigo overprint.", "section": "colors" },
+      { "name": "The Zero-Eyebrow Rule", "body": "Never stack uppercase tracked kickers or decorative 01 / 02 / 03 labels above headings. Let the heading carry its own structural weight.", "section": "typography" },
+      { "name": "The Flat-Print Rule", "body": "Do not add box-shadow elevation or backdrop-filter blur decoration to containers, tables, or buttons. Separate surfaces with 1px hairlines or deliberate field-color transitions.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do use canonical GLOSSARY.md terms (Rig, Provider, Sandbox, Worker, Worktree, Run, Snapshot, Write-back, Shim) everywhere.",
+      "Do self-host fonts under site/public/fonts/ and embed generation provenance in every shipping raster under site/public/.",
+      "Do honor prefers-reduced-motion: reduce and keep all sections visible at opacity: 1 by default.",
+      "Do match diagram plate background hexes (#0e4cf5 light / #0e2457 dark) exactly to --riso-cobalt-field so plates never show rectangular seams."
+    ],
+    "donts": [
+      "Don't hardcode provider counts (like '5 Providers') in headlines or taglines—keep copy provider-agnostic.",
+      "Don't fabricate benchmarks, customer logos, testimonials, or SaaS pricing tiers.",
+      "Don't use drop shadows, glassmorphic blur, gradient text, eyebrow kickers, or generic icon-card grids.",
+      "Don't swap themes with CSS filter: invert(); always use the dedicated dark-stock tokens and hero-diagram-dark.png plate."
+    ]
+  }
+}

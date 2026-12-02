@@ -1,0 +1,47 @@
+---
+title: Port Forwarding & Nested Docker
+description: Forward TCP ports in either direction over yamux and run Docker-in-Docker workloads safely inside remote Sandboxes.
+---
+
+`offrig` multiplexes TCP port forwarding and command streams over a single authenticated `yamux` connection to the **Worker** (`offrigd`)—no extra firewall rules or exposed public ports needed.
+
+## Forward ports during a Run or shell
+
+- **`-p [LOCAL:]REMOTE` (Sandbox → laptop):** Access a dev server running inside the **Sandbox** from your laptop's browser (`localhost:LOCAL`).
+- **`-R [REMOTE:]LOCAL` (laptop → Sandbox):** Let code inside the **Sandbox** reach a local database or service running on your laptop (`localhost:REMOTE`).
+
+```bash
+# Run a dev server remotely and open http://localhost:3000 locally
+offrig -p 3000 pnpm dev
+
+# Map Sandbox port 5173 to laptop port 8080, and expose local Postgres 5432 inside the Sandbox
+offrig -p 8080:5173 -R 5432:5432 pnpm test:integration
+```
+
+Declare default ports for a repository under `[run].ports` in `offrig.toml`, and skip them on a specific **Run** with `--no-ports`.
+
+## Dedicated port-forwarding holds (`offrig sandbox forward`)
+
+Hold ports open against an active **Sandbox** without tying up an interactive command:
+
+```bash
+offrig sandbox forward -p 3000 -p 8080:5173
+```
+
+Pass `--json` to emit `forward_ready` and `forward_closed` NDJSON lifecycle events. Holds remain alive until `Ctrl-C` or the **Sandbox**'s **Hold cap** (`[resources].hold_cap_minutes`, default `60` minutes).
+
+## Nested Docker (`[run].docker`)
+
+Configure Docker access inside a **Sandbox** with `[run].docker`:
+
+| Value | Behavior | Trust & Provider support |
+| --- | --- | --- |
+| `"off"` *(default)* | No Docker daemon inside the **Sandbox**. | All **Providers** |
+| `"dind"` | Isolated Docker-in-Docker inside the **Sandbox**. | Allowed in `offrig.toml`; supported on `local`, `ssh`, `boat`, and `cloudflare` (`--network=host` for egress on Cloudflare). |
+| `"host"` | Mounts the **Rig** host's Docker socket into the **Sandbox**. | **User-local opt-in required** (`allow_host_docker = true` on `local` or `ssh` **Rig**); never available on hosted cloud **Providers**. |
+
+```toml
+# offrig.toml
+[run]
+docker = "dind"
+```

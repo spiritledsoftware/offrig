@@ -1,0 +1,100 @@
+---
+import BrandMark from "../components/BrandMark.astro";
+import "../styles/fonts.css";
+import "../styles/tokens.css";
+---
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>404 — offrig</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script is:inline>
+      (() => {
+        const stored = localStorage.getItem("starlight-theme");
+        const pref =
+          stored === "dark" || stored === "light"
+            ? stored
+            : window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+        document.documentElement.dataset.theme = pref;
+      })();
+    </script>
+    <style>
+      *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        min-height: 100svh;
+        background: var(--riso-paper);
+        color: var(--riso-ink);
+        font-family: var(--font-sans);
+        display: grid;
+        place-items: center;
+        padding: 2rem;
+      }
+      main {
+        max-width: 460px;
+        width: 100%;
+        border-top: 2px solid var(--riso-cobalt);
+        padding-top: 2rem;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.55rem;
+        font-weight: 700;
+        font-size: 1.2rem;
+        text-decoration: none;
+        color: var(--riso-ink);
+        margin-bottom: 1.75rem;
+      }
+      h1 {
+        font-size: clamp(2rem, 6vw, 2.75rem);
+        letter-spacing: -0.03em;
+        line-height: 1.08;
+        margin-bottom: 0.85rem;
+      }
+      p {
+        color: var(--riso-ink-muted);
+        line-height: 1.6;
+        margin-bottom: 1.75rem;
+      }
+      .links {
+        display: flex;
+        gap: 1.25rem;
+        flex-wrap: wrap;
+        font-weight: 600;
+      }
+      .links a {
+        color: var(--riso-cobalt);
+        text-decoration: none;
+      }
+      .links a.primary {
+        color: var(--riso-coral);
+      }
+      .links a:hover {
+        text-decoration: underline;
+        text-underline-offset: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <a href="/" class="brand">
+        <BrandMark size={26} />
+        <span>offrig</span>
+      </a>
+      <h1>Page not found.</h1>
+      <p>
+        That route does not exist on <code>offrig.dev</code>. Head back to the overview or jump
+        straight into the documentation.
+      </p>
+      <div class="links">
+        <a href="/docs/" class="primary">Open Docs →</a>
+        <a href="/">Back to Home</a>
+        <a href="/llms.txt">llms.txt</a>
+      </div>
+    </main>
+  </body>
+</html>

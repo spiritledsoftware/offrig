@@ -1,0 +1,59 @@
+---
+title: Parallel Coding Agents
+description: Run multiple coding agents across git Worktrees without stalling your laptop, with structured JSON telemetry and deterministic exit codes.
+---
+
+When three or four coding agents run `cargo test`, `pnpm build`, or `pytest` concurrently on one laptop, CPU thermal throttling and RAM exhaustion stall every agent at once. `offrig` keeps each agent's local git **Worktree** authoritative while dispatching heavy build/test runs onto isolated remote **Sandboxes**.
+
+## Automatic per-Worktree isolation
+
+Every linked git **Worktree** automatically gets its own persistent Layer-2 **Sandbox** forked from the shared **Base Snapshot** and **Deps Snapshot**:
+
+```bash
+git worktree add ../feat-auth -b feat/auth
+git worktree add ../feat-billing -b feat/billing
+```
+
+Agent A running `offrig cargo test` inside `../feat-auth` and Agent B running `offrig cargo test` inside `../feat-billing` never share a mutable filesystem or fight over `target/` locks.
+
+For completely ephemeral one-shot isolation inside the same **Worktree**, pass `--isolated`:
+
+```bash
+offrig --isolated --ro cargo test --workspace
+```
+
+## Separating `offrig` flags from command flags
+
+Every flag before the command (or before `--`) belongs to `offrig`; every token from the command onward passes verbatim to the remote **Sandbox**:
+
+```bash
+offrig --rig box --json --report-file /tmp/run.json -- cargo test -- --nocapture
+```
+
+Use `--` whenever the target command starts with a reserved subcommand name (`run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `version`).
+
+## Machine-readable telemetry (`--json` and `--report-file`)
+
+Agent harnesses can consume structured telemetry (`schema_version: 1`) without scraping terminal output:
+
+| Flag | Behavior |
+| --- | --- |
+| `--json` or `--json=summary` | Emits one JSON summary envelope on stdout at **Run** completion (exit code, rig, sandbox, sync bytes, resource peaks, write-back summary). |
+| `--json=stream` | Emits newline-delimited JSON (NDJSON) events in real time as stdout/stderr chunks and lifecycle stages stream. |
+| `--report-file <PATH>` | Streams normal human output to stdout/stderr while writing the JSON summary envelope to `<PATH>`. |
+
+## Deterministic exit codes
+
+`offrig` preserves exact command exit codes (`0`–`123`, `128+N` for signals) and reserves `124`–`127` for unambiguous harness handling:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0`–`123` | Remote command exit status (parity with local execution). |
+| `124` | Guarded **Write-back** aborted due to a local-edit conflict (`[sync].conflict = "fail"`). Local **Worktree** left untouched; recover with `offrig sync pull`. |
+| `125` | `offrig` CLI parse, configuration, trust-boundary, or **Provider** infrastructure error. |
+| `126` | Remote executable found but could not be invoked (permission / exec format error). |
+| `127` | Remote command not found inside the **Sandbox**. |
+
+## Zero-prompt routing with Load-Aware Shims
+
+If you want coding agents to call `cargo`, `pnpm`, or `pytest` directly without changing their prompts, see [Load-Aware Shims](/docs/guides/shims/).

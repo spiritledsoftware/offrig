@@ -1,0 +1,46 @@
+---
+title: Daytona
+description: Run snapshotted offrig Sandboxes on managed Daytona cloud compute.
+---
+
+The `daytona` **Provider** provisions and manages cloud **Sandboxes** and **Snapshots** through the Daytona REST API while keeping your local **Worktree** authoritative.
+
+## Prerequisites
+
+- A Daytona account and API key (for example exported in `DAYTONA_API_KEY` or stored in a local file)
+- Local OpenSSH client (`ssh`)
+
+## Add a Daytona Rig
+
+```bash
+export DAYTONA_API_KEY="dtn_..."
+
+offrig rig add daytona --provider daytona \
+  --api-key-env DAYTONA_API_KEY \
+  --target us \
+  --auto-stop-minutes 15 \
+  --auto-archive-days 7 \
+  --default
+```
+
+Or read the key from a local file (`--api-key-file ~/.secrets/daytona.key`) or point to a self-hosted Daytona instance (`--api-url https://daytona.internal/api`).
+
+Equivalent `~/.config/offrig/config.toml`:
+
+```toml
+[rigs.daytona]
+provider = "daytona"
+api_url = "https://app.daytona.io/api"
+target = "us"
+auto_stop_minutes = 15
+auto_archive_days = 7
+
+[rigs.daytona.api_key]
+env = "DAYTONA_API_KEY"
+```
+
+## Verify
+
+```bash
+offrig rig doctor daytona
+```

@@ -1,0 +1,16 @@
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .strata-base { fill: #1B4DFF; }
+    .strata-overprint { fill: #141B52; }
+    .strata-sandbox { fill: #FF4F38; }
+    @media (prefers-color-scheme: dark) {
+      .strata-base { fill: #4D7CFF; }
+      .strata-overprint { fill: #17245E; }
+      .strata-sandbox { fill: #FF5E47; }
+    }
+  </style>
+  <polygon class="strata-base" points="10.71,40.5 36.91,40.5 30.2,52.7 4,52.7"/>
+  <polygon class="strata-base" points="19.9,23.8 46.1,23.8 38.4,37.8 12.2,37.8"/>
+  <polygon class="strata-overprint" points="26.7,23.8 46.1,23.8 43.4,28.7 24,28.7"/>
+  <polygon class="strata-sandbox" points="33.58,11.3 59.78,11.3 52.9,23.8 26.7,23.8"/>
+</svg>
