@@ -152,9 +152,11 @@ impl BoundDaemonServer {
                 _ = maintenance_tick.tick() => {
                     pool.coalesce_all_watches().await;
                     pool.refresh_active_leases().await;
+                    pool.drive_client_idle_stops().await;
                     pool.evict_idle(watch_ttl).await;
                     if pool.active_runs() == 0
                         && pool.active_tunnels() == 0
+                        && !pool.has_armed_client_idle_stops().await
                         && pool.idle_elapsed() >= config.idle_timeout
                     {
                         draining.store(true, Ordering::Release);

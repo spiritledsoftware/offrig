@@ -1202,6 +1202,13 @@ pub async fn execute_sync_pull_core_with_timing(
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
+    if let Some(ref p) = pool
+        && provider.uses_client_idle_stop()
+    {
+        p.wait_idle_stops_for_worktree(&req.rig, &req.layout.worktree_hash)
+            .await;
+    }
+
     let existing = provider
         .list_sandboxes(&SandboxFilter {
             kind: Some(SandboxKind::Sandbox),
@@ -1273,6 +1280,13 @@ pub async fn execute_sync_pull_core_with_timing(
                 &req.layout.worktree_hash,
             )
             .await;
+        if provider.uses_client_idle_stop() {
+            let eff_idle = req.config.effective_idle_minutes(&rig_cfg);
+            slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
+                .await;
+        } else {
+            slot.configure_client_idle_stop(None).await;
+        }
         let _run_guard = p.begin_run(Some(Arc::clone(&slot)));
         let _sync_gate = slot.lock_sync_gate().await;
 
@@ -1391,6 +1405,26 @@ struct AcquiredSandbox {
     is_newly_created: bool,
 }
 
+/// Compute the [`offrig_protocol::RuntimePolicy`] pushed to `offrigd supervisor`.
+///
+/// For daemon-proxied runs on Providers with client-orchestrated idle stop (`ADR-0018`,
+/// `ModalProvider`), adds a 1-minute head start (`idle_minutes + 1`) so the awake
+/// **Local daemon** can run `SecretScan` + snapshot before the in-Sandbox supervisor's
+/// unattended safety-net shutdown fires. Under `--no-daemon` or `idle_minutes == 0`,
+/// pushes exact `idle_minutes`.
+fn effective_supervisor_runtime_policy(
+    cfg: &ResolvedConfig,
+    rig_cfg: &RigConfig,
+    provider: &dyn Provider,
+    is_daemon_proxied: bool,
+) -> offrig_protocol::RuntimePolicy {
+    let mut policy = cfg.effective_runtime_policy(rig_cfg);
+    if is_daemon_proxied && provider.uses_client_idle_stop() && policy.idle_minutes > 0 {
+        policy.idle_minutes = policy.idle_minutes.saturating_add(1);
+    }
+    policy
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn acquire_sandbox_for_run(
     provider: &dyn Provider,
@@ -1413,7 +1447,12 @@ async fn acquire_sandbox_for_run(
     sink: &mut dyn ExecutionSink,
 ) -> Result<AcquiredSandbox, OffrigError> {
     let rig = rig_cfg.name.as_str();
-    let runtime_policy = Some(cfg.effective_runtime_policy(rig_cfg));
+    let runtime_policy = Some(effective_supervisor_runtime_policy(
+        cfg,
+        rig_cfg,
+        provider,
+        pool.is_some() && !isolated,
+    ));
     if isolated {
         let parent = store
             .resolve_parent_for_new_sandbox_with_progress(
@@ -1470,6 +1509,13 @@ async fn acquire_sandbox_for_run(
             needs_incremental_deps: parent.needs_incremental_deps,
             is_newly_created: true,
         });
+    }
+
+    if let Some(p) = pool
+        && provider.uses_client_idle_stop()
+    {
+        p.wait_idle_stops_for_worktree(rig, &layout.worktree_hash)
+            .await;
     }
 
     let existing = provider
@@ -1808,15 +1854,24 @@ async fn execute_on_acquired_sandbox_core(
     })?;
 
     let slot: Option<Arc<PooledSlot>> = match (&pool, req.isolated) {
-        (Some(p), false) => Some(
-            p.get_or_create_slot(
-                &req.rig,
-                endpoint_fp,
-                &sandbox.id.0,
-                &req.layout.worktree_hash,
-            )
-            .await,
-        ),
+        (Some(p), false) => {
+            let slot = p
+                .get_or_create_slot(
+                    &req.rig,
+                    endpoint_fp,
+                    &sandbox.id.0,
+                    &req.layout.worktree_hash,
+                )
+                .await;
+            if provider.uses_client_idle_stop() {
+                let eff_idle = req.config.effective_idle_minutes(rig_cfg);
+                slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
+                    .await;
+            } else {
+                slot.configure_client_idle_stop(None).await;
+            }
+            Some(slot)
+        }
         _ => None,
     };
     let _active_run_guard = pool.as_ref().map(|p| p.begin_run(slot.clone()));
@@ -2352,7 +2407,12 @@ async fn perform_pre_run_setup(
         (sess, false, local_tunnels, sb_key)
     };
 
-    let runtime_policy = req.config.effective_runtime_policy(rig_cfg);
+    let runtime_policy = effective_supervisor_runtime_policy(
+        &req.config,
+        rig_cfg,
+        provider,
+        pool.is_some() && !req.isolated,
+    );
 
     let first_attempt = run_pre_command_sync_and_deps(
         &session,
@@ -3313,7 +3373,15 @@ pub async fn execute_forward_core_with_timing(
 
     let rig_cfg = req.config.validate_run_activation(&req.rig)?;
     let endpoint_fp = rig_cfg.endpoint_fingerprint(&req.provider_env);
-    let policy = req.config.effective_runtime_policy(&rig_cfg);
+    let policy =
+        effective_supervisor_runtime_policy(&req.config, &rig_cfg, provider, pool.is_some());
+
+    if let Some(ref p) = pool
+        && provider.uses_client_idle_stop()
+    {
+        p.wait_idle_stops_for_worktree(&req.rig, &req.layout.worktree_hash)
+            .await;
+    }
 
     let existing = provider
         .list_sandboxes(&SandboxFilter {
@@ -3364,6 +3432,13 @@ pub async fn execute_forward_core_with_timing(
                 &req.layout.worktree_hash,
             )
             .await;
+        if provider.uses_client_idle_stop() {
+            let eff_idle = req.config.effective_idle_minutes(&rig_cfg);
+            slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
+                .await;
+        } else {
+            slot.configure_client_idle_stop(None).await;
+        }
         let (mut sess, was_reused) = if let Some(warm) = slot.try_get_warm_session().await {
             (warm, true)
         } else {

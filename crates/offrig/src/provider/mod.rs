@@ -4,6 +4,7 @@ pub mod cloudflare;
 pub mod daytona;
 pub mod docker;
 pub mod fake;
+pub mod modal;
 pub mod sidecar;
 pub mod ssh;
 
@@ -19,14 +20,17 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
-    DEFAULT_CLOUDFLARE_DISK_MIB, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG, ENV_DAYTONA_API_URL,
-    ENV_DAYTONA_TARGET, RigConfig, RigProviderConfig,
+    DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_MODAL_APP, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG,
+    ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT,
+    ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL, RigConfig, RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::boat::{BoatProvider, BoatProviderConfig};
 use crate::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
+use crate::provider::modal::auth::{ModalAuthInput, resolve_modal_auth};
+use crate::provider::modal::{ModalProvider, ModalProviderConfig};
 use crate::provider::ssh::SshDockerTransport;
 pub use crate::provider::ssh::{
     RemoteSocketProbeResult, check_ssh_binary, check_ssh_connectivity, check_ssh_keygen_binary,
@@ -137,7 +141,7 @@ impl ProviderError {
 }
 
 /// Target Linux CPU architecture reported by a **Rig**.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetArch {
     X86_64,
@@ -177,6 +181,7 @@ pub enum ContainerRuntimeKind {
     Daytona,
     Boat,
     Cloudflare,
+    Modal,
     #[default]
     Unknown,
 }
@@ -189,6 +194,7 @@ impl ContainerRuntimeKind {
             Self::Daytona => "daytona",
             Self::Boat => "boat",
             Self::Cloudflare => "cloudflare",
+            Self::Modal => "modal",
             Self::Unknown => "unknown",
         }
     }
@@ -550,6 +556,22 @@ pub trait Provider: Send + Sync {
     fn validate_saved_snapshot_name(&self, _name: &str) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Return `true` when this **Provider** relies on the **Local daemon** to orchestrate
+    /// client-side idle stop (`SecretScan` + Layer-2 snapshot + terminate) while the laptop
+    /// is awake (`ADR-0018`, `ModalProvider`).
+    fn uses_client_idle_stop(&self) -> bool {
+        false
+    }
+
+    /// Stop an idle **Sandbox** via the automated idle-stop policy (`ADR-0017`, `ADR-0018`).
+    ///
+    /// Defaults to [`Provider::stop_sandbox`]. Providers whose cloud compute bills continuously
+    /// (`ModalProvider`) skip the snapshot on pre-snapshot `SecretScan` failure/timeout, record
+    /// sticky `dev.offrig.last_stop_warning`, and still terminate the **Sandbox**.
+    async fn stop_sandbox_on_idle(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        self.stop_sandbox(id).await
+    }
 }
 
 /// Optional provider-specific diagnostic findings returned by [`Provider::diagnose_runtime`].
@@ -786,6 +808,18 @@ pub struct ProviderRuntimeEnv {
     pub cloudflare_cf_access_client_id: Option<SecretValue>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub cloudflare_cf_access_client_secret: Option<SecretValue>,
+    #[serde(default)]
+    pub modal_server_url_env: Option<String>,
+    #[serde(default)]
+    pub modal_environment_env: Option<String>,
+    #[serde(default)]
+    pub modal_profile_env: Option<String>,
+    #[serde(default)]
+    pub modal_config_path_env: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub modal_token_id: Option<SecretValue>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub modal_token_secret: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -802,6 +836,12 @@ impl ProviderRuntimeEnv {
             cloudflare_token: None,
             cloudflare_cf_access_client_id: None,
             cloudflare_cf_access_client_secret: None,
+            modal_server_url_env: std::env::var(ENV_MODAL_SERVER_URL).ok(),
+            modal_environment_env: std::env::var(ENV_MODAL_ENVIRONMENT).ok(),
+            modal_profile_env: std::env::var(ENV_MODAL_PROFILE).ok(),
+            modal_config_path_env: std::env::var(ENV_MODAL_CONFIG_PATH).ok(),
+            modal_token_id: None,
+            modal_token_secret: None,
         }
     }
 
@@ -861,6 +901,32 @@ impl ProviderRuntimeEnv {
                     env.cloudflare_cf_access_client_id = Some(resolved_id);
                     env.cloudflare_cf_access_client_secret = Some(resolved_sec);
                 }
+            }
+            RigProviderConfig::Modal {
+                server_url,
+                modal_environment,
+                profile,
+                token_id,
+                token_secret,
+                ..
+            } => {
+                let auth = resolve_modal_auth(
+                    &ModalAuthInput {
+                        rig_name: &rig.name,
+                        server_url: server_url.as_deref(),
+                        modal_environment: modal_environment.as_deref(),
+                        profile: profile.as_deref(),
+                        token_id_source: token_id.as_ref(),
+                        token_secret_source: token_secret.as_ref(),
+                    },
+                    &env,
+                    &resolver,
+                )
+                .await?;
+                env.modal_token_id = Some(auth.token_id);
+                env.modal_token_secret = Some(auth.token_secret);
+                env.modal_server_url_env = Some(auth.server_url);
+                env.modal_environment_env = auth.modal_environment;
             }
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
@@ -1137,6 +1203,53 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 cf_access_client_id: resolved_cf_id,
                 cf_access_client_secret: resolved_cf_sec,
                 default_disk_mib: default_disk_mib.unwrap_or(DEFAULT_CLOUDFLARE_DISK_MIB),
+                idle_minutes: rig.idle_minutes,
+                hold_cap_minutes: rig.hold_cap_minutes,
+                worker_bin: worker_bin.map(PathBuf::from),
+            })?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::Modal {
+            app,
+            modal_environment,
+            profile,
+            server_url,
+            token_id,
+            token_secret,
+            runtime,
+            gpu,
+            regions,
+            arch,
+            snapshot_ttl_days,
+        } => {
+            let resolver = LocalSecretResolver::new();
+            let auth = resolve_modal_auth(
+                &ModalAuthInput {
+                    rig_name: &rig.name,
+                    server_url: server_url.as_deref(),
+                    modal_environment: modal_environment.as_deref(),
+                    profile: profile.as_deref(),
+                    token_id_source: token_id.as_ref(),
+                    token_secret_source: token_secret.as_ref(),
+                },
+                runtime_env,
+                &resolver,
+            )
+            .await?;
+            let provider = ModalProvider::new(ModalProviderConfig {
+                rig_name: rig.name.clone(),
+                app: app.clone().unwrap_or_else(|| DEFAULT_MODAL_APP.to_string()),
+                modal_environment: auth.modal_environment,
+                server_url: auth.server_url,
+                token_id: auth.token_id,
+                token_secret: auth.token_secret,
+                token_id_descriptor: auth.token_id_descriptor,
+                token_secret_descriptor: auth.token_secret_descriptor,
+                runtime: *runtime,
+                gpu: gpu.clone(),
+                regions: regions.clone(),
+                arch: arch.unwrap_or(TargetArch::X86_64),
+                snapshot_ttl_days: *snapshot_ttl_days,
                 idle_minutes: rig.idle_minutes,
                 hold_cap_minutes: rig.hold_cap_minutes,
                 worker_bin: worker_bin.map(PathBuf::from),

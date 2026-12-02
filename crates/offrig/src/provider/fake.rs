@@ -31,6 +31,11 @@ struct FakeState {
     next_id: u64,
     base_build_count: u64,
     recorded_builder_docker_modes: Vec<DockerMode>,
+    recorded_create_idle_minutes: Vec<Option<u64>>,
+    client_idle_stop: bool,
+    idle_stop_calls: Vec<String>,
+    idle_stop_fail_remaining: usize,
+    idle_stop_delay: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +130,39 @@ impl FakeProvider {
         self.state
             .lock()
             .map(|s| s.recorded_builder_docker_modes.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn with_client_idle_stop(self, enabled: bool) -> Self {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.client_idle_stop = enabled;
+        }
+        self
+    }
+
+    pub fn set_idle_stop_failures(&self, count: usize) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.idle_stop_fail_remaining = count;
+        }
+    }
+
+    pub fn set_idle_stop_delay(&self, delay: Option<std::time::Duration>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.idle_stop_delay = delay;
+        }
+    }
+
+    pub fn idle_stop_calls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|s| s.idle_stop_calls.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn recorded_create_idle_minutes(&self) -> Vec<Option<u64>> {
+        self.state
+            .lock()
+            .map(|s| s.recorded_create_idle_minutes.clone())
             .unwrap_or_default()
     }
 
@@ -524,6 +562,9 @@ impl Provider for FakeProvider {
         }
 
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+        guard
+            .recorded_create_idle_minutes
+            .push(req.runtime_policy.as_ref().map(|p| p.idle_minutes));
         if req.kind == SandboxKind::Builder {
             guard
                 .recorded_builder_docker_modes
@@ -851,6 +892,36 @@ impl Provider for FakeProvider {
             io: tokio::io::join(stdout, stdin),
             _drop_tx: drop_tx,
         }))
+    }
+
+    fn uses_client_idle_stop(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.client_idle_stop)
+            .unwrap_or(false)
+    }
+
+    async fn stop_sandbox_on_idle(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let (delay, should_fail) = {
+            let mut guard = self.state.lock().expect("fake provider mutex poisoned");
+            guard.idle_stop_calls.push(id.0.clone());
+            let fail = if guard.idle_stop_fail_remaining > 0 {
+                guard.idle_stop_fail_remaining -= 1;
+                true
+            } else {
+                false
+            };
+            (guard.idle_stop_delay, fail)
+        };
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        if should_fail {
+            return Err(ProviderError::Transport(
+                "simulated transient idle-stop failure".to_string(),
+            ));
+        }
+        self.stop_sandbox(id).await
     }
 }
 

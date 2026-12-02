@@ -7,5 +7,6 @@ mod loopback;
 mod m4a_rigs_and_docker;
 mod m5_security_memory_and_tunnels;
 mod m6_shims_doctor_and_sidecars;
+mod modal_contract;
 mod progress_spi_1491;
 mod sync_m3;

@@ -527,7 +527,7 @@ pub enum SyncCommand {
     },
 }
 
-/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare>`.
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
     Local,
@@ -535,6 +535,7 @@ pub enum RigProviderArg {
     Daytona,
     Boat,
     Cloudflare,
+    Modal,
 }
 
 impl RigProviderArg {
@@ -545,6 +546,7 @@ impl RigProviderArg {
             Self::Daytona => "daytona",
             Self::Boat => "boat",
             Self::Cloudflare => "cloudflare",
+            Self::Modal => "modal",
         }
     }
 }
@@ -553,7 +555,7 @@ impl RigProviderArg {
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig rig",
-    about = "Manage configured local, SSH, Daytona, Boat, and Cloudflare Rigs in ~/.config/offrig/config.toml"
+    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, and Modal Rigs in ~/.config/offrig/config.toml"
 )]
 pub struct RigCli {
     #[command(subcommand)]
@@ -573,7 +575,7 @@ pub enum RigCommand {
     Add {
         /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
         name: String,
-        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, or `cloudflare`).
+        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, or `modal`).
         #[arg(long, value_enum)]
         provider: RigProviderArg,
         /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
@@ -651,6 +653,45 @@ pub enum RigCommand {
         /// Default Sandbox disk size in MiB (`2048..=20480`, `--provider cloudflare`).
         #[arg(long = "default-disk-mib")]
         default_disk_mib: Option<u64>,
+        /// Modal App name (`<= 51` chars, default `offrig`, `--provider modal`).
+        #[arg(long)]
+        app: Option<String>,
+        /// Modal workspace environment name (`--provider modal`).
+        #[arg(long = "modal-environment")]
+        modal_environment: Option<String>,
+        /// Modal `~/.modal.toml` profile name (`--provider modal`).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Modal gRPC control-plane URL (`--provider modal`, default `https://api.modal.com:443`).
+        #[arg(long = "server-url")]
+        server_url: Option<String>,
+        /// Environment variable holding Modal token ID (`--provider modal`).
+        #[arg(long = "token-id-env", conflicts_with = "token_id_file")]
+        token_id_env: Option<String>,
+        /// File path holding Modal token ID (`--provider modal`).
+        #[arg(long = "token-id-file", conflicts_with = "token_id_env")]
+        token_id_file: Option<String>,
+        /// Environment variable holding Modal token secret (`--provider modal`).
+        #[arg(long = "token-secret-env", conflicts_with = "token_secret_file")]
+        token_secret_env: Option<String>,
+        /// File path holding Modal token secret (`--provider modal`).
+        #[arg(long = "token-secret-file", conflicts_with = "token_secret_env")]
+        token_secret_file: Option<String>,
+        /// Modal Sandbox isolation runtime (`gvisor` or `vm`, `--provider modal`).
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Modal GPU spec (repeatable for ordered fallback, e.g. `--gpu L4` or `--gpu H100 --gpu A100-80GB`, `--provider modal`).
+        #[arg(long = "gpu", value_name = "SPEC")]
+        gpu: Vec<String>,
+        /// Modal cloud region preference (repeatable, e.g. `--region us-east`, `--provider modal`).
+        #[arg(long = "region", value_name = "REGION")]
+        region: Vec<String>,
+        /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal`).
+        #[arg(long)]
+        arch: Option<String>,
+        /// Named Image / Snapshot retention TTL in days (`0` = no expiry, `--provider modal`).
+        #[arg(long = "snapshot-ttl-days")]
+        snapshot_ttl_days: Option<u64>,
         /// Also set `default_rig` to this Rig.
         #[arg(long)]
         default: bool,

@@ -20,9 +20,11 @@ bollard.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+http = "1"
 ignore.workspace = true
 notify.workspace = true
 offrig-protocol.workspace = true
+prost.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
 rustls.workspace = true
@@ -38,6 +40,8 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "p
 tokio-tungstenite.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
 zstd.workspace = true
 
 [build-dependencies]
@@ -45,5 +49,6 @@ blake3.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+h2 = "0.4"
 tokio = { workspace = true, features = ["test-util", "time"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }

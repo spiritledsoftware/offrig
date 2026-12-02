@@ -75,6 +75,7 @@ export default defineConfig({
             { label: "Daytona", slug: "docs/providers/daytona" },
             { label: "Boat", slug: "docs/providers/boat" },
             { label: "Cloudflare Containers", slug: "docs/providers/cloudflare" },
+            { label: "Modal", slug: "docs/providers/modal" },
           ],
         },
         {

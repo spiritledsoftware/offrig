@@ -25,6 +25,11 @@ pub const DEFAULT_CLOUDFLARE_TOKEN_ENV: &str = "OFFRIG_CLOUDFLARE_TOKEN";
 /// Default boat.dev API key environment variable when `[rigs.<name>].api_key` is omitted.
 pub const DEFAULT_BOAT_API_KEY_ENV: &str = "BOAT_API_KEY";
 
+/// Default Modal token ID environment variable when `[rigs.<name>].token_id` is omitted.
+pub const DEFAULT_MODAL_TOKEN_ID_ENV: &str = "MODAL_TOKEN_ID";
+/// Default Modal token secret environment variable when `[rigs.<name>].token_secret` is omitted.
+pub const DEFAULT_MODAL_TOKEN_SECRET_ENV: &str = "MODAL_TOKEN_SECRET";
+
 /// Default maximum secret payload size in bytes (`64 KiB`).
 pub const DEFAULT_MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_SECRET_BYTES`].
