@@ -443,7 +443,7 @@ impl SandboxInfo {
     }
 }
 
-/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`/`boat`)
+/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`/`boat`/`cloudflare`)
 /// implementations (`docs/architecture/providers-and-snapshots.md`).
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -508,7 +508,7 @@ pub trait Provider: Send + Sync {
     /// `offrig sandbox forward`, and Layer-1 **Deps Snapshot** builders) should call
     /// [`Provider::refresh_lease`] to keep fixed-deadline cloud VMs alive (`ADR-0016`).
     ///
-    /// Returns `None` by default (`local`, `ssh`, `daytona`) for zero runtime overhead.
+    /// Returns `None` by default (`local`, `ssh`, `daytona`, `cloudflare`) for zero runtime overhead.
     fn lease_refresh_interval(&self) -> Option<Duration> {
         None
     }

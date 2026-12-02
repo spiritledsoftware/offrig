@@ -541,6 +541,14 @@ async fn handle_mock_conn(
         }
         ("GET", "/v1/snapshots") => {
             let st = state.lock().unwrap();
+            let q_param = |key: &str| {
+                query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix(&format!("{key}=")))
+            };
+            let kind_filter = q_param("kind");
+            let env_filter = q_param("env_hash");
+            let arch_filter = q_param("arch");
             let list: Vec<Value> = st
                 .snapshots
                 .values()
@@ -548,6 +556,9 @@ async fn handle_mock_conn(
                     s.image_digest == st.current_image_digest
                         && s.age_days <= 29
                         && s.status == "ready"
+                        && kind_filter.is_none_or(|k| s.kind == k)
+                        && env_filter.is_none_or(|e| s.env_hash == e)
+                        && arch_filter.is_none_or(|a| s.arch == a)
                 })
                 .map(snapshot_to_json)
                 .collect();
@@ -1043,6 +1054,72 @@ async fn cloudflare_auth_cf_access_redaction_snapshots_428_warm_1rtt_chunking_an
             ..
         }
     ));
+
+    // 3b. `lookup_base_snapshot`: upfront resource validation, cache hit/miss, `force_rebuild`, and
+    // ignoring non-ready (`building`) snapshots.
+    let bad_res_err = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_default.env_hash.clone(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "".into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec {
+                cpu: Some(32),
+                memory_mib: None,
+                disk_mib: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_res_err, ProviderError::InvalidResource(_)));
+
+    let hit = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_default.env_hash.clone(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "".into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit.as_ref().map(|r| &r.id), Some(&base_default.id));
+
+    let force_miss = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: base_default.env_hash.clone(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "".into(),
+            },
+            force_rebuild: true,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert!(force_miss.is_none());
+
+    let missing_env = provider
+        .lookup_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "0000000000000000".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "".into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    assert!(missing_env.is_none());
 
     // 4. 29-day + image_digest filtering and SnapshotInUse (409).
     {

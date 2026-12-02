@@ -851,17 +851,41 @@ impl CloudflareProvider {
             ))),
         }
     }
-    fn build_ensure_base_payload(
-        &self,
-        spec: &BaseSnapshotSpec,
-    ) -> Result<EnsureBaseSnapshotPayload, ProviderError> {
+    fn validate_base_snapshot_spec(&self, spec: &BaseSnapshotSpec) -> Result<(), ProviderError> {
         if spec.arch != TargetArch::X86_64 {
             return Err(ProviderError::Unsupported {
                 provider: "cloudflare",
                 operation: "non-x86_64 architecture (Cloudflare Containers supports linux/amd64 only)",
             });
         }
+        let _ = resolve_cloudflare_resources(&spec.resources, self.config.default_disk_mib)?;
+        match &spec.build {
+            BaseSnapshotBuild::CuratedDefault { .. } => Ok(()),
+            BaseSnapshotBuild::CuratedDerived { docker_mode, .. } => {
+                if *docker_mode == DockerMode::Host {
+                    return Err(ProviderError::Unsupported {
+                        provider: "cloudflare",
+                        operation: "run.docker = \"host\" (hosted cloud Sandboxes have no host Docker socket; use docker = \"dind\")",
+                    });
+                }
+                Ok(())
+            }
+            BaseSnapshotBuild::CustomImage { .. } => Err(ProviderError::Unsupported {
+                provider: "cloudflare",
+                operation: "env.image (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)",
+            }),
+            BaseSnapshotBuild::CustomDockerfile { .. } => Err(ProviderError::Unsupported {
+                provider: "cloudflare",
+                operation: "env.dockerfile (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)",
+            }),
+        }
+    }
 
+    fn build_ensure_base_payload(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<EnsureBaseSnapshotPayload, ProviderError> {
+        self.validate_base_snapshot_spec(spec)?;
         match &spec.build {
             BaseSnapshotBuild::CuratedDefault { .. } => Ok(EnsureBaseSnapshotPayload {
                 arch: spec.arch.as_str().to_string(),
@@ -881,12 +905,6 @@ impl CloudflareProvider {
                 setup,
                 ..
             } => {
-                if *docker_mode == DockerMode::Host {
-                    return Err(ProviderError::Unsupported {
-                        provider: "cloudflare",
-                        operation: "run.docker = \"host\" (hosted cloud Sandboxes have no host Docker socket; use docker = \"dind\")",
-                    });
-                }
                 let has_custom = !packages.is_empty()
                     || !mise_files.is_empty()
                     || setup.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -912,14 +930,9 @@ impl CloudflareProvider {
                     default_disk_mib: self.config.default_disk_mib,
                 })
             }
-            BaseSnapshotBuild::CustomImage { .. } => Err(ProviderError::Unsupported {
-                provider: "cloudflare",
-                operation: "env.image (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)",
-            }),
-            BaseSnapshotBuild::CustomDockerfile { .. } => Err(ProviderError::Unsupported {
-                provider: "cloudflare",
-                operation: "env.dockerfile (Cloudflare Containers ties a deployed Gateway to one curated image; use env.packages, mise.toml, or env.setup, or target a local/ssh/daytona Rig)",
-            }),
+            BaseSnapshotBuild::CustomImage { .. } | BaseSnapshotBuild::CustomDockerfile { .. } => {
+                unreachable!("validated upfront in validate_base_snapshot_spec")
+            }
         }
     }
 }
@@ -1064,7 +1077,7 @@ impl Provider for CloudflareProvider {
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<Option<SnapshotRef>, ProviderError> {
-        let _ = self.build_ensure_base_payload(spec)?;
+        self.validate_base_snapshot_spec(spec)?;
         if spec.force_rebuild {
             return Ok(None);
         }
@@ -1076,12 +1089,19 @@ impl Provider for CloudflareProvider {
                 ..Default::default()
             })
             .await?;
-        Ok(snaps.into_iter().next().map(|hit| SnapshotRef {
-            id: hit.id,
-            tag: hit.tag,
-            env_hash: spec.env_hash.clone(),
-            arch: spec.arch,
-        }))
+        Ok(snaps
+            .into_iter()
+            .find(|hit| {
+                hit.kind == SnapshotKind::Base
+                    && hit.env_hash == spec.env_hash
+                    && hit.arch.unwrap_or(spec.arch) == spec.arch
+            })
+            .map(|hit| SnapshotRef {
+                id: hit.id,
+                tag: hit.tag,
+                env_hash: hit.env_hash,
+                arch: spec.arch,
+            }))
     }
 
     async fn ensure_base_snapshot(
@@ -1238,6 +1258,9 @@ impl Provider for CloudflareProvider {
             .snapshots
             .into_iter()
             .filter_map(|dto| {
+                if !matches!(dto.status.as_deref(), None | Some("ready")) {
+                    return None;
+                }
                 let kind = SnapshotKind::from_label(&dto.kind)?;
                 Some(SnapshotInfo {
                     id: SnapshotId(dto.id),
