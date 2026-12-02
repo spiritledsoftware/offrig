@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 description = "Static Linux Worker binary running inside offrig Sandboxes"
+keywords = ["offrig", "worker", "sandbox", "remote", "linux"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lints]
 workspace = true

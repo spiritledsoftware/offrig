@@ -1,0 +1,50 @@
+name: Feature request
+description: Something offrig should do, or a new Provider / workflow to support.
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like
+      description: The behaviour, command, Provider capability, or config you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: Anything you've tried, or how other tools handle it.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Provider (local, ssh, daytona, boat)
+        - New Provider
+        - Snapshots (Base, Deps, Saved)
+        - Sync & Write-back
+        - Local daemon & Shims
+        - Secrets & trust boundary
+        - CLI & config
+        - Packaging & install
+        - Documentation
+        - Not sure
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues.
+          required: true

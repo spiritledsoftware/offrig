@@ -1,25 +1,45 @@
 name: Release
 
+# release-please.yml calls this with the tag of the release it just made, a draft:
+# it builds static Linux offrigd sidecars (x86_64 + aarch64), builds offrig across macOS and Linux,
+# smoke-tests the unpacked archive via install.sh (including `offrig doctor --offline --json`),
+# attests build provenance, uploads the archives + SHA256SUMS + install.sh and publishes the release,
+# then publishes the workspace crates to crates.io and updates spiritledsoftware/homebrew-tap (homebrew.yml).
+# Dispatch it with a tag to finish a release whose run failed. A pull request that touches the release
+# only builds, packages, smoke-tests, and validates the Homebrew formula.
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.2.0
+        required: true
+        type: string
+    secrets:
+      CARGO_REGISTRY_TOKEN:
+        required: true
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: Build, package, smoke-test, and validate formula without publishing a GitHub Release
-        type: boolean
-        default: true
+      tag:
+        description: The tag of a release release-please made, such as v0.2.0
+        required: true
+        type: string
   pull_request:
     paths:
       - ".github/workflows/release.yml"
       - ".github/workflows/homebrew.yml"
+      - ".github/workflows/release-please.yml"
       - "scripts/homebrew-formula.sh"
+      - "install.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/offrig/Cargo.toml"
       - "crates/offrigd/Cargo.toml"
       - "crates/offrig-protocol/Cargo.toml"
+      - "release-please-config.json"
 
 permissions:
   contents: read
@@ -38,6 +58,9 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The tag's commit; a pull request's own (inputs.tag is empty).
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate workspace crate versions
         id: meta
@@ -57,13 +80,11 @@ jobs:
           tag="v${version}"
 
           should_publish="false"
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            if [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo workspace version ${version} (expected ${tag})"
+          if [ -n "${INPUT_TAG}" ]; then
+            if [ "${INPUT_TAG}" != "${tag}" ]; then
+              echo "::error::Tag ${INPUT_TAG} does not match Cargo workspace version ${version} (expected ${tag})"
               exit 1
             fi
-            should_publish="true"
-          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${DRY_RUN}" = "false" ]; then
             should_publish="true"
           fi
 
@@ -77,7 +98,7 @@ jobs:
           echo "should_publish=${should_publish}" >> "${GITHUB_OUTPUT}"
           echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG: ${{ inputs.tag }}
 
   build-workers:
     name: Build static offrigd (${{ matrix.arch }})
@@ -95,6 +116,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -169,6 +192,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -200,6 +225,7 @@ jobs:
         run: |
           set -euo pipefail
           pkg="offrig-${TAG}-${TARGET}"
+          archive="${pkg}.tar.gz"
           stage="stage/${pkg}"
           mkdir -p "${stage}/bin" "${stage}/libexec" dist
           cp "target/${TARGET}/release/offrig" "${stage}/bin/offrig"
@@ -216,27 +242,39 @@ jobs:
             fi
           )
           cp LICENSE README.md "${stage}/"
-          COPYFILE_DISABLE=1 tar -czf "dist/${pkg}.tar.gz" -C stage "${pkg}"
+          COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C stage "${pkg}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" > "${archive}.sha256"
+            else
+              shasum -a 256 "${archive}" > "${archive}.sha256"
+            fi
+          )
+          cat "dist/${archive}.sha256"
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
-      - name: Smoke-test unpacked archive in isolated temp directory
+      - name: Install with install.sh and smoke-test in isolated prefix
         run: |
           set -euo pipefail
-          pkg="offrig-${TAG}-${TARGET}"
           smoke_dir="$(mktemp -d)"
           iso_home="${smoke_dir}/home"
-          mkdir -p "${iso_home}"
-          tar -xzf "dist/${pkg}.tar.gz" -C "${smoke_dir}"
-          unpacked="${smoke_dir}/${pkg}"
+          iso_prefix="${smoke_dir}/prefix"
+          mkdir -p "${iso_home}" "${iso_prefix}"
+
+          OFFRIG_BASE_URL="file://${PWD}/dist" \
+          OFFRIG_VERSION="${TAG}" \
+          OFFRIG_PREFIX="${iso_prefix}" \
+            bash install.sh
 
           ver_out="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-            "${unpacked}/bin/offrig" --version)"
+            "${iso_prefix}/bin/offrig" --version)"
           echo "version => ${ver_out}"
           echo "${ver_out}" | grep -Fq "offrig ${VERSION}"
 
           doctor_json="$(HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-            "${unpacked}/bin/offrig" doctor --offline --json)"
+            "${iso_prefix}/bin/offrig" doctor --offline --json)"
           echo "${doctor_json}"
           printf '%s\n' "${doctor_json}" | jq -e '
             .schema_version == 1
@@ -247,7 +285,7 @@ jobs:
           ' >/dev/null
 
           HOME="${iso_home}" XDG_CONFIG_HOME="${iso_home}/cfg" XDG_DATA_HOME="${iso_home}/data" XDG_CACHE_HOME="${iso_home}/cache" \
-            "${unpacked}/bin/offrig" shim env >/dev/null
+            "${iso_prefix}/bin/offrig" shim env >/dev/null
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -255,7 +293,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}
-          path: dist/offrig-*.tar.gz
+          path: dist/
           if-no-files-found: error
 
   publish:
@@ -268,6 +306,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           pattern: archive-*
@@ -292,19 +332,22 @@ jobs:
           subject-path: |
             dist/offrig-*.tar.gz
             dist/SHA256SUMS
-      - name: Publish GitHub Release
+      # The draft release-please made, with its changelog as the notes. Publishing it last means `releases/latest`,
+      # which install.sh downloads from, never names a release without its archives.
+      - name: Upload archives and publish GitHub Release
         if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
         run: |
           set -euo pipefail
-          prerelease_flag=""
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            prerelease_flag="--prerelease"
+          cp install.sh dist/
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --draft --title "offrig ${TAG}" --generate-notes --repo "${GITHUB_REPOSITORY}"
           fi
-          # shellcheck disable=SC2086
-          gh release create "${TAG}" dist/offrig-*.tar.gz dist/SHA256SUMS \
-            --title "${TAG}" \
-            --generate-notes \
-            ${prerelease_flag}
+          gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            gh release edit "${TAG}" --draft=false --prerelease --title "offrig ${TAG}" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release edit "${TAG}" --draft=false --latest --title "offrig ${TAG}" --repo "${GITHUB_REPOSITORY}"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -314,9 +357,72 @@ jobs:
     name: Update spiritledsoftware/homebrew-tap
     needs: [prepare, publish]
     if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.is_prerelease == 'false' && github.repository_owner == 'spiritledsoftware'
+    permissions:
+      contents: read
     uses: ./.github/workflows/homebrew.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
     secrets:
       RELEASE_APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+  crate:
+    name: Publish workspace crates to crates.io
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish offrig-protocol, offrigd, and offrig to crates.io
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::error::no CARGO_REGISTRY_TOKEN secret: workspace crates were not published"
+            exit 1
+          fi
+          ua="offrig release (${GITHUB_REPOSITORY})"
+          is_published() {
+            curl -fsS -A "${ua}" "https://crates.io/api/v1/crates/$1/${VERSION}" >/dev/null 2>&1
+          }
+          wait_published() {
+            for _ in $(seq 1 18); do
+              if is_published "$1"; then
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::warning::$1 ${VERSION} did not appear in crates.io API within 90s; attempting dependent publish anyway"
+          }
+
+          if is_published offrig-protocol; then
+            echo "offrig-protocol ${VERSION} is already on crates.io"
+          else
+            cargo publish --locked -p offrig-protocol
+            wait_published offrig-protocol
+          fi
+
+          for pkg in offrigd offrig; do
+            if is_published "${pkg}"; then
+              echo "${pkg} ${VERSION} is already on crates.io"
+            else
+              published=0
+              for attempt in 1 2 3; do
+                if cargo publish --locked -p "${pkg}"; then
+                  published=1
+                  break
+                fi
+                echo "Publish of ${pkg} failed on attempt ${attempt}; waiting for crates.io index propagation..."
+                sleep 15
+              done
+              if [ "${published}" -ne 1 ]; then
+                echo "::error::failed to publish ${pkg} ${VERSION} to crates.io"
+                exit 1
+              fi
+            fi
+          done
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}

@@ -1,0 +1,74 @@
+name: Bug report
+description: Something offrig does wrong, or a crash.
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. offrig is early, so bug reports are welcome and appreciated.
+        Please redact any API keys, tokens, or private repository details before submitting.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The exact `offrig` commands and relevant `offrig.toml` / Rig configuration (with secrets redacted).
+      placeholder: |
+        1. `offrig rig add ...`
+        2. `offrig cargo test`
+        3. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      description: Which Rig Provider was active when the issue occurred.
+      options:
+        - local (Docker / OrbStack)
+        - ssh (BYO Linux VM)
+        - daytona
+        - boat
+        - Local daemon / Shim / CLI (provider-independent)
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: offrig version
+      description: Output of `offrig --version`, or the commit you built.
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+      placeholder: macOS 15 (arm64) / Ubuntu 24.04 (x86_64)
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`offrig doctor --offline --json` output"
+      description: Paste `offrig doctor --offline --json` (or `offrig rig doctor <name>`) with any private paths removed.
+      render: json
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and removed any secrets or tokens.
+          required: true
