@@ -16,7 +16,15 @@ use crate::config::{
     validate_daytona_target, validate_rig_name, validate_socket_path, validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
+use crate::deploy::cloudflare::CloudflareGatewayDeployer;
+use crate::deploy::{
+    DeployOutcome, DeployRequest, DestroyOutcome, DestroyRequest, GatewayDeployer,
+    ManagedGatewayStatus, RotateTokenOutcome, RotateTokenRequest, UpgradeOutcome, UpgradeRequest,
+    diagnose_managed_gateway, inspect_managed_gateway_status, load_gateway_state,
+    resolve_state_dir,
+};
 use crate::error::OffrigError;
+use crate::progress::{ProgressSink, StderrProgressSink};
 use crate::provider::sidecar::{SidecarLocateError, WorkerSidecarLocator};
 use crate::provider::{
     ContainerRuntimeKind, Provider, ProviderDiagnostics, ProviderRuntimeEnv, SandboxFilter,
@@ -102,7 +110,41 @@ pub struct RigStatusEntry {
     pub sandboxes: Option<usize>,
     pub snapshots: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_gateway: Option<ManagedGatewayStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RigDeployEnvelope {
+    pub schema_version: u32,
+    pub action: &'static str,
+    #[serde(flatten)]
+    pub outcome: DeployOutcome,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RigUpgradeEnvelope {
+    pub schema_version: u32,
+    pub action: &'static str,
+    #[serde(flatten)]
+    pub outcome: UpgradeOutcome,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RigRotateTokenEnvelope {
+    pub schema_version: u32,
+    pub action: &'static str,
+    #[serde(flatten)]
+    pub outcome: RotateTokenOutcome,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RigDestroyEnvelope {
+    pub schema_version: u32,
+    pub action: &'static str,
+    #[serde(flatten)]
+    pub outcome: DestroyOutcome,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -327,6 +369,15 @@ pub async fn run_rig_with_runtime_env(
             if outcome.cleared_default {
                 out.push_str("Cleared `default_rig` (effective default is now `local`).\n");
             }
+            if let Ok(state_dir) = resolve_state_dir()
+                && let Ok(Some(state)) = load_gateway_state(&state_dir, name)
+            {
+                out.push_str(&format!(
+                    "Warning: managed Cloudflare Gateway `{}` is still deployed and billing on Cloudflare; \
+                     run `offrig rig destroy {name}` to tear it down.\n",
+                    state.worker_name
+                ));
+            }
             Ok(RigCommandOutcome {
                 output: out,
                 exit_code: 0,
@@ -360,6 +411,291 @@ pub async fn run_rig_with_runtime_env(
             let cfg = load_user_config_allowing_missing(config_path)?;
             run_rig_doctor(&cfg, name.as_deref(), *json, runtime_env, ssh_bin).await
         }
+        RigCommand::Deploy { .. }
+        | RigCommand::Upgrade { .. }
+        | RigCommand::RotateToken { .. }
+        | RigCommand::Destroy { .. } => {
+            let state_dir = resolve_state_dir()?;
+            let deployer = CloudflareGatewayDeployer::production()?;
+            let wants_json = matches!(
+                cmd,
+                RigCommand::Deploy { json: true, .. }
+                    | RigCommand::Upgrade { json: true, .. }
+                    | RigCommand::RotateToken { json: true, .. }
+                    | RigCommand::Destroy { json: true, .. }
+            );
+            let mut sink = StderrProgressSink::new(wants_json);
+            run_rig_lifecycle_with_deployer(
+                cmd,
+                config_path,
+                &state_dir,
+                notify_daemon,
+                &deployer,
+                &mut sink,
+            )
+            .await
+        }
+    }
+}
+
+/// Injectable `offrig rig deploy|upgrade|rotate-token|destroy` entrypoint used by both
+/// production CLI and offline contract tests.
+pub async fn run_rig_lifecycle_with_deployer(
+    cmd: &RigCommand,
+    config_path: &Path,
+    state_dir: &Path,
+    notify_daemon: bool,
+    deployer: &dyn GatewayDeployer,
+    sink: &mut dyn ProgressSink,
+) -> Result<RigCommandOutcome, OffrigError> {
+    match cmd {
+        RigCommand::Deploy {
+            name,
+            provider,
+            default,
+            worker_name,
+            account_id,
+            custom_domain,
+            route,
+            token_env,
+            token_file,
+            cf_access_client_id_env,
+            cf_access_client_id_file,
+            cf_access_client_secret_env,
+            cf_access_client_secret_file,
+            default_disk_mib,
+            idle_minutes,
+            base_image,
+            build_local,
+            force,
+            non_interactive,
+            json,
+        } => {
+            if *provider != RigProviderArg::Cloudflare {
+                return Err(OffrigError::Cli(format!(
+                    "`offrig rig deploy` currently supports `--provider cloudflare` only (got `{:?}`)",
+                    provider
+                )));
+            }
+            let token_source = parse_optional_secret_flag(
+                token_env.as_deref(),
+                token_file.as_deref(),
+                "--token-env",
+                "--token-file",
+            )?;
+            let cf_access_client_id = parse_optional_secret_flag(
+                cf_access_client_id_env.as_deref(),
+                cf_access_client_id_file.as_deref(),
+                "--cf-access-client-id-env",
+                "--cf-access-client-id-file",
+            )?;
+            let cf_access_client_secret = parse_optional_secret_flag(
+                cf_access_client_secret_env.as_deref(),
+                cf_access_client_secret_file.as_deref(),
+                "--cf-access-client-secret-env",
+                "--cf-access-client-secret-file",
+            )?;
+            let req = DeployRequest {
+                rig_name: name.clone(),
+                worker_name: worker_name.clone(),
+                account_id: account_id.clone(),
+                custom_domain: custom_domain.clone(),
+                route: route.clone(),
+                token_source,
+                cf_access_client_id,
+                cf_access_client_secret,
+                default_disk_mib: *default_disk_mib,
+                idle_minutes: *idle_minutes,
+                base_image: base_image.clone(),
+                build_local: *build_local,
+                set_default: *default,
+                force: *force,
+                non_interactive: *non_interactive || *json,
+                config_path: config_path.to_path_buf(),
+                state_dir: state_dir.to_path_buf(),
+                notify_daemon,
+            };
+            let outcome = deployer.deploy(&req, sink).await?;
+            if *json {
+                let env = RigDeployEnvelope {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    action: "deploy",
+                    outcome,
+                };
+                let text = serde_json::to_string_pretty(&env)
+                    .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
+                return Ok(RigCommandOutcome {
+                    output: format!("{text}\n"),
+                    exit_code: 0,
+                });
+            }
+            let mut out = format!(
+                "Deployed Cloudflare Gateway `{}` (account `{}`) and registered Rig `{}`.\n",
+                outcome.worker_name, outcome.account_id, outcome.rig
+            );
+            out.push_str(&format!("  URL:          {}\n", outcome.url));
+            out.push_str(&format!("  Token source: {}\n", outcome.token_source));
+            out.push_str(&format!("  Config:       {}\n", outcome.config_path));
+            out.push_str(&format!("  State:        {}\n", outcome.state_path));
+            if outcome.default_set {
+                out.push_str(&format!("Set `default_rig = \"{}\"`.\n", outcome.rig));
+            }
+            Ok(RigCommandOutcome {
+                output: out,
+                exit_code: 0,
+            })
+        }
+        RigCommand::Upgrade {
+            name,
+            base_image,
+            build_local,
+            force,
+            non_interactive,
+            json,
+        } => {
+            let req = UpgradeRequest {
+                rig_name: name.clone(),
+                base_image: base_image.clone(),
+                build_local: *build_local,
+                force: *force,
+                non_interactive: *non_interactive || *json,
+                config_path: config_path.to_path_buf(),
+                state_dir: state_dir.to_path_buf(),
+                notify_daemon,
+            };
+            let outcome = deployer.upgrade(&req, sink).await?;
+            if *json {
+                let env = RigUpgradeEnvelope {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    action: "upgrade",
+                    outcome,
+                };
+                let text = serde_json::to_string_pretty(&env)
+                    .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
+                return Ok(RigCommandOutcome {
+                    output: format!("{text}\n"),
+                    exit_code: 0,
+                });
+            }
+            let out = if !outcome.changed {
+                format!(
+                    "Cloudflare Gateway `{}` for Rig `{}` is already up-to-date.\n",
+                    outcome.worker_name, outcome.rig
+                )
+            } else {
+                format!(
+                    "Upgraded Cloudflare Gateway `{}` for Rig `{}` (worker_updated={}, image_updated={}, snapshots_invalidated={}).\n",
+                    outcome.worker_name,
+                    outcome.rig,
+                    outcome.worker_updated,
+                    outcome.image_updated,
+                    outcome.snapshots_invalidated
+                )
+            };
+            Ok(RigCommandOutcome {
+                output: out,
+                exit_code: 0,
+            })
+        }
+        RigCommand::RotateToken {
+            name,
+            token_env,
+            token_file,
+            no_wait,
+            non_interactive,
+            json,
+        } => {
+            let token_source = parse_optional_secret_flag(
+                token_env.as_deref(),
+                token_file.as_deref(),
+                "--token-env",
+                "--token-file",
+            )?;
+            let req = RotateTokenRequest {
+                rig_name: name.clone(),
+                token_source,
+                no_wait: *no_wait,
+                non_interactive: *non_interactive || *json,
+                config_path: config_path.to_path_buf(),
+                state_dir: state_dir.to_path_buf(),
+                notify_daemon,
+            };
+            let outcome = deployer.rotate_token(&req, sink).await?;
+            if *json {
+                let env = RigRotateTokenEnvelope {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    action: "rotate_token",
+                    outcome,
+                };
+                let text = serde_json::to_string_pretty(&env)
+                    .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
+                return Ok(RigCommandOutcome {
+                    output: format!("{text}\n"),
+                    exit_code: 0,
+                });
+            }
+            let action = if outcome.recovered_pending {
+                "Recovered interrupted token rotation on"
+            } else {
+                "Rotated GATEWAY_TOKEN on"
+            };
+            let out = format!(
+                "{action} Cloudflare Gateway `{}` for Rig `{}` ({}, converged={}, {} ms).\n",
+                outcome.worker_name,
+                outcome.rig,
+                outcome.token_source,
+                outcome.converged,
+                outcome.convergence_ms
+            );
+            Ok(RigCommandOutcome {
+                output: out,
+                exit_code: 0,
+            })
+        }
+        RigCommand::Destroy {
+            name,
+            container_app_id,
+            yes,
+            force,
+            non_interactive,
+            json,
+        } => {
+            let req = DestroyRequest {
+                rig_name: name.clone(),
+                container_app_id: container_app_id.clone(),
+                yes: *yes,
+                force: *force,
+                non_interactive: *non_interactive || *json,
+                config_path: config_path.to_path_buf(),
+                state_dir: state_dir.to_path_buf(),
+                notify_daemon,
+            };
+            let outcome = deployer.destroy(&req, sink).await?;
+            if *json {
+                let env = RigDestroyEnvelope {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    action: "destroy",
+                    outcome,
+                };
+                let text = serde_json::to_string_pretty(&env)
+                    .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
+                return Ok(RigCommandOutcome {
+                    output: format!("{text}\n"),
+                    exit_code: 0,
+                });
+            }
+            let out = format!(
+                "Destroyed Cloudflare Gateway `{}` (Container app `{}`) and removed Rig `{}`.\n",
+                outcome.worker_name, outcome.container_app_id, outcome.rig
+            );
+            Ok(RigCommandOutcome {
+                output: out,
+                exit_code: 0,
+            })
+        }
+        _ => Err(OffrigError::Cli(
+            "expected `deploy`, `upgrade`, `rotate-token`, or `destroy` subcommand".into(),
+        )),
     }
 }
 
@@ -868,9 +1204,11 @@ async fn run_rig_add(
             }
             reject_hosted_only_flags(&p, "cloudflare")?;
             let raw_url = p.url.ok_or_else(|| {
-                OffrigError::Cli(
-                    "`--url <URL>` is required with `--provider cloudflare`".to_string(),
-                )
+                OffrigError::Cli(format!(
+                    "`--url <URL>` is required with `offrig rig add --provider cloudflare` \
+                     (to deploy a new Cloudflare Gateway automatically, run `offrig rig deploy {} --provider cloudflare`)",
+                    p.name
+                ))
             })?;
             let url = normalize_cloudflare_url(raw_url).map_err(OffrigError::Config)?;
             let token = parse_optional_secret_flag(
@@ -1152,6 +1490,35 @@ async fn run_rig_status(
                 "Managed:     {sb} Sandbox(es), {sn} Snapshot(s)\n"
             ));
         }
+        if let Some(ref gw) = e.managed_gateway {
+            let mut flags = Vec::new();
+            if gw.worker_drifted {
+                flags.push("Worker code outdated");
+            }
+            if gw.dockerfile_drifted {
+                flags.push("Container image outdated");
+            }
+            if gw.pending_token_rotation {
+                flags.push("interrupted token rotation pending");
+            }
+            if flags.is_empty() {
+                out.push_str(&format!(
+                    "Gateway:     managed (worker={}, up-to-date)\n",
+                    gw.worker_name
+                ));
+            } else {
+                let hint = if gw.pending_token_rotation {
+                    format!("run `offrig rig rotate-token {}`", e.name)
+                } else {
+                    format!("run `offrig rig upgrade {}`", e.name)
+                };
+                out.push_str(&format!(
+                    "Gateway:     managed (worker={}, {}; {hint})\n",
+                    gw.worker_name,
+                    flags.join(", ")
+                ));
+            }
+        }
         if let Some(ref err) = e.error {
             out.push_str(&format!("Error:       {err}\n"));
         }
@@ -1168,6 +1535,9 @@ async fn probe_single_rig_status(
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
 ) -> RigStatusEntry {
+    let managed_gateway = resolve_state_dir()
+        .ok()
+        .and_then(|dir| inspect_managed_gateway_status(&dir, &rig.name));
     let base_entry = |error: Option<String>| RigStatusEntry {
         name: rig.name.clone(),
         provider: rig.provider_kind().to_string(),
@@ -1188,6 +1558,7 @@ async fn probe_single_rig_status(
         max_disk_mib: None,
         sandboxes: None,
         snapshots: None,
+        managed_gateway: managed_gateway.clone(),
         error,
     };
 
@@ -1241,6 +1612,7 @@ async fn probe_single_rig_status(
         max_disk_mib: caps.max_disk_mib,
         sandboxes,
         snapshots,
+        managed_gateway,
         error: None,
     }
 }
@@ -1804,6 +2176,17 @@ pub async fn diagnose_rig(
             detail: "skipped while daemon is unreachable".to_string(),
             hint: None,
         }),
+    }
+
+    // 11. managed_gateway (read-only, emitted ONLY when managed Gateway state exists for this Rig).
+    if let Ok(state_dir) = resolve_state_dir()
+        && let Some(check) = diagnose_managed_gateway(
+            &state_dir,
+            rig,
+            provider_diag.gateway_image_digest.as_deref(),
+        )
+    {
+        checks.push(check);
     }
 
     Ok(RigDoctorReport::from_checks(

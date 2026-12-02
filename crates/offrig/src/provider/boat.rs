@@ -3059,6 +3059,7 @@ impl Provider for BoatProvider {
         Ok(ProviderDiagnostics {
             start_blocked,
             compatibility_note,
+            gateway_image_digest: None,
         })
     }
 

@@ -2,6 +2,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod daemon;
+pub mod deploy;
 pub mod error;
 pub mod git_cred;
 pub mod loopback;
@@ -97,6 +98,10 @@ pub async fn run_cli() -> ExitCode {
                 RigCommand::Ls { json: true }
                     | RigCommand::Status { json: true, .. }
                     | RigCommand::Doctor { json: true, .. }
+                    | RigCommand::Deploy { json: true, .. }
+                    | RigCommand::Upgrade { json: true, .. }
+                    | RigCommand::RotateToken { json: true, .. }
+                    | RigCommand::Destroy { json: true, .. }
             );
             match run_rig(&cmd).await {
                 Ok(outcome) => {
