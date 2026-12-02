@@ -13,15 +13,18 @@ fn offrigd_bin() -> PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT
         .get_or_init(|| {
+            let bin = offrig_bin()
+                .parent()
+                .expect("offrig bin should have parent dir")
+                .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
+            if bin.is_file() {
+                return bin;
+            }
             let status = Command::new(env!("CARGO"))
                 .args(["build", "--quiet", "-p", "offrigd"])
                 .status()
                 .expect("failed to invoke cargo build -p offrigd");
             assert!(status.success(), "cargo build -p offrigd failed");
-            let bin = offrig_bin()
-                .parent()
-                .expect("offrig bin should have parent dir")
-                .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
             assert!(bin.exists(), "offrigd binary missing at {}", bin.display());
             bin
         })

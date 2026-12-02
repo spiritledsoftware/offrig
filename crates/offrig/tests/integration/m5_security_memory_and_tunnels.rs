@@ -86,21 +86,30 @@ impl Drop for TempDir {
 }
 
 fn offrigd_bin() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--quiet", "-p", "offrigd", "--bin", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("build offrigd");
-    assert!(status.success(), "cargo build -p offrigd failed");
-
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("target"));
-    let bin = target_dir.join("debug").join("offrigd");
-    assert!(bin.exists(), "expected offrigd at {}", bin.display());
-    bin
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace_root.join("target"));
+            let bin = target_dir
+                .join("debug")
+                .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
+            if bin.is_file() {
+                return bin;
+            }
+            let status = std::process::Command::new("cargo")
+                .args(["build", "--quiet", "-p", "offrigd", "--bin", "offrigd"])
+                .current_dir(workspace_root)
+                .status()
+                .expect("build offrigd");
+            assert!(status.success(), "cargo build -p offrigd failed");
+            assert!(bin.exists(), "expected offrigd at {}", bin.display());
+            bin
+        })
+        .clone()
 }
 
 fn base_run_args() -> RunArgs {
