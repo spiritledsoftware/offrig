@@ -9,8 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
+  # Skip heavy DWARF debuginfo in dev/test builds: cuts compile/link time and shrinks rust-cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   check:
@@ -92,13 +98,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: musl-${{ matrix.target }}
-      - name: Install musl-tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
-        env:
-          TARGET: ${{ matrix.target }}
+      - uses: ./.github/actions/install-musl-tools
+        with:
+          target: ${{ matrix.target }}
       - name: Build static offrigd
         run: cargo build --locked --release -p offrigd --target ${{ matrix.target }}
       - name: Verify static linkage, < 5 MiB size budget, and smoke test
@@ -139,14 +141,68 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: docker-e2e-x86_64
-      - name: Install musl-tools
+      - name: Restore cached Docker E2E Base Snapshots
+        id: docker-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/docker-e2e-snapshots
+          key: docker-e2e-snapshots-v1-${{ runner.arch }}-${{ hashFiles('crates/offrig/assets/base.ubuntu2404.Dockerfile', 'crates/offrig/src/provider/base_image.rs') }}
+      - uses: ./.github/actions/install-musl-tools
+        with:
+          target: x86_64-unknown-linux-musl
+      - name: Build static x86_64 linux-musl offrigd (dev profile)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-      - name: Build static x86_64 linux-musl offrigd
-        run: cargo build --locked --release -p offrigd --target x86_64-unknown-linux-musl
-      - name: Run real-Docker M1 E2E suite
-        run: cargo test --locked -p offrig --test docker_e2e -- --ignored --test-threads=1
+          set -euo pipefail
+          cargo build --locked -p offrigd --target x86_64-unknown-linux-musl
+          file -b target/x86_64-unknown-linux-musl/debug/offrigd | grep -Eq 'statically linked|static-pie linked'
+      - name: Run real-Docker E2E suite (M2 prune first, remaining tests in parallel)
+        run: |
+          set -euo pipefail
+          # Load the default curated Base Snapshot before M2 so M2 reuses it, then load
+          # derived (host/dind) Base Snapshots after M2 so M2's `snap prune` does not evict them.
+          if [ -f /tmp/docker-e2e-snapshots/default.tar.zst ]; then
+            zstd -dc /tmp/docker-e2e-snapshots/default.tar.zst | docker load
+          fi
+          cargo test --locked -p offrig --test docker_e2e docker_local_rig_end_to_end_m2 -- --ignored --exact
+          if [ -f /tmp/docker-e2e-snapshots/derived.tar.zst ]; then
+            zstd -dc /tmp/docker-e2e-snapshots/derived.tar.zst | docker load
+          fi
+          cargo test --locked -p offrig --test docker_e2e -- --ignored --skip docker_local_rig_end_to_end_m2
         env:
-          OFFRIG_WORKER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/offrigd
+          OFFRIG_WORKER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/offrigd
+      - name: Save curated Docker E2E Base Snapshots for cache
+        if: steps.docker-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/docker-e2e-snapshots
+
+          default_imgs=()
+          default_hashes=""
+          while read -r ref; do
+            [ -n "${ref}" ] && [ "${ref}" != "<none>:<none>" ] || continue
+            parent="$(docker image inspect -f '{{index .Config.Labels "dev.offrig.parent_env_hash"}}' "${ref}")"
+            if [ -z "${parent}" ]; then
+              default_imgs+=("${ref}")
+              h="$(docker image inspect -f '{{index .Config.Labels "dev.offrig.env_hash"}}' "${ref}")"
+              default_hashes="${default_hashes}${h}"$'\n'
+            fi
+          done < <(docker images --filter 'label=dev.offrig.kind=base' --format '{{.Repository}}:{{.Tag}}')
+
+          derived_imgs=()
+          while read -r ref; do
+            [ -n "${ref}" ] && [ "${ref}" != "<none>:<none>" ] || continue
+            parent="$(docker image inspect -f '{{index .Config.Labels "dev.offrig.parent_env_hash"}}' "${ref}")"
+            if [ -n "${parent}" ] && printf '%s' "${default_hashes}" | grep -Fqx "${parent}"; then
+              derived_imgs+=("${ref}")
+            fi
+          done < <(docker images --filter 'label=dev.offrig.kind=base' --format '{{.Repository}}:{{.Tag}}')
+
+          if [ "${#default_imgs[@]}" -gt 0 ]; then
+            echo "Saving default curated Base Snapshots: ${default_imgs[*]}"
+            docker save "${default_imgs[@]}" | zstd -T0 -3 -o /tmp/docker-e2e-snapshots/default.tar.zst
+          fi
+          if [ "${#derived_imgs[@]}" -gt 0 ]; then
+            echo "Saving derived curated Base Snapshots: ${derived_imgs[*]}"
+            docker save "${derived_imgs[@]}" | zstd -T0 -3 -o /tmp/docker-e2e-snapshots/derived.tar.zst
+          fi
+          ls -lh /tmp/docker-e2e-snapshots/

@@ -333,7 +333,9 @@ async fn live_daytona_probe_snapshots_run_writeback_archive_and_resize_404() {
                 .any(|s| s.id == sb.id && s.state == SandboxState::Stopped),
             "Sandbox should report Stopped immediately after stop_sandbox without sleep"
         );
-        let http = reqwest::Client::new();
+        let http = offrig::provider::http_client_builder()
+            .build()
+            .expect("build HTTP client");
         let archive_url = format!(
             "{}/sandbox/{}/archive",
             api_url.trim_end_matches('/'),
