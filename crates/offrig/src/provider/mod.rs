@@ -3,6 +3,8 @@ pub mod boat;
 pub mod cloudflare;
 pub mod daytona;
 pub mod docker;
+pub mod e2b;
+pub mod e2b_connect;
 pub mod fake;
 pub mod modal;
 pub mod sidecar;
@@ -21,14 +23,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
     DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_MODAL_APP, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG,
-    ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT,
-    ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL, RigConfig, RigProviderConfig,
+    ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ENV_E2B_API_URL, ENV_E2B_DOMAIN, ENV_E2B_SANDBOX_URL,
+    ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT, ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL,
+    RigConfig, RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::boat::{BoatProvider, BoatProviderConfig};
 use crate::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
+use crate::provider::e2b::{E2bProvider, E2bProviderConfig};
 use crate::provider::modal::auth::{ModalAuthInput, resolve_modal_auth};
 use crate::provider::modal::{ModalProvider, ModalProviderConfig};
 use crate::provider::ssh::SshDockerTransport;
@@ -40,6 +44,7 @@ pub use crate::provider::ssh::{
 use crate::secrets::{
     LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
     effective_cloudflare_token_source, effective_daytona_api_key_source,
+    effective_e2b_api_key_source,
 };
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
@@ -182,6 +187,7 @@ pub enum ContainerRuntimeKind {
     Boat,
     Cloudflare,
     Modal,
+    E2b,
     #[default]
     Unknown,
 }
@@ -195,6 +201,7 @@ impl ContainerRuntimeKind {
             Self::Boat => "boat",
             Self::Cloudflare => "cloudflare",
             Self::Modal => "modal",
+            Self::E2b => "e2b",
             Self::Unknown => "unknown",
         }
     }
@@ -528,6 +535,13 @@ pub trait Provider: Send + Sync {
         spec.clone()
     }
 
+    /// Return `true` when this **Provider** tracks configured `[resources].disk_mib`
+    /// even without reporting a fixed tier-independent `RigCapabilities.max_disk_mib`
+    /// (`E2bProvider`, `ADR-0019`), ensuring `unset -> Some(disk_mib)` drift is detected.
+    fn tracks_disk_resources(&self) -> bool {
+        false
+    }
+
     /// Optional periodic interval at which active-hold owners (**Local daemon** active
     /// `Run`/tunnel slots, `--no-daemon`/`--isolated` **Runs**, `offrig shell`,
     /// `offrig sandbox forward`, and Layer-1 **Deps Snapshot** builders) should call
@@ -820,6 +834,14 @@ pub struct ProviderRuntimeEnv {
     pub modal_token_id: Option<SecretValue>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub modal_token_secret: Option<SecretValue>,
+    #[serde(default)]
+    pub e2b_domain_env: Option<String>,
+    #[serde(default)]
+    pub e2b_api_url_env: Option<String>,
+    #[serde(default)]
+    pub e2b_sandbox_url_env: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub e2b_api_key: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -842,6 +864,10 @@ impl ProviderRuntimeEnv {
             modal_config_path_env: std::env::var(ENV_MODAL_CONFIG_PATH).ok(),
             modal_token_id: None,
             modal_token_secret: None,
+            e2b_domain_env: std::env::var(ENV_E2B_DOMAIN).ok(),
+            e2b_api_url_env: std::env::var(ENV_E2B_API_URL).ok(),
+            e2b_sandbox_url_env: std::env::var(ENV_E2B_SANDBOX_URL).ok(),
+            e2b_api_key: None,
         }
     }
 
@@ -927,6 +953,13 @@ impl ProviderRuntimeEnv {
                 env.modal_token_secret = Some(auth.token_secret);
                 env.modal_server_url_env = Some(auth.server_url);
                 env.modal_environment_env = auth.modal_environment;
+            }
+            RigProviderConfig::E2b { api_key, .. } => {
+                let source = effective_e2b_api_key_source(api_key.as_ref());
+                let resolved = resolver
+                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
+                    .await?;
+                env.e2b_api_key = Some(resolved);
             }
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
@@ -1253,6 +1286,43 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 idle_minutes: rig.idle_minutes,
                 hold_cap_minutes: rig.hold_cap_minutes,
                 worker_bin: worker_bin.map(PathBuf::from),
+            })?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::E2b {
+            api_key,
+            domain,
+            api_url,
+            sandbox_url,
+            paused_retention_days,
+        } => {
+            let (eff_domain, eff_api_url, eff_sandbox_url) = crate::config::resolve_e2b_endpoint(
+                domain.as_deref(),
+                api_url.as_deref(),
+                sandbox_url.as_deref(),
+                runtime_env,
+            )?;
+            let key_source = effective_e2b_api_key_source(api_key.as_ref());
+            let resolved_key = match &runtime_env.e2b_api_key {
+                Some(k) => k.clone(),
+                None => {
+                    let resolver = LocalSecretResolver::new();
+                    resolver
+                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
+                        .await?
+                }
+            };
+            let provider = E2bProvider::new(E2bProviderConfig {
+                rig_name: rig.name.clone(),
+                domain: eff_domain,
+                api_url: eff_api_url,
+                sandbox_url: eff_sandbox_url,
+                api_key: resolved_key,
+                api_key_descriptor: key_source.descriptor(),
+                idle_minutes: rig.idle_minutes,
+                paused_retention_days: *paused_retention_days,
+                worker_bin: worker_bin.map(PathBuf::from),
+                lease_refresh_override: None,
             })?;
             Ok(Arc::new(provider))
         }

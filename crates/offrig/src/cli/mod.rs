@@ -527,7 +527,7 @@ pub enum SyncCommand {
     },
 }
 
-/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal>`.
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal|e2b>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
     Local,
@@ -536,6 +536,7 @@ pub enum RigProviderArg {
     Boat,
     Cloudflare,
     Modal,
+    E2b,
 }
 
 impl RigProviderArg {
@@ -547,6 +548,7 @@ impl RigProviderArg {
             Self::Boat => "boat",
             Self::Cloudflare => "cloudflare",
             Self::Modal => "modal",
+            Self::E2b => "e2b",
         }
     }
 }
@@ -555,7 +557,7 @@ impl RigProviderArg {
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig rig",
-    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, and Modal Rigs in ~/.config/offrig/config.toml"
+    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, Modal, and E2B Rigs in ~/.config/offrig/config.toml"
 )]
 pub struct RigCli {
     #[command(subcommand)]
@@ -575,7 +577,7 @@ pub enum RigCommand {
     Add {
         /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
         name: String,
-        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, or `modal`).
+        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, or `e2b`).
         #[arg(long, value_enum)]
         provider: RigProviderArg,
         /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
@@ -587,18 +589,27 @@ pub enum RigCommand {
         /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
         #[arg(long = "allow-host-docker")]
         allow_host_docker: bool,
-        /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat; max 43200).
+        /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat/Modal; max `43200` on Boat, `1440` on Modal, `1..=1440` on E2B).
         #[arg(long = "idle-minutes")]
         idle_minutes: Option<u64>,
-        /// Environment variable holding API key (`--provider daytona` or `--provider boat`).
+        /// Environment variable holding API key (`--provider daytona`, `boat`, or `e2b`).
         #[arg(long = "api-key-env", conflicts_with = "api_key_file")]
         api_key_env: Option<String>,
-        /// File path holding API key (`--provider daytona` or `--provider boat`).
+        /// File path holding API key (`--provider daytona`, `boat`, or `e2b`).
         #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
         api_key_file: Option<String>,
-        /// REST API base URL (`--provider daytona` or `--provider boat`).
+        /// REST API base URL (`--provider daytona`, `boat`, or `e2b`).
         #[arg(long = "api-url")]
         api_url: Option<String>,
+        /// E2B deployment domain (`--provider e2b`, default `e2b.app`).
+        #[arg(long)]
+        domain: Option<String>,
+        /// Explicit E2B sandbox data-plane base URL override (`--provider e2b`).
+        #[arg(long = "sandbox-url")]
+        sandbox_url: Option<String>,
+        /// Retention window in days for paused E2B Sandboxes (`1..=36500`, `--provider e2b`; omit for indefinite).
+        #[arg(long = "paused-retention-days")]
+        paused_retention_days: Option<u64>,
         /// Daytona region/target identifier (`--provider daytona`, e.g. `us`).
         #[arg(long)]
         target: Option<String>,
@@ -1464,7 +1475,7 @@ fn render_top_level_help() -> String {
     );
     text.push_str("  sync      Pull remote changes back to the local Worktree (pull)\n");
     text.push_str(
-        "  rig       Manage local, SSH, Daytona, Boat, and Cloudflare Rigs (ls/add/rm/default/status/doctor)\n",
+        "  rig       Manage local, SSH, Daytona, Boat, Cloudflare, Modal, and E2B Rigs (ls/add/rm/default/status/doctor)\n",
     );
     text.push_str("  daemon    Manage the Local daemon (start/stop/status)\n");
     text.push_str(

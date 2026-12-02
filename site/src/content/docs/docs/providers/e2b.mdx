@@ -1,0 +1,53 @@
+---
+title: E2B
+description: Offload builds onto hosted E2B Firecracker microVMs over E2B REST API and guest envd Connect-RPC.
+---
+
+The `e2b` **Provider** runs **Sandboxes** inside `x86_64` Firecracker microVMs on [E2B](https://e2b.dev) (`https://api.e2b.app`, plus BYOC and self-hosted deployments), streaming the **Worker** directly over E2B's guest daemon `envd` (Connect-RPC over HTTP/2) with no SSH gateway required.
+
+## Add an E2B Rig
+
+```bash
+export E2B_API_KEY="e2b_..."
+
+offrig rig add e2b --provider e2b \
+  --api-key-env E2B_API_KEY \
+  --idle-minutes 15 \
+  --default
+```
+
+### Additional options
+
+- **`--domain <host>`:** Bare deployment hostname for BYOC or self-hosted E2B clusters (default `e2b.app`, env `E2B_DOMAIN`).
+- **`--api-url <url>`:** Override the control-plane REST endpoint (default `https://api.<domain>`, env `E2B_API_URL`).
+- **`--sandbox-url <url>`:** Override the `envd` data-plane endpoint (env `E2B_SANDBOX_URL`).
+- **`--idle-minutes <N>`:** Active **Sandbox** idle timeout in `1..=1440` minutes (default `15`; E2B Cloud Hobby caps continuous runtime at 60 min, Pro at 24 h; `0` is rejected).
+- **`--paused-retention-days <N>`:** Optional paused **Sandbox** retention (`1..=36500` days; omit for indefinite retention).
+
+Equivalent `~/.config/offrig/config.toml`:
+
+```toml
+[rigs.e2b]
+provider = "e2b"
+# domain = "e2b.app"
+# api_url = "https://api.e2b.app"
+# sandbox_url = "https://sandbox.e2b.app"
+idle_minutes = 15
+# paused_retention_days = 30
+
+[rigs.e2b.api_key]
+env = "E2B_API_KEY"
+```
+
+## Capabilities & notes
+
+- **Snapshots:** **Base Snapshots** build via E2B Build System 2.0 (curated Ubuntu 24.04, bare `env.image`, or single-stage `env.dockerfile` without local `COPY`/`ADD` context). **Deps** and **Saved Snapshots** capture **filesystem-only (`memory: false`)** snapshots after `offrigd`'s pre-snapshot secret scan so guest RAM is never persisted into shared **Snapshots**.
+- **Resources:** Unspecified `[resources]` defaults to `2 vCPU / 4096 MiB`. E2B requires `cpu` of `1` or an even integer `<= 32` and even `memory_mib >= 256`; `[resources].disk_mib` maps to `minFreeDiskMb`. Resources are fixed at creation (`offrig sandbox reset` or `--recreate` to resize).
+- **Network & Docker:** **Sandboxes** default to `network.allowPublicTraffic = false` (`offrig` port forwarding tunnels over the authenticated **Worker** stream). `[run].docker = "dind"` runs `dockerd` natively inside the Firecracker microVM; `docker = "host"` is always refused.
+- **Custom images:** Bare `env.image` runs as `root` on E2B; use a two-line `env.dockerfile` (`FROM <image>` + `USER <user>`) when you need a non-root runtime user.
+
+## Verify
+
+```bash
+offrig rig doctor e2b
+```

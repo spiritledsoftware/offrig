@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use offrig_protocol::{MemoryGuardConfig, OomEvent, OomTrigger};
@@ -67,37 +67,94 @@ impl LinuxMemoryPlatform {
     }
 
     fn read_cgroup_v2_usage(&self) -> Option<MemorySample> {
-        let max_raw = fs::read_to_string(self.cgroup_root.join("memory.max")).ok()?;
-        let max_trimmed = max_raw.trim();
-        if max_trimmed == "max" {
-            return None;
-        }
-        let limit_bytes = max_trimmed.parse::<u64>().ok()?;
-        if limit_bytes == 0 {
-            return None;
-        }
-
-        let cur_raw = fs::read_to_string(self.cgroup_root.join("memory.current")).ok()?;
-        let current_bytes = cur_raw.trim().parse::<u64>().ok()?;
-
-        // Subtract clean reclaimable file cache (`inactive_file - file_dirty`).
-        // `shmem`/`tmpfs` live on anonymous LRU lists in Linux cgroup v2, so this
-        // never masks tmpfs or anonymous heap pressure.
-        let stat_raw = fs::read_to_string(self.cgroup_root.join("memory.stat")).unwrap_or_default();
-        let (inactive_file, file_dirty) = parse_memory_stat(&stat_raw);
-        let reclaimable_clean = inactive_file.saturating_sub(file_dirty);
-        let used_bytes = current_bytes.saturating_sub(reclaimable_clean);
-
-        Some(MemorySample {
-            used_bytes,
-            limit_bytes,
-        })
+        let start = resolve_self_cgroup_v2_dir(&self.cgroup_root, &self.proc_root);
+        walk_cgroup_ancestors(&start, &self.cgroup_root, read_cgroup_v2_dir_usage)
     }
 
     fn read_proc_meminfo_usage(&self) -> Option<MemorySample> {
         let raw = fs::read_to_string(self.proc_root.join("meminfo")).ok()?;
         parse_proc_meminfo(&raw)
     }
+}
+
+/// Walk from `start_dir` up through ancestors up to and including `cgroup_root`,
+/// returning the first `Some` produced by `f`.
+pub(crate) fn walk_cgroup_ancestors<T, F>(
+    start_dir: &Path,
+    cgroup_root: &Path,
+    mut f: F,
+) -> Option<T>
+where
+    F: FnMut(&Path) -> Option<T>,
+{
+    let mut dir = start_dir.to_path_buf();
+    loop {
+        if let Some(val) = f(&dir) {
+            return Some(val);
+        }
+        if dir == cgroup_root || !dir.starts_with(cgroup_root) {
+            return None;
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+}
+
+/// Resolve the current process's unified cgroup v2 directory under `cgroup_root`
+/// by parsing the `0::<path>` entry in `<proc_root>/self/cgroup` (`ADR-0019`).
+///
+/// Falls back to `cgroup_root` on missing files, root cgroup (`0::/`), traversal
+/// attempts, or non-existent directories.
+pub(crate) fn resolve_self_cgroup_v2_dir(cgroup_root: &Path, proc_root: &Path) -> PathBuf {
+    let Ok(contents) = fs::read_to_string(proc_root.join("self").join("cgroup")) else {
+        return cgroup_root.to_path_buf();
+    };
+    let Some(rel_raw) = contents.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return cgroup_root.to_path_buf();
+    };
+    let rel = rel_raw.trim().trim_start_matches('/');
+    if rel.is_empty() || rel.contains('\0') {
+        return cgroup_root.to_path_buf();
+    }
+    let mut candidate = cgroup_root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => candidate.push(seg),
+            _ => return cgroup_root.to_path_buf(),
+        }
+    }
+    if candidate.is_dir() {
+        candidate
+    } else {
+        cgroup_root.to_path_buf()
+    }
+}
+
+fn read_cgroup_v2_dir_usage(dir: &Path) -> Option<MemorySample> {
+    let max_raw = fs::read_to_string(dir.join("memory.max")).ok()?;
+    let max_trimmed = max_raw.trim();
+    if max_trimmed == "max" {
+        return None;
+    }
+    let limit_bytes = max_trimmed.parse::<u64>().ok()?;
+    if limit_bytes == 0 {
+        return None;
+    }
+
+    let cur_raw = fs::read_to_string(dir.join("memory.current")).ok()?;
+    let current_bytes = cur_raw.trim().parse::<u64>().ok()?;
+
+    // Subtract clean reclaimable file cache (`inactive_file - file_dirty`).
+    // `shmem`/`tmpfs` live on anonymous LRU lists in Linux cgroup v2, so this
+    // never masks tmpfs or anonymous heap pressure.
+    let stat_raw = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+    let (inactive_file, file_dirty) = parse_memory_stat(&stat_raw);
+    let reclaimable_clean = inactive_file.saturating_sub(file_dirty);
+    let used_bytes = current_bytes.saturating_sub(reclaimable_clean);
+
+    Some(MemorySample {
+        used_bytes,
+        limit_bytes,
+    })
 }
 
 impl MemoryGuardPlatform for LinuxMemoryPlatform {
@@ -834,5 +891,67 @@ mod tests {
         // 2026-12-01T00:00:00Z = 1796083200
         let dt = UNIX_EPOCH + Duration::from_secs(1_796_083_200);
         assert_eq!(format_utc_rfc3339(dt), "2026-12-01T00:00:00Z");
+    }
+
+    #[test]
+    fn resolves_self_cgroup_v2_nested_user_dir_and_walks_ancestors() {
+        let tmp = TempTree::new("cg-v2-self");
+        let cg = tmp.root.join("cgroup");
+        let proc_dir = tmp.root.join("proc");
+        let user_dir = cg.join("user");
+        let child_dir = user_dir.join("leaf");
+        fs::create_dir_all(&child_dir).unwrap();
+        fs::create_dir_all(proc_dir.join("self")).unwrap();
+
+        let mib = 1024 * 1024;
+        // E2B layout: VM root `/sys/fs/cgroup` has no memory.max; `/sys/fs/cgroup/user`
+        // holds memory.max + memory.current + memory.stat; leaf inherits "max".
+        fs::write(proc_dir.join("self/cgroup"), "0::/user/leaf\n").unwrap();
+        fs::write(user_dir.join("memory.max"), format!("{}\n", 896 * mib)).unwrap();
+        fs::write(user_dir.join("memory.current"), format!("{}\n", 400 * mib)).unwrap();
+        fs::write(
+            user_dir.join("memory.stat"),
+            format!("inactive_file {}\nfile_dirty {}\n", 100 * mib, 20 * mib),
+        )
+        .unwrap();
+        fs::write(child_dir.join("memory.max"), "max\n").unwrap();
+        fs::write(child_dir.join("memory.current"), format!("{}\n", 50 * mib)).unwrap();
+
+        assert_eq!(resolve_self_cgroup_v2_dir(&cg, &proc_dir), child_dir);
+
+        // Ancestor walk pairs memory.max with memory.current/memory.stat from the SAME dir (`user`).
+        let plat = LinuxMemoryPlatform::with_roots(cg.clone(), proc_dir.clone(), 4096);
+        let sample = plat.read_memory_usage().unwrap();
+        assert_eq!(sample.limit_bytes, 896 * mib);
+        assert_eq!(sample.used_bytes, 320 * mib);
+
+        // Direct `0::/user` resolves to `/sys/fs/cgroup/user`.
+        fs::write(proc_dir.join("self/cgroup"), "0::/user\n").unwrap();
+        assert_eq!(resolve_self_cgroup_v2_dir(&cg, &proc_dir), user_dir);
+        let sample2 = plat.read_memory_usage().unwrap();
+        assert_eq!(sample2.limit_bytes, 896 * mib);
+        assert_eq!(sample2.used_bytes, 320 * mib);
+
+        // Traversal attempt `0::/../../etc` falls back safely to cgroup_root.
+        fs::write(proc_dir.join("self/cgroup"), "0::/../../etc\n").unwrap();
+        assert_eq!(resolve_self_cgroup_v2_dir(&cg, &proc_dir), cg);
+
+        // Root cgroup `0::/` and missing directory both fall back to cgroup_root.
+        fs::write(proc_dir.join("self/cgroup"), "0::/\n").unwrap();
+        assert_eq!(resolve_self_cgroup_v2_dir(&cg, &proc_dir), cg);
+        fs::write(proc_dir.join("self/cgroup"), "0::/does-not-exist\n").unwrap();
+        assert_eq!(resolve_self_cgroup_v2_dir(&cg, &proc_dir), cg);
+
+        // When no ancestor has finite memory.max, falls back to /proc/meminfo.
+        fs::write(proc_dir.join("self/cgroup"), "0::/user\n").unwrap();
+        fs::write(user_dir.join("memory.max"), "max\n").unwrap();
+        fs::write(
+            proc_dir.join("meminfo"),
+            "MemTotal:        1048576 kB\nMemAvailable:     262144 kB\n",
+        )
+        .unwrap();
+        let meminfo_sample = plat.read_memory_usage().unwrap();
+        assert_eq!(meminfo_sample.limit_bytes, 1024 * mib);
+        assert_eq!(meminfo_sample.used_bytes, 768 * mib);
     }
 }

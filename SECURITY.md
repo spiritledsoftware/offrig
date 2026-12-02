@@ -9,7 +9,7 @@ tab, then **Report a vulnerability**). Please don't open a public issue, pull re
 Include what you can of:
 
 - what the problem is, and what an attacker gains;
-- the `offrig` version (`offrig --version`) or commit, the OS/architecture, and the **Provider** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`);
+- the `offrig` version (`offrig --version`) or commit, the OS/architecture, and the **Provider** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`);
 - steps to reproduce, or a proof of concept;
 - any logs or `offrig doctor` output that help, with private details and credentials removed.
 

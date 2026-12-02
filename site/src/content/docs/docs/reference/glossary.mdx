@@ -8,7 +8,7 @@ description: Canonical domain vocabulary used across offrig's CLI, documentation
 ## Compute
 
 - **Rig:** One configured remote or local compute target (`daytona`, `homelab`, `local`), chosen by default or with `--rig`.
-- **Provider:** The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
+- **Provider:** The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
 - **Sandbox:** One persistent, isolated copy-on-write container or machine bound to a single local **Worktree** on a **Rig**, forked from a **Deps Snapshot** or **Base Snapshot**.
 - **Worker:** The static Linux process (`offrigd`) running inside every **Sandbox** that serves delta sync, **Write-back** tracking, command execution, port forwarding, memory protection, and pre-snapshot secret scans over a single multiplexed stream.
 - **Local daemon:** The lazily auto-started per-user background process (`offrig daemon`) on the developer's machine that holds warm connections to active **Rigs**, watches active **Worktrees**, and coordinates port forwards.
