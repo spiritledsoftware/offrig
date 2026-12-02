@@ -47,8 +47,8 @@ jobs:
           manifest-file: .release-please-manifest.json
 
       # Virtual Cargo workspaces with [workspace.package] use release-type "simple" + TOML
-      # extra-files for Cargo.toml; sync Cargo.lock offline with Cargo itself so `--locked`
-      # checks and `cargo publish --locked` always match the bumped workspace version.
+      # extra-files for Cargo.toml; sync Cargo.lock with Cargo itself (`cargo update --workspace`
+      # updates only workspace members) so `--locked` checks and `cargo publish --locked` match.
       - uses: actions/checkout@v4
         if: steps.release.outputs.pr != ''
         with:
@@ -62,7 +62,7 @@ jobs:
         if: steps.release.outputs.pr != ''
         run: |
           set -euo pipefail
-          cargo update --workspace --offline
+          cargo update --workspace
           if git diff --quiet Cargo.lock; then
             echo "Cargo.lock is already in sync"
             exit 0
