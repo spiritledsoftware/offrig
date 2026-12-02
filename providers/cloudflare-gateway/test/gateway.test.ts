@@ -189,6 +189,17 @@ class FakeContainer implements ContainerHandle {
   }
 
   start(options?: ContainerStartupOptions): void {
+    if (options?.labels) {
+      const encoder = new TextEncoder();
+      for (const [name, value] of Object.entries(options.labels)) {
+        if (encoder.encode(name).byteLength > 16) {
+          throw new Error(`Label names cannot exceed 16 bytes: ${name}`);
+        }
+        if (encoder.encode(value).byteLength > 64) {
+          throw new Error(`Label values cannot exceed 64 bytes: ${name}`);
+        }
+      }
+    }
     if (options) {
       this.starts.push(options);
     }
@@ -265,7 +276,7 @@ class FakeContainer implements ContainerHandle {
           controller.close();
         },
       }),
-      exited: Promise.resolve(handled.exitCode),
+      exitCode: Promise.resolve(handled.exitCode),
     };
   }
 }
@@ -994,7 +1005,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
                 controller.close();
               },
             }),
-            exited: workerExitPromise,
+            exitCode: workerExitPromise,
           },
         };
       }
@@ -1050,7 +1061,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
       }),
       stdout: null,
       stderr: null,
-      exited: new Promise<number>(() => {}),
+      exitCode: new Promise<number>(() => {}),
     };
     entry.doObj.bridgeWebSocketToExec(server, proc, "ws-cap", ring);
     // First 64 KiB enters writer.write and blocks; queueing > 1 MiB afterwards triggers 1008.
@@ -1462,5 +1473,135 @@ describe("Gateway Dockerfile parity with offrig curated base image", () => {
     }
     // Never bake offrigd binary into the Gateway image.
     expect(cfDf).not.toMatch(/COPY[^\n]*offrigd/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. workerd runtime compatibility regressions (label cap + ExecProcess.exitCode)
+// ---------------------------------------------------------------------------
+
+describe("workerd runtime compatibility", () => {
+  it("keeps Container runtime label names within Cloudflare's 16-byte cap on Sandbox and builder starts", async () => {
+    const h = createHarness();
+    const encoder = new TextEncoder();
+
+    // Builder container start for a CuratedDerived base snapshot must respect the 16-byte cap.
+    const snapRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "env-builder-label-cap",
+          mode: "curated_derived",
+          setup: "echo ok",
+        }),
+      }),
+      h.env,
+    );
+    expect(snapRes.status).toBe(202);
+    const pendingSnap = (await snapRes.json()) as SnapshotRecord;
+    const builderEntry = h.sandboxes.get(`builder-${pendingSnap.id}`)!;
+    await builderEntry.doObj.alarm();
+    expect(builderEntry.container.starts.length).toBeGreaterThanOrEqual(1);
+    for (const start of builderEntry.container.starts) {
+      const entries = Object.entries(start.labels ?? {});
+      expect(entries.length).toBeGreaterThan(0);
+      expect(start.labels).toMatchObject({
+        offrig_managed: "true",
+        offrig_kind: "builder",
+        offrig_snap_id: pendingSnap.id.slice(0, 64),
+      });
+      for (const [k, v] of entries) {
+        expect(encoder.encode(k).byteLength, `builder label name ${k}`).toBeLessThanOrEqual(16);
+        expect(encoder.encode(v).byteLength, `builder label value for ${k}`).toBeLessThanOrEqual(64);
+      }
+    }
+
+    // Creating and starting a Sandbox must also keep runtime Container label names <= 16 bytes
+    // while preserving full `dev.offrig.*` labels in RegistryDO.
+    const createRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          snapshot_id: pendingSnap.id,
+          snapshot_tag: pendingSnap.tag,
+          kind: "sandbox",
+          env_hash: "env-builder-label-cap",
+          lock_hash: "",
+          worktree_hash: "wt-label-cap-001",
+          worktree_path: "/tmp/wt",
+          repo_id: "repo-1",
+          repo_slug: "offrig",
+          docker_mode: "off",
+          resources: { cpu: 1, memory_mib: 2048, disk_mib: 4096 },
+        }),
+      }),
+      h.env,
+    );
+    expect(createRes.status).toBe(201);
+    const createdSb = (await createRes.json()) as SandboxRecord;
+    expect(createdSb.labels?.["dev.offrig.managed"]).toBe("true");
+
+    const startRes = await handleGatewayRequest(
+      new Request(`https://gw.example/v1/sandboxes/${createdSb.id}/start`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+    const sbEntry = h.sandboxes.get(createdSb.id)!;
+    expect(sbEntry.container.starts.length).toBeGreaterThanOrEqual(1);
+    for (const start of sbEntry.container.starts) {
+      const entries = Object.entries(start.labels ?? {});
+      expect(entries.length).toBeGreaterThan(0);
+      expect(start.labels).toMatchObject({
+        offrig_managed: "true",
+        offrig_kind: "sandbox",
+        offrig_sb_id: createdSb.id.slice(0, 64),
+      });
+      for (const [k, v] of entries) {
+        expect(encoder.encode(k).byteLength, `sandbox label name ${k}`).toBeLessThanOrEqual(16);
+        expect(encoder.encode(v).byteLength, `sandbox label value for ${k}`).toBeLessThanOrEqual(64);
+      }
+    }
+
+    // FakeContainer mirrors workerd's 16-byte label-name rejection.
+    expect(() =>
+      sbEntry.container.start({
+        image: sbEntry.container.images.base!,
+        labels: { "dev.offrig.managed": "true" },
+      }),
+    ).toThrow(/Label names cannot exceed 16 bytes/);
+  });
+
+  it("reads ExecProcess.exitCode during WebSocket worker teardown", async () => {
+    const h = createHarness();
+    const entry = h.getOrCreateSandbox("sb-exitcode");
+    entry.container.running = true;
+    const server = new FakeWebSocket();
+    const ring = new StderrRingBuffer();
+    let resolveExit!: (code: number) => void;
+    const proc: ExecProcess = {
+      stdin: new WritableStream<Uint8Array>({ write() {} }),
+      stdout: null,
+      stderr: null,
+      exitCode: new Promise<number>((resolve) => {
+        resolveExit = resolve;
+      }),
+    };
+    entry.doObj.bridgeWebSocketToExec(server, proc, "ws-exitcode", ring);
+    resolveExit(42);
+    await Promise.all(entry.waitUntils);
+    expect(server.closedWith?.code).toBe(1011);
+    expect(server.closedWith?.reason).toContain("worker exited (42)");
   });
 });
