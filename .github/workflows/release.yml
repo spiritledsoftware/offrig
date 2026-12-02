@@ -62,7 +62,7 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The tag's commit; a pull request's own (inputs.tag is empty).
           ref: ${{ inputs.tag }}
@@ -154,7 +154,7 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
@@ -200,12 +200,12 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: worker-linux-${{ matrix.arch }}
           path: worker-out/offrigd-linux-${{ matrix.arch }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
           path: cli-out/offrig
@@ -224,7 +224,7 @@ jobs:
             expected_arch: x86_64
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
@@ -248,7 +248,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           TARGET: ${{ matrix.target }}
           EXPECTED_ARCH: ${{ matrix.expected_arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
           path: cli-out/offrig
@@ -275,7 +275,7 @@ jobs:
             targets: "aarch64-apple-darwin x86_64-apple-darwin"
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
           sparse-checkout: |
@@ -283,15 +283,15 @@ jobs:
             LICENSE
             README.md
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: worker-linux-aarch64
           path: workers
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: worker-linux-x86_64
           path: workers
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: cli-*
           path: clis
@@ -375,7 +375,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGETS: ${{ matrix.targets }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.artifact_id }}
           path: dist/
@@ -390,10 +390,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: archive-*
           merge-multiple: true
@@ -412,7 +412,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
       - name: Attest build provenance
         if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/offrig-*.tar.gz
@@ -457,7 +457,7 @@ jobs:
     if: needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
