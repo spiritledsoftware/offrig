@@ -15,7 +15,7 @@ Cloning and running commands in an unfamiliar repository should never let a chec
 
 Checked-in `<worktree>/offrig.toml` files are enforced against three hard rules:
 
-1. **No local secret resolver execution:** A repository `offrig.toml` may never define `[secrets.<NAME>]` with `cmd = [...]` or `file = ...` resolvers. Only user-local layers (`config.toml` or `offrig.local.toml`) can declare secret sources; `offrig.toml` can only reference required secret names.
+1. **No user-local sections in checked-in config:** A repository `offrig.toml` may never define `[secrets.*]` (including `env`, `file`, or `cmd` resolvers), `[rigs.*]`, `[git]`, `[shim]`, or `allow_host_docker`. Only user-local layers (`config.toml` or gitignored `offrig.local.toml`) may declare secret resolvers, **Rigs**, git credential host opt-ins, or **Shim** routing; `offrig.toml` can only reference required secret names via `[run] secrets = [...]`.
 2. **No Worktree root escapes:** `[sync].include` and **Write-back** paths cannot traverse outside the local **Worktree** root (`..` traversal and escaping symlinks are rejected).
 3. **No host Docker socket opt-in:** `run.docker = "host"` is rejected unless the target **Rig** explicitly sets `allow_host_docker = true` in user-global `config.toml` (`offrig rig add ... --allow-host-docker`).
 
@@ -44,7 +44,7 @@ Secret values are resolved locally at execution time, streamed over the encrypte
 
 ## Ephemeral git credential RPC
 
-Private git dependencies (`cargo`, `go`, `npm`) can authenticate inside a **Sandbox** without copying your `~/.ssh` keys or `.netrc` onto the remote host. `offrig` proxies git credential requests over the multiplexed **Worker** stream back to your laptop's credential helper on demand.
+Private git dependencies (`cargo`, `go`, `npm`) can authenticate inside a **Sandbox** without copying your `~/.ssh` keys or `.netrc` onto the remote **Rig**. Opt in per hostname in user-local `~/.config/offrig/config.toml` or `offrig.local.toml` (`[git] credential_hosts = ["github.com"]`), and `offrig` proxies git credential requests for those hosts over the multiplexed **Worker** stream back to your laptop's credential helper on demand.
 
 ## Pre-snapshot `ctime` secret scan
 

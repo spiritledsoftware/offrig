@@ -2,4 +2,3 @@ dist/
 .astro/
 .alchemy/
 node_modules/
-public/install.sh

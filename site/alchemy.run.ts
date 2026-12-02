@@ -17,6 +17,9 @@ export default Alchemy.Stack(
       rootDir: ".",
       sessionKVBindingName: false,
       prerenderEnvironment: "node",
+      assets: {
+        notFoundHandling: "404-page",
+      },
       domain: isProd
         ? {
             name: "offrig.dev",
@@ -31,7 +34,6 @@ export default Alchemy.Stack(
         include: [
           "src/**",
           "public/**",
-          "scripts/**",
           "astro.config.mjs",
           "package.json",
           "../install.sh",

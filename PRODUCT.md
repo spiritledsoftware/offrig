@@ -14,7 +14,7 @@ Astro + Starlight in `site/` (using `npm`), deployed to Cloudflare via [Alchemy]
 
 Two co-equal primary audiences arriving at `offrig.dev`:
 
-1. **Solo and team developers offloading heavy builds and tests** — working on macOS or Linux laptops who want fast, snapshotted remote execution on their own Docker/SSH machines or cloud sandboxes without giving up their local editor, git state, or checkout.
+1. **Solo and team developers offloading heavy builds and tests** — working on macOS or Linux laptops who want fast, snapshotted remote execution on their own Docker/SSH machines or cloud sandboxes without giving up their local editor, git state, or **Worktree**.
 2. **Developers running parallel coding agents across git Worktrees** — whose laptops bog down under concurrent builds and test suites and who need isolated per-**Worktree** **Sandboxes**, machine-readable output (`--json`, `--report-file`), or opt-in load-aware **Shims** that spill work to remote **Rigs** transparently.
 
 ## Product Purpose

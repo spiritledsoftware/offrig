@@ -4,9 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "sync:install": "node scripts/sync-install.mjs",
-    "dev": "npm run sync:install && astro dev",
-    "build": "npm run sync:install && astro build",
+    "dev": "astro dev",
+    "build": "astro build",
     "preview": "astro preview",
     "check": "astro check",
     "typecheck": "tsc --noEmit",

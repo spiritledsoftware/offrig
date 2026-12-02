@@ -58,6 +58,9 @@ env = "NPM_TOKEN"
 [secrets.OP_SECRET]
 cmd = ["op", "read", "op://Dev/App/token"]
 
+[git]
+credential_hosts = ["github.com"]
+
 [shim.routing]
 max_local_concurrent = 2
 max_load_ratio = 0.75
@@ -109,6 +112,9 @@ Add `offrig.local.toml` to `.gitignore` to pin a personal **Rig** or local secre
 
 ```toml
 rig = "homelab"
+
+[git]
+credential_hosts = ["github.com"]
 
 [secrets.STRIPE_TEST_KEY]
 file = "~/.secrets/stripe-test.key"

@@ -74,7 +74,7 @@
       "refersTo": "button-coral-cta",
       "description": "Primary coral-vermilion action button used on cobalt closing band.",
       "html": "<a href=\"#\" class=\"ds-btn-coral\">Quickstart →</a>",
-      "css": ".ds-btn-coral { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 6px; background: #ff4f38; color: #ffffff; font-weight: 700; font-size: 15px; text-decoration: none; transition: opacity 140ms ease; } .ds-btn-coral:hover { opacity: 0.9; } .ds-btn-coral:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }"
+      "css": ".ds-btn-coral { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 6px; background: #ff4f38; color: #101319; font-weight: 700; font-size: 15px; text-decoration: none; transition: opacity 140ms ease; } .ds-btn-coral:hover { opacity: 0.9; } .ds-btn-coral:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }"
     },
     {
       "name": "Cantilevered Strata Brand Lockup",

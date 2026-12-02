@@ -43,7 +43,7 @@ Flags before `<COMMAND>` (or `--`) belong to `offrig`; every token from `<COMMAN
 | `--json[=summary\|stream]` | Emit structured `schema_version: 1` JSON summary or NDJSON stream. |
 | `--report-file <PATH>` | Stream normal output while writing JSON summary envelope to `<PATH>`. |
 | `-t, --tty` / `-T, --no-tty` | Force or disable remote PTY allocation. |
-| `--isolated` | Fork an ephemeral **Sandbox** from Layer 1/0 and delete it on exit. |
+| `--isolated` | Fork an ephemeral **Sandbox** from the **Deps** or **Base Snapshot** and delete it on exit. |
 | `--recreate` | Reset persistent **Sandbox** from current **Base**/**Deps Snapshot** first. |
 | `--ro` | Skip automatic **Write-back** after the **Run**. |
 | `--pull <GLOB>` | Pull matching remote paths back after the **Run** (repeatable; works with `--ro`). |

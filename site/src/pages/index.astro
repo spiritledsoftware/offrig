@@ -1035,9 +1035,10 @@ const providers = [
 
         .install-code {
           font-size: 0.78rem;
-          overflow-x: auto;
-          text-overflow: clip;
-          scrollbar-width: none;
+          white-space: normal;
+          overflow-wrap: anywhere;
+          line-height: 1.45;
+          overflow: visible;
         }
 
         .r-quickstart-cta {
@@ -1099,15 +1100,7 @@ const providers = [
         }
       }
 
-      @media (prefers-reduced-motion: reduce) {
-        *, *::before, *::after {
-          animation-duration: 0.01ms !important;
-          animation-iteration-count: 1 !important;
-          transition-duration: 0.01ms !important;
-          scroll-behavior: auto !important;
-        }
 
-      }
     </style>
   </head>
   <body>

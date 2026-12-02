@@ -9,7 +9,7 @@ Every **Rig** in `offrig` is backed by a **Provider**. Because there is no hoste
 | --- | --- | --- | --- | --- | --- |
 | [`local`](/docs/providers/local/) | Local Docker, OrbStack, or Podman | Built-in (`offrig rig add local --provider local`) | `30m` | Yes | Yes (`dind` & opt-in `host`) |
 | [`ssh`](/docs/providers/ssh/) | Your Linux host over OpenSSH `-W` | `offrig rig add box --provider ssh --host user@host` | `15m` | Yes | Yes (`dind` & opt-in `host`) |
-| [`daytona`](/docs/providers/daytona/) | Managed Daytona cloud Sandboxes | `offrig rig add cloud --provider daytona` | `15m` | Yes | Provider-managed |
+| [`daytona`](/docs/providers/daytona/) | Managed Daytona cloud Sandboxes | `offrig rig add cloud --provider daytona` | `15m` | Yes | Yes (`dind`) |
 | [`boat`](/docs/providers/boat/) | `boat.dev` KVM microVMs | `offrig rig add vm --provider boat` | `15m` (up to `30d` / `0`) | Curated / setup | Yes |
 | [`cloudflare`](/docs/providers/cloudflare/) | Self-hosted Cloudflare Containers Gateway | `offrig rig deploy edge --provider cloudflare` | `2m` | No (use `packages` / `mise` / `setup`) | Yes (`dind`, `--network=host`) |
 
