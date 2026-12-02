@@ -507,9 +507,16 @@ async fn auth_and_account_resolution_handles_headless_tty_login_and_multi_accoun
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
+struct MockUploadSession {
+    data: Vec<u8>,
+    first_chunk_len: Option<usize>,
+    saw_short_final_chunk: bool,
+}
+
+#[derive(Default)]
 struct MockDestRegistryState {
     blobs: HashMap<String, Vec<u8>>,
-    uploads: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, MockUploadSession>,
     manifests: HashMap<String, (String, Vec<u8>)>,
     patch_chunks: Vec<usize>,
     head_hits: usize,
@@ -614,6 +621,17 @@ async fn spawn_mock_dest_registry(
     Arc<Mutex<MockDestRegistryState>>,
     tokio::task::JoinHandle<()>,
 ) {
+    spawn_mock_dest_registry_with_limits(min_chunk_bytes, None).await
+}
+
+async fn spawn_mock_dest_registry_with_limits(
+    min_chunk_bytes: usize,
+    max_chunk_bytes: Option<usize>,
+) -> (
+    String,
+    Arc<Mutex<MockDestRegistryState>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://127.0.0.1:{}", addr.port());
@@ -664,30 +682,77 @@ async fn spawn_mock_dest_registry(
                         .lock()
                         .unwrap()
                         .uploads
-                        .insert(uid.clone(), Vec::new());
+                        .insert(uid.clone(), MockUploadSession::default());
                     let loc = format!("{path}{uid}");
                     let min_str = min_chunk_bytes.to_string();
-                    write_http_response(
-                        &mut stream,
-                        202,
-                        &[
-                            ("Location", loc.as_str()),
-                            ("oci-chunk-min-length", min_str.as_str()),
-                        ],
-                        b"",
-                    )
-                    .await;
+                    let max_str = max_chunk_bytes.map(|m| m.to_string());
+                    let mut resp_headers = vec![
+                        ("Location", loc.as_str()),
+                        ("oci-chunk-min-length", min_str.as_str()),
+                    ];
+                    if let Some(ref max_val) = max_str {
+                        resp_headers.push(("oci-chunk-max-length", max_val.as_str()));
+                    }
+                    write_http_response(&mut stream, 202, &resp_headers, b"").await;
                     return;
                 }
 
                 if method == "PATCH" && path.contains("/blobs/uploads/") {
                     let uid = path.rsplit('/').next().unwrap().to_string();
-                    {
+                    // Enforce Cloudflare R2 multipart upload invariants:
+                    // every non-final PATCH must equal the established part size `P`
+                    // (`min_chunk_bytes <= P <= max_chunk_bytes`), and the final PATCH must
+                    // satisfy `1 <= len <= P` with no further PATCHes after a short final chunk.
+                    let range_err = {
                         let mut g = state.lock().unwrap();
-                        g.patch_chunks.push(body.len());
-                        g.uploads.entry(uid).or_default().extend_from_slice(&body);
+                        let len = body.len();
+                        let session = g.uploads.entry(uid).or_default();
+                        let invalid = len == 0
+                            || max_chunk_bytes.is_some_and(|max| len > max)
+                            || session.saw_short_final_chunk
+                            || match session.first_chunk_len {
+                                Some(part_size) => {
+                                    if len > part_size {
+                                        true
+                                    } else {
+                                        if len < part_size {
+                                            session.saw_short_final_chunk = true;
+                                        }
+                                        false
+                                    }
+                                }
+                                None => {
+                                    if len < min_chunk_bytes {
+                                        session.saw_short_final_chunk = true;
+                                    }
+                                    session.first_chunk_len = Some(len);
+                                    false
+                                }
+                            };
+                        if !invalid {
+                            session.data.extend_from_slice(&body);
+                            g.patch_chunks.push(len);
+                        }
+                        invalid
+                    };
+                    if range_err {
+                        write_http_response(
+                            &mut stream,
+                            416,
+                            &[("Location", path)],
+                            b"{\"errors\":[{\"code\":\"RANGE_ERROR\",\"message\":\"invalid chunk size for current upload state\"}]}",
+                        )
+                        .await;
+                        return;
                     }
                     write_http_response(&mut stream, 202, &[("Location", path)], b"").await;
+                    return;
+                }
+
+                if method == "DELETE" && path.contains("/blobs/uploads/") {
+                    let uid = path.rsplit('/').next().unwrap().to_string();
+                    state.lock().unwrap().uploads.remove(&uid);
+                    write_http_response(&mut stream, 204, &[], b"").await;
                     return;
                 }
 
@@ -703,6 +768,7 @@ async fn spawn_mock_dest_registry(
                         .unwrap()
                         .uploads
                         .remove(&uid)
+                        .map(|s| s.data)
                         .unwrap_or_default();
                     assembled.extend_from_slice(&body);
                     assert_eq!(sha256_digest(&assembled), digest);
@@ -806,7 +872,7 @@ async fn write_http_response(
 async fn reqwest_oci_mirror_unwraps_index_streams_chunks_verifies_sha256_and_dedups() {
     let config_bytes = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
     let config_digest = sha256_digest(&config_bytes);
-    // 25 KiB layer with min_chunk=4 KiB, patch_chunk=8 KiB -> watermark=12 KiB -> 2 PATCH chunks + empty PUT.
+    // 25 KiB layer with min_chunk=4 KiB, patch_chunk=8 KiB -> 3 x 8 KiB + 1 KiB final PATCH + empty PUT.
     let big_layer: Vec<u8> = (0..(25 * 1024)).map(|i| (i % 251) as u8).collect();
     let big_layer_digest = sha256_digest(&big_layer);
 
@@ -889,9 +955,14 @@ async fn reqwest_oci_mirror_unwraps_index_streams_chunks_verifies_sha256_and_ded
         let g = dest_state.lock().unwrap();
         assert!(g.basic_auth_seen);
         assert!(g.manifests.contains_key(&manifest_digest));
-        // Every PATCH chunk must be >= min_chunk (4 KiB).
-        assert!(g.patch_chunks.len() >= 2, "chunks={:?}", g.patch_chunks);
-        assert!(g.patch_chunks.iter().all(|&c| c >= 4 * 1024));
+        // Cloudflare R2 requires uniform non-final PATCH chunks of `patch_chunk` (8 KiB)
+        // and a final PATCH <= `patch_chunk` (1 KiB).
+        assert_eq!(
+            g.patch_chunks,
+            vec![8 * 1024, 8 * 1024, 8 * 1024, 1024],
+            "chunks={:?}",
+            g.patch_chunks
+        );
     }
 
     // Second mirror run hits HEAD dedup for both blobs and skips upload.
@@ -903,6 +974,110 @@ async fn reqwest_oci_mirror_unwraps_index_streams_chunks_verifies_sha256_and_ded
     assert_eq!(second.blobs_skipped, 2);
     assert_eq!(dest_state.lock().unwrap().head_hits, 2);
 
+    src_handle.abort();
+    dest_handle.abort();
+}
+
+#[tokio::test]
+async fn reqwest_oci_mirror_handles_exact_multiple_and_max_chunk_length_clamping() {
+    let config_bytes = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+    let config_digest = sha256_digest(&config_bytes);
+    // Exact multiple of clamped 6 KiB chunk size (12 KiB) + non-multiple (15 KiB) -> [6K, 6K] and [6K, 6K, 3K].
+    let exact_layer: Vec<u8> = (0..(12 * 1024)).map(|i| (i % 241) as u8).collect();
+    let exact_digest = sha256_digest(&exact_layer);
+    let tail_layer: Vec<u8> = (0..(15 * 1024)).map(|i| ((i * 7) % 239) as u8).collect();
+    let tail_digest = sha256_digest(&tail_layer);
+
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": config_digest,
+            "size": config_bytes.len()
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": exact_digest,
+                "size": exact_layer.len()
+            },
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": tail_digest,
+                "size": tail_layer.len()
+            }
+        ]
+    }))
+    .unwrap();
+    let manifest_digest = sha256_digest(&manifest_bytes);
+
+    let index_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": manifest_digest,
+            "size": manifest_bytes.len(),
+            "platform": { "os": "linux", "architecture": "amd64" }
+        }]
+    }))
+    .unwrap();
+    let index_digest = sha256_digest(&index_bytes);
+
+    let mut blobs = HashMap::new();
+    blobs.insert(config_digest.clone(), config_bytes);
+    blobs.insert(exact_digest.clone(), exact_layer);
+    blobs.insert(tail_digest.clone(), tail_layer);
+
+    let (src_host, src_handle) = spawn_mock_source_registry(
+        index_bytes,
+        index_digest.clone(),
+        manifest_bytes,
+        manifest_digest.clone(),
+        blobs,
+    )
+    .await;
+    // Server advertises min=4 KiB, max=6 KiB while client prefers patch_chunk=8 KiB -> clamps to 6 KiB.
+    let (dest_base, dest_state, dest_handle) =
+        spawn_mock_dest_registry_with_limits(4 * 1024, Some(6 * 1024)).await;
+
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    wrangler.state.lock().unwrap().registry_credentials = Some(RegistryCredentials {
+        account_id: acct.to_string(),
+        registry_host: "registry.cloudflare.com".to_string(),
+        username: "v1".to_string(),
+        password: SecretValue::new("cf-temp-pass".to_string()),
+    });
+
+    let mirror = ReqwestOciMirror::for_local_test(dest_base, 4 * 1024, 8 * 1024);
+    let src_ref = format!("{src_host}/org/base@{index_digest}");
+
+    let res = mirror
+        .mirror_to_cloudflare(&src_ref, acct, &wrangler)
+        .await
+        .unwrap();
+    assert_eq!(res.blobs_uploaded, 3);
+    assert_eq!(
+        dest_state.lock().unwrap().patch_chunks,
+        vec![6 * 1024, 6 * 1024, 6 * 1024, 6 * 1024, 3 * 1024]
+    );
+
+    // Server advertising `oci-chunk-max-length` smaller than `min_chunk` must fail cleanly.
+    let (bad_dest_base, _bad_state, bad_dest_handle) =
+        spawn_mock_dest_registry_with_limits(4 * 1024, Some(2 * 1024)).await;
+    let bad_mirror = ReqwestOciMirror::for_local_test(bad_dest_base, 4 * 1024, 8 * 1024);
+    let err = bad_mirror
+        .mirror_to_cloudflare(&src_ref, acct, &wrangler)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("oci-chunk-max-length"),
+        "unexpected error: {err}"
+    );
+
+    bad_dest_handle.abort();
     src_handle.abort();
     dest_handle.abort();
 }
