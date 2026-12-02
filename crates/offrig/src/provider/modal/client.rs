@@ -138,6 +138,28 @@ type ActiveStdinStream = (
     tokio::task::JoinHandle<Result<TaskExecStdinWriteStreamResponse, Status>>,
 );
 
+/// RAII guard that aborts a spawned background task if the owning future returns
+/// early or is cancelled.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(mut self) -> tokio::task::JoinHandle<T> {
+        self.0.take().expect("AbortOnDrop handle already taken")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Control-plane client for `modal.client.ModalClient` + presigned Volume v2 HTTP transfers.
 pub struct ModalControlClient {
     primary_url: String,
@@ -255,8 +277,9 @@ impl ModalControlClient {
                         Ok(p)
                     }
                     Err(fb_err) => Err(ProviderError::DaemonUnreachable(format!(
-                        "{}; fallback `{FALLBACK_MODAL_SERVER_URL}` also failed: {fb_err}",
-                        self.redact(&primary_err.to_string())
+                        "{}; fallback `{FALLBACK_MODAL_SERVER_URL}` also failed: {}",
+                        self.redact(&primary_err.to_string()),
+                        self.redact(&fb_err.to_string())
                     ))),
                 }
             }
@@ -326,28 +349,59 @@ impl ModalControlClient {
 
     /// Fetch a fresh control-plane JWT via `AuthTokenGet` and cache it in memory.
     pub async fn fetch_auth_token(&self) -> Result<String, Status> {
-        let plane = self
-            .get_plane()
-            .await
-            .map_err(|e| Status::unavailable(e.to_string()))?;
-        let mut grpc = tonic::client::Grpc::new(plane.channel.clone())
-            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
-        grpc.ready()
-            .await
-            .map_err(|e| Status::unavailable(format!("Modal channel not ready: {e}")))?;
+        let mut tried_fallback = false;
+        loop {
+            let plane = self
+                .get_plane()
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            let mut grpc = tonic::client::Grpc::new(plane.channel.clone())
+                .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
+            if let Err(err) = grpc.ready().await {
+                if !tried_fallback
+                    && self
+                        .switch_to_fallback_if_available()
+                        .await
+                        .unwrap_or(false)
+                {
+                    tried_fallback = true;
+                    continue;
+                }
+                return Err(Status::unavailable(format!(
+                    "Modal channel not ready: {err}"
+                )));
+            }
 
-        let mut req = Request::new(AuthTokenGetRequest {});
-        self.apply_base_headers(&mut req, &plane.host)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        req.set_timeout(self.rpc_timeout.min(Duration::from_secs(30)));
+            let mut req = Request::new(AuthTokenGetRequest {});
+            self.apply_base_headers(&mut req, &plane.host)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            req.set_timeout(self.rpc_timeout.min(Duration::from_secs(30)));
 
-        let path = PathAndQuery::from_static("/modal.client.ModalClient/AuthTokenGet");
-        let codec: ProstCodec<AuthTokenGetRequest, AuthTokenGetResponse> = ProstCodec::default();
-        let resp = grpc.unary(req, path, codec).await?.into_inner();
-        let cached = CachedJwt::from_token(resp.token.clone(), 5, 10);
-        *self.auth_jwt.lock().await = Some(cached);
-        Ok(resp.token)
+            let path = PathAndQuery::from_static("/modal.client.ModalClient/AuthTokenGet");
+            let codec: ProstCodec<AuthTokenGetRequest, AuthTokenGetResponse> =
+                ProstCodec::default();
+            match grpc.unary(req, path, codec).await {
+                Ok(resp) => {
+                    let token = resp.into_inner().token;
+                    let cached = CachedJwt::from_token(token.clone(), 5, 10);
+                    *self.auth_jwt.lock().await = Some(cached);
+                    return Ok(token);
+                }
+                Err(status)
+                    if status.code() == Code::Unavailable
+                        && !tried_fallback
+                        && self
+                            .switch_to_fallback_if_available()
+                            .await
+                            .unwrap_or(false) =>
+                {
+                    tried_fallback = true;
+                    continue;
+                }
+                Err(status) => return Err(status),
+            }
+        }
     }
 
     async fn get_auth_jwt(&self, force_refresh: bool) -> Result<String, Status> {
@@ -470,33 +524,66 @@ impl ModalControlClient {
         timeout: Duration,
     ) -> Result<tonic::Streaming<Resp>, Status>
     where
-        Req: Message + Default + 'static,
+        Req: Message + Default + Clone + 'static,
         Resp: Message + Default + 'static,
     {
-        let jwt = self.get_auth_jwt(false).await?;
-        let plane = self
-            .get_plane()
-            .await
-            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let mut auth_refreshed = false;
+        let mut retry_attempt: u32 = 0;
 
-        let mut grpc = tonic::client::Grpc::new(plane.channel.clone())
-            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
-        grpc.ready()
-            .await
-            .map_err(|e| Status::unavailable(format!("Modal channel not ready: {e}")))?;
+        loop {
+            let jwt = self.get_auth_jwt(false).await?;
+            let plane = self
+                .get_plane()
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
 
-        let mut req = Request::new(body);
-        self.apply_base_headers(&mut req, &plane.host)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        if let Ok(val) = MetadataValue::try_from(jwt.as_str()) {
-            req.metadata_mut().insert("x-modal-auth-token", val);
+            let mut grpc = tonic::client::Grpc::new(plane.channel.clone())
+                .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
+            if let Err(err) = grpc.ready().await {
+                if retry_attempt < MAX_RETRY_ATTEMPTS {
+                    retry_attempt += 1;
+                    let _ = self.switch_to_fallback_if_available().await;
+                    tokio::time::sleep(Duration::from_millis(150 * u64::from(retry_attempt))).await;
+                    continue;
+                }
+                return Err(Status::unavailable(format!(
+                    "Modal channel not ready: {err}"
+                )));
+            }
+
+            let mut req = Request::new(body.clone());
+            self.apply_base_headers(&mut req, &plane.host)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if let Ok(val) = MetadataValue::try_from(jwt.as_str()) {
+                req.metadata_mut().insert("x-modal-auth-token", val);
+            }
+            req.set_timeout(timeout);
+
+            let path = PathAndQuery::from_static(rpc_path);
+            let codec: ProstCodec<Req, Resp> = ProstCodec::default();
+            match grpc.server_streaming(req, path, codec).await {
+                Ok(resp) => return Ok(resp.into_inner()),
+                Err(status) if status.code() == Code::Unauthenticated && !auth_refreshed => {
+                    auth_refreshed = true;
+                    *self.auth_jwt.lock().await = None;
+                    let _ = self.get_auth_jwt(true).await?;
+                    continue;
+                }
+                Err(status)
+                    if status.code() == Code::Unavailable && retry_attempt < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_attempt += 1;
+                    if retry_attempt == 1 {
+                        let _ = self.switch_to_fallback_if_available().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200 * (1u64 << (retry_attempt - 1))))
+                        .await;
+                    continue;
+                }
+                Err(status) => return Err(status),
+            }
         }
-        req.set_timeout(timeout);
-
-        let path = PathAndQuery::from_static(rpc_path);
-        let codec: ProstCodec<Req, Resp> = ProstCodec::default();
-        Ok(grpc.server_streaming(req, path, codec).await?.into_inner())
     }
 
     // -----------------------------------------------------------------------
@@ -549,6 +636,7 @@ impl ModalControlClient {
 
         let mut logs = String::new();
         let mut last_entry_id = String::new();
+        let mut transient_errs: u32 = 0;
         let deadline = Instant::now() + build_timeout;
         loop {
             let now = Instant::now();
@@ -561,7 +649,7 @@ impl ModalControlClient {
             }
             let remaining = deadline.saturating_duration_since(now);
             let chunk_secs = remaining.as_secs_f32().clamp(1.0, 55.0);
-            let mut stream: tonic::Streaming<ImageJoinStreamingResponse> = self
+            let mut stream: tonic::Streaming<ImageJoinStreamingResponse> = match self
                 .server_streaming(
                     "/modal.client.ModalClient/ImageJoinStreaming",
                     ImageJoinStreamingRequest {
@@ -573,17 +661,48 @@ impl ModalControlClient {
                     Duration::from_secs((chunk_secs as u64).saturating_add(30)),
                 )
                 .await
-                .map_err(|s| {
-                    ProviderError::ImageBuild(format!(
+            {
+                Ok(s) => s,
+                Err(st)
+                    if matches!(st.code(), Code::Unavailable | Code::DeadlineExceeded)
+                        && transient_errs < MAX_RETRY_ATTEMPTS =>
+                {
+                    transient_errs += 1;
+                    tokio::time::sleep(Duration::from_millis(200 * (1u64 << (transient_errs - 1))))
+                        .await;
+                    continue;
+                }
+                Err(s) => {
+                    return Err(ProviderError::ImageBuild(format!(
                         "Modal ImageJoinStreaming failed: {}",
                         self.redact(&s.to_string())
-                    ))
-                })?;
+                    )));
+                }
+            };
 
             while let Some(item) = stream.next().await {
                 let msg = match item {
-                    Ok(m) => m,
+                    Ok(m) => {
+                        transient_errs = 0;
+                        m
+                    }
                     Err(st) if st.code() == Code::DeadlineExceeded => break,
+                    Err(st)
+                        if matches!(st.code(), Code::Unavailable | Code::Unauthenticated)
+                            && transient_errs < MAX_RETRY_ATTEMPTS =>
+                    {
+                        transient_errs += 1;
+                        if st.code() == Code::Unauthenticated {
+                            *self.auth_jwt.lock().await = None;
+                        } else {
+                            let _ = self.switch_to_fallback_if_available().await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(
+                            200 * (1u64 << (transient_errs - 1)),
+                        ))
+                        .await;
+                        break;
+                    }
                     Err(st) => {
                         return Err(ProviderError::ImageBuild(format!(
                             "Modal ImageJoinStreaming stream error: {}",
@@ -817,7 +936,11 @@ impl ModalControlClient {
             .await
             .map_err(|st| map_volume_grpc_err(st, path, |s| self.redact(s)))?;
 
-        let mut out = Vec::with_capacity(resp.size as usize);
+        let mut out = Vec::with_capacity(
+            usize::try_from(resp.size)
+                .unwrap_or(0)
+                .min(16 * 1024 * 1024),
+        );
         for url in resp.get_urls {
             let get_resp = self.http.get(&url).send().await.map_err(|err| {
                 ProviderError::Transport(format!(
@@ -1126,6 +1249,7 @@ impl TcrClient {
         &self,
         exec_id: &str,
         offset: u64,
+        force_refresh: bool,
     ) -> Result<
         (
             mpsc::Sender<TaskExecStdinWriteStreamRequest>,
@@ -1133,7 +1257,7 @@ impl TcrClient {
         ),
         Status,
     > {
-        let auth = self.bearer_header(false).await?;
+        let auth = self.bearer_header(force_refresh).await?;
         let mut grpc = tonic::client::Grpc::new(self.channel.clone())
             .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
             .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
@@ -1255,47 +1379,78 @@ impl TcrClient {
 
         let tcr_out = self.clone();
         let eid_out = exec_id.clone();
-        let stdout_task = tokio::spawn(async move {
+        let stdout_task = AbortOnDrop::new(tokio::spawn(async move {
             read_stdio_to_end(&tcr_out, &eid_out, TASK_EXEC_FD_STDOUT).await
-        });
+        }));
 
         let tcr_err = self.clone();
         let eid_err = exec_id.clone();
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
             read_stdio_to_end(&tcr_err, &eid_err, TASK_EXEC_FD_STDERR).await
-        });
+        }));
 
         if let Some(bytes) = stdin_data {
-            let (tx, handle) = self.open_stdin_stream(&exec_id, 0).await.map_err(|st| {
-                ProviderError::Transport(format!(
-                    "Modal TaskExecStdinWriteStream failed: {}",
-                    self.control.redact(&st.to_string())
-                ))
-            })?;
-            for chunk in bytes.chunks(DUPLEX_BUF_BYTES) {
-                tx.send(TaskExecStdinWriteStreamRequest {
-                    payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
-                })
-                .await
-                .map_err(|_| {
-                    ProviderError::Transport("Modal TCR stdin stream closed unexpectedly".into())
-                })?;
+            let mut refreshed = false;
+            loop {
+                let (tx, handle) = self
+                    .open_stdin_stream(&exec_id, 0, refreshed)
+                    .await
+                    .map_err(|st| {
+                        ProviderError::Transport(format!(
+                            "Modal TaskExecStdinWriteStream failed: {}",
+                            self.control.redact(&st.to_string())
+                        ))
+                    })?;
+                let handle_guard = AbortOnDrop::new(handle);
+                let mut send_failed = false;
+                for chunk in bytes.chunks(DUPLEX_BUF_BYTES) {
+                    if tx
+                        .send(TaskExecStdinWriteStreamRequest {
+                            payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if !send_failed
+                    && tx
+                        .send(TaskExecStdinWriteStreamRequest {
+                            payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
+                        })
+                        .await
+                        .is_err()
+                {
+                    send_failed = true;
+                }
+                drop(tx);
+                let handle = handle_guard.disarm();
+                match handle.await {
+                    Ok(Ok(_)) if !send_failed => break,
+                    Ok(Err(st)) if st.code() == Code::Unauthenticated && !refreshed => {
+                        refreshed = true;
+                        continue;
+                    }
+                    Ok(Err(st)) => {
+                        return Err(ProviderError::Transport(format!(
+                            "Modal TCR stdin stream error: {}",
+                            self.control.redact(&st.to_string())
+                        )));
+                    }
+                    Ok(Ok(_)) => {
+                        return Err(ProviderError::Transport(
+                            "Modal TCR stdin stream closed unexpectedly".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(ProviderError::Transport(format!(
+                            "Modal TCR stdin join failed: {e}"
+                        )));
+                    }
+                }
             }
-            tx.send(TaskExecStdinWriteStreamRequest {
-                payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
-            })
-            .await
-            .map_err(|_| ProviderError::Transport("Modal TCR stdin EOF send failed".into()))?;
-            drop(tx);
-            handle
-                .await
-                .map_err(|e| ProviderError::Transport(format!("Modal TCR stdin join failed: {e}")))?
-                .map_err(|st| {
-                    ProviderError::Transport(format!(
-                        "Modal TCR stdin stream error: {}",
-                        self.control.redact(&st.to_string())
-                    ))
-                })?;
         } else {
             let _: TaskExecStdinWriteResponse = self
                 .unary(
@@ -1335,24 +1490,40 @@ impl TcrClient {
                 ))
             })?;
 
-        let stdout = stdout_task
-            .await
-            .map_err(|e| ProviderError::Transport(format!("Modal stdout task failed: {e}")))?
-            .map_err(|st| {
-                ProviderError::Transport(format!(
-                    "Modal stdout stream failed: {}",
-                    self.control.redact(&st.to_string())
-                ))
-            })?;
-        let stderr = stderr_task
-            .await
-            .map_err(|e| ProviderError::Transport(format!("Modal stderr task failed: {e}")))?
-            .map_err(|st| {
-                ProviderError::Transport(format!(
-                    "Modal stderr stream failed: {}",
-                    self.control.redact(&st.to_string())
-                ))
-            })?;
+        let mut stdout_handle = stdout_task.disarm();
+        let stdout = match tokio::time::timeout(Duration::from_secs(10), &mut stdout_handle).await {
+            Ok(joined) => joined
+                .map_err(|e| ProviderError::Transport(format!("Modal stdout task failed: {e}")))?
+                .map_err(|st| {
+                    ProviderError::Transport(format!(
+                        "Modal stdout stream failed: {}",
+                        self.control.redact(&st.to_string())
+                    ))
+                })?,
+            Err(_) => {
+                stdout_handle.abort();
+                return Err(ProviderError::Transport(
+                    "Modal stdout stream timed out waiting for EOF after TaskExecWait".into(),
+                ));
+            }
+        };
+        let mut stderr_handle = stderr_task.disarm();
+        let stderr = match tokio::time::timeout(Duration::from_secs(10), &mut stderr_handle).await {
+            Ok(joined) => joined
+                .map_err(|e| ProviderError::Transport(format!("Modal stderr task failed: {e}")))?
+                .map_err(|st| {
+                    ProviderError::Transport(format!(
+                        "Modal stderr stream failed: {}",
+                        self.control.redact(&st.to_string())
+                    ))
+                })?,
+            Err(_) => {
+                stderr_handle.abort();
+                return Err(ProviderError::Transport(
+                    "Modal stderr stream timed out waiting for EOF after TaskExecWait".into(),
+                ));
+            }
+        };
 
         let code = match wait.exit_status {
             Some(ExecExitStatus::Code(c)) => c,
@@ -1408,7 +1579,7 @@ impl TcrClient {
         let tcr_err = self.clone();
         let eid_err = exec_id.clone();
         let err_ring_clone = Arc::clone(&stderr_ring);
-        let err_handle = tokio::spawn(async move {
+        let mut err_handle = tokio::spawn(async move {
             let mut offset = 0u64;
             let mut errs = 0u32;
             loop {
@@ -1598,7 +1769,8 @@ impl TcrClient {
                         Duration::from_secs(10),
                     )
                     .await;
-                let _ = tokio::time::timeout(Duration::from_millis(500), err_handle).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut err_handle).await;
+                err_handle.abort();
                 out_handle.abort();
                 let stderr_text = stderr_ring
                     .lock()
@@ -1619,7 +1791,8 @@ impl TcrClient {
                     });
                 }
                 Err(ProviderError::WorkerSidecar(format!(
-                    "Modal worker stream failed before handshake ({reason}){}",
+                    "Modal worker stream failed before handshake ({}){}",
+                    self.control.redact(&reason),
                     if stderr_text.is_empty() {
                         String::new()
                     } else {
@@ -1707,20 +1880,66 @@ async fn drive_tcr_stdin(
     match stdin_mode {
         TcrStdinMode::Stream => {
             let mut active: Option<ActiveStdinStream> =
-                tcr.open_stdin_stream(&exec_id, 0).await.ok();
+                tcr.open_stdin_stream(&exec_id, 0, false).await.ok();
             let mut sent_offset: u64 = 0;
             let mut replay_base: u64 = 0;
             let mut replay_ring: VecDeque<u8> = VecDeque::new();
+            let mut last_observed_server_offset: u64 = 0;
+            let mut consecutive_replay_drops: u32 = 0;
 
             loop {
                 let read_res = if let Some((_, ref mut handle)) = active {
                     tokio::select! {
                         // Modal closes idle TaskExecStdinWriteStream at 120 s with
                         // DeadlineExceeded while leaving stdout, worker, and server stdin
-                        // offset (`closed = false`) intact: clear `active` and lazily
-                        // resume via TaskExecStdinStatus on the next write or EOF.
-                        _ = handle => {
+                        // offset (`closed = false`) intact. Query `TaskExecStdinStatus`
+                        // immediately: if all bytes were acknowledged (`num_bytes_written >= sent_offset`)
+                        // stay lazy (`active = None`); if unacknowledged bytes were in flight
+                        // (write-at-close race or transient drop), reopen immediately and replay
+                        // the unacknowledged tail so an in-flight yamux RPC never deadlocks.
+                        res = handle => {
                             active = None;
+                            let force_refresh = matches!(
+                                &res,
+                                Ok(Err(st)) if st.code() == Code::Unauthenticated
+                            );
+                            let Some(status) = query_stdin_status(&tcr, &exec_id).await else {
+                                break;
+                            };
+                            if status.closed {
+                                break;
+                            }
+                            if status.num_bytes_written > last_observed_server_offset {
+                                last_observed_server_offset = status.num_bytes_written;
+                                consecutive_replay_drops = 0;
+                            }
+                            if status.num_bytes_written < sent_offset {
+                                consecutive_replay_drops += 1;
+                                if consecutive_replay_drops > MAX_RETRY_ATTEMPTS {
+                                    break;
+                                }
+                                if consecutive_replay_drops > 1 {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        100 * u64::from(consecutive_replay_drops),
+                                    ))
+                                    .await;
+                                }
+                                match resume_stdin_stream_with_status(
+                                    &tcr,
+                                    &exec_id,
+                                    replay_base,
+                                    &replay_ring,
+                                    status,
+                                    force_refresh,
+                                )
+                                .await
+                                {
+                                    Some(resumed) => active = Some(resumed),
+                                    None => break,
+                                }
+                            } else {
+                                consecutive_replay_drops = 0;
+                            }
                             continue;
                         }
                         rd = bridge_reader.read(&mut buf) => rd,
@@ -1731,34 +1950,12 @@ async fn drive_tcr_stdin(
 
                 match read_res {
                     Ok(0) => {
-                        if let Some((tx, handle)) = active.take() {
-                            let _ = tx
-                                .send(TaskExecStdinWriteStreamRequest {
-                                    payload: Some(StdinStreamPayload::End(
-                                        TaskExecStdinWriteStreamEnd {},
-                                    )),
-                                })
-                                .await;
-                            drop(tx);
-                            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
-                        } else {
-                            let _: Result<TaskExecStdinWriteResponse, _> = tcr
-                                .unary(
-                                    "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
-                                    TaskExecStdinWriteRequest {
-                                        task_id: tcr.task_id.clone(),
-                                        exec_id: exec_id.clone(),
-                                        offset: sent_offset,
-                                        data: Vec::new(),
-                                        eof: true,
-                                    },
-                                    Duration::from_secs(10),
-                                )
-                                .await;
-                        }
+                        finish_stdin_eof(&tcr, &exec_id, active.take(), replay_base, &replay_ring)
+                            .await;
                         break;
                     }
                     Ok(n) => {
+                        consecutive_replay_drops = 0;
                         let chunk = &buf[..n];
                         for &b in chunk {
                             if replay_ring.len() >= STDIN_REPLAY_RING_BYTES {
@@ -1770,8 +1967,14 @@ async fn drive_tcr_stdin(
                         sent_offset += n as u64;
 
                         if active.is_none() {
-                            match resume_stdin_stream(&tcr, &exec_id, replay_base, &replay_ring)
-                                .await
+                            match resume_stdin_stream(
+                                &tcr,
+                                &exec_id,
+                                replay_base,
+                                &replay_ring,
+                                false,
+                            )
+                            .await
                             {
                                 Some(resumed) => {
                                     active = Some(resumed);
@@ -1781,17 +1984,28 @@ async fn drive_tcr_stdin(
                             }
                         }
 
-                        if let Some((ref tx, _)) = active
-                            && tx
-                                .send(TaskExecStdinWriteStreamRequest {
-                                    payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
-                                })
-                                .await
-                                .is_err()
-                        {
-                            drop(active.take());
-                            match resume_stdin_stream(&tcr, &exec_id, replay_base, &replay_ring)
-                                .await
+                        let send_failed = if let Some((ref tx, _)) = active {
+                            tx.send(TaskExecStdinWriteStreamRequest {
+                                payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
+                            })
+                            .await
+                            .is_err()
+                        } else {
+                            false
+                        };
+                        if send_failed {
+                            if let Some((tx, handle)) = active.take() {
+                                drop(tx);
+                                handle.abort();
+                            }
+                            match resume_stdin_stream(
+                                &tcr,
+                                &exec_id,
+                                replay_base,
+                                &replay_ring,
+                                false,
+                            )
+                            .await
                             {
                                 Some(resumed) => active = Some(resumed),
                                 None => break,
@@ -1800,6 +2014,11 @@ async fn drive_tcr_stdin(
                     }
                     Err(_) => break,
                 }
+            }
+
+            if let Some((tx, handle)) = active.take() {
+                drop(tx);
+                handle.abort();
             }
         }
         TcrStdinMode::Unary => {
@@ -1848,39 +2067,120 @@ async fn drive_tcr_stdin(
     }
 }
 
+async fn query_stdin_status(tcr: &TcrClient, exec_id: &str) -> Option<TaskExecStdinStatusResponse> {
+    tcr.unary(
+        "/modal.task_command_router.TaskCommandRouter/TaskExecStdinStatus",
+        TaskExecStdinStatusRequest {
+            task_id: tcr.task_id.clone(),
+            exec_id: exec_id.to_string(),
+        },
+        Duration::from_secs(15),
+    )
+    .await
+    .ok()
+}
+
+async fn finish_stdin_eof(
+    tcr: &TcrClient,
+    exec_id: &str,
+    active: Option<ActiveStdinStream>,
+    replay_base: u64,
+    replay_ring: &VecDeque<u8>,
+) {
+    if let Some((tx, mut handle)) = active {
+        let end_sent = tx
+            .send(TaskExecStdinWriteStreamRequest {
+                payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
+            })
+            .await
+            .is_ok();
+        drop(tx);
+        if end_sent {
+            match tokio::time::timeout(Duration::from_secs(15), &mut handle).await {
+                Ok(Ok(Ok(_))) => return,
+                _ => handle.abort(),
+            }
+        } else {
+            handle.abort();
+        }
+    }
+
+    // Active stream was either lazily closed (`None`) or failed to deliver `End`:
+    // query `TaskExecStdinStatus`, replay any unacknowledged tail bytes, and send `End`.
+    if let Some((tx, mut handle)) =
+        resume_stdin_stream(tcr, exec_id, replay_base, replay_ring, false).await
+    {
+        let end_sent = tx
+            .send(TaskExecStdinWriteStreamRequest {
+                payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
+            })
+            .await
+            .is_ok();
+        drop(tx);
+        if end_sent {
+            if tokio::time::timeout(Duration::from_secs(15), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        } else {
+            handle.abort();
+        }
+    }
+}
+
 async fn resume_stdin_stream(
     tcr: &TcrClient,
     exec_id: &str,
     replay_base: u64,
     replay_ring: &VecDeque<u8>,
+    force_refresh: bool,
 ) -> Option<ActiveStdinStream> {
-    let status: TaskExecStdinStatusResponse = tcr
-        .unary(
-            "/modal.task_command_router.TaskCommandRouter/TaskExecStdinStatus",
-            TaskExecStdinStatusRequest {
-                task_id: tcr.task_id.clone(),
-                exec_id: exec_id.to_string(),
-            },
-            Duration::from_secs(15),
-        )
-        .await
-        .ok()?;
+    let status = query_stdin_status(tcr, exec_id).await?;
+    resume_stdin_stream_with_status(
+        tcr,
+        exec_id,
+        replay_base,
+        replay_ring,
+        status,
+        force_refresh,
+    )
+    .await
+}
+
+async fn resume_stdin_stream_with_status(
+    tcr: &TcrClient,
+    exec_id: &str,
+    replay_base: u64,
+    replay_ring: &VecDeque<u8>,
+    status: TaskExecStdinStatusResponse,
+    force_refresh: bool,
+) -> Option<ActiveStdinStream> {
     if status.closed || status.num_bytes_written < replay_base {
         return None;
     }
     let server_off = status.num_bytes_written;
-    let (tx, handle) = tcr.open_stdin_stream(exec_id, server_off).await.ok()?;
+    let (tx, handle) = tcr
+        .open_stdin_stream(exec_id, server_off, force_refresh)
+        .await
+        .ok()?;
     let skip = (server_off - replay_base) as usize;
-    let tail: Vec<u8> = replay_ring.iter().skip(skip).copied().collect();
-    if !tail.is_empty()
-        && tx
-            .send(TaskExecStdinWriteStreamRequest {
-                payload: Some(StdinStreamPayload::Data(tail)),
-            })
-            .await
-            .is_err()
-    {
-        return None;
+    if skip < replay_ring.len() {
+        let tail: Vec<u8> = replay_ring.iter().skip(skip).copied().collect();
+        for chunk in tail.chunks(STDIN_READ_CHUNK_BYTES) {
+            if tx
+                .send(TaskExecStdinWriteStreamRequest {
+                    payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
+                })
+                .await
+                .is_err()
+            {
+                drop(tx);
+                handle.abort();
+                return None;
+            }
+        }
     }
     Some((tx, handle))
 }

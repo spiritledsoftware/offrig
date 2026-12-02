@@ -32,8 +32,9 @@ use crate::provider::modal::catalog::{
     build_live_sandbox_tags, describe_unattended_termination, ephemeral_sandbox_id,
     is_managed_live_sandbox, live_modal_sandbox_to_info, modal_arch_token, modal_base_snapshot_tag,
     modal_deps_snapshot_tag, modal_saved_snapshot_tag, modal_state_volume_name, now_rfc3339,
-    parse_modal_arch_token, parse_modal_snapshot_tag, persistent_sandbox_id, sandbox_catalog_path,
-    tags_to_map, validate_modal_saved_snapshot_name,
+    parse_modal_arch_token, parse_modal_snapshot_tag_with_ts, persistent_sandbox_id,
+    qualify_image_delete_tag, sandbox_catalog_path, tags_to_map,
+    validate_modal_saved_snapshot_name,
 };
 use crate::provider::modal::client::{
     BuildImageReq, ModalControlClient, TcrClient, TcrStdinMode, WorkerDuplexOutcome, rand_hex,
@@ -638,54 +639,81 @@ impl ModalProvider {
         Ok(records)
     }
 
-    /// Query live Modal Sandboxes across BOTH V2 (CPU) and V1 (GPU) concurrently so editing a
-    /// Rig's `gpu` field never hides running billed Sandboxes (`ADR-0018`).
+    async fn list_live_modal_sandboxes_rpc(
+        &self,
+        app_id: &str,
+        rpc_path: &'static str,
+        rpc_name: &'static str,
+        ignore_unimplemented: bool,
+    ) -> Result<Vec<ModalSandboxInfo>, ProviderError> {
+        const MAX_PAGES: usize = 50;
+        let mut all = Vec::new();
+        let mut before_timestamp = 0.0f64;
+
+        for _ in 0..MAX_PAGES {
+            let req = SandboxListRequest {
+                app_id: app_id.to_string(),
+                before_timestamp,
+                environment_name: self.env_name().to_string(),
+                include_finished: false,
+                tags: vec![SandboxTag {
+                    tag_name: catalog::TAG_MANAGED.into(),
+                    tag_value: "1".into(),
+                }],
+            };
+            let resp: SandboxListResponse = match self.control.unary(rpc_path, req, None).await {
+                Ok(r) => r,
+                Err(st) if st.code() == Code::NotFound => break,
+                Err(st) if ignore_unimplemented && st.code() == Code::Unimplemented => break,
+                Err(st) => return Err(self.map_grpc_err(rpc_name, st)),
+            };
+            if resp.sandboxes.is_empty() {
+                break;
+            }
+            let min_ts = resp
+                .sandboxes
+                .iter()
+                .map(|s| s.created_at)
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            all.extend(resp.sandboxes);
+            if !min_ts.is_finite() || (before_timestamp > 0.0 && min_ts >= before_timestamp) {
+                break;
+            }
+            before_timestamp = min_ts;
+        }
+        Ok(all)
+    }
+
+    /// Query live Modal Sandboxes across BOTH V2 (CPU) and V1 (GPU) concurrently (with
+    /// `before_timestamp` pagination) so editing a Rig's `gpu` field never hides running billed
+    /// Sandboxes (`ADR-0018`).
     async fn list_live_modal_sandboxes(&self) -> Result<Vec<ModalSandboxInfo>, ProviderError> {
         let Some(app_id) = self.lookup_app_id().await? else {
             return Ok(Vec::new());
         };
-        let req = SandboxListRequest {
-            app_id,
-            before_timestamp: 0.0,
-            environment_name: self.env_name().to_string(),
-            include_finished: false,
-            tags: vec![SandboxTag {
-                tag_name: catalog::TAG_MANAGED.into(),
-                tag_value: "1".into(),
-            }],
-        };
 
         let (v2_res, v1_res) = tokio::join!(
-            self.control.unary::<_, SandboxListResponse>(
+            self.list_live_modal_sandboxes_rpc(
+                &app_id,
                 "/modal.client.ModalClient/SandboxListV2",
-                req.clone(),
-                None,
+                "SandboxListV2",
+                false,
             ),
-            self.control.unary::<_, SandboxListResponse>(
+            self.list_live_modal_sandboxes_rpc(
+                &app_id,
                 "/modal.client.ModalClient/SandboxList",
-                req,
-                None,
+                "SandboxList",
+                true,
             ),
         );
 
         let mut by_id: HashMap<String, ModalSandboxInfo> = HashMap::new();
-        match v2_res {
-            Ok(resp) => {
-                for sb in resp.sandboxes {
-                    by_id.insert(sb.id.clone(), sb);
-                }
-            }
-            Err(st) if st.code() == Code::NotFound => {}
-            Err(st) => return Err(self.map_grpc_err("SandboxListV2", st)),
+        for sb in v2_res? {
+            by_id.insert(sb.id.clone(), sb);
         }
-        match v1_res {
-            Ok(resp) => {
-                for sb in resp.sandboxes {
-                    by_id.entry(sb.id.clone()).or_insert(sb);
-                }
-            }
-            Err(st) if matches!(st.code(), Code::NotFound | Code::Unimplemented) => {}
-            Err(st) => return Err(self.map_grpc_err("SandboxList", st)),
+        for sb in v1_res? {
+            by_id.entry(sb.id.clone()).or_insert(sb);
         }
         Ok(by_id.into_values().collect())
     }
@@ -895,60 +923,55 @@ impl ModalProvider {
         )))
     }
 
-    /// 3-tier resolution for a live Sandbox's TCR handle and runtime metadata (`ADR-0018`):
-    /// 1. `live_cache`
-    /// 2. `SandboxGetFromNameV2`/`V1` + `SandboxTagsGet` (+ persistent catalog when persistent)
-    /// 3. Persistent catalog fallback (returns clear error if stopped)
-    async fn resolve_live_sandbox(
+    /// Resolve a live Sandbox's TCR handle and runtime metadata (`ADR-0018`).
+    ///
+    /// Returns `Ok(None)` when Modal reports no live Sandbox under `id` (and evicts any stale
+    /// `live_cache` entry). When `force_refresh` is `true`, bypasses `live_cache` and re-queries
+    /// Modal directly.
+    async fn resolve_live_sandbox_opt(
         &self,
         id: &SandboxId,
-    ) -> Result<CachedLiveSandbox, ProviderError> {
-        if let Some(cached) = self.live_cache.lock().await.get(&id.0).cloned() {
-            return Ok(cached);
+        force_refresh: bool,
+    ) -> Result<Option<CachedLiveSandbox>, ProviderError> {
+        if !force_refresh && let Some(cached) = self.live_cache.lock().await.get(&id.0).cloned() {
+            return Ok(Some(cached));
         }
 
-        if let Some(modal_sb_id) = self.lookup_live_sandbox_by_name(&id.0).await? {
-            let (url, jwt, task_id) = self
-                .control
-                .get_command_router_access(&modal_sb_id, None)
-                .await
-                .map_err(|st| self.map_grpc_err("get_command_router_access", st))?;
-            let tcr = TcrClient::connect(
-                &url,
-                jwt,
-                modal_sb_id.clone(),
-                task_id.clone(),
-                Arc::clone(&self.control),
-            )
-            .await?;
+        let Some(modal_sb_id) = self.lookup_live_sandbox_by_name(&id.0).await? else {
+            self.live_cache.lock().await.remove(&id.0);
+            return Ok(None);
+        };
 
-            let tags_vec = self
-                .control
-                .sandbox_tags_get(&modal_sb_id)
-                .await
-                .unwrap_or_default();
-            let tag_map = tags_to_map(&tags_vec);
-            let is_persistent = tag_map.get(catalog::TAG_KIND).map(String::as_str)
-                == Some("sandbox")
-                || id.0.starts_with("offrig-sb-");
+        let (url, jwt, task_id) = self
+            .control
+            .get_command_router_access(&modal_sb_id, None)
+            .await
+            .map_err(|st| self.map_grpc_err("get_command_router_access", st))?;
+        let tcr = TcrClient::connect(
+            &url,
+            jwt,
+            modal_sb_id.clone(),
+            task_id.clone(),
+            Arc::clone(&self.control),
+        )
+        .await?;
 
-            let (docker_mode, idle_minutes, hold_cap_minutes) = if is_persistent {
-                if let Some(rec) = self.read_catalog_record(&id.0).await? {
-                    (
-                        DockerMode::from_label(&rec.docker_mode).unwrap_or(DockerMode::Off),
-                        rec.idle_minutes,
-                        rec.hold_cap_minutes,
-                    )
-                } else {
-                    (
-                        tag_map
-                            .get(catalog::TAG_DOCKER)
-                            .and_then(|s| DockerMode::from_label(s))
-                            .unwrap_or(DockerMode::Off),
-                        self.default_idle_minutes(),
-                        self.default_hold_cap_minutes(),
-                    )
-                }
+        let tags_vec = self
+            .control
+            .sandbox_tags_get(&modal_sb_id)
+            .await
+            .unwrap_or_default();
+        let tag_map = tags_to_map(&tags_vec);
+        let is_persistent = tag_map.get(catalog::TAG_KIND).map(String::as_str) == Some("sandbox")
+            || id.0.starts_with("offrig-sb-");
+
+        let (docker_mode, idle_minutes, hold_cap_minutes) = if is_persistent {
+            if let Some(rec) = self.read_catalog_record(&id.0).await? {
+                (
+                    DockerMode::from_label(&rec.docker_mode).unwrap_or(DockerMode::Off),
+                    rec.idle_minutes,
+                    rec.hold_cap_minutes,
+                )
             } else {
                 (
                     tag_map
@@ -958,30 +981,50 @@ impl ModalProvider {
                     self.default_idle_minutes(),
                     self.default_hold_cap_minutes(),
                 )
-            };
+            }
+        } else {
+            (
+                tag_map
+                    .get(catalog::TAG_DOCKER)
+                    .and_then(|s| DockerMode::from_label(s))
+                    .unwrap_or(DockerMode::Off),
+                self.default_idle_minutes(),
+                self.default_hold_cap_minutes(),
+            )
+        };
 
-            let live = CachedLiveSandbox {
-                modal_sandbox_id: modal_sb_id,
-                tcr,
-                docker_mode,
-                idle_minutes,
-                hold_cap_minutes,
-            };
-            self.live_cache
-                .lock()
-                .await
-                .insert(id.0.clone(), live.clone());
-            return Ok(live);
-        }
+        let live = CachedLiveSandbox {
+            modal_sandbox_id: modal_sb_id,
+            tcr,
+            docker_mode,
+            idle_minutes,
+            hold_cap_minutes,
+        };
+        self.live_cache
+            .lock()
+            .await
+            .insert(id.0.clone(), live.clone());
+        Ok(Some(live))
+    }
 
-        if let Some(rec) = self.read_catalog_record(&id.0).await? {
-            return Err(ProviderError::Other(format!(
+    async fn stopped_or_not_found_error(&self, id: &SandboxId) -> ProviderError {
+        match self.read_catalog_record(&id.0).await {
+            Ok(Some(rec)) => ProviderError::Other(format!(
                 "Sandbox `{}` is currently `{}`; start it first",
                 rec.name, rec.state
-            )));
+            )),
+            Ok(None) => ProviderError::SandboxNotFound(id.0.clone()),
+            Err(err) => err,
         }
+    }
 
-        Err(ProviderError::SandboxNotFound(id.0.clone()))
+    fn should_retry_stale_live(err: &ProviderError) -> bool {
+        matches!(
+            err,
+            ProviderError::Transport(_)
+                | ProviderError::Timeout { .. }
+                | ProviderError::SandboxNotFound(_)
+        )
     }
 
     async fn bootstrap_lock_for(&self, logical_id: &str) -> Arc<Mutex<()>> {
@@ -1151,8 +1194,13 @@ impl ModalProvider {
                 )
                 .await?;
             if code != 0 {
+                let dind_hint = if live.docker_mode == DockerMode::Dind {
+                    format!(" (raise DinD readiness wait via {ENV_MODAL_DIND_TIMEOUT_SECS})")
+                } else {
+                    String::new()
+                };
                 return Err(ProviderError::WorkerSidecar(format!(
-                    "Modal offrigd supervisor failed to become ready (exit {code}): {}",
+                    "Modal offrigd supervisor failed to become ready (exit {code}){dind_hint}: {}",
                     self.control.redact(String::from_utf8_lossy(&stderr).trim())
                 )));
             }
@@ -1211,12 +1259,34 @@ impl ModalProvider {
             )
             .await?;
         if code == 0 {
-            if let Ok(parsed) = serde_json::from_slice::<SecretScanJson>(&stdout)
-                && parsed.clean
-            {
-                return Ok(SecretScanOutcome::Clean);
-            }
-            return Ok(SecretScanOutcome::Clean);
+            return match serde_json::from_slice::<SecretScanJson>(&stdout) {
+                Ok(parsed) if parsed.clean && parsed.matches.is_empty() => {
+                    Ok(SecretScanOutcome::Clean)
+                }
+                Ok(parsed) if !parsed.matches.is_empty() => {
+                    let items: Vec<String> = parsed
+                        .matches
+                        .iter()
+                        .take(5)
+                        .map(|m| format!("`{}` ({})", m.path, m.secret_name))
+                        .collect();
+                    Ok(SecretScanOutcome::Blocked(format!(
+                        "pre-snapshot SecretScan detected secret material in {}: remove leaked files before snapshotting",
+                        items.join(", ")
+                    )))
+                }
+                Ok(parsed) => Ok(SecretScanOutcome::Blocked(format!(
+                    "pre-snapshot SecretScan returned non-clean report on exit 0{}",
+                    parsed
+                        .message
+                        .as_deref()
+                        .map(|m| format!(": {}", self.control.redact(m)))
+                        .unwrap_or_default()
+                ))),
+                Err(err) => Ok(SecretScanOutcome::Blocked(format!(
+                    "pre-snapshot SecretScan returned unparseable JSON on exit 0: {err}"
+                ))),
+            };
         }
         if let Ok(parsed) = serde_json::from_slice::<SecretScanJson>(&stdout) {
             if code == 10 && !parsed.matches.is_empty() {
@@ -1281,7 +1351,7 @@ impl ModalProvider {
             .control
             .image_list_tags_all(self.env_name(), "", image_id)
             .await
-            .unwrap_or_default();
+            .map_err(|st| self.map_grpc_err("ImageListTags", st))?;
         Ok(!tags.is_empty())
     }
 
@@ -1327,11 +1397,29 @@ impl ModalProvider {
             }
         };
 
-        // Persistent Sandbox: check if a live Modal Sandbox is currently running.
-        let live = match self.resolve_live_sandbox(id).await {
-            Ok(l) => l,
-            Err(ProviderError::Other(_)) | Err(ProviderError::SandboxNotFound(_)) => {
-                // Already stopped; ensure catalog reflects stopped state idempotently.
+        // Persistent Sandbox: resolve live Modal Sandbox, refreshing once if a warm cached
+        // handle is stale (e.g. unattended termination or CLI-side restart).
+        let mut live_opt = self.resolve_live_sandbox_opt(id, false).await?;
+        let mut probe_opt: Option<StopProbeOutcome> = None;
+
+        if let Some(ref live) = live_opt {
+            match self.probe_supervisor_for_stop(&live.tcr).await {
+                Ok(p) => probe_opt = Some(p),
+                Err(err) if Self::should_retry_stale_live(&err) => {
+                    self.live_cache.lock().await.remove(&id.0);
+                    live_opt = self.resolve_live_sandbox_opt(id, true).await?;
+                    if let Some(ref refreshed) = live_opt {
+                        probe_opt = Some(self.probe_supervisor_for_stop(&refreshed.tcr).await?);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let (live, probe) = match (live_opt, probe_opt) {
+            (Some(live), Some(probe)) => (live, probe),
+            _ => {
+                // Already stopped or terminated unattended; reconcile catalog idempotently.
                 if record.state != "stopped" || record.modal_sandbox_id.is_some() {
                     if let Some(ref old_mid) = record.modal_sandbox_id {
                         let st = self.fetch_modal_sandbox_status(old_mid).await;
@@ -1340,15 +1428,12 @@ impl ModalProvider {
                     }
                     record.state = "stopped".to_string();
                     record.modal_sandbox_id = None;
-                    let _ = self.write_catalog_record(&record).await;
+                    self.write_catalog_record(&record).await?;
                 }
                 self.live_cache.lock().await.remove(&id.0);
                 return Ok(());
             }
-            Err(err) => return Err(err),
         };
-
-        let probe = self.probe_supervisor_for_stop(&live.tcr).await?;
         let mut new_layer2_image: Option<String> = None;
         let mut warning_to_persist: Option<String> = None;
 
@@ -1726,7 +1811,11 @@ impl Provider for ModalProvider {
             }
         };
 
-        let live = self.resolve_live_sandbox(sandbox_id).await?;
+        let was_cached = self.live_cache.lock().await.contains_key(&sandbox_id.0);
+        let live = match self.resolve_live_sandbox_opt(sandbox_id, false).await? {
+            Some(l) => l,
+            None => return Err(self.stopped_or_not_found_error(sandbox_id).await),
+        };
 
         // Capture-first overwrite ordering: snapshot BEFORE re-pointing Named Image tag.
         let prev_saved_tags: Vec<ImageListTagsItem> = if meta.kind == SnapshotKind::Saved {
@@ -1739,14 +1828,32 @@ impl Provider for ModalProvider {
             Vec::new()
         };
 
-        let new_image_id = live
+        let new_image_id = match live
             .tcr
             .snapshot_filesystem(
                 self.snapshot_ttl_seconds(),
                 self.limits.snapshot,
                 ENV_MODAL_SNAPSHOT_TIMEOUT_SECS,
             )
-            .await?;
+            .await
+        {
+            Ok(img) => img,
+            Err(err) if was_cached && Self::should_retry_stale_live(&err) => {
+                self.live_cache.lock().await.remove(&sandbox_id.0);
+                let Some(refreshed) = self.resolve_live_sandbox_opt(sandbox_id, true).await? else {
+                    return Err(self.stopped_or_not_found_error(sandbox_id).await);
+                };
+                refreshed
+                    .tcr
+                    .snapshot_filesystem(
+                        self.snapshot_ttl_seconds(),
+                        self.limits.snapshot,
+                        ENV_MODAL_SNAPSHOT_TIMEOUT_SECS,
+                    )
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let _: ImagePublishResponse = self
             .control
@@ -1770,7 +1877,9 @@ impl Provider for ModalProvider {
                     .control
                     .unary(
                         "/modal.client.ModalClient/ImageNameDelete",
-                        ImageNameDeleteRequest { tag: prev.tag },
+                        ImageNameDeleteRequest {
+                            tag: qualify_image_delete_tag(self.env_name(), &prev.tag),
+                        },
                         None,
                     )
                     .await;
@@ -1801,7 +1910,12 @@ impl Provider for ModalProvider {
 
         let mut out = Vec::new();
         for item in items {
-            let Some(info) = parse_modal_snapshot_tag(&item.tag, &item.image_id) else {
+            let ts = if item.updated_at > 0.0 {
+                item.updated_at
+            } else {
+                item.created_at
+            };
+            let Some(info) = parse_modal_snapshot_tag_with_ts(&item.tag, &item.image_id, ts) else {
                 continue;
             };
             if let Some(kind) = filter.kind
@@ -1869,7 +1983,7 @@ impl Provider for ModalProvider {
                 .unary::<_, Empty>(
                     "/modal.client.ModalClient/ImageNameDelete",
                     ImageNameDeleteRequest {
-                        tag: item.tag.clone(),
+                        tag: qualify_image_delete_tag(self.env_name(), &item.tag),
                     },
                     None,
                 )
@@ -1972,7 +2086,7 @@ impl Provider for ModalProvider {
                 id: logical_id.0.clone(),
                 name: logical_id.0.clone(),
                 state: "running".to_string(),
-                modal_sandbox_id: Some(modal_sb_id),
+                modal_sandbox_id: Some(modal_sb_id.clone()),
                 env_hash: req.snapshot.env_hash.clone(),
                 lock_hash: req.lock_hash.clone(),
                 applied_lock_hash: None,
@@ -1993,7 +2107,11 @@ impl Provider for ModalProvider {
                 created_at: Some(created_at),
                 last_stop_warning: None,
             };
-            self.write_catalog_record(&record).await?;
+            if let Err(err) = self.write_catalog_record(&record).await {
+                self.live_cache.lock().await.remove(&logical_id.0);
+                let _ = self.control.sandbox_terminate(&modal_sb_id).await;
+                return Err(err);
+            }
             return Ok(record.to_sandbox_info(true));
         }
 
@@ -2028,12 +2146,20 @@ impl Provider for ModalProvider {
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        if self.live_cache.lock().await.contains_key(&id.0) {
+        // Always check Modal authoritatively instead of trusting `live_cache`, so an
+        // unattended termination or CLI-side stop/restart cannot leave `start_sandbox`
+        // returning a false-positive `Ok(())`.
+        if let Some(live_mid) = self.lookup_live_sandbox_by_name(&id.0).await? {
+            let mut cache = self.live_cache.lock().await;
+            if cache
+                .get(&id.0)
+                .is_some_and(|c| c.modal_sandbox_id != live_mid)
+            {
+                cache.remove(&id.0);
+            }
             return Ok(());
         }
-        if self.lookup_live_sandbox_by_name(&id.0).await?.is_some() {
-            return Ok(());
-        }
+        self.live_cache.lock().await.remove(&id.0);
 
         let Some(mut record) = self.read_catalog_record(&id.0).await? else {
             return Err(ProviderError::SandboxNotFound(id.0.clone()));
@@ -2066,7 +2192,10 @@ impl Provider for ModalProvider {
         record.state = "running".to_string();
         record.modal_sandbox_id = Some(modal_sb_id.clone());
         record.last_stop_warning = None;
-        self.write_catalog_record(&record).await?;
+        if let Err(err) = self.write_catalog_record(&record).await {
+            let _ = self.control.sandbox_terminate(&modal_sb_id).await;
+            return Err(err);
+        }
 
         self.live_cache.lock().await.insert(
             record.id.clone(),
@@ -2095,22 +2224,42 @@ impl Provider for ModalProvider {
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
         let mut existed = false;
+        let mut to_terminate: Vec<String> = Vec::new();
+        let mut push_unique = |mid: String| {
+            if !mid.is_empty() && !to_terminate.iter().any(|existing| existing == &mid) {
+                to_terminate.push(mid);
+            }
+        };
+
         if let Some(cached) = self.live_cache.lock().await.remove(&id.0) {
             existed = true;
-            let _ = self
-                .control
-                .sandbox_terminate(&cached.modal_sandbox_id)
-                .await;
-        } else if let Some(mid) = self.lookup_live_sandbox_by_name(&id.0).await? {
-            existed = true;
-            let _ = self.control.sandbox_terminate(&mid).await;
+            push_unique(cached.modal_sandbox_id);
         }
-
-        if let Some(rec) = self.read_catalog_record(&id.0).await? {
+        if let Some(mid) = self.lookup_live_sandbox_by_name(&id.0).await? {
+            existed = true;
+            push_unique(mid);
+        }
+        let rec_opt = self.read_catalog_record(&id.0).await?;
+        if let Some(ref rec) = rec_opt {
             existed = true;
             if let Some(ref mid) = rec.modal_sandbox_id {
-                let _ = self.control.sandbox_terminate(mid).await;
+                push_unique(mid.clone());
             }
+        }
+
+        // Terminate every live/recorded Modal Sandbox ID first; propagate non-NotFound errors
+        // before removing the catalog record so we never orphan a running billed Sandbox.
+        for mid in to_terminate {
+            match self.control.sandbox_terminate(&mid).await {
+                Ok(()) => {}
+                Err(st) if st.code() == Code::NotFound => {}
+                Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
+            }
+        }
+
+        self.bootstrap_locks.lock().await.remove(&id.0);
+
+        if let Some(rec) = rec_opt {
             self.remove_catalog_record(&id.0).await?;
             if rec.is_private_layer2_image && rec.latest_image_id != rec.source_snapshot_id {
                 self.best_effort_delete_unreferenced_image(&rec.latest_image_id)
@@ -2143,11 +2292,18 @@ impl Provider for ModalProvider {
             updated.memory_mib = Some(mem);
         }
 
-        // Check if currently running.
-        let is_running = self.live_cache.lock().await.contains_key(&id.0)
-            || self.lookup_live_sandbox_by_name(&id.0).await?.is_some();
+        // Check authoritatively whether currently running on Modal (evict stale cache entries).
+        let live_mid = self.lookup_live_sandbox_by_name(&id.0).await?;
+        if let Some(ref mid) = live_mid {
+            let mut cache = self.live_cache.lock().await;
+            if cache.get(&id.0).is_some_and(|c| &c.modal_sandbox_id != mid) {
+                cache.remove(&id.0);
+            }
+        } else {
+            self.live_cache.lock().await.remove(&id.0);
+        }
 
-        if !is_running {
+        if live_mid.is_none() {
             record.resources = updated;
             record.state = "stopped".to_string();
             record.modal_sandbox_id = None;
@@ -2199,8 +2355,10 @@ impl Provider for ModalProvider {
         let mut seen_ids = std::collections::HashSet::<String>::new();
 
         if wants_persistent {
-            // O(1) single-file fast path when `filter.worktree_hash` is set (`ADR-0018`).
-            let records = if let Some(ref wt) = filter.worktree_hash {
+            // O(1) single-file fast path when `filter.worktree_hash` is a full >=12-char hash (`ADR-0018`).
+            let records = if let Some(ref wt) = filter.worktree_hash
+                && wt.len() >= 12
+            {
                 let id = persistent_sandbox_id(wt);
                 match self.read_catalog_record(&id.0).await? {
                     Some(rec) => vec![rec],
@@ -2211,20 +2369,31 @@ impl Provider for ModalProvider {
             };
 
             for mut rec in records {
-                let is_live = live_by_name
+                let live_entry = live_by_name
                     .get(&rec.id)
-                    .is_some_and(|sb| sb.status.as_ref().is_none_or(|st| !st.is_terminal));
-                if !is_live && rec.state == "running" {
-                    // Unattended exit detected: check termination reason and persist sticky warning.
-                    let st = match rec.modal_sandbox_id.as_deref() {
-                        Some(mid) => self.fetch_modal_sandbox_status(mid).await,
-                        None => None,
-                    };
-                    rec.state = "stopped".to_string();
-                    rec.modal_sandbox_id = None;
-                    rec.last_stop_warning = Some(describe_unattended_termination(st.as_ref()));
-                    let _ = self.write_catalog_record(&rec).await;
+                    .filter(|sb| sb.status.as_ref().is_none_or(|st| !st.is_terminal));
+                let is_live = live_entry.is_some();
+                if let Some(sb) = live_entry {
+                    let mut cache = self.live_cache.lock().await;
+                    if cache
+                        .get(&rec.id)
+                        .is_some_and(|c| c.modal_sandbox_id != sb.id)
+                    {
+                        cache.remove(&rec.id);
+                    }
+                } else {
                     self.live_cache.lock().await.remove(&rec.id);
+                    if rec.state == "running" {
+                        // Unattended exit detected: check termination reason and persist sticky warning.
+                        let st = match rec.modal_sandbox_id.as_deref() {
+                            Some(mid) => self.fetch_modal_sandbox_status(mid).await,
+                            None => None,
+                        };
+                        rec.state = "stopped".to_string();
+                        rec.modal_sandbox_id = None;
+                        rec.last_stop_warning = Some(describe_unattended_termination(st.as_ref()));
+                        let _ = self.write_catalog_record(&rec).await;
+                    }
                 }
                 seen_ids.insert(rec.id.clone());
                 out.push(rec.to_sandbox_info(is_live));
@@ -2273,12 +2442,16 @@ impl Provider for ModalProvider {
     }
 
     async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
-        let live = self.resolve_live_sandbox(id).await?;
         let sidecar = self.locate_worker_sidecar()?;
-        let warm_cmd = Self::build_warm_worker_cmd(&sidecar.fingerprint, live.docker_mode);
+        let was_cached = self.live_cache.lock().await.contains_key(&id.0);
+        let mut live = match self.resolve_live_sandbox_opt(id, false).await? {
+            Some(l) => l,
+            None => return Err(self.stopped_or_not_found_error(id).await),
+        };
+        let mut warm_cmd = Self::build_warm_worker_cmd(&sidecar.fingerprint, live.docker_mode);
 
-        // 1-RTT warm path.
-        match live
+        // 1-RTT warm path (refreshing live_cache once if a cached TCR handle went stale).
+        let first_attempt = match live
             .tcr
             .open_worker_duplex(
                 warm_cmd.clone(),
@@ -2286,8 +2459,29 @@ impl Provider for ModalProvider {
                 self.limits.stdin_mode,
                 self.limits.sandbox,
             )
-            .await?
+            .await
         {
+            Ok(outcome) => outcome,
+            Err(err) if was_cached && Self::should_retry_stale_live(&err) => {
+                self.live_cache.lock().await.remove(&id.0);
+                let Some(refreshed) = self.resolve_live_sandbox_opt(id, true).await? else {
+                    return Err(self.stopped_or_not_found_error(id).await);
+                };
+                live = refreshed;
+                warm_cmd = Self::build_warm_worker_cmd(&sidecar.fingerprint, live.docker_mode);
+                live.tcr
+                    .open_worker_duplex(
+                        warm_cmd.clone(),
+                        WORKER_READY_MARKER,
+                        self.limits.stdin_mode,
+                        self.limits.sandbox,
+                    )
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        match first_attempt {
             WorkerDuplexOutcome::Ready(stream) => return Ok(Box::pin(stream)),
             WorkerDuplexOutcome::ExitedBeforeReady { exit_code: 42, .. } => {
                 // Cold or version-mismatched worker: serialize bootstrap per Sandbox.

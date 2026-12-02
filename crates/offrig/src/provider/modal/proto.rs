@@ -301,6 +301,10 @@ pub struct ImageListTagsItem {
     pub image_id: String,
     #[prost(string, tag = "3")]
     pub revision_id: String,
+    #[prost(double, tag = "4")]
+    pub created_at: f64,
+    #[prost(double, tag = "5")]
+    pub updated_at: f64,
 }
 
 #[derive(Clone, PartialEq, Message)]

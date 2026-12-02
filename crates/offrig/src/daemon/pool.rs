@@ -697,6 +697,10 @@ impl DaemonPool {
                 .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
                 .cloned()
             else {
+                // Defensive cleanup: if the provider entry was somehow cleared while a slot
+                // still had an armed idle timer, disarm it so it cannot pin DaemonServer alive.
+                let mut guard = slot.inner.lock().await;
+                guard.client_idle_stop_timeout = None;
                 continue;
             };
             if !provider.uses_client_idle_stop() {
@@ -999,7 +1003,10 @@ impl DaemonPool {
     /// Evict idle pooled slots for `rig` whose `endpoint_fingerprint` no longer matches
     /// the current caller's resolved endpoint (`config.toml` / `OFFRIG_CONFIG` / `DOCKER_HOST`).
     pub async fn reconcile_rig_endpoint(&self, rig: &str, active_fingerprint: &str) {
-        let removed: Vec<Arc<PooledSlot>> = {
+        let (removed, remaining_provider_keys): (
+            Vec<Arc<PooledSlot>>,
+            std::collections::HashSet<(String, String)>,
+        ) = {
             let mut guard = self.slots.lock().await;
             let stale_keys: Vec<(String, String, String)> = guard
                 .iter()
@@ -1011,17 +1018,26 @@ impl DaemonPool {
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            stale_keys
+            let removed = stale_keys
                 .into_iter()
                 .filter_map(|k| guard.remove(&k))
-                .collect()
+                .collect();
+            let remaining = guard
+                .keys()
+                .map(|(slot_rig, slot_fp, _)| (slot_rig.clone(), slot_fp.clone()))
+                .collect();
+            (removed, remaining)
         };
         for slot in removed {
             slot.shutdown().await;
             slot.wait_idle_stop_if_in_flight().await;
         }
         let mut provs = self.rig_providers.lock().await;
-        provs.retain(|(r, fp), _| r != rig || fp == active_fingerprint);
+        provs.retain(|(r, fp), _| {
+            r != rig
+                || fp == active_fingerprint
+                || remaining_provider_keys.contains(&(r.clone(), fp.clone()))
+        });
     }
 
     /// Return the live watched index for `layout`, LRU-evicting the oldest **idle**

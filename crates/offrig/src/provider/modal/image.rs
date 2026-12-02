@@ -352,14 +352,33 @@ pub fn extract_final_stage_user(dockerfile_text: &str) -> Option<String> {
 }
 
 /// Split Dockerfile text into `dockerfile_commands` entries for Modal's `Image` message,
-/// **preserving trailing `\` line continuations** (live Phase 1 Gate 3 requirement) and
-/// stripping blank/comment-only lines and `USER` directives (which Modal ignores).
+/// **preserving trailing `\` line continuations and heredoc bodies** (live Phase 1 Gate 3
+/// requirement) while stripping top-level blank/comment lines and `USER` directives.
 pub fn split_dockerfile_commands_for_modal(dockerfile_text: &str) -> Vec<String> {
     let mut cmds = Vec::new();
     let mut current = String::new();
+    let mut pending_heredocs: VecDeque<String> = VecDeque::new();
 
     for raw in dockerfile_text.lines() {
         let line = raw.trim_end_matches('\r');
+        if let Some(delim) = pending_heredocs.front() {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            if line.trim() == delim {
+                pending_heredocs.pop_front();
+                if pending_heredocs.is_empty() {
+                    let finished = std::mem::take(&mut current);
+                    let first_word = finished.split_whitespace().next().unwrap_or("");
+                    if !first_word.eq_ignore_ascii_case("USER") {
+                        cmds.push(finished);
+                    }
+                }
+            }
+            continue;
+        }
+
         let trimmed = line.trim();
         if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
             continue;
@@ -372,10 +391,13 @@ pub fn split_dockerfile_commands_for_modal(dockerfile_text: &str) -> Vec<String>
         }
         current.push_str(line);
         if !trimmed.ends_with('\\') {
-            let finished = std::mem::take(&mut current);
-            let first_word = finished.split_whitespace().next().unwrap_or("");
-            if !first_word.eq_ignore_ascii_case("USER") {
-                cmds.push(finished);
+            collect_heredoc_markers(&current, &mut pending_heredocs);
+            if pending_heredocs.is_empty() {
+                let finished = std::mem::take(&mut current);
+                let first_word = finished.split_whitespace().next().unwrap_or("");
+                if !first_word.eq_ignore_ascii_case("USER") {
+                    cmds.push(finished);
+                }
             }
         }
     }
@@ -401,13 +423,17 @@ pub fn render_modal_privilege_drop_snippet(
            IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
            if [ -n \"$_uid\" ] && [ \"$_uid\" != \"0\" ]; then \
              if command -v setpriv >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups {direct_cmd}; \
+               if [ -n \"$_uname\" ]; then \
+                 HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups {direct_cmd}; \
+               else \
+                 HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --clear-groups {direct_cmd}; \
+               fi; \
              elif command -v chroot >/dev/null 2>&1; then \
                HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}chroot --userspec=\"$_uid:$_gid\" / {direct_cmd}; \
              elif [ -n \"$_uname\" ] && command -v runuser >/dev/null 2>&1; then \
                HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}runuser -u \"$_uname\" -- {direct_cmd}; \
              elif [ -n \"$_uname\" ] && command -v su >/dev/null 2>&1; then \
-               {exec_prefix}su -p \"$_uname\" -s /bin/sh -c {sh_c_arg}; \
+               HOME=\"${{_uhome:-$HOME}}\" {exec_prefix}su -p \"$_uname\" -s /bin/sh -c {sh_c_arg}; \
              else \
                echo 'offrig: cannot drop privileges to non-root runtime user (missing setpriv/chroot/runuser/su)' >&2; exit 1; \
              fi; \
@@ -654,7 +680,7 @@ fn append_modal_custom_wrapper(
                    *) \
                      case \"$OFFRIG_USER\" in \
                        ''|*[!0-9]*) _uid=\"$(id -u \"$OFFRIG_USER\")\"; _gid=\"$(id -g \"$OFFRIG_USER\")\"; _uname=\"$OFFRIG_USER\" ;; \
-                       *) _uid=\"$OFFRIG_USER\"; _gid=\"$(id -g \"$OFFRIG_USER\" 2>/dev/null || echo 0)\"; _uname=\"$(awk -F: -v id=\"$OFFRIG_USER\" '$3==id{{print $1; exit}}' /etc/passwd 2>/dev/null || true)\" ;; \
+                       *) _uid=\"$OFFRIG_USER\"; _gid=\"$(awk -F: -v id=\"$OFFRIG_USER\" '$3==id{{print $4; exit}}' /etc/passwd 2>/dev/null || true)\"; _gid=\"${{_gid:-0}}\"; _uname=\"$(awk -F: -v id=\"$OFFRIG_USER\" '$3==id{{print $1; exit}}' /etc/passwd 2>/dev/null || true)\" ;; \
                      esac; \
                      ;; \
                  esac; \
@@ -831,5 +857,25 @@ USER 1000:1000
         let bad_interp = "FROM ubuntu:24.04\nENV FOO=${BAR:-baz}\n";
         let err3 = validate_modal_custom_dockerfile(bad_interp, "Dockerfile").unwrap_err();
         assert!(err3.to_string().contains("ENV"));
+    }
+
+    #[test]
+    fn dockerfile_splitter_preserves_heredoc_bodies() {
+        let df = "\
+FROM ubuntu:24.04
+RUN <<EOF
+echo line1
+# comment inside heredoc
+echo line2
+EOF
+WORKDIR /workspace
+";
+        let cmds = split_dockerfile_commands_for_modal(df);
+        assert_eq!(cmds.len(), 3, "cmds={cmds:?}");
+        assert_eq!(cmds[0], "FROM ubuntu:24.04");
+        assert!(cmds[1].starts_with("RUN <<EOF\n"));
+        assert!(cmds[1].contains("# comment inside heredoc"));
+        assert!(cmds[1].ends_with("\nEOF"));
+        assert_eq!(cmds[2], "WORKDIR /workspace");
     }
 }

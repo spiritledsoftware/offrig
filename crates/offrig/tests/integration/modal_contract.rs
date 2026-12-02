@@ -343,6 +343,7 @@ struct MockModalState {
     v2_creates: Vec<SandboxCreateV2Request>,
     v1_creates: Vec<SandboxCreateRequest>,
     snapshot_requests: Vec<TaskSnapshotFilesystemRequest>,
+    image_name_deletes: Vec<String>,
     stdin_status_calls: usize,
 
     // Stored cloud resources
@@ -358,7 +359,9 @@ struct MockModalState {
     // Scenario injection knobs
     reject_already_exists_remaining: usize,
     fail_blob_get_once: bool,
+    fail_sandbox_terminate_once: bool,
     secret_scan_leak: Option<String>,
+    secret_scan_raw_override: Option<(i32, Vec<u8>)>,
     simulate_active_holds: usize,
     simulate_mid_snapshot_activity: bool,
     inject_stdin_idle_deadline_after: Option<usize>,
@@ -423,6 +426,7 @@ impl MockModalServer {
             v2_creates: Vec::new(),
             v1_creates: Vec::new(),
             snapshot_requests: Vec::new(),
+            image_name_deletes: Vec::new(),
             stdin_status_calls: 0,
             apps: HashMap::new(),
             volumes: HashMap::new(),
@@ -437,7 +441,9 @@ impl MockModalServer {
             next_id: 1,
             reject_already_exists_remaining: 0,
             fail_blob_get_once: false,
+            fail_sandbox_terminate_once: false,
             secret_scan_leak: None,
+            secret_scan_raw_override: None,
             simulate_active_holds: 0,
             simulate_mid_snapshot_activity: false,
             inject_stdin_idle_deadline_after: None,
@@ -911,6 +917,8 @@ async fn handle_grpc_request(
                         tag: tag.clone(),
                         image_id: img_id.clone(),
                         revision_id: "rev-1".into(),
+                        created_at: 1_700_000_000.0,
+                        updated_at: 1_700_000_123.0,
                     })
                     .collect()
             };
@@ -925,7 +933,16 @@ async fn handle_grpc_request(
         }
         "/modal.client.ModalClient/ImageNameDelete" => {
             let req: ImageNameDeleteRequest = decode_first_grpc_frame(&raw_body).unwrap();
-            state.lock().unwrap().named_images.remove(&req.tag);
+            {
+                let mut g = state.lock().unwrap();
+                g.image_name_deletes.push(req.tag.clone());
+                let bare = req
+                    .tag
+                    .split_once('/')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&req.tag);
+                g.named_images.remove(bare);
+            }
             let _ = send_grpc_ok(&mut respond, &Empty {});
         }
         "/modal.client.ModalClient/ImageDelete" => {
@@ -1192,16 +1209,29 @@ async fn handle_grpc_request(
         "/modal.client.ModalClient/SandboxTerminateV2"
         | "/modal.client.ModalClient/SandboxTerminate" => {
             let req: SandboxTerminateRequest = decode_first_grpc_frame(&raw_body).unwrap();
-            if let Some(sb) = state.lock().unwrap().sandboxes.get_mut(&req.sandbox_id) {
-                sb.running = false;
-                sb.termination_reason = proto::TERMINATION_REASON_USER_TERMINATED;
+            let inject_err = {
+                let mut g = state.lock().unwrap();
+                if g.fail_sandbox_terminate_once {
+                    g.fail_sandbox_terminate_once = false;
+                    true
+                } else {
+                    if let Some(sb) = g.sandboxes.get_mut(&req.sandbox_id) {
+                        sb.running = false;
+                        sb.termination_reason = proto::TERMINATION_REASON_USER_TERMINATED;
+                    }
+                    false
+                }
+            };
+            if inject_err {
+                let _ = send_grpc_err(&mut respond, 13, "internal terminate failure");
+            } else {
+                let _ = send_grpc_ok(
+                    &mut respond,
+                    &SandboxTerminateResponse {
+                        existing_result: None,
+                    },
+                );
             }
-            let _ = send_grpc_ok(
-                &mut respond,
-                &SandboxTerminateResponse {
-                    existing_result: None,
-                },
-            );
         }
         "/modal.task_command_router.TaskCommandRouter/SandboxWaitUntilReady" => {
             let _req: SandboxWaitUntilReadyTcrRequest = decode_first_grpc_frame(&raw_body).unwrap();
@@ -1435,6 +1465,16 @@ async fn handle_tcr_exec_start(
     // Scripted short execs (`probe-supervisor`, `secret-scan`, `--fingerprint`, `--replace`, supervisor launch).
     {
         let mut g = state.lock().unwrap();
+        let target_stopped = g
+            .sandboxes
+            .values()
+            .find(|s| s.task_id == req.task_id)
+            .is_none_or(|s| !s.running);
+        if target_stopped {
+            drop(g);
+            let _ = send_grpc_err(respond, 5, "sandbox task is no longer running");
+            return;
+        }
         let (stdout, exit_code) = if cmd_str.contains("probe-supervisor") {
             let mut out = String::new();
             let mut code = if cmd_str.contains("exit 43") { 43 } else { 1 };
@@ -1462,7 +1502,9 @@ async fn handle_tcr_exec_start(
                 .is_some_and(|s| s.bootstrapped);
             (Vec::new(), if bootstrapped { 0 } else { 1 })
         } else if cmd_str.contains("secret-scan") {
-            if let Some(ref leak_path) = g.secret_scan_leak {
+            if let Some((code, ref raw)) = g.secret_scan_raw_override {
+                (raw.clone(), code)
+            } else if let Some(ref leak_path) = g.secret_scan_leak {
                 let out = format!(
                     r#"{{"clean":false,"matches":[{{"path":"{leak_path}","secret_name":"STRIPE_LIVE_KEY"}}]}}"#
                 );
@@ -2646,5 +2688,233 @@ async fn modal_v1_gpu_routing_ephemeral_filter_unattended_stop_and_rig_cli_daemo
             .unwrap()
             .contains("runtime = \"vm\""),
         "docker_chk={docker_chk}"
+    );
+}
+
+#[tokio::test]
+async fn modal_regression_image_delete_prefix_stdin_write_at_close_cache_eviction_and_fail_closed()
+{
+    let tmp = TempDir::new("regress");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-reg", "as-reg").await;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf.clone());
+
+    // 1. Base snapshot list populates `created_at`, and `delete_snapshot` prefixes `<env>/` on `ImageNameDelete`.
+    let base_unused = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "aaaa1111bbbb2222".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    let snaps = prov
+        .list_snapshots(&SnapshotFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        snaps[0].created_at.as_deref(),
+        Some("2023-11-14T22:15:23Z"),
+        "list_snapshots must decode ImageListTagsItem timestamps"
+    );
+    prov.delete_snapshot(&base_unused.id).await.unwrap();
+    {
+        let g = server.state.lock().unwrap();
+        assert!(
+            g.image_name_deletes
+                .iter()
+                .any(|t| t == &format!("main/{}", base_unused.tag)),
+            "ImageNameDelete must prefix `<env>/`: {:?}",
+            g.image_name_deletes
+        );
+    }
+
+    // 2. Write-at-close race on frame #1 of `TaskExecStdinWriteStream` recovers immediately without deadlocking!
+    let wt_dir = tmp.path.join("repo");
+    fs::create_dir_all(&wt_dir).unwrap();
+    fs::write(wt_dir.join("seed.txt"), "frame-1-drop-test\n").unwrap();
+    let layout = WorktreeLayout::discover(&wt_dir).unwrap();
+
+    let mut cfg = ResolvedConfig::default();
+    cfg.deps.enabled = false;
+    cfg.rigs.insert(
+        "modal-test".into(),
+        RigConfig {
+            name: "modal-test".into(),
+            provider: RigProviderConfig::Modal {
+                app: Some("offrig-test".into()),
+                modal_environment: Some("main".into()),
+                profile: None,
+                server_url: Some(server.base_url.clone()),
+                token_id: None,
+                token_secret: None,
+                runtime: ModalRuntime::Gvisor,
+                gpu: Vec::new(),
+                regions: Vec::new(),
+                arch: Some(TargetArch::X86_64),
+                snapshot_ttl_days: None,
+            },
+            allow_host_docker: false,
+            idle_minutes: Some(5),
+            hold_cap_minutes: Some(60),
+        },
+    );
+    cfg.default_rig = Some("modal-test".into());
+
+    let run_args = RunArgs {
+        rig: Some("modal-test".into()),
+        env: vec![],
+        secret: vec![],
+        port: vec![],
+        reverse_port: vec![],
+        no_ports: true,
+        json: None,
+        report_file: None,
+        tty: false,
+        no_tty: true,
+        isolated: false,
+        recreate: false,
+        ro: false,
+        pull: vec![],
+        conflict: None,
+        no_daemon: true,
+    };
+    let io_cfg = RunIoConfig {
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        forward_local_stdin: false,
+    };
+
+    // Inject DeadlineExceeded on the VERY FIRST stdin frame (frame #1 = yamux handshake)!
+    server
+        .state
+        .lock()
+        .unwrap()
+        .inject_stdin_idle_deadline_after = Some(1);
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_with_provider_and_config(
+            &prov,
+            &cfg,
+            &layout,
+            &run_args,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat seed.txt > out.txt".into(),
+            ],
+            io_cfg,
+            false,
+        ),
+    )
+    .await
+    .expect("frame-1 write-at-close DeadlineExceeded must NOT deadlock")
+    .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        fs::read_to_string(wt_dir.join("out.txt")).unwrap(),
+        "frame-1-drop-test\n"
+    );
+    assert!(
+        server.state.lock().unwrap().stdin_status_calls >= 1,
+        "expected TaskExecStdinStatus query on frame-1 drop"
+    );
+
+    let sbs = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(sbs.len(), 1);
+    let sb_id = sbs[0].id.clone();
+
+    // 3. Fail-closed secret-scan on exit 0 with corrupt or non-clean JSON.
+    server.state.lock().unwrap().secret_scan_raw_override = Some((0, b"not valid json".to_vec()));
+    let corrupt_err = prov.stop_sandbox(&sb_id).await.unwrap_err().to_string();
+    assert!(
+        corrupt_err.contains("unparseable JSON"),
+        "expected fail-closed corrupt JSON error: {corrupt_err}"
+    );
+    server.state.lock().unwrap().secret_scan_raw_override =
+        Some((0, br#"{"clean":false,"matches":[]}"#.to_vec()));
+    let nonclean_err = prov.stop_sandbox(&sb_id).await.unwrap_err().to_string();
+    assert!(
+        nonclean_err.contains("non-clean"),
+        "expected fail-closed non-clean error: {nonclean_err}"
+    );
+    server.state.lock().unwrap().secret_scan_raw_override = None;
+
+    // 4. Unattended exit on a warm `ModalProvider`: `stop_sandbox_on_idle` recovers cleanly
+    //    WITHOUT any intervening `list_sandboxes`, updates catalog + sticky warning!
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g
+            .sandboxes
+            .values_mut()
+            .find(|s| s.name == sb_id.0 && s.running)
+            .unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_IDLE_TIMEOUT;
+    }
+    prov.stop_sandbox_on_idle(&sb_id).await.unwrap();
+    let after_idle = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_idle[0].state, SandboxState::Stopped);
+    assert!(
+        after_idle[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("idle_timeout")),
+        "expected sticky idle_timeout warning: {:?}",
+        after_idle[0].labels
+    );
+
+    // 5. Warm `start_sandbox` after an unattended exit (ZERO intervening `list_sandboxes`)
+    //    must detect the dead Sandbox and launch a brand-new live Sandbox!
+    prov.start_sandbox(&sb_id).await.unwrap();
+    let creates_before = server.state.lock().unwrap().v2_creates.len();
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g
+            .sandboxes
+            .values_mut()
+            .find(|s| s.name == sb_id.0 && s.running)
+            .unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_PREEMPTED;
+    }
+    // Directly call `start_sandbox` without calling `list_sandboxes` first!
+    prov.start_sandbox(&sb_id).await.unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().v2_creates.len(),
+        creates_before + 1,
+        "start_sandbox must not trust stale live_cache after unattended exit"
+    );
+
+    // 6. `delete_sandbox` propagates non-NotFound `SandboxTerminate` errors BEFORE removing catalog.
+    server.state.lock().unwrap().fail_sandbox_terminate_once = true;
+    assert!(prov.delete_sandbox(&sb_id).await.is_err());
+    assert_eq!(
+        prov.list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "catalog record must remain intact when SandboxTerminate fails"
+    );
+    prov.delete_sandbox(&sb_id).await.unwrap();
+    assert!(
+        prov.list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

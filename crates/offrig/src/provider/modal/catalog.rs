@@ -164,11 +164,36 @@ pub fn modal_saved_snapshot_tag(
     )
 }
 
+/// Format a Named Image tag for `ImageNameDeleteRequest.tag` (`"[environment/]name[:tag]"`).
+///
+/// Unlike `ImagePublish`/`ImageGetByTag`/`ImageListTags`, `ImageNameDeleteRequest` carries no
+/// separate `environment_name` field (`modal_proto/api.proto:3507-3511`), so non-default
+/// `modal_environment` values must be prefixed as `<env>/<tag>`.
+pub fn qualify_image_delete_tag(env_name: &str, tag: &str) -> String {
+    let env_trimmed = env_name.trim();
+    if env_trimmed.is_empty() || tag.contains('/') {
+        tag.to_string()
+    } else {
+        format!("{env_trimmed}/{tag}")
+    }
+}
+
 /// Parse a Modal Named Image `<name>:<tag>` into a [`SnapshotInfo`].
 ///
 /// Returns `None` for any non-`offrig` or unrecognized tag so user-owned Named Images in
 /// the same Modal Environment are completely ignored (`ADR-0003`, `ADR-0018`).
 pub fn parse_modal_snapshot_tag(full_tag: &str, image_id: &str) -> Option<SnapshotInfo> {
+    parse_modal_snapshot_tag_with_ts(full_tag, image_id, 0.0)
+}
+
+/// Like [`parse_modal_snapshot_tag`], also populating `created_at` from `ImageListTagsItem`'s
+/// UNIX epoch timestamp (`created_at` / `updated_at`) when positive.
+pub fn parse_modal_snapshot_tag_with_ts(
+    full_tag: &str,
+    image_id: &str,
+    created_at_secs: f64,
+) -> Option<SnapshotInfo> {
+    let created_at = epoch_secs_to_rfc3339(created_at_secs);
     let (name_part, tag_part) = full_tag.split_once(':')?;
     let mut labels = BTreeMap::new();
     labels.insert("dev.offrig.managed".to_string(), "true".to_string());
@@ -192,7 +217,7 @@ pub fn parse_modal_snapshot_tag(full_tag: &str, image_id: &str) -> Option<Snapsh
             repo: None,
             lock_hash: None,
             arch: Some(arch),
-            created_at: None,
+            created_at,
             size_bytes: None,
             source_sandbox: None,
             labels,
@@ -229,7 +254,7 @@ pub fn parse_modal_snapshot_tag(full_tag: &str, image_id: &str) -> Option<Snapsh
             repo: Some(repo_tok),
             lock_hash: Some(lock12.to_string()),
             arch: Some(arch),
-            created_at: None,
+            created_at,
             size_bytes: None,
             source_sandbox: None,
             labels,
@@ -274,7 +299,7 @@ pub fn parse_modal_snapshot_tag(full_tag: &str, image_id: &str) -> Option<Snapsh
             repo,
             lock_hash,
             arch: Some(arch),
-            created_at: None,
+            created_at,
             size_bytes: None,
             source_sandbox: None,
             labels,
@@ -729,5 +754,29 @@ mod tests {
             .sum();
         // Well under Modal's 512-byte combined tag cap (`ADR-0018`).
         assert!(total_bytes <= 169, "total tag bytes = {total_bytes}");
+    }
+
+    #[test]
+    fn qualify_image_delete_tag_prefixes_environment_once_and_parses_timestamps() {
+        assert_eq!(
+            qualify_image_delete_tag("main", "offrig-base:amd64-abcdef123456"),
+            "main/offrig-base:amd64-abcdef123456"
+        );
+        assert_eq!(
+            qualify_image_delete_tag("main", "main/offrig-base:amd64-abcdef123456"),
+            "main/offrig-base:amd64-abcdef123456"
+        );
+        assert_eq!(
+            qualify_image_delete_tag("", "offrig-base:amd64-abcdef123456"),
+            "offrig-base:amd64-abcdef123456"
+        );
+
+        let info = parse_modal_snapshot_tag_with_ts(
+            "offrig-base:amd64-abcdef123456",
+            "im-1",
+            1_700_000_000.0,
+        )
+        .unwrap();
+        assert_eq!(info.created_at.as_deref(), Some("2023-11-14T22:13:20Z"));
     }
 }

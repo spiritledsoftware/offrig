@@ -450,23 +450,25 @@ where
     let pre_resolved_pair =
         runtime_env.modal_token_id.is_some() && runtime_env.modal_token_secret.is_some();
 
-    let toml_profile = if pre_resolved_pair {
-        None
-    } else {
+    let load_toml = |env_lookup: &mut F| -> Result<Option<ParsedModalTomlProfile>, OffrigError> {
         let config_path = runtime_env
             .modal_config_path_env
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .or_else(|| resolve_modal_config_path(&mut env_lookup));
+            .or_else(|| resolve_modal_config_path(env_lookup));
         match config_path.as_deref() {
-            Some(p) => load_modal_toml_profile(p, effective_profile)?,
-            None => None,
+            Some(p) => load_modal_toml_profile(p, effective_profile),
+            None => Ok(None),
         }
     };
 
-    // Resolve credentials as a pair.
+    // Resolve credentials strictly as a pair (Tier 1 -> Tier 2 -> Tier 3 `~/.modal.toml`).
+    // Only require `~/.modal.toml` to parse cleanly when falling back to Tier 3 so an unrelated
+    // or multi-active `~/.modal.toml` never breaks explicit Tier 1 / Tier 2 credentials.
+    let mut toml_profile: Option<ParsedModalTomlProfile> = None;
+    let mut toml_loaded = false;
     let (token_id, token_secret, token_id_descriptor, token_secret_descriptor) = if let (
         Some(id),
         Some(sec),
@@ -516,6 +518,8 @@ where
                         )));
                     }
                     (None, None) => {
+                        toml_profile = load_toml(&mut env_lookup)?;
+                        toml_loaded = true;
                         if let Some(ref prof) = toml_profile
                             && let (Some(id), Some(sec)) =
                                 (prof.token_id.as_ref(), prof.token_secret.as_ref())
@@ -540,6 +544,38 @@ where
             }
         }
     };
+
+    // If Tier 1/2 resolved credentials (not pre-resolved daemon IPC) and server_url or
+    // modal_environment is still unset, best-effort consult `~/.modal.toml` for non-secret defaults.
+    let explicit_server = input
+        .server_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            runtime_env
+                .modal_server_url_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let explicit_env = input
+        .modal_environment
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            runtime_env
+                .modal_environment_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if !pre_resolved_pair
+        && !toml_loaded
+        && (explicit_server.is_none() || explicit_env.is_none())
+        && let Ok(p) = load_toml(&mut env_lookup)
+    {
+        toml_profile = p;
+    }
 
     // Resolve server_url: Rig config -> MODAL_SERVER_URL -> ~/.modal.toml -> default.
     let raw_server_url = input
@@ -811,6 +847,27 @@ environment = "prod"
             .unwrap();
         assert_eq!(t1.token_id.expose(), "ak-custom-id-123456");
         assert_eq!(t1.token_id_descriptor, "env:CUSTOM_ID");
+
+        // Lazy ~/.modal.toml: Tier 2 env pair succeeds even when ~/.modal.toml has multiple active profiles.
+        let bad_toml = dir.join("multi-active.toml");
+        fs::write(
+            &bad_toml,
+            "[a]\ntoken_id = \"ak-a\"\ntoken_secret = \"as-a\"\nactive = true\n\
+             [b]\ntoken_id = \"ak-b\"\ntoken_secret = \"as-b\"\nactive = true\n",
+        )
+        .unwrap();
+        let bad_rt_env = ProviderRuntimeEnv {
+            modal_config_path_env: Some(bad_toml.to_string_lossy().into_owned()),
+            ..ProviderRuntimeEnv::default()
+        };
+        let lazy_auth = resolve_modal_auth_with_env(&input, &bad_rt_env, &resolver, |k| match k {
+            "MODAL_TOKEN_ID" => Some("ak-env-lazy-123456".into()),
+            "MODAL_TOKEN_SECRET" => Some("as-env-lazy-123456".into()),
+            _ => None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(lazy_auth.token_id.expose(), "ak-env-lazy-123456");
 
         let _ = fs::remove_dir_all(&dir);
     }

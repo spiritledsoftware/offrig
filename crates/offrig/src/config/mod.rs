@@ -920,23 +920,15 @@ impl RigConfig {
                 snapshot_ttl_days,
             } => {
                 let eff_app = app.as_deref().unwrap_or(DEFAULT_MODAL_APP);
-                let eff_url = server_url
-                    .as_deref()
-                    .or(runtime_env.modal_server_url_env.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_MODAL_SERVER_URL);
-                let eff_env = modal_environment
-                    .as_deref()
-                    .or(runtime_env.modal_environment_env.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
-                let eff_profile = profile
-                    .as_deref()
-                    .or(runtime_env.modal_profile_env.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let (eff_url, eff_env_opt, eff_profile_opt) =
+                    crate::provider::modal::auth::resolve_modal_non_secret_endpoint(
+                        server_url.as_deref(),
+                        modal_environment.as_deref(),
+                        profile.as_deref(),
+                        runtime_env,
+                    );
+                let eff_env = eff_env_opt.as_deref().unwrap_or("default");
+                let eff_profile = eff_profile_opt.as_deref();
                 let eff_cfg_path = runtime_env
                     .modal_config_path_env
                     .as_deref()
