@@ -863,8 +863,10 @@ impl<'a> SnapshotStore<'a> {
             &lock_hash[..lock_hash.len().min(12)]
         ));
         let heartbeat = self.timing.heartbeat;
+        let (builder_id_tx, builder_id_rx) = tokio::sync::oneshot::channel::<SandboxId>();
 
         let work = async {
+            let mut builder_id_tx = Some(builder_id_tx);
             let builder_id = run_phase_with_heartbeat_and_events(
                 sink,
                 ProgressPhase::BuildDepsSnapshot,
@@ -893,6 +895,9 @@ impl<'a> SnapshotStore<'a> {
                     let builder_name = builder.name.clone();
                     if let Ok(mut guard) = builder_id_slot.lock() {
                         *guard = Some(builder_id.clone());
+                    }
+                    if let Some(tx) = builder_id_tx.take() {
+                        let _ = tx.send(builder_id.clone());
                     }
 
                     self.provider.start_sandbox(&builder_id).await?;
@@ -999,6 +1004,13 @@ impl<'a> SnapshotStore<'a> {
             .await?;
             Ok(captured)
         };
+
+        let work = crate::provider::run_with_deferred_lease_refresh(
+            self.provider,
+            builder_id_rx,
+            quiet_provider_warnings,
+            work,
+        );
 
         tokio::select! {
             res = work => res,

@@ -533,9 +533,10 @@ pub async fn run_snap_with_progress(
             if !*all {
                 snaps.retain(|s| match s.kind {
                     SnapshotKind::Base => true,
-                    SnapshotKind::Deps | SnapshotKind::Saved => {
-                        s.repo.as_deref().is_none_or(|r| r == layout.repo_id)
-                    }
+                    SnapshotKind::Deps | SnapshotKind::Saved => s
+                        .repo
+                        .as_deref()
+                        .is_none_or(|r| crate::provider::repo_id_matches(r, &layout.repo_id)),
                     SnapshotKind::BaseIntermediate => false,
                 });
             }
@@ -683,6 +684,7 @@ pub async fn run_snap_with_progress(
             ..
         } => {
             validate_saved_snapshot_name(name)?;
+            provider.validate_saved_snapshot_name(name)?;
             let existing = provider
                 .list_snapshots(&SnapshotFilter {
                     kind: Some(SnapshotKind::Saved),
@@ -1292,6 +1294,7 @@ pub async fn run_sandbox_with_progress(
                     },
                 )
                 .await?;
+            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
             Ok(format!(
                 "Resized Sandbox `{}` (cpu={}, memory_mib={})\n",
                 updated.name,

@@ -249,6 +249,33 @@ fn build_rig_table(rig: &RigConfig) -> Table {
                     value(i64::try_from(*auto_archive).unwrap_or(i64::MAX));
             }
         }
+        RigProviderConfig::Boat {
+            api_key,
+            api_url,
+            org,
+            machine_type,
+            no_env,
+        } => {
+            table["provider"] = value("boat");
+            if let Some(key) = api_key {
+                table["api_key"] = Item::Value(Value::InlineTable(secret_source_inline_table(key)));
+            }
+            if let Some(url) = api_url {
+                table["api_url"] = value(url.as_str());
+            }
+            if let Some(o) = org {
+                table["org"] = value(o.as_str());
+            }
+            if let Some(mt) = machine_type {
+                table["machine_type"] = value(mt.as_str());
+            }
+            if !*no_env {
+                table["no_env"] = value(false);
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
     }
     table
 }
