@@ -1,5 +1,6 @@
 ---
 import BrandMark from "../components/BrandMark.astro";
+import Telemetry from "../components/Telemetry.astro";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 
@@ -75,6 +76,7 @@ const providers = [
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="https://offrig.dev/og-image.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <Telemetry />
     <script is:inline>
       (() => {
         const qs = new URLSearchParams(window.location.search).get("theme");
@@ -1161,6 +1163,7 @@ const providers = [
               role="tab"
               class="install-tab"
               aria-selected="true"
+              data-method="curl"
               data-cmd="curl -fsSL https://offrig.dev/install.sh | bash"
             >install.sh</button>
             <span class="tab-sep" aria-hidden="true">·</span>
@@ -1169,6 +1172,7 @@ const providers = [
               role="tab"
               class="install-tab"
               aria-selected="false"
+              data-method="homebrew"
               data-cmd="brew install spiritledsoftware/tap/offrig"
             >Homebrew</button>
             <span class="tab-sep" aria-hidden="true">·</span>
@@ -1177,6 +1181,7 @@ const providers = [
               role="tab"
               class="install-tab"
               aria-selected="false"
+              data-method="cargo"
               data-cmd="cargo install --locked offrig"
             >Cargo</button>
           </div>
@@ -1459,6 +1464,8 @@ const providers = [
     </footer>
 
     <script>
+      import { trackInstallCommandCopied, type InstallMethod } from "../lib/telemetry";
+
       // Theme switcher synced with Starlight's localStorage key
       const themeBtn = document.getElementById("theme-toggle");
       themeBtn?.addEventListener("click", () => {
@@ -1499,6 +1506,10 @@ const providers = [
         const text = cmdEl?.textContent?.trim() ?? "";
         if (!text) return;
         await copyText(text);
+        const activeMethod = (document
+          .querySelector('.install-tab[aria-selected="true"]')
+          ?.getAttribute("data-method") ?? "curl") as InstallMethod;
+        trackInstallCommandCopied(activeMethod, "hero");
         copyBtn.setAttribute("data-copied", "true");
         window.setTimeout(() => copyBtn.removeAttribute("data-copied"), 1600);
       });
@@ -1509,6 +1520,7 @@ const providers = [
         const text = closeCmdEl?.textContent?.trim() ?? "";
         if (!text) return;
         await copyText(text);
+        trackInstallCommandCopied("curl", "footer");
         closeCopyBtn.textContent = "Copied";
         window.setTimeout(() => {
           closeCopyBtn.textContent = "Copy";

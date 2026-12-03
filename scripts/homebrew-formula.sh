@@ -86,6 +86,8 @@ cat <<'EOF'
       To enable opt-in load-aware command Shims, run:
         offrig shim install pnpm cargo
         eval "$(offrig shim env)"
+      Anonymous usage and crash telemetry can be inspected with `offrig telemetry preview`
+      or disabled anytime via `offrig telemetry disable` or `DO_NOT_TRACK=1`.
     EOS
   end
 

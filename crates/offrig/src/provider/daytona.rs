@@ -858,6 +858,11 @@ impl DaytonaProvider {
                     ProviderError::Transport(msg)
                 }
             }
+            StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS => {
+                ProviderError::Transport(format!(
+                    "Daytona {context} rejected ({status}): {preview}"
+                ))
+            }
             StatusCode::NOT_FOUND => match not_found_kind {
                 NotFoundKind::Sandbox(id) => ProviderError::SandboxNotFound(id.to_string()),
                 NotFoundKind::Snapshot(id) => ProviderError::SnapshotNotFound(id.to_string()),

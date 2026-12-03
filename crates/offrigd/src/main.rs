@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use offrig_protocol::PROTOCOL_VERSION;
 
 fn main() -> ExitCode {
+    install_panic_hook();
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("worker") => {
@@ -512,4 +513,91 @@ fn replace_self(dest: &Path) -> Result<(), String> {
         )
     })?;
     Ok(())
+}
+
+const MAX_PANIC_MSG_BYTES: usize = 256;
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info.location().map(|l| (l.file(), l.line(), l.column()));
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "<non-string panic payload>"
+        };
+        let line = format_offrigd_panic_marker(loc, msg);
+        eprintln!("{line}");
+        default_hook(info);
+    }));
+}
+
+fn format_offrigd_panic_marker(location: Option<(&str, u32, u32)>, raw_msg: &str) -> String {
+    let loc_str = match location {
+        Some((file, line, col)) => {
+            let clean_file: String = file
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .collect();
+            let file_part = if clean_file.is_empty() {
+                "unknown"
+            } else {
+                clean_file.as_str()
+            };
+            format!("{file_part}:{line}:{col}")
+        }
+        None => "unknown:0:0".to_string(),
+    };
+    let mut sanitized = String::with_capacity(raw_msg.len().min(MAX_PANIC_MSG_BYTES));
+    let mut prev_space = false;
+    for ch in raw_msg.chars() {
+        let out_ch = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if out_ch == ' ' {
+            if prev_space || sanitized.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if sanitized.len() + out_ch.len_utf8() > MAX_PANIC_MSG_BYTES {
+            break;
+        }
+        sanitized.push(out_ch);
+    }
+    let trimmed = sanitized.trim_end();
+    format!("OFFRIGD_PANIC location={loc_str} msg={trimmed}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_offrigd_panic_marker_single_line_and_bounded() {
+        let marker = format_offrigd_panic_marker(
+            Some(("/src/crates/offrigd/src/worker.rs", 142, 9)),
+            "unexpected EOF\n\twhile reading frame",
+        );
+        assert_eq!(
+            marker,
+            "OFFRIGD_PANIC location=/src/crates/offrigd/src/worker.rs:142:9 msg=unexpected EOF while reading frame"
+        );
+
+        let unknown = format_offrigd_panic_marker(None, "");
+        assert_eq!(unknown, "OFFRIGD_PANIC location=unknown:0:0 msg=");
+
+        // Multi-byte UTF-8 truncation respects char boundaries and 256B cap.
+        let long_utf8 = "🔥".repeat(100);
+        let bounded = format_offrigd_panic_marker(Some(("/src/a.rs", 1, 1)), &long_utf8);
+        let msg_part = bounded.split_once(" msg=").unwrap().1;
+        assert!(msg_part.len() <= MAX_PANIC_MSG_BYTES);
+        assert!(msg_part.len() == 256);
+    }
 }

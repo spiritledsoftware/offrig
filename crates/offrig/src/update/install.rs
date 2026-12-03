@@ -94,13 +94,11 @@ pub(crate) fn violates_sudo_cache_boundary<F>(
 where
     F: FnMut(&str) -> Option<String>,
 {
-    if !euid_is_root {
-        return false;
-    }
-    if env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    fs::metadata(cache_root).ok().is_some_and(|m| m.uid() != 0)
+    crate::product_telemetry::consent::violates_sudo_dir_boundary(
+        cache_root,
+        euid_is_root,
+        env_lookup,
+    )
 }
 
 /// Open a symlink-checked `0o600` lockfile and acquire a non-blocking exclusive `flock`.

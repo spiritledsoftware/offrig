@@ -121,6 +121,10 @@ impl BoundDaemonServer {
         let mut maintenance_tick = tokio::time::interval(tick_period);
         maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut telemetry_tick = tokio::time::interval(Duration::from_secs(60));
+        telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        telemetry_tick.tick().await;
+
         let mut conn_tasks = tokio::task::JoinSet::new();
 
         loop {
@@ -163,6 +167,14 @@ impl BoundDaemonServer {
                         break;
                     }
                 }
+                _ = telemetry_tick.tick() => {
+                    tokio::spawn(async {
+                        crate::product_telemetry::drain_spool_from_env(Some(
+                            Duration::from_secs(2),
+                        ))
+                        .await;
+                    });
+                }
                 _ = shutdown_notify.notified() => {
                     draining.store(true, Ordering::Release);
                     break;
@@ -203,6 +215,7 @@ impl BoundDaemonServer {
 
         pool.shutdown_all().await;
         factory.shutdown_all().await;
+        crate::product_telemetry::drain_spool_from_env(Some(Duration::from_secs(2))).await;
         // Dropping `_pid_lock` releases `daemon.pid` flock cleanly.
         drop(_pid_lock);
         Ok(())

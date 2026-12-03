@@ -23,6 +23,7 @@ export const DOCS_ORDER = [
   "docs/guides/troubleshooting",
   "docs/reference/cli",
   "docs/reference/configuration",
+  "docs/reference/telemetry",
   "docs/reference/glossary",
   "docs/internals",
 ] as const;

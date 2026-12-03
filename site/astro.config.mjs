@@ -31,6 +31,7 @@ export default defineConfig({
         "./src/styles/starlight-riso.css",
       ],
       components: {
+        Head: "./src/components/starlight/Head.astro",
         SiteTitle: "./src/components/starlight/SiteTitle.astro",
         PageTitle: "./src/components/starlight/PageTitle.astro",
       },
@@ -94,6 +95,7 @@ export default defineConfig({
           items: [
             { label: "CLI Reference", slug: "docs/reference/cli" },
             { label: "Configuration Reference", slug: "docs/reference/configuration" },
+            { label: "Telemetry & Privacy", slug: "docs/reference/telemetry" },
             { label: "Glossary", slug: "docs/reference/glossary" },
           ],
         },

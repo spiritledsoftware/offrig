@@ -1,5 +1,5 @@
 //! Top-level read-only `offrig doctor [--rig <NAME> | --all] [--offline] [--json]`
-//! diagnostics combining 6 workstation checks with reused per-**Rig** diagnostics (`ADR-0015`).
+//! diagnostics combining 7 workstation checks with reused per-**Rig** diagnostics (`ADR-0015`, `ADR-0023`).
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ where
         cfg.resolve_rig(target_rig)?;
     }
 
-    let mut workstation: Vec<DoctorCheck> = Vec::with_capacity(6);
+    let mut workstation: Vec<DoctorCheck> = Vec::with_capacity(7);
 
     // 1. cli_version
     workstation.push(DoctorCheck {
@@ -120,6 +120,13 @@ where
 
     // 6. shims
     workstation.push(check_shims(&mut env_lookup));
+
+    // 7. telemetry (strictly read-only; never fails)
+    workstation.push(crate::product_telemetry::build_doctor_telemetry_check(
+        current_exe,
+        rustix::process::geteuid().is_root(),
+        &mut env_lookup,
+    ));
 
     // Live Rig diagnostics (skipped entirely under `--offline` or when config failed to load).
     let mut rigs: Vec<RigDoctorReport> = Vec::new();
@@ -868,12 +875,15 @@ mod tests {
         assert_eq!(v["fail"], 0);
         assert_eq!(v["rigs"].as_array().unwrap().len(), 0);
         let ws = v["workstation"].as_array().unwrap();
-        assert_eq!(ws.len(), 6);
+        assert_eq!(ws.len(), 7);
         assert_eq!(ws[3]["id"], "worker_sidecars");
         assert_eq!(ws[3]["status"], "pass");
-        // Strictly read-only: daemon dir and shim dir were never created.
+        assert_eq!(ws[6]["id"], "telemetry");
+        assert_eq!(ws[6]["status"], "pass");
+        // Strictly read-only: daemon dir, shim dir, and state dir were never created.
         assert!(!daemon_sock.parent().unwrap().exists());
         assert!(!shim_dir.exists());
+        assert!(!tmp.0.join(".local/state/offrig").exists());
     }
 
     #[tokio::test]

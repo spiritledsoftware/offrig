@@ -7,6 +7,7 @@ pub mod error;
 pub mod git_cred;
 pub mod loopback;
 pub mod mcp;
+pub mod product_telemetry;
 pub mod progress;
 pub mod provider;
 pub mod runner;
@@ -52,41 +53,84 @@ use crate::telemetry::{ErrorEnvelopeContext, TELEMETRY_SCHEMA_VERSION};
 
 struct CliOutcome {
     exit_code: ExitCode,
+    exit_code_u8: u8,
     interrupted: bool,
+    meta: product_telemetry::CliExecutionMetadata,
 }
 
 impl CliOutcome {
     fn success() -> Self {
         Self {
             exit_code: ExitCode::SUCCESS,
+            exit_code_u8: 0,
             interrupted: false,
+            meta: product_telemetry::CliExecutionMetadata::default(),
         }
     }
 
     fn from_code(code: u8) -> Self {
         Self {
             exit_code: ExitCode::from(code),
+            exit_code_u8: code,
             interrupted: false,
+            meta: product_telemetry::CliExecutionMetadata::default(),
         }
     }
 
     fn from_remote_code(code: u8) -> Self {
         Self {
             exit_code: ExitCode::from(code),
+            exit_code_u8: code,
             interrupted: code == 130,
+            meta: product_telemetry::CliExecutionMetadata::default(),
         }
     }
 
     fn from_error(err: &OffrigError) -> Self {
+        Self::from_error_with_secrets(err, &[])
+    }
+
+    fn from_error_with_secrets(err: &OffrigError, secret_values: &[&str]) -> Self {
+        let err_str = err.to_string();
+        let worker_stderr_tail = err_str
+            .contains("OFFRIGD_PANIC location=")
+            .then_some(err_str);
         Self {
             exit_code: ExitCode::from(err.exit_code()),
+            exit_code_u8: err.exit_code(),
             interrupted: matches!(err, OffrigError::Interrupted { .. }),
+            meta: product_telemetry::CliExecutionMetadata {
+                provider_kind: None,
+                execution_mode: None,
+                oom_killed: false,
+                error_code: Some(err.error_code()),
+                reportable_error: product_telemetry::capture_reportable_error(err, secret_values),
+                worker_stderr_tail,
+            },
         }
+    }
+
+    fn with_provider_kind(mut self, kind: Option<&'static str>) -> Self {
+        self.meta.provider_kind = kind;
+        self
+    }
+
+    fn with_execution_mode(mut self, mode: Option<&'static str>) -> Self {
+        self.meta.execution_mode = mode;
+        self
+    }
+
+    fn with_oom_killed(mut self, oom_killed: bool) -> Self {
+        self.meta.oom_killed = oom_killed;
+        self
     }
 }
 
 /// Top-level CLI entrypoint executed by `main`.
 pub async fn run_cli() -> ExitCode {
+    product_telemetry::install_panic_hook();
+    let started = std::time::Instant::now();
+
     let parsed = match parse_argv(std::env::args()) {
         Ok(cmd) => cmd,
         Err(err) => {
@@ -105,7 +149,16 @@ pub async fn run_cli() -> ExitCode {
     };
 
     let notifier_eligible = update::notify::is_command_notifier_eligible(&parsed);
+    let tel_ctx = product_telemetry::CliTelemetryContext::from_parsed(&parsed);
     let outcome = dispatch_parsed_command(parsed).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    product_telemetry::finish_cli_telemetry(
+        &tel_ctx,
+        outcome.exit_code_u8,
+        outcome.interrupted,
+        duration_ms,
+        &outcome.meta,
+    );
     update::notify::maybe_emit_passive_update_notice(notifier_eligible, outcome.interrupted);
     outcome.exit_code
 }
@@ -133,10 +186,20 @@ async fn dispatch_parsed_command(parsed: ParsedCommand) -> CliOutcome {
                 }
             }
         }
-        ParsedCommand::Daemon(cmd) => CliOutcome {
-            exit_code: handle_daemon_command(cmd).await,
-            interrupted: false,
-        },
+        ParsedCommand::Daemon(cmd) => {
+            let exit_code = handle_daemon_command(cmd).await;
+            let code = if exit_code == ExitCode::SUCCESS {
+                0
+            } else {
+                125
+            };
+            CliOutcome {
+                exit_code,
+                exit_code_u8: code,
+                interrupted: false,
+                meta: product_telemetry::CliExecutionMetadata::default(),
+            }
+        }
         ParsedCommand::Sync(cmd) => handle_sync_command(cmd).await,
         ParsedCommand::Rig(cmd) => match run_rig(&cmd).await {
             Ok(outcome) => {
@@ -202,6 +265,23 @@ async fn dispatch_parsed_command(parsed: ParsedCommand) -> CliOutcome {
                 CliOutcome::from_error(&err)
             }
         },
+        ParsedCommand::Telemetry(cmd) => {
+            match product_telemetry::run_telemetry_command(&cmd).await {
+                Ok(outcome) => {
+                    if !outcome.stdout.is_empty() {
+                        print!("{}", outcome.stdout);
+                    }
+                    if !outcome.stderr.is_empty() {
+                        eprint!("{}", outcome.stderr);
+                    }
+                    CliOutcome::from_code(outcome.exit_code)
+                }
+                Err(err) => {
+                    emit_management_error(wants_json, &err);
+                    CliOutcome::from_error(&err)
+                }
+            }
+        }
         ParsedCommand::Init(args) => {
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -450,13 +530,25 @@ async fn execute_cli_run(
         .collect();
     daemon_req.provider_env = provider_env.clone();
 
+    let provider_kind = Some(product_telemetry::events::provider_kind_str(
+        &rig_cfg.provider,
+    ));
+    let mut execution_mode = if args.no_daemon {
+        Some("no_daemon")
+    } else {
+        Some("daemon")
+    };
+
     // Route through the Local daemon unless `--no-daemon` was passed.
     if !args.no_daemon {
         match DaemonConfig::from_env() {
             Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
                 Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
                     return match run_via_daemon_stream(stream, args, daemon_req, io_cfg).await {
-                        Ok(res) => CliOutcome::from_remote_code(res.exit_code),
+                        Ok(res) => CliOutcome::from_remote_code(res.exit_code)
+                            .with_provider_kind(provider_kind)
+                            .with_execution_mode(execution_mode)
+                            .with_oom_killed(!res.report.telemetry.oom_events.is_empty()),
                         Err(err) => {
                             let refs: Vec<&str> =
                                 secret_values.iter().map(String::as_str).collect();
@@ -467,11 +559,14 @@ async fn execute_cli_run(
                                 early_ctx(&effective_rig),
                                 &err,
                             );
-                            CliOutcome::from_error(&err)
+                            CliOutcome::from_error_with_secrets(&err, &refs)
+                                .with_provider_kind(provider_kind)
+                                .with_execution_mode(execution_mode)
                         }
                     };
                 }
                 Ok(DaemonConnectOutcome::FallbackBusy { active_runs }) => {
+                    execution_mode = Some("fallback_busy");
                     if args.json.is_none() {
                         eprintln!(
                             "offrig: warning: older Local daemon is serving {active_runs} active Run(s); \
@@ -488,7 +583,9 @@ async fn execute_cli_run(
                         early_ctx(&effective_rig),
                         &err,
                     );
-                    return CliOutcome::from_error(&err);
+                    return CliOutcome::from_error_with_secrets(&err, &refs)
+                        .with_provider_kind(provider_kind)
+                        .with_execution_mode(execution_mode);
                 }
             },
             Err(err) => {
@@ -500,7 +597,9 @@ async fn execute_cli_run(
                     early_ctx(&effective_rig),
                     &err,
                 );
-                return CliOutcome::from_error(&err);
+                return CliOutcome::from_error_with_secrets(&err, &refs)
+                    .with_provider_kind(provider_kind)
+                    .with_execution_mode(execution_mode);
             }
         }
     }
@@ -517,12 +616,17 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            return CliOutcome::from_error(&err);
+            return CliOutcome::from_error_with_secrets(&err, &refs)
+                .with_provider_kind(provider_kind)
+                .with_execution_mode(execution_mode);
         }
     };
 
     match run_prepared_with_provider(provider.as_ref(), args, daemon_req, io_cfg, None).await {
-        Ok(res) => CliOutcome::from_remote_code(res.exit_code),
+        Ok(res) => CliOutcome::from_remote_code(res.exit_code)
+            .with_provider_kind(provider_kind)
+            .with_execution_mode(execution_mode)
+            .with_oom_killed(!res.report.telemetry.oom_events.is_empty()),
         Err(err) => {
             let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
             let err = err.redact_with(&refs);
@@ -532,7 +636,9 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            CliOutcome::from_error(&err)
+            CliOutcome::from_error_with_secrets(&err, &refs)
+                .with_provider_kind(provider_kind)
+                .with_execution_mode(execution_mode)
         }
     }
 }
@@ -860,11 +966,20 @@ async fn handle_sandbox_forward(
     match result {
         Ok(interrupted) => CliOutcome {
             exit_code: ExitCode::SUCCESS,
+            exit_code_u8: 0,
             interrupted,
+            meta: product_telemetry::CliExecutionMetadata {
+                provider_kind: Some(product_telemetry::events::provider_kind_str(
+                    &rig_cfg.provider,
+                )),
+                ..Default::default()
+            },
         },
         Err(err) => {
             emit_management_error(json, &err);
-            CliOutcome::from_error(&err)
+            CliOutcome::from_error(&err).with_provider_kind(Some(
+                product_telemetry::events::provider_kind_str(&rig_cfg.provider),
+            ))
         }
     }
 }

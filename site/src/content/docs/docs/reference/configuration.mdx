@@ -93,6 +93,14 @@ credential_hosts = ["github.com"]
 max_local_concurrent = 2
 max_load_ratio = 0.75
 min_free_memory_percent = 20
+
+[update]
+notify = true
+
+[telemetry]
+enabled = true # set `false` (or run `offrig telemetry disable`) to opt out
+usage = true
+errors = true
 ```
 
 ## Repository `<worktree>/offrig.toml`

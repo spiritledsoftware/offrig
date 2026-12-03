@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use crate::config::{
-    RigConfig, RigProviderConfig, SecretSource, validate_rig_name, validate_user_config_text,
+    ResolvedTelemetryConfig, RigConfig, RigProviderConfig, SecretSource, validate_rig_name,
+    validate_user_config_text,
 };
 use crate::error::OffrigError;
 
@@ -191,6 +192,119 @@ pub fn set_default_rig(config_path: &Path, name: &str) -> Result<SetDefaultOutco
         path: config_path.to_path_buf(),
         previous_default,
     })
+}
+
+/// Target channel selector for [`set_telemetry_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryChannelScope {
+    All,
+    UsageOnly,
+    ErrorsOnly,
+}
+
+/// Atomically update `[telemetry]` in user-global `config_path` via comment-preserving `toml_edit`,
+/// preserving symlinks, collapsing to `enabled = false` when disabling the last active channel,
+/// and validating the rendered document before writing (`ADR-0023`).
+pub fn set_telemetry_config(
+    config_path: &Path,
+    enable: bool,
+    scope: TelemetryChannelScope,
+) -> Result<ResolvedTelemetryConfig, OffrigError> {
+    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+
+    let current = {
+        let existing_table = doc.get("telemetry").and_then(Item::as_table_like);
+        let cur_enabled = existing_table
+            .and_then(|t| t.get("enabled"))
+            .and_then(Item::as_bool)
+            .unwrap_or(true);
+        let cur_usage = if cur_enabled {
+            existing_table
+                .and_then(|t| t.get("usage"))
+                .and_then(Item::as_bool)
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        let cur_errors = if cur_enabled {
+            existing_table
+                .and_then(|t| t.get("errors"))
+                .and_then(Item::as_bool)
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        ResolvedTelemetryConfig {
+            enabled: cur_enabled && (cur_usage || cur_errors),
+            usage: cur_usage,
+            errors: cur_errors,
+        }
+    };
+
+    let next = match (enable, scope) {
+        (true, TelemetryChannelScope::All) => ResolvedTelemetryConfig {
+            enabled: true,
+            usage: true,
+            errors: true,
+        },
+        (true, TelemetryChannelScope::UsageOnly) => ResolvedTelemetryConfig {
+            enabled: true,
+            usage: true,
+            errors: current.errors,
+        },
+        (true, TelemetryChannelScope::ErrorsOnly) => ResolvedTelemetryConfig {
+            enabled: true,
+            usage: current.usage,
+            errors: true,
+        },
+        (false, TelemetryChannelScope::All) => ResolvedTelemetryConfig {
+            enabled: false,
+            usage: false,
+            errors: false,
+        },
+        (false, TelemetryChannelScope::UsageOnly) => {
+            let errors = current.errors;
+            ResolvedTelemetryConfig {
+                enabled: errors,
+                usage: false,
+                errors,
+            }
+        }
+        (false, TelemetryChannelScope::ErrorsOnly) => {
+            let usage = current.usage;
+            ResolvedTelemetryConfig {
+                enabled: usage,
+                usage,
+                errors: false,
+            }
+        }
+    };
+
+    if !doc.contains_key("telemetry") {
+        doc["telemetry"] = Item::Table(Table::new());
+    }
+    let table = doc["telemetry"].as_table_mut().ok_or_else(|| {
+        OffrigError::Config(format!(
+            "`{}`: expected `[telemetry]` to be a TOML table",
+            config_path.display()
+        ))
+    })?;
+
+    if !next.enabled {
+        table["enabled"] = value(false);
+        table.remove("usage");
+        table.remove("errors");
+    } else {
+        table["enabled"] = value(true);
+        table["usage"] = value(next.usage);
+        table["errors"] = value(next.errors);
+    }
+
+    let rendered = doc.to_string();
+    validate_user_config_text(config_path, &rendered)?;
+    write_config_atomically(config_path, rendered.as_bytes())?;
+
+    Ok(next)
 }
 
 fn build_rig_table(rig: &RigConfig) -> Table {

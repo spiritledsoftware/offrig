@@ -238,9 +238,20 @@ jobs:
         with:
           target: ${{ matrix.target }}
       - name: Build static release offrigd and offrig
-        run: cargo build --locked --release -p offrigd -p offrig --target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src" \
+            "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+            "--remap-path-prefix=${HOME}=/home")"
+          cargo build --locked --release -p offrigd -p offrig --target "${TARGET}"
         env:
+          TARGET: ${{ matrix.target }}
           OFFRIG_CLOUDFLARE_BASE_IMAGE: ${{ needs.build-cloudflare-image.outputs.image_ref }}
+          OFFRIG_POSTHOG_API_KEY: ${{ (needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware') && vars.OFFRIG_POSTHOG_API_KEY || '' }}
+          OFFRIG_POSTHOG_HOST: ${{ (needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware') && vars.OFFRIG_POSTHOG_HOST || '' }}
+          OFFRIG_SENTRY_DSN: ${{ (needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware') && vars.OFFRIG_SENTRY_DSN || '' }}
       - name: Verify static offrigd linkage, < 5 MiB budget, and protocol version
         run: |
           set -euo pipefail
@@ -331,6 +342,12 @@ jobs:
               run_for_target "${target}" "$@"
           }
 
+          CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src" \
+            "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+            "--remap-path-prefix=${HOME}=/home")"
+
           mkdir -p dist
           for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
             target="${pair%%:*}"
@@ -394,6 +411,9 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           OFFRIG_CLOUDFLARE_BASE_IMAGE: ${{ needs.build-cloudflare-image.outputs.image_ref }}
+          OFFRIG_POSTHOG_API_KEY: ${{ (needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware') && vars.OFFRIG_POSTHOG_API_KEY || '' }}
+          OFFRIG_POSTHOG_HOST: ${{ (needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware') && vars.OFFRIG_POSTHOG_HOST || '' }}
+          OFFRIG_SENTRY_DSN: ${{ (needs.prepare.outputs.should_publish == 'true' && github.repository_owner == 'spiritledsoftware') && vars.OFFRIG_SENTRY_DSN || '' }}
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
       - uses: actions/upload-artifact@v7

@@ -1118,8 +1118,11 @@ impl BoatProvider {
                     ProviderError::Transport(msg)
                 }
             }
-            StatusCode::PAYMENT_REQUIRED => ProviderError::Other(format!(
+            StatusCode::PAYMENT_REQUIRED => ProviderError::Transport(format!(
                 "Boat account/wallet cannot start Sandboxes ({status}) on {context}: {preview}"
+            )),
+            StatusCode::TOO_MANY_REQUESTS => ProviderError::Transport(format!(
+                "Boat rate/capacity limit ({status}) on {context}: {preview}"
             )),
             StatusCode::NOT_FOUND => match not_found_kind {
                 NotFoundKind::Sandbox(id) => ProviderError::SandboxNotFound(id.to_string()),

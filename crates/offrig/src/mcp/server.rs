@@ -406,6 +406,25 @@ where
     });
 
     let max_frame_bytes = config.max_frame_bytes;
+    let enable_live_telemetry = config.env_overrides.is_none();
+    let read_only_server = config.read_only;
+    let session_started = std::time::Instant::now();
+    let tool_calls_total = Arc::new(AtomicU64::new(0));
+    let tool_calls_error = Arc::new(AtomicU64::new(0));
+    let mut negotiated_protocol: Option<&'static str> = None;
+
+    let telemetry_drain_task = enable_live_telemetry.then(|| {
+        tokio::spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                crate::product_telemetry::drain_spool_from_env(Some(Duration::from_secs(2))).await;
+            }
+        })
+    });
+
     let shared = Arc::new(ServerShared {
         config,
         out_tx: out_tx.clone(),
@@ -585,6 +604,7 @@ where
         match method {
             "initialize" => {
                 let negotiated = negotiate_protocol_version(&params);
+                negotiated_protocol = Some(negotiated);
                 let supports_roots = params
                     .get("capabilities")
                     .and_then(|c| c.get("roots"))
@@ -727,7 +747,11 @@ where
                         .await;
                     continue;
                 }
+                let tool_name_owned = tool_name.to_string();
+                let tool_calls_total_task = Arc::clone(&tool_calls_total);
+                let tool_calls_error_task = Arc::clone(&tool_calls_error);
                 let handle = tokio::spawn(async move {
+                    let tool_started = std::time::Instant::now();
                     let result = dispatch_tool_call(
                         Arc::clone(&shared_task),
                         parsed_call,
@@ -735,6 +759,39 @@ where
                         cancel_rx,
                     )
                     .await;
+
+                    let duration_ms =
+                        u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let (is_err, err_code) = match &result {
+                        Ok(call_result) => {
+                            let is_err = call_result
+                                .get("isError")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let code = call_result
+                                .get("structuredContent")
+                                .and_then(|s| s.get("error_code"))
+                                .and_then(Value::as_str)
+                                .and_then(static_mcp_error_code);
+                            (is_err, code)
+                        }
+                        Err(_) => (true, Some("internal_error")),
+                    };
+                    tool_calls_total_task.fetch_add(1, Ordering::Relaxed);
+                    if is_err {
+                        tool_calls_error_task.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if enable_live_telemetry {
+                        crate::product_telemetry::record_mcp_tool(
+                            &tool_name_owned,
+                            None,
+                            duration_ms,
+                            is_err,
+                            err_code,
+                            read_only_server,
+                            None,
+                        );
+                    }
 
                     if !cancelled_task.load(Ordering::SeqCst) {
                         match result {
@@ -847,10 +904,62 @@ where
         }
     }
 
+    if let Some(drain_task) = telemetry_drain_task {
+        drain_task.abort();
+    }
+    if enable_live_telemetry {
+        let session_duration_ms =
+            u64::try_from(session_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        crate::product_telemetry::record_mcp_session(
+            session_duration_ms,
+            tool_calls_total.load(Ordering::Relaxed),
+            tool_calls_error.load(Ordering::Relaxed),
+            read_only_server,
+            negotiated_protocol,
+        );
+        crate::product_telemetry::drain_spool_from_env(Some(Duration::from_secs(2))).await;
+    }
+
     drop(shared);
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+fn static_mcp_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        "cli_error" => Some("cli_error"),
+        "config_error" => Some("config_error"),
+        "protocol_mismatch" => Some("protocol_mismatch"),
+        "limit_exceeded" => Some("limit_exceeded"),
+        "unsupported_substream" => Some("unsupported_substream"),
+        "invalid_request" => Some("invalid_request"),
+        "invalid_path" => Some("invalid_path"),
+        "sync_failed" => Some("sync_failed"),
+        "command_not_found" => Some("command_not_found"),
+        "command_not_executable" => Some("command_not_executable"),
+        "worker_internal_error" => Some("worker_internal_error"),
+        "protocol_error" => Some("protocol_error"),
+        "sync_error" => Some("sync_error"),
+        "writeback_conflict" => Some("writeback_conflict"),
+        "report_file_error" => Some("report_file_error"),
+        "io_error" => Some("io_error"),
+        "interrupted" => Some("interrupted"),
+        "internal_error" => Some("internal_error"),
+        "provider_error" => Some("provider_error"),
+        "daemon_unreachable" => Some("daemon_unreachable"),
+        "transport_error" => Some("transport_error"),
+        "timeout" => Some("timeout"),
+        "sandbox_not_found" => Some("sandbox_not_found"),
+        "snapshot_not_found" => Some("snapshot_not_found"),
+        "snapshot_in_use" => Some("snapshot_in_use"),
+        "image_build_error" => Some("image_build_error"),
+        "worker_sidecar_error" => Some("worker_sidecar_error"),
+        "invalid_resource" => Some("invalid_resource"),
+        "invalid_env" => Some("invalid_env"),
+        "unsupported" => Some("unsupported"),
+        _ => None,
+    }
 }
 
 fn negotiate_protocol_version(params: &Value) -> &'static str {

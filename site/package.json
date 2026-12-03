@@ -15,7 +15,9 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.2",
+    "@sentry/browser": "^11.23.0",
     "astro": "^7.4.14",
+    "posthog-js": "^1.456.7",
     "sharp": "^0.34.0"
   },
   "devDependencies": {

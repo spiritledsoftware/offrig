@@ -5,10 +5,24 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::config::SyncConflictPolicy;
 use crate::error::OffrigError;
 
-/// All 15 reserved management subcommands from `docs/architecture/overview.md`, `ADR-0021`, and `ADR-0022`.
+/// All 16 reserved management subcommands from `docs/architecture/overview.md`, `ADR-0021`, `ADR-0022`, and `ADR-0023`.
 pub const RESERVED_SUBCOMMANDS: &[&str] = &[
-    "run", "shell", "snap", "sandbox", "sync", "rig", "daemon", "init", "status", "doctor", "shim",
-    "mcp", "skill", "update", "version",
+    "run",
+    "shell",
+    "snap",
+    "sandbox",
+    "sync",
+    "rig",
+    "daemon",
+    "init",
+    "status",
+    "doctor",
+    "shim",
+    "mcp",
+    "skill",
+    "update",
+    "telemetry",
+    "version",
 ];
 
 /// CLI value enum for `--conflict <fail|overwrite|keep-local>`.
@@ -43,7 +57,7 @@ pub enum JsonMode {
     name = "offrig",
     version,
     about = "Offload local commands onto snapshotted remote containers and VMs",
-    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|mcp|skill|update|version> [ARGS]..."
+    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|mcp|skill|update|telemetry|version> [ARGS]..."
 )]
 pub struct RunArgs {
     /// Target Rig name (overrides `offrig.local.toml`, `offrig.toml`, and `config.toml`).
@@ -1119,6 +1133,93 @@ pub struct UpdateArgs {
     pub refresh_cache: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig telemetry",
+    about = "Inspect or configure anonymous CLI usage and crash telemetry",
+    subcommand_negates_reqs = true
+)]
+pub struct TelemetryCli {
+    /// Internal detached background spool flusher.
+    #[arg(long = "flush", hide = true)]
+    pub flush: bool,
+
+    #[command(subcommand)]
+    pub command: Option<TelemetrySubcommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum TelemetrySubcommand {
+    /// Show current CLI telemetry status, anonymous ID, and spool info (read-only).
+    Status {
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable CLI telemetry in `~/.config/offrig/config.toml`.
+    Enable {
+        /// Enable usage analytics (PostHog) only.
+        #[arg(long = "usage-only", conflicts_with = "errors_only")]
+        usage_only: bool,
+        /// Enable crash/error reporting (Sentry) only.
+        #[arg(long = "errors-only", conflicts_with = "usage_only")]
+        errors_only: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable CLI telemetry in `~/.config/offrig/config.toml` and purge queued events.
+    Disable {
+        /// Disable usage analytics (PostHog) only.
+        #[arg(long = "usage-only", conflicts_with = "errors_only")]
+        usage_only: bool,
+        /// Disable crash/error reporting (Sentry) only.
+        #[arg(long = "errors-only", conflicts_with = "usage_only")]
+        errors_only: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate the random anonymous telemetry ID and purge unsent queued events.
+    #[command(name = "reset-id")]
+    ResetId {
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print exact sample telemetry payloads for this host (no network or disk writes).
+    Preview {
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Resolved `offrig telemetry` subcommand or hidden `--flush` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelemetryCommand {
+    Status {
+        json: bool,
+    },
+    Enable {
+        usage_only: bool,
+        errors_only: bool,
+        json: bool,
+    },
+    Disable {
+        usage_only: bool,
+        errors_only: bool,
+        json: bool,
+    },
+    ResetId {
+        json: bool,
+    },
+    Preview {
+        json: bool,
+    },
+    Flush,
+}
+
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -1142,6 +1243,7 @@ pub enum ParsedCommand {
     Mcp(McpArgs),
     Skill(SkillCommand),
     Update(UpdateArgs),
+    Telemetry(TelemetryCommand),
     Loopback {
         worker: Option<PathBuf>,
         cmd: Vec<String>,
@@ -1173,6 +1275,14 @@ impl ParsedCommand {
                     | SkillCommand::Status { json: true, .. }
             ),
             Self::Update(args) => args.json,
+            Self::Telemetry(t) => matches!(
+                t,
+                TelemetryCommand::Status { json: true }
+                    | TelemetryCommand::Enable { json: true, .. }
+                    | TelemetryCommand::Disable { json: true, .. }
+                    | TelemetryCommand::ResetId { json: true }
+                    | TelemetryCommand::Preview { json: true }
+            ),
             Self::Status(args) => args.json,
             Self::Snap(s) => matches!(
                 s,
@@ -1401,6 +1511,68 @@ fn parse_tokens(
                     Err(help) => Ok(ParsedCommand::Help(help)),
                 };
             }
+            "telemetry" => {
+                return match parse_subcommand_clap::<TelemetryCli>(
+                    "offrig telemetry",
+                    &tokens[1..],
+                )? {
+                    Ok(cli) => match (cli.flush, cli.command) {
+                        (true, Some(_)) => Err(Box::new(CliParseError {
+                            error: OffrigError::Cli(
+                                "`--flush` cannot be combined with a `telemetry` subcommand"
+                                    .to_string(),
+                            ),
+                            json_mode: None,
+                            report_file: None,
+                            rig: "local".to_string(),
+                            management_json: false,
+                        })),
+                        (true, None) => Ok(ParsedCommand::Telemetry(TelemetryCommand::Flush)),
+                        (false, Some(sub)) => {
+                            let cmd = match sub {
+                                TelemetrySubcommand::Status { json } => {
+                                    TelemetryCommand::Status { json }
+                                }
+                                TelemetrySubcommand::Enable {
+                                    usage_only,
+                                    errors_only,
+                                    json,
+                                } => TelemetryCommand::Enable {
+                                    usage_only,
+                                    errors_only,
+                                    json,
+                                },
+                                TelemetrySubcommand::Disable {
+                                    usage_only,
+                                    errors_only,
+                                    json,
+                                } => TelemetryCommand::Disable {
+                                    usage_only,
+                                    errors_only,
+                                    json,
+                                },
+                                TelemetrySubcommand::ResetId { json } => {
+                                    TelemetryCommand::ResetId { json }
+                                }
+                                TelemetrySubcommand::Preview { json } => {
+                                    TelemetryCommand::Preview { json }
+                                }
+                            };
+                            Ok(ParsedCommand::Telemetry(cmd))
+                        }
+                        (false, None) => {
+                            use clap::CommandFactory;
+                            let mut cmd = TelemetryCli::command();
+                            let mut buf = Vec::new();
+                            let _ = cmd.write_help(&mut buf);
+                            Ok(ParsedCommand::Help(
+                                String::from_utf8_lossy(&buf).into_owned(),
+                            ))
+                        }
+                    },
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
             _ => {}
         }
     } else if matches!(first, "-h" | "--help") && tokens.len() == 1 {
@@ -1607,6 +1779,7 @@ fn suggest_reserved_subcommand_typo(first_cmd: &str) -> Option<&'static str> {
         "mcps" => Some("mcp"),
         "skills" => Some("skill"),
         "updates" => Some("update"),
+        "telemetries" => Some("telemetry"),
         _ => None,
     };
     if alias.is_some() {
@@ -1725,6 +1898,7 @@ fn render_top_level_help() -> String {
         "  skill     Install, inspect, and manage the bundled offrig coding-agent skill\n",
     );
     text.push_str("  update    Check for or install a new standalone release of offrig\n");
+    text.push_str("  telemetry Inspect or configure anonymous CLI usage and crash telemetry (status/enable/disable/reset-id/preview)\n");
     text.push_str("  version   Print CLI and wire protocol version information\n");
     text
 }
@@ -2231,10 +2405,11 @@ mod tests {
 
     #[test]
     fn parses_mcp_and_skill_subcommands_and_guards_reserved_names() {
-        assert_eq!(RESERVED_SUBCOMMANDS.len(), 15);
+        assert_eq!(RESERVED_SUBCOMMANDS.len(), 16);
         assert!(RESERVED_SUBCOMMANDS.contains(&"mcp"));
         assert!(RESERVED_SUBCOMMANDS.contains(&"skill"));
         assert!(RESERVED_SUBCOMMANDS.contains(&"update"));
+        assert!(RESERVED_SUBCOMMANDS.contains(&"telemetry"));
 
         assert_eq!(
             parse_argv([
@@ -2413,6 +2588,62 @@ mod tests {
         assert!(matches!(
             parse_argv(["offrig", "--", "update", "deps"]).unwrap(),
             ParsedCommand::Run { cmd, .. } if cmd == vec!["update", "deps"]
+        ));
+    }
+
+    #[test]
+    fn parses_telemetry_subcommands_flush_typos_and_keeps_analytics_offloadable() {
+        assert_eq!(
+            parse_argv(["offrig", "telemetry", "status", "--json"]).unwrap(),
+            ParsedCommand::Telemetry(TelemetryCommand::Status { json: true })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "telemetry", "enable", "--usage-only"]).unwrap(),
+            ParsedCommand::Telemetry(TelemetryCommand::Enable {
+                usage_only: true,
+                errors_only: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "telemetry", "disable", "--errors-only", "--json"]).unwrap(),
+            ParsedCommand::Telemetry(TelemetryCommand::Disable {
+                usage_only: false,
+                errors_only: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "telemetry", "reset-id"]).unwrap(),
+            ParsedCommand::Telemetry(TelemetryCommand::ResetId { json: false })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "telemetry", "preview", "--json"]).unwrap(),
+            ParsedCommand::Telemetry(TelemetryCommand::Preview { json: true })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "telemetry", "--flush"]).unwrap(),
+            ParsedCommand::Telemetry(TelemetryCommand::Flush)
+        );
+        // `--usage-only` and `--errors-only` are mutually exclusive.
+        assert!(
+            parse_argv([
+                "offrig",
+                "telemetry",
+                "disable",
+                "--usage-only",
+                "--errors-only"
+            ])
+            .is_err()
+        );
+        // `--flush` conflicts with subcommands.
+        assert!(parse_argv(["offrig", "telemetry", "--flush", "status"]).is_err());
+        // `telemetries` is caught as a typo for `telemetry`, while `analytics` stays offloadable.
+        let typo_err = parse_argv(["offrig", "telemetries"]).unwrap_err();
+        assert!(typo_err.error.to_string().contains("telemetry"));
+        assert!(matches!(
+            parse_argv(["offrig", "analytics", "run"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["analytics", "run"]
         ));
     }
 }

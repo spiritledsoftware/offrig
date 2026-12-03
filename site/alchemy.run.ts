@@ -14,6 +14,11 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage;
     const isProd = stage === "prod" || stage === "production";
+    if (!isProd) {
+      delete process.env.PUBLIC_POSTHOG_KEY;
+      delete process.env.PUBLIC_POSTHOG_HOST;
+      delete process.env.PUBLIC_SENTRY_DSN;
+    }
     const isPrPreview = PR_STAGE_RE.test(stage);
     const previewDomain = isPrPreview ? `${stage}.${PROD_DOMAIN}` : undefined;
     const siteUrl = isProd

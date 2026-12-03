@@ -13,8 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{ParsedCommand, ShimCommand};
+use crate::cli::{ParsedCommand, ShimCommand, TelemetryCommand};
 use crate::config::ResolvedConfig;
+use crate::product_telemetry::consent::is_do_not_track;
 use crate::update::install::{
     ensure_private_dir_euid, resolve_cache_root_from_lookup, try_acquire_nonblocking_lock,
     violates_sudo_cache_boundary,
@@ -75,6 +76,7 @@ pub fn is_command_notifier_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Daemon(_)
         | ParsedCommand::Update(_) => false,
         ParsedCommand::Shim(ShimCommand::Exec { .. } | ShimCommand::Env { .. }) => false,
+        ParsedCommand::Telemetry(TelemetryCommand::Flush) => false,
         ParsedCommand::Doctor(args) => !args.offline,
         _ => true,
     }
@@ -405,7 +407,7 @@ where
     if is_truthy_opt_out(env_lookup(ENV_NO_UPDATE_NOTIFIER).as_deref()) {
         return true;
     }
-    if is_truthy_opt_out(env_lookup("DO_NOT_TRACK").as_deref()) {
+    if is_do_not_track(env_lookup("DO_NOT_TRACK").as_deref()) {
         return true;
     }
     if let Some(ci) = env_lookup("CI") {

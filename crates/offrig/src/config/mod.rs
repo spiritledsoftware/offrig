@@ -1566,6 +1566,24 @@ impl Default for ResolvedUpdateConfig {
     }
 }
 
+/// Resolved user-global `[telemetry]` section from `~/.config/offrig/config.toml` (`ADR-0023`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedTelemetryConfig {
+    pub enabled: bool,
+    pub usage: bool,
+    pub errors: bool,
+}
+
+impl Default for ResolvedTelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            usage: true,
+            errors: true,
+        }
+    }
+}
+
 /// Fully merged and validated configuration for a **Worktree**.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
@@ -1583,6 +1601,8 @@ pub struct ResolvedConfig {
     pub shim: ShimConfig,
     #[serde(default)]
     pub update: ResolvedUpdateConfig,
+    #[serde(default)]
+    pub telemetry: ResolvedTelemetryConfig,
     pub env: ResolvedEnvConfig,
     pub deps: ResolvedDepsConfig,
     pub sync: ResolvedSyncConfig,
@@ -1940,12 +1960,21 @@ struct UserConfigFile {
     git: Option<GitConfigFile>,
     shim: Option<ShimSection>,
     update: Option<UpdateSection>,
+    telemetry: Option<TelemetrySection>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateSection {
     notify: Option<Spanned<bool>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetrySection {
+    enabled: Option<Spanned<bool>>,
+    usage: Option<Spanned<bool>>,
+    errors: Option<Spanned<bool>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2065,6 +2094,7 @@ struct RepoConfigFile {
     git: Option<Spanned<toml::Value>>,
     shim: Option<Spanned<toml::Value>>,
     update: Option<Spanned<toml::Value>>,
+    telemetry: Option<Spanned<toml::Value>>,
     allow_host_docker: Option<Spanned<toml::Value>>,
 }
 
@@ -2081,9 +2111,10 @@ struct LocalRepoConfigFile {
     secrets: BTreeMap<String, Spanned<SecretDefFile>>,
     git: Option<GitConfigFile>,
     shim: Option<ShimSection>,
-    // Sentinels: `[rigs.*]` and `[update]` belong only in user-global config.toml
+    // Sentinels: `[rigs.*]`, `[update]`, and `[telemetry]` belong only in user-global config.toml
     rigs: Option<Spanned<toml::Value>>,
     update: Option<Spanned<toml::Value>>,
+    telemetry: Option<Spanned<toml::Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3291,6 +3322,32 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
             }
         }
     }
+    if let Some(tel) = &cfg.telemetry
+        && tel.enabled.as_ref().is_some_and(|e| !*e.get_ref())
+    {
+        if let Some(usage) = &tel.usage
+            && *usage.get_ref()
+        {
+            return Err(spanned_error(
+                path,
+                src,
+                usage.span().start,
+                "`[telemetry]` cannot set `usage = true` when `enabled = false` \
+                 (set `enabled = true` with `errors = false`, or run `offrig telemetry enable --usage-only`)",
+            ));
+        }
+        if let Some(errors) = &tel.errors
+            && *errors.get_ref()
+        {
+            return Err(spanned_error(
+                path,
+                src,
+                errors.span().start,
+                "`[telemetry]` cannot set `errors = true` when `enabled = false` \
+                 (set `enabled = true` with `usage = false`, or run `offrig telemetry enable --errors-only`)",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -3341,6 +3398,15 @@ fn validate_repo_config(path: &Path, src: &str, cfg: &RepoConfigFile) -> Result<
              configure `[update] notify = false` in `~/.config/offrig/config.toml`",
         ));
     }
+    if let Some(t) = &cfg.telemetry {
+        return Err(spanned_error(
+            path,
+            src,
+            t.span().start,
+            "`[telemetry]` configuration is forbidden in checked-in `offrig.toml` (ADR-0005); \
+             configure `[telemetry]` in `~/.config/offrig/config.toml` or run `offrig telemetry disable`",
+        ));
+    }
     if let Some(a) = &cfg.allow_host_docker {
         return Err(spanned_error(
             path,
@@ -3385,6 +3451,15 @@ fn validate_local_repo_config(
             u.span().start,
             "`[update]` configuration is not allowed in `offrig.local.toml`; \
              configure `[update] notify = false` in `~/.config/offrig/config.toml`",
+        ));
+    }
+    if let Some(t) = &cfg.telemetry {
+        return Err(spanned_error(
+            path,
+            src,
+            t.span().start,
+            "`[telemetry]` configuration is not allowed in `offrig.local.toml`; \
+             configure `[telemetry]` in `~/.config/offrig/config.toml` or run `offrig telemetry disable`",
         ));
     }
     for (name, def) in &cfg.secrets {
@@ -3573,6 +3648,7 @@ struct ConfigLayerMerger {
     git_credential_hosts: Vec<String>,
     shim: ShimConfig,
     update: ResolvedUpdateConfig,
+    telemetry: ResolvedTelemetryConfig,
     env_source: BaseImageSource,
     packages: Vec<String>,
     setup: Option<String>,
@@ -3762,6 +3838,24 @@ impl ConfigLayerMerger {
             && let Some(notify) = update.notify
         {
             self.update.notify = notify.into_inner();
+        }
+        if let Some(tel) = cfg.telemetry {
+            let enabled = tel.enabled.map(Spanned::into_inner).unwrap_or(true);
+            let usage = if enabled {
+                tel.usage.map(Spanned::into_inner).unwrap_or(true)
+            } else {
+                false
+            };
+            let errors = if enabled {
+                tel.errors.map(Spanned::into_inner).unwrap_or(true)
+            } else {
+                false
+            };
+            self.telemetry = ResolvedTelemetryConfig {
+                enabled: enabled && (usage || errors),
+                usage,
+                errors,
+            };
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
@@ -4364,6 +4458,7 @@ impl ConfigLayerMerger {
             },
             shim: self.shim,
             update: self.update,
+            telemetry: self.telemetry,
             env: ResolvedEnvConfig {
                 source: self.env_source,
                 packages: self.packages,
@@ -5294,6 +5389,92 @@ token_secret = { file = "~/.modal-secret" }
         fs::write(repo.join("offrig.local.toml"), "[update]\nnotify = false\n").unwrap();
         let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
         assert!(err.to_string().contains("[update]"), "{err}");
+        assert!(err.to_string().contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn telemetry_section_is_user_global_only_and_rejects_contradictions() {
+        let dir = TempDir::new("telemetry-section");
+        let user_cfg = dir.path.join("config.toml");
+        let repo = dir.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            ENV_OFFRIG_CONFIG.to_string(),
+            user_cfg.display().to_string(),
+        );
+
+        // Default when absent is enabled = true, usage = true, errors = true.
+        fs::write(&user_cfg, "").unwrap();
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert_eq!(
+            cfg.telemetry,
+            ResolvedTelemetryConfig {
+                enabled: true,
+                usage: true,
+                errors: true,
+            }
+        );
+
+        // Disabling everything sets enabled/usage/errors false.
+        fs::write(&user_cfg, "[telemetry]\nenabled = false\n").unwrap();
+        let cfg = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+        assert_eq!(
+            cfg.telemetry,
+            ResolvedTelemetryConfig {
+                enabled: false,
+                usage: false,
+                errors: false,
+            }
+        );
+
+        // Single-channel opt-out works.
+        fs::write(&user_cfg, "[telemetry]\nusage = false\n").unwrap();
+        let cfg = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+        assert_eq!(
+            cfg.telemetry,
+            ResolvedTelemetryConfig {
+                enabled: true,
+                usage: false,
+                errors: true,
+            }
+        );
+
+        // Contradictory `enabled = false` + `usage = true` or `errors = true` is rejected.
+        fs::write(&user_cfg, "[telemetry]\nenabled = false\nusage = true\n").unwrap();
+        let err = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("usage = true"), "{err}");
+
+        fs::write(&user_cfg, "[telemetry]\nenabled = false\nerrors = true\n").unwrap();
+        let err = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("errors = true"), "{err}");
+
+        // Unknown fields under `[telemetry]` are rejected (no endpoint overrides in config.toml).
+        fs::write(
+            &user_cfg,
+            "[telemetry]\nenabled = true\ndsn = \"https://evil.test/1\"\n",
+        )
+        .unwrap();
+        let err = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("dsn"), "{err}");
+
+        // Checked-in `offrig.toml` must reject `[telemetry]` per ADR-0005.
+        fs::write(&user_cfg, "").unwrap();
+        fs::write(repo.join("offrig.toml"), "[telemetry]\nenabled = true\n").unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("[telemetry]"), "{err}");
+        assert!(err.to_string().contains("ADR-0005"), "{err}");
+
+        // Worktree-local `offrig.local.toml` must also reject `[telemetry]`.
+        fs::remove_file(repo.join("offrig.toml")).unwrap();
+        fs::write(
+            repo.join("offrig.local.toml"),
+            "[telemetry]\nenabled = false\n",
+        )
+        .unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("[telemetry]"), "{err}");
         assert!(err.to_string().contains("config.toml"), "{err}");
     }
 }

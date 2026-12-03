@@ -1339,6 +1339,7 @@ fn build_shim_daemon_run_request(
 
 /// Execute a shimmed command (`offrig shim exec <CMD> [--] [ARGS...]`).
 pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
+    let started = std::time::Instant::now();
     if let Err(msg) = validate_shim_command_name(command) {
         eprintln!("offrig shim: {msg}");
         return 125;
@@ -1379,6 +1380,15 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
     };
 
     if env_mode == Some(ShimMode::Off) {
+        crate::product_telemetry::record_shim_decision(
+            "off",
+            "local_passthrough",
+            None,
+            None,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            0,
+            false,
+        );
         return exec_local_command(command, args, &shim_dir);
     }
 
@@ -1395,6 +1405,15 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         },
         None => {
             if env_mode.is_none() {
+                crate::product_telemetry::record_shim_decision(
+                    "auto",
+                    "local_passthrough",
+                    None,
+                    None,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    0,
+                    false,
+                );
                 return exec_local_command(command, args, &shim_dir);
             }
             match WorktreeLayout::discover(cwd) {
@@ -1417,9 +1436,23 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
     };
 
     let (effective_mode, _) = effective_shim_mode_for_command(&cfg.shim, command, env_mode, false);
+    let mode_label = match effective_mode {
+        ShimMode::Auto => "auto",
+        ShimMode::Always => "always",
+        ShimMode::Off => "off",
+    };
     let quiet = env_quiet.unwrap_or(cfg.shim.quiet);
 
     if effective_mode == ShimMode::Off {
+        crate::product_telemetry::record_shim_decision(
+            mode_label,
+            "local_passthrough",
+            None,
+            None,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            0,
+            false,
+        );
         return exec_local_command(command, args, &shim_dir);
     }
 
@@ -1431,10 +1464,23 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
             return err.exit_code();
         }
     };
+    let provider_kind = Some(crate::product_telemetry::events::provider_kind_str(
+        &rig_cfg.provider,
+    ));
 
+    let mut spillover_reason_label: Option<&'static str> = None;
     if effective_mode == ShimMode::Auto {
         // Under `auto`, never spill load onto a `local` Docker Rig on the same machine.
         if rig_cfg.is_local() {
+            crate::product_telemetry::record_shim_decision(
+                mode_label,
+                "local_passthrough",
+                None,
+                provider_kind,
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                0,
+                false,
+            );
             return exec_local_command(command, args, &shim_dir);
         }
 
@@ -1442,15 +1488,39 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
         let sampler = SysinfoHostLoadSampler;
         match evaluate_auto_routing(&cfg.shim.routing, &sampler, slots_dir.as_deref()) {
             AutoRoutingDecision::RunLocalSlotted(guard) => {
-                return run_local_command_slotted(command, args, &shim_dir, guard).await;
+                let code = run_local_command_slotted(command, args, &shim_dir, guard).await;
+                crate::product_telemetry::record_shim_decision(
+                    mode_label,
+                    "local_slotted",
+                    None,
+                    provider_kind,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    code,
+                    code == 130,
+                );
+                return code;
             }
             AutoRoutingDecision::RunLocalUnslotted { warning } => {
                 if !quiet && let Some(msg) = warning {
                     eprintln!("offrig shim: warning: {msg}");
                 }
+                crate::product_telemetry::record_shim_decision(
+                    mode_label,
+                    "local_unslotted",
+                    None,
+                    provider_kind,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    0,
+                    false,
+                );
                 return exec_local_command(command, args, &shim_dir);
             }
             AutoRoutingDecision::SpillRemote(reason) => {
+                spillover_reason_label = Some(match reason {
+                    SpilloverReason::CpuLoad { .. } => "cpu_load",
+                    SpilloverReason::LowMemory { .. } => "low_memory",
+                    SpilloverReason::LocalSlotsFull { .. } => "local_slots_full",
+                });
                 if !quiet {
                     eprintln!(
                         "offrig shim: routing `{command}` to Rig `{effective_rig}` ({})",
@@ -1510,8 +1580,25 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
     )
     .await;
 
+    let remote_decision = if effective_mode == ShimMode::Always {
+        "remote_always"
+    } else {
+        "remote_spillover"
+    };
+
     match remote_result {
-        Ok(exec) => exec.exit_code,
+        Ok(exec) => {
+            crate::product_telemetry::record_shim_decision(
+                mode_label,
+                remote_decision,
+                spillover_reason_label,
+                provider_kind,
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                exec.exit_code,
+                exec.exit_code == 130,
+            );
+            exec.exit_code
+        }
         Err(TrackedRunFailure {
             error,
             remote_command_started,
@@ -1526,10 +1613,29 @@ pub async fn run_shim_exec(command: &str, args: &[String], cwd: &Path) -> u8 {
                         "offrig shim: warning: remote Rig `{effective_rig}` unavailable before command start ({error}); falling back locally"
                     );
                 }
+                crate::product_telemetry::record_shim_decision(
+                    mode_label,
+                    "fallback_local",
+                    spillover_reason_label,
+                    provider_kind,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    0,
+                    false,
+                );
                 return exec_local_command(command, args, &shim_dir);
             }
             eprintln!("offrig: {error}");
-            error.exit_code()
+            let code = error.exit_code();
+            crate::product_telemetry::record_shim_decision(
+                mode_label,
+                remote_decision,
+                spillover_reason_label,
+                provider_kind,
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                code,
+                matches!(error, OffrigError::Interrupted { .. }),
+            );
+            code
         }
     }
 }
