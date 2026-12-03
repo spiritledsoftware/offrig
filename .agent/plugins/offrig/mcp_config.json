@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "offrig": {
+      "command": "offrig",
+      "args": ["mcp"]
+    }
+  }
+}
