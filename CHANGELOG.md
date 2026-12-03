@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/spiritledsoftware/offrig/compare/v0.3.1...v0.4.0) (2026-12-03)
+
+
+### Features
+
+* **agents:** add built-in MCP server (`offrig mcp`) and bundled agent skill (`offrig skill`) ([#55](https://github.com/spiritledsoftware/offrig/issues/55)) ([019215e](https://github.com/spiritledsoftware/offrig/commit/019215e8173288d52dd344d2fdf0fec47c3d01e8))
+
 ## [0.3.1](https://github.com/spiritledsoftware/offrig/compare/v0.3.0...v0.3.1) (2026-12-02)
 
 
