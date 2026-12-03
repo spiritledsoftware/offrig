@@ -1065,6 +1065,22 @@ fn scrub_message_redacts_base64_encoded_runtime_secrets_and_midline_worker_panic
         "HOME with whitespace leaked: {scrubbed_space}"
     );
     assert!(scrubbed_space.contains("<path>"));
+
+    // Trailing punctuation on whitespace `$HOME` scrubs cleanly, while dotted sibling paths
+    // like `/Users/alice.bak/private-repo/secret.rs` still scrub the full absolute path.
+    let trailing_punct = scrub_message(
+        "missing /Users/Alice Smith. Also /Users/Alice Smith: denied",
+        &[],
+        Some("/Users/Alice Smith"),
+    );
+    assert_eq!(trailing_punct, "missing <path>. Also <path>: denied");
+
+    let dotted_sibling = scrub_message(
+        "failed reading /Users/alice.bak/private-repo/secret.rs",
+        &[],
+        Some("/Users/alice"),
+    );
+    assert_eq!(dotted_sibling, "failed reading <path>");
 }
 
 #[test]
