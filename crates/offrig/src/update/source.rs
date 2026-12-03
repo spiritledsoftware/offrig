@@ -1,8 +1,9 @@
 //! Release source seam (`ReleaseSource` trait + `HttpReleaseSource`), URL/limit validation,
 //! redirect hardening, and SemVer tag normalization (`ADR-0022`).
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -344,6 +345,7 @@ impl HttpReleaseSource {
     }
 
     async fn send_with_retries(
+        &self,
         client: &reqwest::Client,
         method: reqwest::Method,
         url: &str,
@@ -360,7 +362,14 @@ impl HttpReleaseSource {
                     return Ok(resp);
                 }
                 Err(err) => {
-                    let retryable = err.is_connect() || err.is_timeout() || err.is_body();
+                    if err.is_timeout() {
+                        return Err(format_timeout_error(
+                            "HTTP request",
+                            url,
+                            self.limits.timeout,
+                        ));
+                    }
+                    let retryable = err.is_connect() || err.is_body();
                     if retryable && attempt < MAX_TRANSIENT_RETRIES {
                         last_err = Some(err.to_string());
                         tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
@@ -394,7 +403,11 @@ impl HttpReleaseSource {
         }
         let mut buf = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
-            OffrigError::Sync(format!("failed reading response body from `{url}`: {err}"))
+            if err.is_timeout() {
+                format_timeout_error("reading response body", url, self.limits.timeout)
+            } else {
+                OffrigError::Sync(format!("failed reading response body from `{url}`: {err}"))
+            }
         })? {
             if (buf.len() as u64).saturating_add(chunk.len() as u64) > limit {
                 return Err(OffrigError::Sync(format!(
@@ -409,6 +422,13 @@ impl HttpReleaseSource {
             ))
         })
     }
+}
+
+fn format_timeout_error(action: &str, url: &str, timeout: Duration) -> OffrigError {
+    OffrigError::Sync(format!(
+        "{action} for `{url}` timed out after {}s (configure `{ENV_UPDATE_TIMEOUT_SECS}`)",
+        timeout.as_secs()
+    ))
 }
 
 fn is_transient_status(status: StatusCode) -> bool {
@@ -436,12 +456,13 @@ impl ReleaseSource for HttpReleaseSource {
         let mut saw_https = current.scheme() == "https";
 
         for _hop in 0..MAX_DISCOVERY_REDIRECTS {
-            let resp = Self::send_with_retries(
-                &self.discovery_client,
-                reqwest::Method::HEAD,
-                current.as_str(),
-            )
-            .await?;
+            let resp = self
+                .send_with_retries(
+                    &self.discovery_client,
+                    reqwest::Method::HEAD,
+                    current.as_str(),
+                )
+                .await?;
 
             if !resp.status().is_redirection() {
                 if resp.status() == StatusCode::NOT_FOUND {
@@ -506,9 +527,9 @@ impl ReleaseSource for HttpReleaseSource {
     ) -> Result<(String, String), OffrigError> {
         let per_asset_name = format!("{archive_name}.sha256");
         let per_asset_url = format!("{}/download/{tag}/{per_asset_name}", self.limits.base_url);
-        let resp =
-            Self::send_with_retries(&self.download_client, reqwest::Method::GET, &per_asset_url)
-                .await?;
+        let resp = self
+            .send_with_retries(&self.download_client, reqwest::Method::GET, &per_asset_url)
+            .await?;
 
         if resp.status().is_success() {
             let body = self
@@ -531,8 +552,9 @@ impl ReleaseSource for HttpReleaseSource {
 
         // Strict HTTP 404 fallback to aggregate `SHA256SUMS`.
         let sums_url = format!("{}/download/{tag}/SHA256SUMS", self.limits.base_url);
-        let sums_resp =
-            Self::send_with_retries(&self.download_client, reqwest::Method::GET, &sums_url).await?;
+        let sums_resp = self
+            .send_with_retries(&self.download_client, reqwest::Method::GET, &sums_url)
+            .await?;
         if !sums_resp.status().is_success() {
             return Err(OffrigError::Sync(format!(
                 "failed fetching fallback checksum manifest `{sums_url}`: HTTP {}",
@@ -557,8 +579,9 @@ impl ReleaseSource for HttpReleaseSource {
         dest: &Path,
     ) -> Result<u64, OffrigError> {
         let url = format!("{}/download/{tag}/{archive_name}", self.limits.base_url);
-        let mut resp =
-            Self::send_with_retries(&self.download_client, reqwest::Method::GET, &url).await?;
+        let mut resp = self
+            .send_with_retries(&self.download_client, reqwest::Method::GET, &url)
+            .await?;
 
         if !resp.status().is_success() {
             return Err(OffrigError::Sync(format!(
@@ -576,16 +599,25 @@ impl ReleaseSource for HttpReleaseSource {
             )));
         }
 
-        let mut file = File::create(dest).map_err(|err| {
-            OffrigError::Sync(format!(
-                "failed creating temporary archive `{}`: {err}",
-                dest.display()
-            ))
-        })?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest)
+            .map_err(|err| {
+                OffrigError::Sync(format!(
+                    "failed creating temporary archive `{}`: {err}",
+                    dest.display()
+                ))
+            })?;
         let mut written = 0u64;
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
             let _ = fs::remove_file(dest);
-            OffrigError::Sync(format!("failed streaming archive `{url}`: {err}"))
+            if err.is_timeout() {
+                format_timeout_error("streaming release archive", &url, self.limits.timeout)
+            } else {
+                OffrigError::Sync(format!("failed streaming archive `{url}`: {err}"))
+            }
         })? {
             written = written.saturating_add(chunk.len() as u64);
             if written > self.limits.max_archive_bytes {

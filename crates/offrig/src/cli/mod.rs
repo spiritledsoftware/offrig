@@ -1148,6 +1148,58 @@ pub enum ParsedCommand {
     },
 }
 
+impl ParsedCommand {
+    /// Returns `true` when this invocation requested machine-readable `--json` / `--json=stream` output.
+    pub fn wants_json(&self) -> bool {
+        match self {
+            Self::Run { args, .. } => args.json.is_some(),
+            Self::Rig(r) => matches!(
+                r,
+                RigCommand::Ls { json: true }
+                    | RigCommand::Status { json: true, .. }
+                    | RigCommand::Doctor { json: true, .. }
+                    | RigCommand::Deploy { json: true, .. }
+                    | RigCommand::Upgrade { json: true, .. }
+                    | RigCommand::RotateToken { json: true, .. }
+                    | RigCommand::Destroy { json: true, .. }
+            ),
+            Self::Doctor(args) => args.json,
+            Self::Shim(ShimCommand::Ls { json: true }) => true,
+            Self::Skill(s) => matches!(
+                s,
+                SkillCommand::Install { json: true, .. }
+                    | SkillCommand::Remove { json: true, .. }
+                    | SkillCommand::Show { json: true, .. }
+                    | SkillCommand::Status { json: true, .. }
+            ),
+            Self::Update(args) => args.json,
+            Self::Status(args) => args.json,
+            Self::Snap(s) => matches!(
+                s,
+                SnapCommand::Ls { json: true, .. }
+                    | SnapCommand::Inspect { json: true, .. }
+                    | SnapCommand::Prune { json: true, .. }
+            ),
+            Self::Sandbox(s) => matches!(
+                s,
+                SandboxCommand::Ls { json: true, .. }
+                    | SandboxCommand::Status { json: true, .. }
+                    | SandboxCommand::Forward { json: true, .. }
+            ),
+            Self::Sync(SyncCommand::Pull { json, .. }) => *json,
+            Self::Daemon(DaemonCommand::Status { json }) => *json,
+            Self::Version
+            | Self::Help(_)
+            | Self::Shell(_)
+            | Self::Init(_)
+            | Self::Mcp(_)
+            | Self::Daemon(_)
+            | Self::Shim(_)
+            | Self::Loopback { .. } => false,
+        }
+    }
+}
+
 /// Error returned by CLI parsing, preserving any requested `--json` / `--report-file`
 /// context so `main` can still emit a valid JSON error envelope on exit `125`.
 #[derive(Debug)]

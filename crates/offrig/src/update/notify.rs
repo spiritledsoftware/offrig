@@ -3,24 +3,22 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{FlockOperation, flock};
-use rustix::io::Errno;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{
-    ParsedCommand, RigCommand, SandboxCommand, ShimCommand, SkillCommand, SnapCommand, SyncCommand,
-};
+use crate::cli::{ParsedCommand, ShimCommand};
 use crate::config::ResolvedConfig;
-use crate::provider::sidecar::resolve_cache_root;
-use crate::update::install::ensure_private_dir_euid;
+use crate::update::install::{
+    ensure_private_dir_euid, resolve_cache_root_from_lookup, try_acquire_nonblocking_lock,
+    violates_sudo_cache_boundary,
+};
 use crate::update::origin::{DetectedInstall, InstallOrigin, detect_install_origin_with_env};
 use crate::update::source::{HttpReleaseSource, ReleaseSource, UpdateLimits};
 
@@ -51,9 +49,24 @@ pub struct PassiveCheckPlan {
     pub should_spawn_refresh: bool,
 }
 
+/// Inputs to [`evaluate_passive_check`] bundled into a named context struct.
+#[derive(Debug, Clone, Copy)]
+pub struct PassiveCheckContext<'a> {
+    pub raw_exe: &'a Path,
+    pub current_version: &'a Version,
+    pub stderr_is_terminal: bool,
+    pub command_eligible: bool,
+    pub interrupted: bool,
+    pub euid_is_root: bool,
+    pub now_unix: i64,
+}
+
 /// Returns `true` iff `cmd` is eligible for post-command passive TTY update notices and
 /// background cache refreshes per ADR-0022's suppression matrix.
 pub fn is_command_notifier_eligible(cmd: &ParsedCommand) -> bool {
+    if cmd.wants_json() {
+        return false;
+    }
     match cmd {
         ParsedCommand::Version
         | ParsedCommand::Help(_)
@@ -62,43 +75,8 @@ pub fn is_command_notifier_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Daemon(_)
         | ParsedCommand::Update(_) => false,
         ParsedCommand::Shim(ShimCommand::Exec { .. } | ShimCommand::Env { .. }) => false,
-        ParsedCommand::Shim(ShimCommand::Ls { json: true }) => false,
-        ParsedCommand::Shim(_) => true,
-        ParsedCommand::Doctor(args) => !args.offline && !args.json,
-        ParsedCommand::Run { args, .. } => args.json.is_none(),
-        ParsedCommand::Shell(_) => true,
-        ParsedCommand::Init(_) => true,
-        ParsedCommand::Status(args) => !args.json,
-        ParsedCommand::Sync(SyncCommand::Pull { json, .. }) => !json,
-        ParsedCommand::Rig(r) => !matches!(
-            r,
-            RigCommand::Ls { json: true }
-                | RigCommand::Status { json: true, .. }
-                | RigCommand::Doctor { json: true, .. }
-                | RigCommand::Deploy { json: true, .. }
-                | RigCommand::Upgrade { json: true, .. }
-                | RigCommand::RotateToken { json: true, .. }
-                | RigCommand::Destroy { json: true, .. }
-        ),
-        ParsedCommand::Snap(s) => !matches!(
-            s,
-            SnapCommand::Ls { json: true, .. }
-                | SnapCommand::Inspect { json: true, .. }
-                | SnapCommand::Prune { json: true, .. }
-        ),
-        ParsedCommand::Sandbox(s) => !matches!(
-            s,
-            SandboxCommand::Ls { json: true, .. }
-                | SandboxCommand::Status { json: true, .. }
-                | SandboxCommand::Forward { json: true, .. }
-        ),
-        ParsedCommand::Skill(s) => !matches!(
-            s,
-            SkillCommand::Install { json: true, .. }
-                | SkillCommand::Remove { json: true, .. }
-                | SkillCommand::Show { json: true, .. }
-                | SkillCommand::Status { json: true, .. }
-        ),
+        ParsedCommand::Doctor(args) => !args.offline,
+        _ => true,
     }
 }
 
@@ -123,19 +101,17 @@ pub fn maybe_emit_passive_update_notice_checked(command_eligible: bool, interrup
     let Ok(current_ver) = Version::parse(env!("CARGO_PKG_VERSION")) else {
         return;
     };
-    let euid_is_root = rustix::process::geteuid().is_root();
-    let now_unix = now_unix_secs();
 
-    let plan = evaluate_passive_check(
-        &exe,
-        &current_ver,
-        true,
-        true,
-        false,
-        euid_is_root,
-        now_unix,
-        |k| std::env::var(k).ok(),
-    );
+    let ctx = PassiveCheckContext {
+        raw_exe: &exe,
+        current_version: &current_ver,
+        stderr_is_terminal: true,
+        command_eligible: true,
+        interrupted: false,
+        euid_is_root: rustix::process::geteuid().is_root(),
+        now_unix: now_unix_secs(),
+    };
+    let plan = evaluate_passive_check(&ctx, |k| std::env::var(k).ok());
 
     if let Some(line) = plan.notice {
         eprintln!("{line}");
@@ -147,15 +123,8 @@ pub fn maybe_emit_passive_update_notice_checked(command_eligible: bool, interrup
 
 /// Pure/injectable evaluator for the passive notifier suppression matrix, cache freshness, and
 /// notice formatting.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_passive_check<F>(
-    raw_exe: &Path,
-    current_version: &Version,
-    stderr_is_terminal: bool,
-    command_eligible: bool,
-    interrupted: bool,
-    euid_is_root: bool,
-    now_unix: i64,
+    ctx: &PassiveCheckContext<'_>,
     mut env_lookup: F,
 ) -> PassiveCheckPlan
 where
@@ -166,7 +135,7 @@ where
         should_spawn_refresh: false,
     };
 
-    if interrupted || !command_eligible || !stderr_is_terminal {
+    if ctx.interrupted || !ctx.command_eligible || !ctx.stderr_is_terminal {
         return suppressed;
     }
 
@@ -181,7 +150,7 @@ where
         return suppressed;
     }
 
-    let detected: DetectedInstall = detect_install_origin_with_env(raw_exe, &mut env_lookup);
+    let detected: DetectedInstall = detect_install_origin_with_env(ctx.raw_exe, &mut env_lookup);
     if detected.origin == InstallOrigin::CargoTarget {
         return suppressed;
     }
@@ -189,7 +158,7 @@ where
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return suppressed;
     };
-    if violates_sudo_cache_boundary(&cache_root, euid_is_root, &mut env_lookup) {
+    if violates_sudo_cache_boundary(&cache_root, ctx.euid_is_root, &mut env_lookup) {
         return suppressed;
     }
 
@@ -210,13 +179,13 @@ where
         })
         .and_then(|c| c.latest_version.as_deref())
         .and_then(|v| Version::parse(v.strip_prefix('v').unwrap_or(v)).ok())
-        .and_then(|latest| format_passive_notice(current_version, &latest, detected.origin));
+        .and_then(|latest| format_passive_notice(ctx.current_version, &latest, detected.origin));
 
     let should_spawn_refresh = cache_needs_refresh(
         cache.as_ref(),
         &limits.base_url,
         limits.check_interval_secs,
-        now_unix,
+        ctx.now_unix,
     );
 
     PassiveCheckPlan {
@@ -340,28 +309,9 @@ pub async fn run_refresh_cache_with_source<F>(
     }
 
     let lock_path = cache_root.join(UPDATE_CHECK_LOCK_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&lock_path)
-        && meta.file_type().is_symlink()
-    {
-        return;
-    }
-    let Ok(lock_file) = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-    else {
+    let Ok(Some(_lock_file)) = try_acquire_nonblocking_lock(&lock_path) else {
         return;
     };
-    let _ = lock_file.set_permissions(fs::Permissions::from_mode(0o600));
-
-    match flock(&lock_file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(err) if err == Errno::WOULDBLOCK || err == Errno::AGAIN => return,
-        Err(_) => return,
-    }
 
     let cache_path = cache_root.join(UPDATE_CHECK_CACHE_FILENAME);
     let prior = read_cache_file(&cache_path);
@@ -483,37 +433,6 @@ fn is_truthy_opt_out(raw: Option<&str>) -> bool {
     trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
 }
 
-fn resolve_cache_root_from_lookup<F>(env_lookup: &mut F) -> Option<PathBuf>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let cache_override = env_lookup("OFFRIG_CACHE_DIR").map(PathBuf::from);
-    let xdg_cache = env_lookup("XDG_CACHE_HOME").map(PathBuf::from);
-    let home = env_lookup("HOME").map(PathBuf::from);
-    resolve_cache_root(
-        cache_override.as_deref(),
-        xdg_cache.as_deref(),
-        home.as_deref(),
-    )
-}
-
-fn violates_sudo_cache_boundary<F>(
-    cache_root: &Path,
-    euid_is_root: bool,
-    env_lookup: &mut F,
-) -> bool
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if !euid_is_root {
-        return false;
-    }
-    if env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    fs::metadata(cache_root).ok().is_some_and(|m| m.uid() != 0)
-}
-
 pub fn read_cache_file(path: &Path) -> Option<UpdateCheckCache> {
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str::<UpdateCheckCache>(&text).ok()
@@ -559,6 +478,7 @@ pub fn now_unix_secs() -> i64 {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use async_trait::async_trait;
 
@@ -653,12 +573,21 @@ mod tests {
         };
 
         let cur = Version::new(0, 4, 0);
+        fn make_ctx<'a>(raw_exe: &'a Path, cur: &'a Version, now: i64) -> PassiveCheckContext<'a> {
+            PassiveCheckContext {
+                raw_exe,
+                current_version: cur,
+                stderr_is_terminal: true,
+                command_eligible: true,
+                interrupted: false,
+                euid_is_root: false,
+                now_unix: now,
+            }
+        }
 
         // Happy path: fresh cache, interactive TTY, standalone -> emits notice, no refresh spawn.
         let env = base_env();
-        let plan = evaluate_passive_check(&exe, &cur, true, true, false, false, now, |k| {
-            env.get(k).cloned()
-        });
+        let plan = evaluate_passive_check(&make_ctx(&exe, &cur, now), |k| env.get(k).cloned());
         assert_eq!(
             plan.notice.as_deref(),
             Some("offrig: update available 0.4.0 -> 0.5.0 (run 'offrig update')")
@@ -666,16 +595,16 @@ mod tests {
         assert!(!plan.should_spawn_refresh);
 
         // !is_terminal -> suppressed.
-        let plan = evaluate_passive_check(&exe, &cur, false, true, false, false, now, |k| {
-            env.get(k).cloned()
-        });
+        let mut non_tty = make_ctx(&exe, &cur, now);
+        non_tty.stderr_is_terminal = false;
+        let plan = evaluate_passive_check(&non_tty, |k| env.get(k).cloned());
         assert_eq!(plan.notice, None);
         assert!(!plan.should_spawn_refresh);
 
         // Interrupted -> suppressed.
-        let plan = evaluate_passive_check(&exe, &cur, true, true, true, false, now, |k| {
-            env.get(k).cloned()
-        });
+        let mut intr = make_ctx(&exe, &cur, now);
+        intr.interrupted = true;
+        let plan = evaluate_passive_check(&intr, |k| env.get(k).cloned());
         assert_eq!(plan.notice, None);
         assert!(!plan.should_spawn_refresh);
 
@@ -690,9 +619,7 @@ mod tests {
         ] {
             let mut e = base_env();
             e.insert(k.to_string(), v.to_string());
-            let p = evaluate_passive_check(&exe, &cur, true, true, false, false, now, |key| {
-                e.get(key).cloned()
-            });
+            let p = evaluate_passive_check(&make_ctx(&exe, &cur, now), |key| e.get(key).cloned());
             assert_eq!(p.notice, None, "expected suppression for {k}={v}");
             assert!(!p.should_spawn_refresh, "expected no refresh for {k}={v}");
         }
@@ -700,16 +627,13 @@ mod tests {
         // CI=false does NOT suppress.
         let mut ci_false = base_env();
         ci_false.insert("CI".to_string(), "false".to_string());
-        let p = evaluate_passive_check(&exe, &cur, true, true, false, false, now, |key| {
-            ci_false.get(key).cloned()
-        });
+        let p =
+            evaluate_passive_check(&make_ctx(&exe, &cur, now), |key| ci_false.get(key).cloned());
         assert!(p.notice.is_some());
 
         // User-global `[update] notify = false` suppresses both notice and refresh.
         fs::write(&cfg_path, "[update]\nnotify = false\n").unwrap();
-        let p = evaluate_passive_check(&exe, &cur, true, true, false, false, now, |key| {
-            env.get(key).cloned()
-        });
+        let p = evaluate_passive_check(&make_ctx(&exe, &cur, now), |key| env.get(key).cloned());
         assert_eq!(p.notice, None);
         assert!(!p.should_spawn_refresh);
         fs::write(&cfg_path, "").unwrap();
@@ -719,9 +643,7 @@ mod tests {
         fs::create_dir_all(dev_exe.parent().unwrap()).unwrap();
         fs::write(&dev_exe, b"bin").unwrap();
         fs::write(tmp.0.join("repo/target/CACHEDIR.TAG"), b"Signature").unwrap();
-        let p = evaluate_passive_check(&dev_exe, &cur, true, true, false, false, now, |key| {
-            env.get(key).cloned()
-        });
+        let p = evaluate_passive_check(&make_ctx(&dev_exe, &cur, now), |key| env.get(key).cloned());
         assert_eq!(p.notice, None);
         assert!(!p.should_spawn_refresh);
 
@@ -731,7 +653,7 @@ mod tests {
             ENV_UPDATE_BASE_URL.to_string(),
             "http://127.0.0.1:9999/releases".to_string(),
         );
-        let p = evaluate_passive_check(&exe, &cur, true, true, false, false, now, |key| {
+        let p = evaluate_passive_check(&make_ctx(&exe, &cur, now), |key| {
             custom_url.get(key).cloned()
         });
         assert_eq!(p.notice, None);
@@ -741,9 +663,8 @@ mod tests {
         let brew_exe = tmp.0.join("opt/homebrew/Cellar/offrig/0.4.0/bin/offrig");
         fs::create_dir_all(brew_exe.parent().unwrap()).unwrap();
         fs::write(&brew_exe, b"bin").unwrap();
-        let p = evaluate_passive_check(&brew_exe, &cur, true, true, false, false, now, |key| {
-            env.get(key).cloned()
-        });
+        let p =
+            evaluate_passive_check(&make_ctx(&brew_exe, &cur, now), |key| env.get(key).cloned());
         assert_eq!(
             p.notice.as_deref(),
             Some("offrig: update available 0.4.0 -> 0.5.0 (run 'brew upgrade offrig')")

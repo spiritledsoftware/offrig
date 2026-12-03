@@ -24,8 +24,8 @@ use offrig::update::notify::{
     UPDATE_CHECK_CACHE_FILENAME, read_cache_file, run_refresh_cache_with_source,
 };
 use offrig::update::source::{
-    ENV_UPDATE_MAX_ARCHIVE_BYTES, ENV_UPDATE_MAX_EXTRACTED_BYTES, HttpReleaseSource, UpdateLimits,
-    release_archive_name,
+    ENV_UPDATE_MAX_ARCHIVE_BYTES, ENV_UPDATE_MAX_EXTRACTED_BYTES, ENV_UPDATE_TIMEOUT_SECS,
+    HttpReleaseSource, UpdateLimits, release_archive_name,
 };
 use offrig::update::{UpdateRuntime, run_update_with_env};
 use offrig_protocol::ProtocolLimits;
@@ -837,4 +837,66 @@ async fn refresh_cache_populates_cache_over_loopback_http() {
     let saved = read_cache_file(&cache.join(UPDATE_CHECK_CACHE_FILENAME)).unwrap();
     assert_eq!(saved.base_url, srv.base_url);
     assert_eq!(saved.latest_version.as_deref(), Some("0.7.0"));
+}
+
+#[tokio::test]
+async fn timeout_error_names_env_var_and_does_not_retry_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let _stall_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_srv.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                // Intentionally stall beyond the 1s client timeout without replying.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new("timeout");
+    let (_, bin) = setup_standalone_prefix(&tmp.0, "0.4.0");
+    let limits = UpdateLimits {
+        base_url: format!("http://{addr}/releases"),
+        timeout: Duration::from_secs(1),
+        ..UpdateLimits::default()
+    };
+    let source = HttpReleaseSource::new(limits.clone()).unwrap();
+    let runtime = UpdateRuntime {
+        current_version: "0.4.0",
+        raw_exe: &bin,
+        target_triple: Ok("aarch64-apple-darwin"),
+        euid_is_root: false,
+        limits,
+        source: &source,
+    };
+
+    let err = run_update_with_env(
+        &UpdateArgs {
+            check: true,
+            version: None,
+            force: false,
+            json: false,
+            refresh_cache: false,
+        },
+        &runtime,
+        |_| None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(ENV_UPDATE_TIMEOUT_SECS),
+        "expected timeout error to name {ENV_UPDATE_TIMEOUT_SECS}, got: {err}"
+    );
+    assert_eq!(
+        accepts.load(Ordering::Relaxed),
+        1,
+        "timed-out request must not be retried"
+    );
 }

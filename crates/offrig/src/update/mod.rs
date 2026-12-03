@@ -11,9 +11,7 @@ pub mod notify;
 pub mod origin;
 pub mod source;
 
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use semver::Version;
 use serde::Serialize;
@@ -23,7 +21,7 @@ use crate::daemon::client::DaemonUpdateOutcome;
 use crate::error::OffrigError;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
 use crate::update::install::{
-    UpdateLockGuard, check_outdated_skills, extract_and_verify_release,
+    PrivateTempDir, UpdateLockGuard, check_outdated_skills, extract_and_verify_release,
     notify_local_daemon_after_update, stage_and_swap_release, verify_archive_sha256,
 };
 use crate::update::notify::{best_effort_record_explicit_latest, run_refresh_cache_from_env};
@@ -34,8 +32,6 @@ use crate::update::source::{
     HttpReleaseSource, ReleaseSource, UpdateLimits, current_target_triple, normalize_release_tag,
     release_archive_name,
 };
-
-static DL_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Rendered CLI output and exit status for `offrig update`.
 #[derive(Debug, Clone)]
@@ -121,9 +117,28 @@ where
     })?;
     let detected: DetectedInstall =
         detect_install_origin_with_env(runtime.raw_exe, &mut env_lookup);
-    let remediation_command = detected.origin.remediation_command().map(str::to_string);
-    let prefix_str = detected.prefix.as_ref().map(|p| p.display().to_string());
     let exe_str = detected.canonical_exe.display().to_string();
+    let base_envelope = |status: &str| UpdateEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        status: status.to_string(),
+        current_version: current_ver.to_string(),
+        target_version: None,
+        latest_version: None,
+        update_available: false,
+        install_origin: detected.origin,
+        executable_path: exe_str.clone(),
+        target_triple: runtime
+            .target_triple
+            .as_ref()
+            .ok()
+            .map(|s| (*s).to_string()),
+        prefix: detected.prefix.as_ref().map(|p| p.display().to_string()),
+        daemon_action: None,
+        outdated_skills: Vec::new(),
+        remediation_command: detected.origin.remediation_command().map(str::to_string),
+        warnings: Vec::new(),
+        error: None,
+    };
 
     // Validate explicit `--version` early before any refusal or network call.
     let explicit_target = match args.version.as_deref() {
@@ -139,30 +154,12 @@ where
             detected.origin.as_str(),
             exe_str
         );
-        let env = UpdateEnvelope {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            status: "refused_managed_install".to_string(),
-            current_version: current_ver.to_string(),
-            target_version: explicit_target.as_ref().map(|(_, v)| v.to_string()),
-            latest_version: None,
-            update_available: false,
-            install_origin: detected.origin,
-            executable_path: exe_str,
-            target_triple: runtime
-                .target_triple
-                .as_ref()
-                .ok()
-                .map(|s| (*s).to_string()),
-            prefix: prefix_str,
-            daemon_action: None,
-            outdated_skills: Vec::new(),
-            remediation_command,
-            warnings: Vec::new(),
-            error: Some(ReportError {
-                code: "managed_installation".to_string(),
-                message: message.clone(),
-            }),
-        };
+        let mut env = base_envelope("refused_managed_install");
+        env.target_version = explicit_target.as_ref().map(|(_, v)| v.to_string());
+        env.error = Some(ReportError {
+            code: "managed_installation".to_string(),
+            message: message.clone(),
+        });
         return render_outcome(args.json, env, 125, "", &format!("offrig: {message}\n"));
     }
 
@@ -195,27 +192,10 @@ where
             "installed offrig {current_ver} is ahead of latest stable {target_ver_str}; \
              refusing implicit downgrade (pass `offrig update --version v{target_ver_str}` to downgrade explicitly)"
         );
-        let env = UpdateEnvelope {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            status: "ahead_of_latest".to_string(),
-            current_version: current_ver.to_string(),
-            target_version: Some(target_ver_str.clone()),
-            latest_version: latest_ver_str,
-            update_available: false,
-            install_origin: detected.origin,
-            executable_path: exe_str,
-            target_triple: runtime
-                .target_triple
-                .as_ref()
-                .ok()
-                .map(|s| (*s).to_string()),
-            prefix: prefix_str,
-            daemon_action: None,
-            outdated_skills: Vec::new(),
-            remediation_command,
-            warnings: vec![hint.clone()],
-            error: None,
-        };
+        let mut env = base_envelope("ahead_of_latest");
+        env.target_version = Some(target_ver_str);
+        env.latest_version = latest_ver_str;
+        env.warnings = vec![hint.clone()];
         return render_outcome(args.json, env, 0, &format!("{hint}\n"), "");
     }
 
@@ -240,54 +220,19 @@ where
         } else {
             format!("offrig {current_ver} is already up to date.\n")
         };
-        let env = UpdateEnvelope {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            status: status.to_string(),
-            current_version: current_ver.to_string(),
-            target_version: Some(target_ver_str),
-            latest_version: latest_ver_str,
-            update_available,
-            install_origin: detected.origin,
-            executable_path: exe_str,
-            target_triple: runtime
-                .target_triple
-                .as_ref()
-                .ok()
-                .map(|s| (*s).to_string()),
-            prefix: prefix_str,
-            daemon_action: None,
-            outdated_skills: Vec::new(),
-            remediation_command,
-            warnings: Vec::new(),
-            error: None,
-        };
+        let mut env = base_envelope(status);
+        env.target_version = Some(target_ver_str);
+        env.latest_version = latest_ver_str;
+        env.update_available = update_available;
         return render_outcome(args.json, env, 0, &human, "");
     }
 
     // Apply mode: same version without `--force` is a clean no-op.
     let reinstalling_same = target_ver == current_ver;
     if reinstalling_same && !args.force {
-        let env = UpdateEnvelope {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            status: "up_to_date".to_string(),
-            current_version: current_ver.to_string(),
-            target_version: Some(target_ver_str),
-            latest_version: latest_ver_str,
-            update_available: false,
-            install_origin: detected.origin,
-            executable_path: exe_str,
-            target_triple: runtime
-                .target_triple
-                .as_ref()
-                .ok()
-                .map(|s| (*s).to_string()),
-            prefix: prefix_str,
-            daemon_action: None,
-            outdated_skills: Vec::new(),
-            remediation_command,
-            warnings: Vec::new(),
-            error: None,
-        };
+        let mut env = base_envelope("up_to_date");
+        env.target_version = Some(target_ver_str);
+        env.latest_version = latest_ver_str;
         return render_outcome(
             args.json,
             env,
@@ -315,13 +260,13 @@ where
     let archive_name = release_archive_name(&target_tag, target_triple);
     let expected_root_dir = format!("offrig-{target_tag}-{target_triple}");
 
-    // Download checksum manifest + archive to a private temporary file.
+    // Download checksum manifest + archive into an atomically created private `0o700` dir.
     let (manifest_name, manifest_content) = runtime
         .source
         .fetch_checksum_manifest(&target_tag, &archive_name)
         .await?;
 
-    let tmp_archive = TempDownloadFile::new(&archive_name);
+    let tmp_archive = TempDownloadFile::new(&archive_name)?;
     runtime
         .source
         .download_archive_to(&target_tag, &archive_name, &tmp_archive.path)
@@ -404,23 +349,13 @@ where
         human.push_str(&format!("Note: {w}\n"));
     }
 
-    let env = UpdateEnvelope {
-        schema_version: TELEMETRY_SCHEMA_VERSION,
-        status: status.to_string(),
-        current_version: current_ver.to_string(),
-        target_version: Some(target_ver_str),
-        latest_version: latest_ver_str,
-        update_available: false,
-        install_origin: detected.origin,
-        executable_path: exe_str,
-        target_triple: Some(target_triple.to_string()),
-        prefix: prefix_str,
-        daemon_action: Some(daemon_outcome.as_str().to_string()),
-        outdated_skills,
-        remediation_command,
-        warnings,
-        error: None,
-    };
+    let mut env = base_envelope(status);
+    env.target_version = Some(target_ver_str);
+    env.latest_version = latest_ver_str;
+    env.target_triple = Some(target_triple.to_string());
+    env.daemon_action = Some(daemon_outcome.as_str().to_string());
+    env.outdated_skills = outdated_skills;
+    env.warnings = warnings;
 
     render_outcome(args.json, env, 0, &human, "")
 }
@@ -449,12 +384,13 @@ fn render_outcome(
 }
 
 struct TempDownloadFile {
+    _dir: PrivateTempDir,
     path: PathBuf,
 }
 
 impl TempDownloadFile {
-    fn new(archive_name: &str) -> Self {
-        let n = DL_NONCE.fetch_add(1, Ordering::Relaxed);
+    fn new(archive_name: &str) -> Result<Self, OffrigError> {
+        let dir = PrivateTempDir::new("update-dl")?;
         let safe_name: String = archive_name
             .chars()
             .map(|c| {
@@ -465,14 +401,7 @@ impl TempDownloadFile {
                 }
             })
             .collect();
-        let path =
-            std::env::temp_dir().join(format!("offrig-dl-{}-{n}-{safe_name}", std::process::id()));
-        Self { path }
-    }
-}
-
-impl Drop for TempDownloadFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let path = dir.0.join(safe_name);
+        Ok(Self { _dir: dir, path })
     }
 }

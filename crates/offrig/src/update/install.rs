@@ -3,9 +3,9 @@
 //! best-effort bundled skill drift check (`ADR-0015`, `ADR-0022`).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,47 +55,88 @@ impl UpdateLockGuard {
             .to_string();
         let lock_path = lock_dir.join(format!("update-{}.lock", &hash[..16]));
 
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(OffrigError::Sync(format!(
-                "refusing to open symlinked update lock `{}`",
-                lock_path.display()
-            )));
-        }
-
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|err| {
-                OffrigError::Sync(format!(
-                    "failed opening update lock `{}`: {err}",
-                    lock_path.display()
-                ))
-            })?;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Self {
+        match try_acquire_nonblocking_lock(&lock_path)? {
+            Some(file) => Ok(Self {
                 _file: file,
                 path: lock_path,
             }),
-            Err(err) if err == Errno::WOULDBLOCK || err == Errno::AGAIN => {
-                Err(OffrigError::Cli(format!(
-                    "another `offrig update` is already running for `{}` (lock `{}`)",
-                    canonical_prefix.display(),
-                    lock_path.display()
-                )))
-            }
-            Err(err) => Err(OffrigError::Sync(format!(
-                "failed acquiring update lock `{}`: {err}",
+            None => Err(OffrigError::Cli(format!(
+                "another `offrig update` is already running for `{}` (lock `{}`)",
+                canonical_prefix.display(),
                 lock_path.display()
             ))),
         }
+    }
+}
+
+/// Shared cache-root resolver for update lockfiles and passive notifier state.
+pub(crate) fn resolve_cache_root_from_lookup<F>(env_lookup: &mut F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let cache_override = env_lookup("OFFRIG_CACHE_DIR").map(PathBuf::from);
+    let xdg_cache = env_lookup("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = env_lookup("HOME").map(PathBuf::from);
+    resolve_cache_root(
+        cache_override.as_deref(),
+        xdg_cache.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Returns `true` when running as root (`euid == 0`) against a `SUDO_USER` session or a
+/// non-root-owned cache root directory.
+pub(crate) fn violates_sudo_cache_boundary<F>(
+    cache_root: &Path,
+    euid_is_root: bool,
+    env_lookup: &mut F,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !euid_is_root {
+        return false;
+    }
+    if env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    fs::metadata(cache_root).ok().is_some_and(|m| m.uid() != 0)
+}
+
+/// Open a symlink-checked `0o600` lockfile and acquire a non-blocking exclusive `flock`.
+/// Returns `Ok(None)` when another process already holds the lock.
+pub(crate) fn try_acquire_nonblocking_lock(lock_path: &Path) -> Result<Option<File>, OffrigError> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(OffrigError::Sync(format!(
+            "refusing to open symlinked lock file `{}`",
+            lock_path.display()
+        )));
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|err| {
+            OffrigError::Sync(format!(
+                "failed opening lock file `{}`: {err}",
+                lock_path.display()
+            ))
+        })?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err == Errno::WOULDBLOCK || err == Errno::AGAIN => Ok(None),
+        Err(err) => Err(OffrigError::Sync(format!(
+            "failed acquiring lock `{}`: {err}",
+            lock_path.display()
+        ))),
     }
 }
 
@@ -103,24 +144,10 @@ fn resolve_lock_dir<F>(euid_is_root: bool, env_lookup: &mut F) -> Result<PathBuf
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let cache_override = env_lookup("OFFRIG_CACHE_DIR").map(PathBuf::from);
-    let xdg_cache = env_lookup("XDG_CACHE_HOME").map(PathBuf::from);
-    let home = env_lookup("HOME").map(PathBuf::from);
-    let sudo_user_set = env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty());
-
-    if let Some(cache_root) = resolve_cache_root(
-        cache_override.as_deref(),
-        xdg_cache.as_deref(),
-        home.as_deref(),
-    ) {
-        let root_mismatch = if euid_is_root {
-            sudo_user_set || fs::metadata(&cache_root).ok().is_some_and(|m| m.uid() != 0)
-        } else {
-            false
-        };
-        if !root_mismatch {
-            return Ok(cache_root);
-        }
+    if let Some(cache_root) = resolve_cache_root_from_lookup(env_lookup)
+        && !violates_sudo_cache_boundary(&cache_root, euid_is_root, env_lookup)
+    {
+        return Ok(cache_root);
     }
 
     let euid = rustix::process::geteuid().as_raw();
@@ -205,28 +232,45 @@ pub fn verify_archive_sha256(
 
 /// Verified extracted payload ready for same-directory staging and atomic swap.
 pub struct ExtractedRelease {
-    _temp_dir: TempExtractDir,
+    _temp_dir: PrivateTempDir,
     pub bin_offrig: PathBuf,
     pub offrigd_x86_64: PathBuf,
     pub offrigd_aarch64: PathBuf,
     pub offrigd_sha256: PathBuf,
 }
 
-struct TempExtractDir(PathBuf);
+/// Atomically created private `0o700` temporary directory owned by `geteuid()` (prevents
+/// shared-`/tmp` TOCTOU tampering between download, SHA-256 verification, and extraction).
+pub(crate) struct PrivateTempDir(pub(crate) PathBuf);
 
-impl TempExtractDir {
-    fn new() -> Result<Self, OffrigError> {
-        let n = NONCE.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("offrig-update-extract-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(dir))
+impl PrivateTempDir {
+    pub(crate) fn new(label: &str) -> Result<Self, OffrigError> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let euid = rustix::process::geteuid().as_raw();
+        for _ in 0..64 {
+            let n = NONCE.fetch_add(1, Ordering::Relaxed);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("offrig-{label}-{euid}-{pid}-{n}-{stamp:x}"));
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    ensure_private_dir_euid(&dir)?;
+                    return Ok(Self(dir));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(OffrigError::Io(err)),
+            }
+        }
+        Err(OffrigError::Sync(format!(
+            "failed creating private temporary directory for `{label}` after 64 attempts"
+        )))
     }
 }
 
-impl Drop for TempExtractDir {
+impl Drop for PrivateTempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -266,7 +310,7 @@ pub fn extract_and_verify_release(
     expected_root_dir: &str,
     max_extracted_bytes: u64,
 ) -> Result<ExtractedRelease, OffrigError> {
-    let temp_dir = TempExtractDir::new()?;
+    let temp_dir = PrivateTempDir::new("update-extract")?;
     let file = File::open(archive_path)?;
     let gz = GzDecoder::new(file);
     let limited = LimitedReader {
@@ -706,14 +750,24 @@ where
     };
 
     if euid_is_root && sudo_user_set {
-        if let Ok(meta) = fs::metadata(&paths.socket_path)
-            && meta.uid() != 0
-        {
-            return DaemonUpdateOutcome::RestartRequired {
-                detail: "skipped non-root Local daemon socket under sudo; run `offrig daemon stop` as your user".to_string(),
-            };
+        match fs::metadata(&paths.socket_path) {
+            Ok(meta) if meta.uid() != 0 => {
+                return DaemonUpdateOutcome::RestartRequired {
+                    detail: "skipped non-root Local daemon socket under sudo; run `offrig daemon stop` as your user".to_string(),
+                };
+            }
+            Ok(_) => {
+                // Root-owned daemon socket: proceed with the normal idle-only handshake.
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return DaemonUpdateOutcome::NotRunning;
+            }
+            Err(err) => {
+                return DaemonUpdateOutcome::RestartRequired {
+                    detail: format!("failed inspecting Local daemon socket under sudo: {err}"),
+                };
+            }
         }
-        return DaemonUpdateOutcome::NotRunning;
     }
 
     let new_digest = match compute_binary_build_digest(new_bin_path) {
@@ -858,9 +912,40 @@ mod tests {
         ])
     }
 
+    fn build_raw_single_entry_tar_gz(raw_name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..raw_name.len()].copy_from_slice(raw_name);
+        header[100..108].copy_from_slice(b"0000755\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_oct.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0'; // regular file
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let cksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let cksum_str = format!("{cksum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum_str.as_bytes());
+
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(&header);
+        tar_bytes.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar_bytes.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
     #[test]
-    fn rejects_symlink_traversal_gzip_bomb_and_bad_sidecar_elf() {
-        let tmp = TempExtractDir::new().unwrap();
+    fn rejects_symlink_traversal_gzip_bomb_bad_sidecar_elf_and_sidecar_sha_mismatch() {
+        let tmp = PrivateTempDir::new("test-reject").unwrap();
 
         // 1. Symlink entry rejected.
         let sym_tgz = tmp.0.join("sym.tar.gz");
@@ -878,6 +963,20 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("disallowed entry type"), "{err}");
+
+        // 1b. Parent-dir (`..`) and absolute path traversal entries rejected.
+        for raw_name in [b"../evil".as_slice(), b"/etc/passwd".as_slice()] {
+            let trav_tgz = tmp.0.join("trav.tar.gz");
+            fs::write(&trav_tgz, build_raw_single_entry_tar_gz(raw_name, b"nope")).unwrap();
+            let err = extract_and_verify_release(&trav_tgz, "offrig-v0.5.0-x", 10 * 1024 * 1024)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().contains("unsafe path traversal"),
+                "expected traversal rejection for {:?}, got: {err}",
+                String::from_utf8_lossy(raw_name)
+            );
+        }
 
         // 2. Gzip-bomb / max_extracted_bytes enforced and names env var.
         let big_zeros = vec![0u8; 200_000];
@@ -943,22 +1042,91 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("not a Linux ELF"), "{err}");
+
+        // 4. Sidecar `offrigd.sha256` digest mismatch rejected even for valid ELFs.
+        let x86 = fake_elf(62);
+        let bad_manifest = format!(
+            "{}  offrigd-linux-aarch64\n{}  offrigd-linux-x86_64\n",
+            sha256_hex(&arm),
+            "0".repeat(64)
+        );
+        let bad_sha_tgz = tmp.0.join("bad-sha.tar.gz");
+        fs::write(
+            &bad_sha_tgz,
+            build_tar_gz(&[
+                (
+                    "offrig-v0.5.0-x/bin/offrig",
+                    EntryType::Regular,
+                    b"bin",
+                    None,
+                ),
+                (
+                    "offrig-v0.5.0-x/libexec/offrigd-linux-x86_64",
+                    EntryType::Regular,
+                    &x86,
+                    None,
+                ),
+                (
+                    "offrig-v0.5.0-x/libexec/offrigd-linux-aarch64",
+                    EntryType::Regular,
+                    &arm,
+                    None,
+                ),
+                (
+                    "offrig-v0.5.0-x/libexec/offrigd.sha256",
+                    EntryType::Regular,
+                    bad_manifest.as_bytes(),
+                    None,
+                ),
+            ]),
+        )
+        .unwrap();
+        let err = extract_and_verify_release(&bad_sha_tgz, "offrig-v0.5.0-x", 10 * 1024 * 1024)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
     }
 
     #[tokio::test]
-    async fn atomic_swap_commits_in_order_and_rolls_back_on_mid_swap_failure() {
-        let tmp = TempExtractDir::new().unwrap();
+    async fn atomic_swap_aborts_on_pre_swap_smoke_failure_and_rolls_back_on_mid_swap_failure() {
+        let tmp = PrivateTempDir::new("test-swap").unwrap();
         let prefix = tmp.0.join("prefix");
         fs::create_dir_all(prefix.join("bin")).unwrap();
         fs::create_dir_all(prefix.join("libexec")).unwrap();
 
         let old_bin = b"#!/bin/sh\necho 'offrig 0.4.0 (protocol v1)'\n";
+        let wrong_ver_bin = b"#!/bin/sh\necho 'offrig 9.9.9 (protocol v1)'\n";
         let new_bin = b"#!/bin/sh\necho 'offrig 0.5.0 (protocol v1)'\n";
         fs::write(prefix.join("bin/offrig"), old_bin).unwrap();
         fs::set_permissions(prefix.join("bin/offrig"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(prefix.join("libexec/offrigd-linux-x86_64"), b"old-x86").unwrap();
         fs::write(prefix.join("libexec/offrigd-linux-aarch64"), b"old-arm").unwrap();
         fs::write(prefix.join("libexec/offrigd.sha256"), b"old-manifest").unwrap();
+
+        // Pre-swap smoke failure aborts before any rename, leaving all original files intact.
+        let bad_archive = tmp.0.join("bad-ver.tar.gz");
+        fs::write(
+            &bad_archive,
+            valid_release_archive("offrig-v0.5.0-test", wrong_ver_bin),
+        )
+        .unwrap();
+        let bad_extracted =
+            extract_and_verify_release(&bad_archive, "offrig-v0.5.0-test", 10 * 1024 * 1024)
+                .unwrap();
+        let smoke_err = stage_and_swap_release(&prefix, &bad_extracted, "0.5.0")
+            .await
+            .unwrap_err();
+        assert!(
+            smoke_err
+                .to_string()
+                .contains("did not match expected prefix"),
+            "{smoke_err}"
+        );
+        assert_eq!(fs::read(prefix.join("bin/offrig")).unwrap(), old_bin);
+        assert_eq!(
+            fs::read(prefix.join("libexec/offrigd-linux-x86_64")).unwrap(),
+            b"old-x86"
+        );
 
         let archive_bytes = valid_release_archive("offrig-v0.5.0-test", new_bin);
         let archive_path = tmp.0.join("release.tar.gz");
@@ -1013,7 +1181,7 @@ mod tests {
 
     #[test]
     fn non_blocking_update_lock_rejects_concurrent_holder() {
-        let tmp = TempExtractDir::new().unwrap();
+        let tmp = PrivateTempDir::new("test-lock").unwrap();
         let prefix = tmp.0.join("prefix");
         let cache = tmp.0.join("cache");
         fs::create_dir_all(&prefix).unwrap();
