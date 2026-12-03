@@ -1549,7 +1549,13 @@ where
         let offset = Duration::from_nanos(
             u64::try_from(hb_ns.saturating_mul(u128::from(*next_hb_mult))).unwrap_or(u64::MAX),
         );
-        let sleep = tokio::time::sleep_until(phase_start + offset);
+        let sleep = async {
+            if let Some(deadline) = phase_start.checked_add(offset) {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::pin!(sleep);
         tokio::select! {
             biased;
@@ -1562,7 +1568,8 @@ where
                     elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 })
                 .await?;
-                *next_hb_mult = u64::try_from((elapsed.as_nanos() / hb_ns).saturating_add(1))
+                let after = phase_start.elapsed();
+                *next_hb_mult = u64::try_from((after.as_nanos() / hb_ns).saturating_add(1))
                     .unwrap_or(u64::MAX);
             }
         }
@@ -1662,32 +1669,35 @@ async fn acquire_sandbox_for_run(
         // while the Sandbox is starting can still clean it up cleanly, while preserving
         // the single `CreateSandbox` progress phase.
         let _ = sink.sandbox_acquired(&created, true).await;
-        if let Err(err) = drive_with_phase_heartbeat(
-            sink,
-            ProgressPhase::CreateSandbox,
-            phase_start,
-            heartbeat,
-            &mut next_hb_mult,
-            async {
-                provider
-                    .start_sandbox(&iso_id)
-                    .await
-                    .map_err(OffrigError::from)
-            },
-        )
-        .await
-        {
+        let start_and_complete: Result<(), OffrigError> = async {
+            drive_with_phase_heartbeat(
+                sink,
+                ProgressPhase::CreateSandbox,
+                phase_start,
+                heartbeat,
+                &mut next_hb_mult,
+                async {
+                    provider
+                        .start_sandbox(&iso_id)
+                        .await
+                        .map_err(OffrigError::from)
+                },
+            )
+            .await?;
+            sink.progress(ProgressEvent::PhaseCompleted {
+                phase: ProgressPhase::CreateSandbox,
+                detail: None,
+                elapsed_ms: u64::try_from(phase_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+            .await
+        }
+        .await;
+        if let Err(err) = start_and_complete {
             let _ =
                 tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
                     .await;
             return Err(err);
         }
-        sink.progress(ProgressEvent::PhaseCompleted {
-            phase: ProgressPhase::CreateSandbox,
-            detail: None,
-            elapsed_ms: u64::try_from(phase_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-        })
-        .await?;
         return Ok(AcquiredSandbox {
             sandbox: created,
             ephemeral_id: Some(iso_id),
