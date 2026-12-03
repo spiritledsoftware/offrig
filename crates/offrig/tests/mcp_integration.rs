@@ -1086,9 +1086,10 @@ fn compiled_binary_smoke_test_mcp_and_skill_show() {
         .spawn()
         .expect("spawn offrig mcp");
 
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
     {
         use std::io::Write;
-        let stdin = child.stdin.as_mut().unwrap();
         let reqs = [
             json!({
                 "jsonrpc": "2.0",
@@ -1128,6 +1129,35 @@ fn compiled_binary_smoke_test_mcp_and_skill_show() {
         stdin.flush().unwrap();
     }
 
+    // Keep stdin open like a real MCP client until all 4 responses arrive (so slow runners
+    // executing `ssh -V` in `offrig_doctor` do not race `EOF_PIPELINE_GRACE`), then close stdin.
+    let mut responses: BTreeMap<i64, Value> = BTreeMap::new();
+    let mut stdout_reader = std::io::BufReader::new(stdout);
+    {
+        use std::io::BufRead;
+        for _ in 0..4 {
+            let mut line = String::new();
+            let n = stdout_reader
+                .read_line(&mut line)
+                .expect("read MCP response line");
+            assert!(n > 0, "unexpected EOF after {} responses", responses.len());
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let v: Value = serde_json::from_str(trimmed)
+                .unwrap_or_else(|e| panic!("non-JSON-RPC line on stdout `{trimmed}`: {e}"));
+            assert_eq!(v["jsonrpc"], "2.0");
+            responses.insert(v["id"].as_i64().unwrap(), v);
+        }
+    }
+    drop(stdin);
+    {
+        use std::io::BufRead;
+        let mut trailing = String::new();
+        let n = stdout_reader
+            .read_line(&mut trailing)
+            .expect("check trailing stdout");
+        assert_eq!(n, 0, "unexpected trailing stdout after EOF: `{trailing}`");
+    }
+
     let output = child.wait_with_output().expect("wait offrig mcp");
     assert!(
         output.status.success(),
@@ -1135,21 +1165,7 @@ fn compiled_binary_smoke_test_mcp_and_skill_show() {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let stdout_str = String::from_utf8(output.stdout).expect("stdout must be valid UTF-8");
-    let lines: Vec<&str> = stdout_str.lines().collect();
-    assert_eq!(
-        lines.len(),
-        4,
-        "expected 4 JSON-RPC responses: {stdout_str}"
-    );
-    let mut responses: BTreeMap<i64, Value> = BTreeMap::new();
-    for line in lines {
-        let v: Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("non-JSON-RPC line on stdout `{line}`: {e}"));
-        assert_eq!(v["jsonrpc"], "2.0");
-        responses.insert(v["id"].as_i64().unwrap(), v);
-    }
+    assert_eq!(responses.len(), 4, "expected 4 JSON-RPC responses");
     assert_eq!(responses[&1]["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(
         responses[&2]["result"]["tools"].as_array().unwrap().len(),
