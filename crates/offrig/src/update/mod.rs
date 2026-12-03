@@ -41,11 +41,23 @@ pub struct UpdateOutcome {
     pub exit_code: u8,
 }
 
+/// Machine-readable status values for [`UpdateEnvelope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStatus {
+    UpToDate,
+    UpdateAvailable,
+    AheadOfLatest,
+    Updated,
+    Reinstalled,
+    RefusedManagedInstall,
+}
+
 /// Structured `schema_version: 1` JSON envelope emitted by `offrig update --json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateEnvelope {
     pub schema_version: u32,
-    pub status: String,
+    pub status: UpdateStatus,
     pub current_version: String,
     pub target_version: Option<String>,
     pub latest_version: Option<String>,
@@ -118,9 +130,9 @@ where
     let detected: DetectedInstall =
         detect_install_origin_with_env(runtime.raw_exe, &mut env_lookup);
     let exe_str = detected.canonical_exe.display().to_string();
-    let base_envelope = |status: &str| UpdateEnvelope {
+    let base_envelope = |status: UpdateStatus| UpdateEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
-        status: status.to_string(),
+        status,
         current_version: current_ver.to_string(),
         target_version: None,
         latest_version: None,
@@ -154,7 +166,7 @@ where
             detected.origin.as_str(),
             exe_str
         );
-        let mut env = base_envelope("refused_managed_install");
+        let mut env = base_envelope(UpdateStatus::RefusedManagedInstall);
         env.target_version = explicit_target.as_ref().map(|(_, v)| v.to_string());
         env.error = Some(ReportError {
             code: "managed_installation".to_string(),
@@ -192,7 +204,7 @@ where
             "installed offrig {current_ver} is ahead of latest stable {target_ver_str}; \
              refusing implicit downgrade (pass `offrig update --version v{target_ver_str}` to downgrade explicitly)"
         );
-        let mut env = base_envelope("ahead_of_latest");
+        let mut env = base_envelope(UpdateStatus::AheadOfLatest);
         env.target_version = Some(target_ver_str);
         env.latest_version = latest_ver_str;
         env.warnings = vec![hint.clone()];
@@ -208,9 +220,9 @@ where
     // `--check` is strictly read-only and lock-free, exiting 0 on all origins.
     if args.check {
         let status = if update_available {
-            "update_available"
+            UpdateStatus::UpdateAvailable
         } else {
-            "up_to_date"
+            UpdateStatus::UpToDate
         };
         let human = if update_available {
             format!(
@@ -230,7 +242,7 @@ where
     // Apply mode: same version without `--force` is a clean no-op.
     let reinstalling_same = target_ver == current_ver;
     if reinstalling_same && !args.force {
-        let mut env = base_envelope("up_to_date");
+        let mut env = base_envelope(UpdateStatus::UpToDate);
         env.target_version = Some(target_ver_str);
         env.latest_version = latest_ver_str;
         return render_outcome(
@@ -326,9 +338,9 @@ where
     }
 
     let status = if reinstalling_same {
-        "reinstalled"
+        UpdateStatus::Reinstalled
     } else {
-        "updated"
+        UpdateStatus::Updated
     };
 
     let mut human = if reinstalling_same {

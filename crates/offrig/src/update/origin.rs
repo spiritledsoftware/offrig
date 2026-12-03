@@ -90,16 +90,6 @@ pub struct DetectedInstall {
     pub prefix: Option<PathBuf>,
 }
 
-/// Classify the currently running `offrig` executable using process environment variables.
-pub fn detect_install_origin() -> Result<DetectedInstall, OffrigError> {
-    let exe = std::env::current_exe().map_err(|err| {
-        OffrigError::Cli(format!("failed determining current executable path: {err}"))
-    })?;
-    Ok(detect_install_origin_with_env(&exe, |k| {
-        std::env::var(k).ok()
-    }))
-}
-
 /// Classify `raw_exe` using canonicalized paths and canonicalized manager-root environment
 /// variables (`Path::starts_with` / `Path::components`).
 pub fn detect_install_origin_with_env<F>(raw_exe: &Path, mut env_lookup: F) -> DetectedInstall
@@ -208,11 +198,16 @@ where
     }
 
     // 7. `cargo install` (`$CARGO_HOME/bin` / `~/.cargo/bin` lacking `../libexec/offrigd.sha256`).
-    let cargo_bin = non_empty_path(&mut env_lookup, "CARGO_HOME")
-        .map(|c| canon_or_raw(c.join("bin")))
-        .or_else(|| home.as_ref().map(|h| canon_or_raw(h.join(".cargo/bin"))));
-    if let Some(ref cbin) = cargo_bin
-        && canonical_exe.parent() == Some(cbin.as_path())
+    let mut cargo_bins = Vec::new();
+    if let Some(c) = non_empty_path(&mut env_lookup, "CARGO_HOME") {
+        cargo_bins.push(canon_or_raw(c.join("bin")));
+    }
+    if let Some(ref h) = home {
+        cargo_bins.push(canon_or_raw(h.join(".cargo/bin")));
+    }
+    if let Some(cbin) = cargo_bins
+        .iter()
+        .find(|cbin| canonical_exe.parent() == Some(cbin.as_path()))
     {
         let has_libexec_manifest = cbin.parent().is_some_and(|prefix| {
             prefix
@@ -556,7 +551,18 @@ mod tests {
             Some("cargo install --locked offrig")
         );
 
-        // 7b. If ../libexec/offrigd.sha256 exists under $CARGO_HOME, it's standalone!
+        // 7b. `~/.cargo/bin/offrig` still detected as `cargo` even when `CARGO_HOME` points elsewhere.
+        let fake_home = root.0.join("user-home");
+        let default_cargo_bin = fake_home.join(".cargo/bin/offrig");
+        touch(&default_cargo_bin);
+        let mut alt_cargo_env = BTreeMap::new();
+        alt_cargo_env.insert("HOME".to_string(), fake_home.display().to_string());
+        alt_cargo_env.insert("CARGO_HOME".to_string(), cargo_home.display().to_string());
+        let det =
+            detect_install_origin_with_env(&default_cargo_bin, |k| alt_cargo_env.get(k).cloned());
+        assert_eq!(det.origin, InstallOrigin::Cargo);
+
+        // 7c. If ../libexec/offrigd.sha256 exists under $CARGO_HOME, it's standalone!
         touch(&cargo_home.join("libexec/offrigd.sha256"));
         let det = detect_install_origin_with_env(&cargo_bin, |k| cargo_env.get(k).cloned());
         assert_eq!(det.origin, InstallOrigin::Standalone);

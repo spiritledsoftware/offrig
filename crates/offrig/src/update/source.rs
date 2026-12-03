@@ -306,11 +306,10 @@ pub struct HttpReleaseSource {
 impl HttpReleaseSource {
     pub fn new(limits: UpdateLimits) -> Result<Self, OffrigError> {
         let user_agent = format!("offrig/{}", env!("CARGO_PKG_VERSION"));
-        let connect_timeout = limits.timeout.min(Duration::from_secs(15));
 
         let discovery_client = crate::provider::http_client_builder()
             .user_agent(&user_agent)
-            .connect_timeout(connect_timeout)
+            .connect_timeout(limits.timeout)
             .timeout(limits.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -318,7 +317,7 @@ impl HttpReleaseSource {
 
         let download_client = crate::provider::http_client_builder()
             .user_agent(&user_agent)
-            .connect_timeout(connect_timeout)
+            .connect_timeout(limits.timeout)
             .timeout(limits.timeout)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= MAX_DOWNLOAD_REDIRECTS {
@@ -387,35 +386,54 @@ impl HttpReleaseSource {
         )))
     }
 
-    async fn read_bounded_text(
+    async fn stream_bounded_into<W: Write>(
         &self,
         mut resp: reqwest::Response,
         url: &str,
+        label: &str,
         limit: u64,
         limit_env: &'static str,
-    ) -> Result<String, OffrigError> {
+        sink: &mut W,
+    ) -> Result<u64, OffrigError> {
         if let Some(len) = resp.content_length()
             && len > limit
         {
             return Err(OffrigError::Sync(format!(
-                "response from `{url}` ({len} bytes) exceeds limit of {limit} bytes (configure `{limit_env}`)"
+                "{label} from `{url}` ({len} bytes) exceeds limit of {limit} bytes (configure `{limit_env}`)"
             )));
         }
-        let mut buf = Vec::new();
+        let mut written = 0u64;
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
             if err.is_timeout() {
-                format_timeout_error("reading response body", url, self.limits.timeout)
+                format_timeout_error(&format!("streaming {label}"), url, self.limits.timeout)
             } else {
-                OffrigError::Sync(format!("failed reading response body from `{url}`: {err}"))
+                OffrigError::Sync(format!("failed streaming {label} from `{url}`: {err}"))
             }
         })? {
-            if (buf.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > limit {
                 return Err(OffrigError::Sync(format!(
-                    "response from `{url}` exceeded limit of {limit} bytes while streaming (configure `{limit_env}`)"
+                    "{label} from `{url}` exceeded limit of {limit} bytes while streaming (configure `{limit_env}`)"
                 )));
             }
-            buf.extend_from_slice(&chunk);
+            sink.write_all(&chunk).map_err(|err| {
+                OffrigError::Sync(format!("failed writing {label} from `{url}`: {err}"))
+            })?;
         }
+        sink.flush()?;
+        Ok(written)
+    }
+
+    async fn read_bounded_text(
+        &self,
+        resp: reqwest::Response,
+        url: &str,
+        limit: u64,
+        limit_env: &'static str,
+    ) -> Result<String, OffrigError> {
+        let mut buf = Vec::new();
+        self.stream_bounded_into(resp, url, "checksum manifest", limit, limit_env, &mut buf)
+            .await?;
         String::from_utf8(buf).map_err(|err| {
             OffrigError::Sync(format!(
                 "checksum manifest from `{url}` is not valid UTF-8: {err}"
@@ -579,7 +597,7 @@ impl ReleaseSource for HttpReleaseSource {
         dest: &Path,
     ) -> Result<u64, OffrigError> {
         let url = format!("{}/download/{tag}/{archive_name}", self.limits.base_url);
-        let mut resp = self
+        let resp = self
             .send_with_retries(&self.download_client, reqwest::Method::GET, &url)
             .await?;
 
@@ -587,15 +605,6 @@ impl ReleaseSource for HttpReleaseSource {
             return Err(OffrigError::Sync(format!(
                 "failed downloading release archive `{url}`: HTTP {}",
                 resp.status()
-            )));
-        }
-
-        if let Some(len) = resp.content_length()
-            && len > self.limits.max_archive_bytes
-        {
-            return Err(OffrigError::Sync(format!(
-                "release archive `{archive_name}` ({len} bytes) exceeds max archive size of {} bytes (configure `{ENV_UPDATE_MAX_ARCHIVE_BYTES}`)",
-                self.limits.max_archive_bytes
             )));
         }
 
@@ -610,33 +619,24 @@ impl ReleaseSource for HttpReleaseSource {
                     dest.display()
                 ))
             })?;
-        let mut written = 0u64;
-        while let Some(chunk) = resp.chunk().await.map_err(|err| {
-            let _ = fs::remove_file(dest);
-            if err.is_timeout() {
-                format_timeout_error("streaming release archive", &url, self.limits.timeout)
-            } else {
-                OffrigError::Sync(format!("failed streaming archive `{url}`: {err}"))
-            }
-        })? {
-            written = written.saturating_add(chunk.len() as u64);
-            if written > self.limits.max_archive_bytes {
+        match self
+            .stream_bounded_into(
+                resp,
+                &url,
+                &format!("release archive `{archive_name}`"),
+                self.limits.max_archive_bytes,
+                ENV_UPDATE_MAX_ARCHIVE_BYTES,
+                &mut file,
+            )
+            .await
+        {
+            Ok(written) => Ok(written),
+            Err(err) => {
                 drop(file);
                 let _ = fs::remove_file(dest);
-                return Err(OffrigError::Sync(format!(
-                    "release archive `{archive_name}` exceeded max archive size of {} bytes while streaming (configure `{ENV_UPDATE_MAX_ARCHIVE_BYTES}`)",
-                    self.limits.max_archive_bytes
-                )));
+                Err(err)
             }
-            file.write_all(&chunk).map_err(|err| {
-                OffrigError::Sync(format!(
-                    "failed writing temporary archive `{}`: {err}",
-                    dest.display()
-                ))
-            })?;
         }
-        file.flush()?;
-        Ok(written)
     }
 }
 
