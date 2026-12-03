@@ -357,6 +357,113 @@ pub async fn query_daemon_status(cfg: &DaemonConfig) -> Result<DaemonStatusRepor
     })
 }
 
+/// Outcome of post-update idle-only **Local daemon** handshake (`ADR-0011`, `ADR-0022`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonUpdateOutcome {
+    NotRunning,
+    Stopped,
+    BusyDeferred { active_runs: usize },
+    AlreadyCurrent,
+    RestartRequired { detail: String },
+}
+
+impl DaemonUpdateOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotRunning => "not_running",
+            Self::Stopped => "stopped",
+            Self::BusyDeferred { .. } => "busy_deferred",
+            Self::AlreadyCurrent => "already_current",
+            Self::RestartRequired { .. } => "restart_required",
+        }
+    }
+}
+
+/// Connect to an already-running **Local daemon** with `DaemonHello { allow_version_mismatch: false,
+/// build_digest: new_build_digest }` so an idle daemon stops cleanly without disturbing active
+/// **Runs** or port-forward tunnels, never auto-starting a daemon and never failing the caller.
+pub async fn stop_idle_daemon_for_update(
+    paths: &DaemonPaths,
+    new_build_digest: &str,
+) -> DaemonUpdateOutcome {
+    let limits = ProtocolLimits::from_env().unwrap_or_default();
+    let mut stream = match UnixStream::connect(&paths.socket_path).await {
+        Ok(s) => s,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return DaemonUpdateOutcome::NotRunning;
+        }
+        Err(err) => {
+            return DaemonUpdateOutcome::RestartRequired {
+                detail: format!("failed connecting to Local daemon socket: {err}"),
+            };
+        }
+    };
+
+    let hello = DaemonHello {
+        ipc_version: DAEMON_IPC_VERSION,
+        build_digest: new_build_digest.to_string(),
+        allow_version_mismatch: false,
+    };
+    let handshake = tokio::time::timeout(Duration::from_secs(2), async {
+        write_ipc_control(&mut stream, &hello, &limits).await?;
+        read_ipc_control::<_, DaemonWelcome>(&mut stream, &limits).await
+    })
+    .await;
+
+    let welcome = match handshake {
+        Ok(Ok(w)) => w,
+        Ok(Err(err)) => {
+            return DaemonUpdateOutcome::RestartRequired {
+                detail: format!("Local daemon handshake failed: {err}"),
+            };
+        }
+        Err(_) => {
+            return DaemonUpdateOutcome::RestartRequired {
+                detail: "timed out during Local daemon handshake".to_string(),
+            };
+        }
+    };
+
+    drop(stream);
+
+    match welcome {
+        DaemonWelcome::Ready { .. } => DaemonUpdateOutcome::AlreadyCurrent,
+        DaemonWelcome::VersionMismatchBusy { active_runs } => {
+            DaemonUpdateOutcome::BusyDeferred { active_runs }
+        }
+        DaemonWelcome::VersionMismatchExiting => {
+            let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+            loop {
+                match is_pid_lock_held(paths) {
+                    Ok(false) => return DaemonUpdateOutcome::Stopped,
+                    Ok(true) => {
+                        if Instant::now() >= deadline {
+                            return DaemonUpdateOutcome::RestartRequired {
+                                detail: "Local daemon did not release daemon.pid within 5s"
+                                    .to_string(),
+                            };
+                        }
+                        tokio::time::sleep(POLL_INTERVAL).await;
+                    }
+                    Err(err) => {
+                        return DaemonUpdateOutcome::RestartRequired {
+                            detail: format!("failed checking daemon.pid lock: {err}"),
+                        };
+                    }
+                }
+            }
+        }
+        DaemonWelcome::Error { code, message } => DaemonUpdateOutcome::RestartRequired {
+            detail: format!("{code}: {message}"),
+        },
+    }
+}
+
 /// Stop the **Local daemon** if running (allows version mismatch, drains up to 5 s, idempotent).
 pub async fn stop_daemon(cfg: &DaemonConfig) -> Result<bool, OffrigError> {
     let limits = ProtocolLimits::from_env().unwrap_or_default();

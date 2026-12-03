@@ -5,10 +5,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::config::SyncConflictPolicy;
 use crate::error::OffrigError;
 
-/// All 14 reserved management subcommands from `docs/architecture/overview.md` and `ADR-0021`.
+/// All 15 reserved management subcommands from `docs/architecture/overview.md`, `ADR-0021`, and `ADR-0022`.
 pub const RESERVED_SUBCOMMANDS: &[&str] = &[
     "run", "shell", "snap", "sandbox", "sync", "rig", "daemon", "init", "status", "doctor", "shim",
-    "mcp", "skill", "version",
+    "mcp", "skill", "update", "version",
 ];
 
 /// CLI value enum for `--conflict <fail|overwrite|keep-local>`.
@@ -43,7 +43,7 @@ pub enum JsonMode {
     name = "offrig",
     version,
     about = "Offload local commands onto snapshotted remote containers and VMs",
-    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|mcp|skill|version> [ARGS]..."
+    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|mcp|skill|update|version> [ARGS]..."
 )]
 pub struct RunArgs {
     /// Target Rig name (overrides `offrig.local.toml`, `offrig.toml`, and `config.toml`).
@@ -1091,6 +1091,34 @@ pub enum SkillCommand {
     },
 }
 
+/// Arguments for top-level `offrig update` (`ADR-0022`).
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig update",
+    about = "Check for or install a new standalone release of offrig and its Linux offrigd sidecars"
+)]
+pub struct UpdateArgs {
+    /// Check for updates without downloading or modifying any files (read-only, lock-free).
+    #[arg(long, conflicts_with_all = ["force", "refresh_cache"])]
+    pub check: bool,
+    /// Install or check a specific release version tag (`vX.Y.Z` or `X.Y.Z`).
+    #[arg(long, value_name = "TAG", conflicts_with = "refresh_cache")]
+    pub version: Option<String>,
+    /// Reinstall even when already on the target version (never bypasses managed-install or checksum checks).
+    #[arg(long, conflicts_with_all = ["check", "refresh_cache"])]
+    pub force: bool,
+    /// Emit schema_version 1 JSON output.
+    #[arg(long, conflicts_with = "refresh_cache")]
+    pub json: bool,
+    /// Internal detached background cache refresher for the passive TTY update notifier.
+    #[arg(
+        long = "refresh-cache",
+        hide = true,
+        conflicts_with_all = ["check", "version", "force", "json"]
+    )]
+    pub refresh_cache: bool,
+}
+
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -1113,6 +1141,7 @@ pub enum ParsedCommand {
     Shim(ShimCommand),
     Mcp(McpArgs),
     Skill(SkillCommand),
+    Update(UpdateArgs),
     Loopback {
         worker: Option<PathBuf>,
         cmd: Vec<String>,
@@ -1311,6 +1340,12 @@ fn parse_tokens(
             "skill" => {
                 return match parse_subcommand_clap::<SkillCli>("offrig skill", &tokens[1..])? {
                     Ok(cli) => Ok(ParsedCommand::Skill(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "update" => {
+                return match parse_subcommand_clap::<UpdateArgs>("offrig update", &tokens[1..])? {
+                    Ok(args) => Ok(ParsedCommand::Update(args)),
                     Err(help) => Ok(ParsedCommand::Help(help)),
                 };
             }
@@ -1519,6 +1554,7 @@ fn suggest_reserved_subcommand_typo(first_cmd: &str) -> Option<&'static str> {
         "syncs" => Some("sync"),
         "mcps" => Some("mcp"),
         "skills" => Some("skill"),
+        "updates" => Some("update"),
         _ => None,
     };
     if alias.is_some() {
@@ -1636,6 +1672,7 @@ fn render_top_level_help() -> String {
     text.push_str(
         "  skill     Install, inspect, and manage the bundled offrig coding-agent skill\n",
     );
+    text.push_str("  update    Check for or install a new standalone release of offrig\n");
     text.push_str("  version   Print CLI and wire protocol version information\n");
     text
 }
@@ -2142,9 +2179,10 @@ mod tests {
 
     #[test]
     fn parses_mcp_and_skill_subcommands_and_guards_reserved_names() {
-        assert_eq!(RESERVED_SUBCOMMANDS.len(), 14);
+        assert_eq!(RESERVED_SUBCOMMANDS.len(), 15);
         assert!(RESERVED_SUBCOMMANDS.contains(&"mcp"));
         assert!(RESERVED_SUBCOMMANDS.contains(&"skill"));
+        assert!(RESERVED_SUBCOMMANDS.contains(&"update"));
 
         assert_eq!(
             parse_argv([
@@ -2253,6 +2291,76 @@ mod tests {
         assert!(matches!(
             parse_argv(["offrig", "--", "skill", "test"]).unwrap(),
             ParsedCommand::Run { cmd, .. } if cmd == vec!["skill", "test"]
+        ));
+    }
+
+    #[test]
+    fn parses_update_subcommand_flags_typos_and_keeps_upgrade_offloadable() {
+        assert_eq!(
+            parse_argv(["offrig", "update"]).unwrap(),
+            ParsedCommand::Update(UpdateArgs {
+                check: false,
+                version: None,
+                force: false,
+                json: false,
+                refresh_cache: false,
+            })
+        );
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "update",
+                "--check",
+                "--version",
+                "v0.5.0",
+                "--json"
+            ])
+            .unwrap(),
+            ParsedCommand::Update(UpdateArgs {
+                check: true,
+                version: Some("v0.5.0".to_string()),
+                force: false,
+                json: true,
+                refresh_cache: false,
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "update", "--force", "--version", "0.4.0"]).unwrap(),
+            ParsedCommand::Update(UpdateArgs {
+                check: false,
+                version: Some("0.4.0".to_string()),
+                force: true,
+                json: false,
+                refresh_cache: false,
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "update", "--refresh-cache"]).unwrap(),
+            ParsedCommand::Update(UpdateArgs {
+                check: false,
+                version: None,
+                force: false,
+                json: false,
+                refresh_cache: true,
+            })
+        );
+
+        // `--force` conflicts with `--check`; `--refresh-cache` conflicts with all user flags.
+        assert!(parse_argv(["offrig", "update", "--check", "--force"]).is_err());
+        assert!(parse_argv(["offrig", "update", "--refresh-cache", "--json"]).is_err());
+        assert!(parse_argv(["offrig", "update", "--refresh-cache", "--check"]).is_err());
+
+        // `updates` is caught as a typo for `update`, while `upgrade` remains directly offloadable.
+        let typo_err = parse_argv(["offrig", "updates"]).unwrap_err();
+        assert!(typo_err.error.to_string().contains("update"));
+        assert!(matches!(
+            parse_argv(["offrig", "upgrade", "--all"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["upgrade", "--all"]
+        ));
+        assert!(parse_argv(["offrig", "--json", "update"]).is_err());
+        assert!(matches!(
+            parse_argv(["offrig", "--", "update", "deps"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["update", "deps"]
         ));
     }
 }

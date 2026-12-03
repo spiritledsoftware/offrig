@@ -196,6 +196,24 @@ where
     Ok(parsed)
 }
 
+/// Compute `BLAKE3("offrig-daemon-bin-v1\0" || DAEMON_IPC_VERSION || file_bytes)` for any
+/// `offrig` binary on disk (shared by **Local daemon** self-heal and `offrig update`).
+pub fn compute_binary_build_digest(path: &Path) -> Result<String, OffrigError> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BUILD_DIGEST_PREFIX);
+    hasher.update(&DAEMON_IPC_VERSION.to_be_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// Compute `BLAKE3("offrig-daemon-bin-v1\0" || DAEMON_IPC_VERSION || current_exe_bytes)` once
 /// per process for automatic binary-version self-heal.
 pub fn compute_current_exe_build_digest() -> Result<String, OffrigError> {
@@ -213,19 +231,7 @@ pub fn compute_current_exe_build_digest_with_override(
         return Ok(cached.clone());
     }
     let exe = std::env::current_exe()?;
-    let mut file = File::open(&exe)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(BUILD_DIGEST_PREFIX);
-    hasher.update(&DAEMON_IPC_VERSION.to_be_bytes());
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let hex = hasher.finalize().to_hex().to_string();
+    let hex = compute_binary_build_digest(&exe)?;
     let _ = CACHED_BUILD_DIGEST.set(hex.clone());
     Ok(hex)
 }

@@ -16,6 +16,7 @@ pub mod snapshot;
 pub mod sync;
 pub mod telemetry;
 pub mod tunnels;
+pub mod update;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -71,28 +72,35 @@ pub async fn run_cli() -> ExitCode {
         }
     };
 
+    let notifier_eligible = update::notify::is_command_notifier_eligible(&parsed);
+    let (exit_code, interrupted) = dispatch_parsed_command(parsed).await;
+    update::notify::maybe_emit_passive_update_notice_checked(notifier_eligible, interrupted);
+    exit_code
+}
+
+async fn dispatch_parsed_command(parsed: ParsedCommand) -> (ExitCode, bool) {
     match parsed {
         ParsedCommand::Version => {
             println!(
                 "offrig {} (protocol v{PROTOCOL_VERSION})",
                 env!("CARGO_PKG_VERSION")
             );
-            ExitCode::SUCCESS
+            (ExitCode::SUCCESS, false)
         }
         ParsedCommand::Help(text) => {
             print!("{text}");
-            ExitCode::SUCCESS
+            (ExitCode::SUCCESS, false)
         }
         ParsedCommand::Loopback { worker, cmd } => {
             match loopback::run_loopback(worker, cmd).await {
-                Ok(code) => ExitCode::from(code),
+                Ok(code) => (ExitCode::from(code), false),
                 Err(err) => {
                     eprintln!("offrig: {err}");
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), false)
                 }
             }
         }
-        ParsedCommand::Daemon(cmd) => handle_daemon_command(cmd).await,
+        ParsedCommand::Daemon(cmd) => (handle_daemon_command(cmd).await, false),
         ParsedCommand::Sync(cmd) => handle_sync_command(cmd).await,
         ParsedCommand::Rig(cmd) => {
             let wants_json = matches!(
@@ -108,22 +116,24 @@ pub async fn run_cli() -> ExitCode {
             match run_rig(&cmd).await {
                 Ok(outcome) => {
                     print!("{}", outcome.output);
-                    ExitCode::from(outcome.exit_code)
+                    (ExitCode::from(outcome.exit_code), false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
         ParsedCommand::Doctor(args) => match run_doctor(&args).await {
             Ok(outcome) => {
                 print!("{}", outcome.output);
-                ExitCode::from(outcome.exit_code)
+                (ExitCode::from(outcome.exit_code), false)
             }
             Err(err) => {
+                let interrupted = matches!(err, OffrigError::Interrupted { .. });
                 emit_management_error(args.json, &err);
-                ExitCode::from(err.exit_code())
+                (ExitCode::from(err.exit_code()), interrupted)
             }
         },
         ParsedCommand::Shim(cmd) => {
@@ -133,19 +143,21 @@ pub async fn run_cli() -> ExitCode {
                     if !out.is_empty() {
                         print!("{out}");
                     }
-                    ExitCode::from(code)
+                    (ExitCode::from(code), code == 130)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
         ParsedCommand::Mcp(args) => match mcp::run_mcp(&args).await {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => (ExitCode::SUCCESS, false),
             Err(err) => {
+                let interrupted = matches!(err, OffrigError::Interrupted { .. });
                 eprintln!("offrig mcp: {err}");
-                ExitCode::from(err.exit_code())
+                (ExitCode::from(err.exit_code()), interrupted)
             }
         },
         ParsedCommand::Skill(cmd) => {
@@ -159,31 +171,49 @@ pub async fn run_cli() -> ExitCode {
             match run_skill(&cmd) {
                 Ok(out) => {
                     print!("{out}");
-                    ExitCode::SUCCESS
+                    (ExitCode::SUCCESS, false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
+        ParsedCommand::Update(args) => match update::run_update(&args).await {
+            Ok(outcome) => {
+                if !outcome.stdout.is_empty() {
+                    print!("{}", outcome.stdout);
+                }
+                if !outcome.stderr.is_empty() {
+                    eprint!("{}", outcome.stderr);
+                }
+                (ExitCode::from(outcome.exit_code), false)
+            }
+            Err(err) => {
+                let interrupted = matches!(err, OffrigError::Interrupted { .. });
+                emit_management_error(args.json, &err);
+                (ExitCode::from(err.exit_code()), interrupted)
+            }
+        },
         ParsedCommand::Init(args) => {
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(io_err) => {
                     let err = OffrigError::Io(io_err);
                     eprintln!("offrig: {err}");
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             match run_init(&args, &cwd) {
                 Ok(output) => {
                     print!("{output}");
-                    ExitCode::SUCCESS
+                    (ExitCode::SUCCESS, false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     eprintln!("offrig: {err}");
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
@@ -193,24 +223,26 @@ pub async fn run_cli() -> ExitCode {
                 Err(io_err) => {
                     let err = OffrigError::Io(io_err);
                     emit_management_error(args.json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             let provider = match build_provider_for_cwd_rig(&cwd, args.rig.as_deref()).await {
                 Ok(p) => p,
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(args.json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), interrupted);
                 }
             };
             match run_status(provider.as_ref(), &args, &cwd).await {
                 Ok(out) => {
                     print!("{out}");
-                    ExitCode::SUCCESS
+                    (ExitCode::SUCCESS, false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(args.json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
@@ -227,24 +259,26 @@ pub async fn run_cli() -> ExitCode {
                 Err(io_err) => {
                     let err = OffrigError::Io(io_err);
                     emit_management_error(wants_json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             let provider = match build_provider_for_cwd_rig(&cwd, cli_rig).await {
                 Ok(p) => p,
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), interrupted);
                 }
             };
             match run_snap(provider.as_ref(), &cmd, &cwd).await {
                 Ok(out) => {
                     print!("{out}");
-                    ExitCode::SUCCESS
+                    (ExitCode::SUCCESS, false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
@@ -267,24 +301,26 @@ pub async fn run_cli() -> ExitCode {
                 Err(io_err) => {
                     let err = OffrigError::Io(io_err);
                     emit_management_error(wants_json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             let provider = match build_provider_for_cwd_rig(&cwd, cli_rig).await {
                 Ok(p) => p,
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), interrupted);
                 }
             };
             match run_sandbox(provider.as_ref(), &cmd, &cwd).await {
                 Ok(out) => {
                     print!("{out}");
-                    ExitCode::SUCCESS
+                    (ExitCode::SUCCESS, false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(wants_json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
@@ -294,7 +330,7 @@ pub async fn run_cli() -> ExitCode {
                 Err(io_err) => {
                     let err = OffrigError::Io(io_err);
                     eprintln!("offrig: {err}");
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             let io_cfg = RunIoConfig::detect();
@@ -304,7 +340,7 @@ pub async fn run_cli() -> ExitCode {
                         .to_string(),
                 );
                 eprintln!("offrig: {err}");
-                return ExitCode::from(err.exit_code());
+                return (ExitCode::from(err.exit_code()), false);
             }
             let run_args = shell_args_to_run_args(&args);
             let cmd = shell_trampoline_argv();
@@ -325,7 +361,7 @@ pub async fn run_cli() -> ExitCode {
                         ),
                         &err,
                     );
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             execute_cli_run(&cwd, &args, &cmd, RunIoConfig::detect(), false).await
@@ -339,7 +375,7 @@ async fn execute_cli_run(
     cmd: &[String],
     io_cfg: RunIoConfig,
     skip_sync: bool,
-) -> ExitCode {
+) -> (ExitCode, bool) {
     let early_rig = args.rig.clone().unwrap_or_else(|| "local".to_string());
     let early_ctx =
         |rig: &str| ErrorEnvelopeContext::early(rig, args.json == Some(JsonMode::Summary));
@@ -353,7 +389,10 @@ async fn execute_cli_run(
                 early_ctx(&early_rig),
                 &err,
             );
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let cfg = match ResolvedConfig::load(&layout.root) {
@@ -365,7 +404,10 @@ async fn execute_cli_run(
                 early_ctx(&early_rig),
                 &err,
             );
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let effective_rig = cfg.effective_rig(args.rig.as_deref());
@@ -378,7 +420,10 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let provider_env = match ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await {
@@ -390,7 +435,10 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let mut daemon_req = match build_daemon_run_request(&cfg, &layout, args, cmd, io_cfg, skip_sync)
@@ -403,7 +451,10 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let secret_resolver = LocalSecretResolver::new();
@@ -416,7 +467,10 @@ async fn execute_cli_run(
             early_ctx(&effective_rig),
             &err,
         );
-        return ExitCode::from(err.exit_code());
+        return (
+            ExitCode::from(err.exit_code()),
+            matches!(err, OffrigError::Interrupted { .. }),
+        );
     }
     let secret_values: Vec<String> = daemon_req
         .secrets
@@ -431,8 +485,9 @@ async fn execute_cli_run(
             Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
                 Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
                     return match run_via_daemon_stream(stream, args, daemon_req, io_cfg).await {
-                        Ok(res) => ExitCode::from(res.exit_code),
+                        Ok(res) => (ExitCode::from(res.exit_code), res.exit_code == 130),
                         Err(err) => {
+                            let interrupted = matches!(err, OffrigError::Interrupted { .. });
                             let refs: Vec<&str> =
                                 secret_values.iter().map(String::as_str).collect();
                             let err = err.redact_with(&refs);
@@ -442,7 +497,7 @@ async fn execute_cli_run(
                                 early_ctx(&effective_rig),
                                 &err,
                             );
-                            ExitCode::from(err.exit_code())
+                            (ExitCode::from(err.exit_code()), interrupted)
                         }
                     };
                 }
@@ -455,6 +510,7 @@ async fn execute_cli_run(
                     }
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
                     let err = err.redact_with(&refs);
                     emit_error_report(
@@ -463,10 +519,11 @@ async fn execute_cli_run(
                         early_ctx(&effective_rig),
                         &err,
                     );
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), interrupted);
                 }
             },
             Err(err) => {
+                let interrupted = matches!(err, OffrigError::Interrupted { .. });
                 let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
                 let err = err.redact_with(&refs);
                 emit_error_report(
@@ -475,7 +532,7 @@ async fn execute_cli_run(
                     early_ctx(&effective_rig),
                     &err,
                 );
-                return ExitCode::from(err.exit_code());
+                return (ExitCode::from(err.exit_code()), interrupted);
             }
         }
     }
@@ -484,6 +541,7 @@ async fn execute_cli_run(
     let provider = match build_provider_for_rig(&rig_cfg, &provider_env).await {
         Ok(p) => p,
         Err(err) => {
+            let interrupted = matches!(err, OffrigError::Interrupted { .. });
             let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
             let err = err.redact_with(&refs);
             emit_error_report(
@@ -492,13 +550,14 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            return ExitCode::from(err.exit_code());
+            return (ExitCode::from(err.exit_code()), interrupted);
         }
     };
 
     match run_prepared_with_provider(provider.as_ref(), args, daemon_req, io_cfg, None).await {
-        Ok(res) => ExitCode::from(res.exit_code),
+        Ok(res) => (ExitCode::from(res.exit_code), res.exit_code == 130),
         Err(err) => {
+            let interrupted = matches!(err, OffrigError::Interrupted { .. });
             let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
             let err = err.redact_with(&refs);
             emit_error_report(
@@ -507,7 +566,7 @@ async fn execute_cli_run(
                 early_ctx(&effective_rig),
                 &err,
             );
-            ExitCode::from(err.exit_code())
+            (ExitCode::from(err.exit_code()), interrupted)
         }
     }
 }
@@ -591,7 +650,7 @@ async fn handle_daemon_command(cmd: DaemonCommand) -> ExitCode {
     }
 }
 
-async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
+async fn handle_sync_command(cmd: SyncCommand) -> (ExitCode, bool) {
     match cmd {
         SyncCommand::Pull {
             force,
@@ -606,21 +665,27 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                 Err(io_err) => {
                     let err = OffrigError::Io(io_err);
                     emit_management_error(json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (ExitCode::from(err.exit_code()), false);
                 }
             };
             let layout = match WorktreeLayout::discover(&cwd) {
                 Ok(l) => l,
                 Err(err) => {
                     emit_management_error(json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (
+                        ExitCode::from(err.exit_code()),
+                        matches!(err, OffrigError::Interrupted { .. }),
+                    );
                 }
             };
             let cfg = match ResolvedConfig::load(&layout.root) {
                 Ok(c) => c,
                 Err(err) => {
                     emit_management_error(json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (
+                        ExitCode::from(err.exit_code()),
+                        matches!(err, OffrigError::Interrupted { .. }),
+                    );
                 }
             };
             let effective_rig = cfg.effective_rig(rig.as_deref());
@@ -628,14 +693,20 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                 Ok(r) => r,
                 Err(err) => {
                     emit_management_error(json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (
+                        ExitCode::from(err.exit_code()),
+                        matches!(err, OffrigError::Interrupted { .. }),
+                    );
                 }
             };
             let provider_env = match ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await {
                 Ok(env) => env,
                 Err(err) => {
                     emit_management_error(json, &err);
-                    return ExitCode::from(err.exit_code());
+                    return (
+                        ExitCode::from(err.exit_code()),
+                        matches!(err, OffrigError::Interrupted { .. }),
+                    );
                 }
             };
 
@@ -716,11 +787,12 @@ async fn handle_sync_command(cmd: SyncCommand) -> ExitCode {
                             writeback.files_written, writeback.files_deleted, writeback.duration_ms
                         );
                     }
-                    ExitCode::SUCCESS
+                    (ExitCode::SUCCESS, false)
                 }
                 Err(err) => {
+                    let interrupted = matches!(err, OffrigError::Interrupted { .. });
                     emit_management_error(json, &err);
-                    ExitCode::from(err.exit_code())
+                    (ExitCode::from(err.exit_code()), interrupted)
                 }
             }
         }
@@ -734,27 +806,33 @@ async fn handle_sandbox_forward(
     json: bool,
     no_daemon: bool,
     rig: Option<String>,
-) -> ExitCode {
+) -> (ExitCode, bool) {
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(io_err) => {
             let err = OffrigError::Io(io_err);
             emit_management_error(json, &err);
-            return ExitCode::from(err.exit_code());
+            return (ExitCode::from(err.exit_code()), false);
         }
     };
     let layout = match WorktreeLayout::discover(&cwd) {
         Ok(l) => l,
         Err(err) => {
             emit_management_error(json, &err);
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let cfg = match ResolvedConfig::load(&layout.root) {
         Ok(c) => c,
         Err(err) => {
             emit_management_error(json, &err);
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let effective_rig = cfg.effective_rig(rig.as_deref());
@@ -762,14 +840,20 @@ async fn handle_sandbox_forward(
         Ok(r) => r,
         Err(err) => {
             emit_management_error(json, &err);
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let provider_env = match ProviderRuntimeEnv::resolve_for_rig(&rig_cfg).await {
         Ok(env) => env,
         Err(err) => {
             emit_management_error(json, &err);
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     let mut fwd_req = match build_daemon_forward_request(
@@ -784,7 +868,10 @@ async fn handle_sandbox_forward(
         Ok(r) => r,
         Err(err) => {
             emit_management_error(json, &err);
-            return ExitCode::from(err.exit_code());
+            return (
+                ExitCode::from(err.exit_code()),
+                matches!(err, OffrigError::Interrupted { .. }),
+            );
         }
     };
     fwd_req.provider_env = provider_env.clone();
@@ -833,10 +920,11 @@ async fn handle_sandbox_forward(
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => (ExitCode::SUCCESS, false),
         Err(err) => {
+            let interrupted = matches!(err, OffrigError::Interrupted { .. });
             emit_management_error(json, &err);
-            ExitCode::from(err.exit_code())
+            (ExitCode::from(err.exit_code()), interrupted)
         }
     }
 }

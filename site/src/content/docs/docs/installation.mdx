@@ -51,7 +51,22 @@ Download `offrig-v<version>-<target>.tar.gz` from [GitHub Releases](https://gith
 - `aarch64-unknown-linux-musl`
 - `x86_64-unknown-linux-musl`
 
-Each archive contains `bin/offrig`, `libexec/offrigd-x86_64-unknown-linux-musl`, `libexec/offrigd-aarch64-unknown-linux-musl`, and `libexec/offrigd.sha256`.
+Each archive contains `bin/offrig`, `libexec/offrigd-linux-x86_64`, `libexec/offrigd-linux-aarch64`, and `libexec/offrigd.sha256`.
+
+## Updating
+
+For standalone installs (from `install.sh` or a prebuilt release archive), check for or apply updates directly:
+
+```bash
+offrig update --check
+offrig update
+```
+
+Pin a specific release tag (including prereleases or explicit downgrades) with `--version vX.Y.Z`, or pass `--json` for structured output. `offrig update` verifies SHA-256 checksums and Linux `offrigd` ELF sidecars, smoke-tests the staged binary, atomically swaps sidecars before `bin/offrig` with rollback on error, and cleanly stops an idle **Local daemon** without interrupting active **Runs**.
+
+Installations managed by Homebrew, Cargo, Nix, mise, asdf, aqua, or a system package manager are detected automatically and left to their manager (for example `brew upgrade offrig` or `cargo install --locked offrig`), while `offrig update --check` still reports available releases read-only.
+
+On interactive terminals, `offrig` checks for newer releases in the background once every 24 hours and prints a single-line notice to `stderr` after commands finish when an update is available. Disable passive notices globally with `[update] notify = false` in `~/.config/offrig/config.toml`, or per environment with `OFFRIG_NO_UPDATE_NOTIFIER=1` or `DO_NOT_TRACK=1`.
 
 ## Verify your setup
 
