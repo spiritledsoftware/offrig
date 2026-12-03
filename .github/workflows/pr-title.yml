@@ -2,9 +2,9 @@ name: PR title
 
 # Pull requests are squashed, and the PR title becomes the commit subject on main, which release-please reads for the
 # next version and the changelog. So the title must be a Conventional Commit: `feat: ...`, `fix(boat): ...`.
-# pull_request_target so it runs on forks' PRs too; it checks out nothing and runs none of the PR's code.
+# pull_request runs with a read-only token (including on forks' PRs) and avoids GitHub's default pull_request_target block.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions: {}
