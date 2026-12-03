@@ -2,6 +2,7 @@
 //! parameter parsing for all 19 `offrig_*` MCP tools (`ADR-0021`).
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,8 +29,18 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
+/// Cached slice of all 19 flat single-purpose `offrig_*` tools in canonical advertisement order.
+pub fn all_tool_specs_cached() -> &'static [ToolSpec] {
+    static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    SPECS.get_or_init(build_tool_specs).as_slice()
+}
+
 /// All 19 flat single-purpose `offrig_*` tools in canonical advertisement order.
 pub fn all_tool_specs() -> Vec<ToolSpec> {
+    all_tool_specs_cached().to_vec()
+}
+
+fn build_tool_specs() -> Vec<ToolSpec> {
     vec![
         // Execution & sync (2)
         ToolSpec {
@@ -530,7 +541,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "offrig_snap_build",
             title: "Build Base and Deps Snapshots",
-            description: "Build Layer-0 Base Snapshot and/or Layer-1 Deps Snapshot for the current Worktree's Environment and lockfiles.",
+            description: "Build the Base Snapshot and/or Deps Snapshot for the current Worktree's Environment and lockfiles.",
             hints: ToolHints {
                 read_only: false,
                 destructive: false,
@@ -710,8 +721,8 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
 
 /// Filter tool descriptors for `tools/list` honoring `--read-only`.
 pub fn list_tools_payload(read_only: bool) -> Value {
-    let tools: Vec<Value> = all_tool_specs()
-        .into_iter()
+    let tools: Vec<Value> = all_tool_specs_cached()
+        .iter()
         .filter(|spec| !read_only || spec.hints.read_only)
         .map(|spec| {
             json!({
@@ -751,7 +762,7 @@ pub fn build_call_tool_result(envelope: Value, is_error: bool) -> Result<Value, 
 
 /// Return `true` iff `name` is one of the 8 read-only inspection tools permitted under `--read-only`.
 pub fn is_read_only_tool(name: &str) -> bool {
-    all_tool_specs()
+    all_tool_specs_cached()
         .iter()
         .any(|spec| spec.name == name && spec.hints.read_only)
 }
@@ -1016,10 +1027,10 @@ pub fn parse_tool_call(
     read_only: bool,
     output_limits: OutputByteLimits,
 ) -> Result<ParsedToolCall, String> {
-    if !all_tool_specs().iter().any(|s| s.name == name) {
+    let Some(spec) = all_tool_specs_cached().iter().find(|s| s.name == name) else {
         return Err(format!("unknown MCP tool `{name}`"));
-    }
-    if read_only && !is_read_only_tool(name) {
+    };
+    if read_only && !spec.hints.read_only {
         return Err(format!(
             "tool `{name}` is disabled because `offrig mcp` is running with `--read-only`"
         ));

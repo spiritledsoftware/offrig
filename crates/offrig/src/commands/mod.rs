@@ -16,7 +16,8 @@ use time::OffsetDateTime;
 
 use crate::cli::{InitArgs, SandboxCommand, SnapBuildTarget, SnapCommand, SnapKindArg, StatusArgs};
 use crate::config::{BaseImageSource, DockerMode, LoadedConfigLayers, ResolvedConfig};
-use crate::daemon::client::best_effort_invalidate_sandbox;
+use crate::daemon::DaemonConfig;
+use crate::daemon::client::{best_effort_invalidate_sandbox, best_effort_invalidate_sandbox_at};
 use crate::error::OffrigError;
 use crate::progress::{
     ProgressEvent, ProgressPhase, ProgressSink, ProgressTiming, StderrProgressSink,
@@ -32,10 +33,45 @@ use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore,
     apply_incremental_deps_on_sandbox_with_progress, detect_mise_files, detect_root_lockfiles,
     ensure_snapshot_not_in_use, parse_older_than, plan_base_snapshot, plan_prune,
-    resolve_deps_plan, resolve_local_deps_auth, resolve_snapshot_target,
+    resolve_deps_plan, resolve_local_deps_auth_with_resolver, resolve_snapshot_target,
     scan_sandbox_before_save_with_progress_and_resolver, snapshot_info_to_ref,
     validate_saved_snapshot_name,
 };
+
+/// Controls how mutating Snapshot/Sandbox commands invalidate pooled **Local daemon** sessions.
+#[derive(Clone, Copy)]
+pub enum DaemonInvalidation<'a> {
+    /// Resolve `DaemonConfig::from_env()` (default CLI behavior).
+    DefaultEnv,
+    /// Invalidate against an explicit `DaemonConfig` (e.g. MCP isolated daemon config).
+    Explicit(&'a DaemonConfig),
+    /// Skip daemon invalidation (e.g. isolated `--no-daemon` test configurations).
+    Skip,
+}
+
+async fn invalidate_daemon_sandbox(
+    mode: DaemonInvalidation<'_>,
+    rig: &str,
+    sandbox_id: Option<&str>,
+    worktree_hash: Option<&str>,
+) {
+    match mode {
+        DaemonInvalidation::DefaultEnv => {
+            best_effort_invalidate_sandbox(rig, sandbox_id, worktree_hash).await;
+        }
+        DaemonInvalidation::Explicit(cfg) => {
+            best_effort_invalidate_sandbox_at(
+                &cfg.paths,
+                &cfg.build_digest,
+                rig,
+                sandbox_id,
+                worktree_hash,
+            )
+            .await;
+        }
+        DaemonInvalidation::Skip => {}
+    }
+}
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
 
@@ -700,6 +736,26 @@ pub async fn execute_snap_build_envelope(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<SnapBuildEnvelope, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    execute_snap_build_envelope_with_resolver(
+        provider, cfg, layout, target, force, no_cache, cli_rig, &resolver, timing, sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_build_envelope_with_resolver(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: SnapBuildTarget,
+    force: bool,
+    no_cache: bool,
+    cli_rig: Option<&str>,
+    resolver: &dyn SecretResolver,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapBuildEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
     let _rig_cfg = cfg.validate_run_activation(&rig)?;
     let mut tee = WarningTeeSink::new(sink);
@@ -773,7 +829,7 @@ pub async fn execute_snap_build_envelope(
                     Some(hit) => hit,
                     None => {
                         let (resolved_secrets, git_provider) =
-                            resolve_local_deps_auth(cfg, false).await?;
+                            resolve_local_deps_auth_with_resolver(cfg, false, resolver).await?;
                         store
                             .build_deps_snapshot_with_progress(
                                 layout,
@@ -964,6 +1020,30 @@ pub async fn execute_snap_rollback_envelope(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<SnapRollbackEnvelope, OffrigError> {
+    execute_snap_rollback_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        name,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_rollback_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    name: &str,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapRollbackEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
     let rig_cfg = cfg.validate_run_activation(&rig)?;
     let mut tee = WarningTeeSink::new(sink);
@@ -992,7 +1072,13 @@ pub async fn execute_snap_rollback_envelope(
         })
         .await?;
     for old in &existing {
-        best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash)).await;
+        invalidate_daemon_sandbox(
+            invalidation,
+            &rig,
+            Some(&old.id.0),
+            Some(&layout.worktree_hash),
+        )
+        .await;
     }
     let primary_idx = existing
         .iter()
@@ -1461,6 +1547,27 @@ pub async fn execute_sandbox_stop_envelope(
     all: bool,
     cli_rig: Option<&str>,
 ) -> Result<SandboxStopEnvelope, OffrigError> {
+    execute_sandbox_stop_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        target,
+        all,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+    )
+    .await
+}
+
+pub async fn execute_sandbox_stop_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    all: bool,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+) -> Result<SandboxStopEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
     if all {
@@ -1472,7 +1579,7 @@ pub async fn execute_sandbox_stop_envelope(
             .await?;
         let mut stopped = Vec::with_capacity(sandboxes.len());
         for sb in sandboxes {
-            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
+            invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
             provider.stop_sandbox(&sb.id).await?;
             stopped.push(sb);
         }
@@ -1483,7 +1590,7 @@ pub async fn execute_sandbox_stop_envelope(
         });
     }
     let sb = resolve_sandbox_target(provider, layout, target).await?;
-    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
+    invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
     provider.stop_sandbox(&sb.id).await?;
     Ok(SandboxStopEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -1502,6 +1609,30 @@ pub async fn execute_sandbox_rm_envelope(
     cli_rig: Option<&str>,
     sink: &mut dyn ProgressSink,
 ) -> Result<SandboxRmEnvelope, OffrigError> {
+    execute_sandbox_rm_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        target,
+        all,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_rm_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    all: bool,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+    sink: &mut dyn ProgressSink,
+) -> Result<SandboxRmEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
     let mut tee = WarningTeeSink::new(sink);
@@ -1517,7 +1648,7 @@ pub async fn execute_sandbox_rm_envelope(
             if let Some(msg) = provider.delete_sandbox_warning(&sb) {
                 tee.warning(msg).await?;
             }
-            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
+            invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
             provider.delete_sandbox(&sb.id).await?;
             removed.push(sb);
         }
@@ -1532,7 +1663,7 @@ pub async fn execute_sandbox_rm_envelope(
     if let Some(msg) = provider.delete_sandbox_warning(&sb) {
         tee.warning(msg).await?;
     }
-    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
+    invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
     provider.delete_sandbox(&sb.id).await?;
     Ok(SandboxRmEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -1547,6 +1678,31 @@ pub async fn execute_sandbox_reset_envelope(
     cfg: &ResolvedConfig,
     layout: &WorktreeLayout,
     cli_rig: Option<&str>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SandboxResetEnvelope, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    execute_sandbox_reset_envelope_with_options(
+        provider,
+        cfg,
+        layout,
+        cli_rig,
+        &resolver,
+        DaemonInvalidation::DefaultEnv,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_reset_envelope_with_options(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    cli_rig: Option<&str>,
+    resolver: &dyn SecretResolver,
+    invalidation: DaemonInvalidation<'_>,
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<SandboxResetEnvelope, OffrigError> {
@@ -1566,7 +1722,7 @@ pub async fn execute_sandbox_reset_envelope(
     }
 
     let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
-        resolve_local_deps_auth(cfg, false).await?
+        resolve_local_deps_auth_with_resolver(cfg, false, resolver).await?
     } else {
         (Vec::new(), None)
     };
@@ -1598,7 +1754,13 @@ pub async fn execute_sandbox_reset_envelope(
         if let Some(msg) = provider.delete_sandbox_warning(&old) {
             tee.warning(msg).await?;
         }
-        best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash)).await;
+        invalidate_daemon_sandbox(
+            invalidation,
+            &rig,
+            Some(&old.id.0),
+            Some(&layout.worktree_hash),
+        )
+        .await;
         provider.delete_sandbox(&old.id).await?;
     }
 
@@ -1672,6 +1834,32 @@ pub async fn execute_sandbox_resize_envelope(
     disk_mib: Option<u64>,
     cli_rig: Option<&str>,
 ) -> Result<SandboxResizeEnvelope, OffrigError> {
+    execute_sandbox_resize_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        target,
+        cpu,
+        memory_mib,
+        disk_mib,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_resize_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    cpu: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_mib: Option<u64>,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+) -> Result<SandboxResizeEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
     if cpu.is_none() && memory_mib.is_none() && disk_mib.is_none() {
@@ -1690,7 +1878,7 @@ pub async fn execute_sandbox_resize_envelope(
             },
         )
         .await?;
-    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
+    invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
     Ok(SandboxResizeEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
         rig,

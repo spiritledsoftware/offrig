@@ -500,6 +500,24 @@ async fn protocol_errors_frame_overflow_resync_read_only_and_roots_precedence() 
             .contains("--read-only")
     );
     ro_client.shutdown().await;
+
+    // Unanswered `roots/list` on `stdin` EOF must exit promptly (< 1s), not stall 5s.
+    let fake_eof = Arc::new(FakeProvider::new(
+        offrigd_bin(),
+        tmp.path().join("store-eof"),
+    ));
+    let mut eof_cfg = base_mcp_config(&wt_a, tmp.path().join("config.toml"), fake_eof, true);
+    eof_cfg.default_cwd = None;
+    let mut eof_client = McpTestClient::spawn(eof_cfg);
+    eof_client.initialize("2025-11-25", true).await;
+    let _roots_req_unanswered = eof_client.recv().await;
+    let shutdown_start = std::time::Instant::now();
+    eof_client.shutdown().await;
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "MCP server stalled on unanswered roots/list during stdin EOF ({:?})",
+        shutdown_start.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -1840,8 +1858,39 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
     }))
     .await;
     let (res_doc, _) = c3.recv_response_collecting_notifications().await;
+    assert_eq!(res_doc["result"]["isError"], false, "res_doc={res_doc}");
     let doc_text = serde_json::to_string(&res_doc).unwrap();
     assert!(!doc_text.contains(provider_secret));
     assert!(!doc_text.contains(&provider_secret_b64));
     c3.shutdown().await;
+
+    // 4. Verify `offrig_doctor` honors `offrig mcp --rig <NAME>` (`default_rig`) when tool `rig` is omitted.
+    let fake_doc = Arc::new(FakeProvider::new(
+        offrigd_bin(),
+        tmp.path().join("store-doc"),
+    ));
+    let mut cfg4 = base_mcp_config(&wt, tmp.path().join("config.toml"), fake_doc, true);
+    cfg4.default_rig = Some("missing-default-rig".to_string());
+    let mut c4 = McpTestClient::spawn(cfg4);
+    c4.initialize("2025-11-25", false).await;
+    c4.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "offrig_doctor", "arguments": { "offline": false } }
+    }))
+    .await;
+    let (res_doc_rig, _) = c4.recv_response_collecting_notifications().await;
+    assert_eq!(
+        res_doc_rig["result"]["isError"], true,
+        "res_doc_rig={res_doc_rig}"
+    );
+    assert!(
+        res_doc_rig["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing-default-rig"),
+        "expected offrig_doctor to honor --rig default_rig: {res_doc_rig}"
+    );
+    c4.shutdown().await;
 }

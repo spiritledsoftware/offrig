@@ -995,10 +995,15 @@ impl ProviderRuntimeEnv {
         .collect()
     }
 
-    /// Collect non-empty ambient Provider credential env values for best-effort redaction
-    /// on multi-Rig diagnostic operations (`offrig_doctor`, `offrig_rig_status`) without
-    /// spawning interactive `cmd` resolvers.
-    pub fn collect_ambient_credential_values<F>(&self, mut lookup: F) -> Vec<String>
+    /// Collect non-empty ambient Provider credential env values — plus any custom `env` or `file`
+    /// credential sources configured on `[rigs.*]` — for best-effort redaction on multi-Rig
+    /// diagnostic operations (`offrig_doctor`, `offrig_rig_status`) without spawning interactive
+    /// `cmd` resolvers.
+    pub fn collect_ambient_credential_values<F>(
+        &self,
+        rigs: Option<&BTreeMap<String, RigConfig>>,
+        mut lookup: F,
+    ) -> Vec<String>
     where
         F: FnMut(&str) -> Option<String>,
     {
@@ -1018,6 +1023,79 @@ impl ProviderRuntimeEnv {
         ] {
             if let Some(v) = lookup(env_key).filter(|s| !s.trim().is_empty()) {
                 vals.push(v);
+            }
+        }
+        if let Some(rigs_map) = rigs {
+            let home_dir = lookup("HOME")
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let mut collect_source = |src: &crate::config::SecretSource| match src {
+                crate::config::SecretSource::Env { var } => {
+                    if let Some(v) = lookup(var).filter(|s| !s.trim().is_empty()) {
+                        vals.push(v);
+                    }
+                }
+                crate::config::SecretSource::File { path } => {
+                    let expanded = if let Some(rest) = path.strip_prefix("~/")
+                        && let Some(ref home) = home_dir
+                    {
+                        home.join(rest)
+                    } else {
+                        std::path::PathBuf::from(path)
+                    };
+                    if let Ok(raw) = std::fs::read_to_string(&expanded) {
+                        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+                        if !trimmed.is_empty() {
+                            vals.push(trimmed.to_string());
+                        }
+                    }
+                }
+                crate::config::SecretSource::Cmd { .. } => {}
+            };
+            for rig in rigs_map.values() {
+                match &rig.provider {
+                    RigProviderConfig::Daytona { api_key, .. }
+                    | RigProviderConfig::Boat { api_key, .. }
+                    | RigProviderConfig::E2b { api_key, .. } => {
+                        if let Some(src) = api_key {
+                            collect_source(src);
+                        }
+                    }
+                    RigProviderConfig::Cloudflare {
+                        token,
+                        cf_access_client_id,
+                        cf_access_client_secret,
+                        ..
+                    } => {
+                        if let Some(src) = token {
+                            collect_source(src);
+                        }
+                        if let Some(src) = cf_access_client_id {
+                            collect_source(src);
+                        }
+                        if let Some(src) = cf_access_client_secret {
+                            collect_source(src);
+                        }
+                    }
+                    RigProviderConfig::Modal {
+                        token_id,
+                        token_secret,
+                        ..
+                    } => {
+                        if let Some(src) = token_id {
+                            collect_source(src);
+                        }
+                        if let Some(src) = token_secret {
+                            collect_source(src);
+                        }
+                    }
+                    RigProviderConfig::Sprites { token, .. } => {
+                        if let Some(src) = token {
+                            collect_source(src);
+                        }
+                    }
+                    RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
+                }
             }
         }
         vals

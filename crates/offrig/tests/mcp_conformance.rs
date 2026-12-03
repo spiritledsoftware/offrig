@@ -231,9 +231,13 @@ async fn emitted_server_wire_frames_conform_to_official_2025_11_25_and_2025_06_1
     let v25_roots_req = validator_for_def(&schema_25, "$defs", "ListRootsRequest");
 
     let v06_msg = validator_for_def(&schema_06, "definitions", "JSONRPCMessage");
+    let v06_err = validator_for_def(&schema_06, "definitions", "JSONRPCError");
     let v06_init = validator_for_def(&schema_06, "definitions", "InitializeResult");
     let v06_list = validator_for_def(&schema_06, "definitions", "ListToolsResult");
     let v06_call = validator_for_def(&schema_06, "definitions", "CallToolResult");
+    let v06_empty = validator_for_def(&schema_06, "definitions", "EmptyResult");
+    let v06_prog = validator_for_def(&schema_06, "definitions", "ProgressNotification");
+    let v06_roots_req = validator_for_def(&schema_06, "definitions", "ListRootsRequest");
 
     // Validate `tools/list` directly for both full and `--read-only` modes.
     assert_valid(
@@ -251,48 +255,20 @@ async fn emitted_server_wire_frames_conform_to_official_2025_11_25_and_2025_06_1
         &list_tools_payload(false),
         "2025-06-18 tools/list",
     );
+    assert_valid(
+        &v06_list,
+        &list_tools_payload(true),
+        "2025-06-18 tools/list --read-only",
+    );
 
-    // Drive a real live in-memory MCP session over `tokio::io::duplex` for 2025-11-25,
-    // capturing InitializeResult, ListRootsRequest, ListToolsResult, EmptyResult (ping),
-    // CallToolResult (success & isError: true), ProgressNotification, and JSONRPCErrorResponse.
+    // Drive real live in-memory MCP sessions over `tokio::io::duplex` for both `2025-11-25`
+    // and negotiated `2025-06-18`, validating all 8 emitted server frame types against each
+    // revision's official vendored schema.
     let tmp = std::env::temp_dir().join(format!("offrig-mcp-conf-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
     let cfg_path = tmp.join("config.toml");
     fs::write(&cfg_path, "").unwrap();
-
-    let fake = Arc::new(FakeProvider::new(
-        PathBuf::from("offrigd"),
-        tmp.join("fake-store"),
-    ));
-    let server_cfg = McpServerConfig {
-        default_cwd: Some(tmp.clone()),
-        default_rig: Some("local".to_string()),
-        no_daemon: true,
-        read_only: false,
-        process_cwd: tmp.clone(),
-        max_frame_bytes: 16 * 1024 * 1024,
-        output_limits: OutputByteLimits::from_lookup(|_| None).unwrap(),
-        daemon_config: None,
-        user_config_path: Some(cfg_path),
-        env_overrides: Some(BTreeMap::new()),
-        provider_factory: Arc::new(StaticProviderFactory::new(fake)),
-        progress_timing: offrig::progress::ProgressTiming {
-            grace: std::time::Duration::ZERO,
-            heartbeat: std::time::Duration::from_secs(30),
-        },
-        cancel_grace: std::time::Duration::from_secs(1),
-    };
-
-    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
-    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
-    let mut client_lines = BufReader::new(client_r).lines();
-
-    let server_handle = tokio::spawn(async move {
-        serve_mcp(BufReader::new(server_r), server_w, server_cfg)
-            .await
-            .unwrap();
-    });
 
     async fn send_json(w: &mut tokio::io::DuplexStream, v: &Value) {
         let mut s = serde_json::to_string(v).unwrap();
@@ -306,211 +282,220 @@ async fn emitted_server_wire_frames_conform_to_official_2025_11_25_and_2025_06_1
         serde_json::from_str(&line).unwrap()
     }
 
-    // 1. Pre-init tools/list -> JSONRPCErrorResponse (-32600).
-    send_json(
-        &mut client_w,
-        &json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}}),
-    )
-    .await;
-    let pre_init = recv_json(&mut client_lines).await;
-    assert_valid(&v25_msg, &pre_init, "pre-init JSONRPCMessage");
-    assert_valid(&v25_err, &pre_init, "pre-init JSONRPCErrorResponse");
-    assert_eq!(pre_init["error"]["code"], -32600);
+    let revisions = [
+        (
+            "2025-11-25",
+            &v25_msg,
+            &v25_err,
+            &v25_init,
+            &v25_list,
+            &v25_call,
+            &v25_empty,
+            &v25_prog,
+            &v25_roots_req,
+        ),
+        (
+            "2025-06-18",
+            &v06_msg,
+            &v06_err,
+            &v06_init,
+            &v06_list,
+            &v06_call,
+            &v06_empty,
+            &v06_prog,
+            &v06_roots_req,
+        ),
+    ];
 
-    // 2. initialize (with roots capability so server emits ListRootsRequest).
-    send_json(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": { "roots": { "listChanged": true } },
-                "clientInfo": { "name": "conformance-test", "version": "1.0" }
+    for (rev, v_msg, v_err, v_init, v_list, v_call, v_empty, v_prog, v_roots_req) in revisions {
+        let fake = Arc::new(FakeProvider::new(
+            PathBuf::from("offrigd"),
+            tmp.join(format!("fake-store-{rev}")),
+        ));
+        let server_cfg = McpServerConfig {
+            default_cwd: Some(tmp.clone()),
+            default_rig: Some("local".to_string()),
+            no_daemon: true,
+            read_only: false,
+            process_cwd: tmp.clone(),
+            max_frame_bytes: 16 * 1024 * 1024,
+            output_limits: OutputByteLimits::from_lookup(|_| None).unwrap(),
+            daemon_config: None,
+            user_config_path: Some(cfg_path.clone()),
+            env_overrides: Some(BTreeMap::new()),
+            provider_factory: Arc::new(StaticProviderFactory::new(fake)),
+            progress_timing: offrig::progress::ProgressTiming {
+                grace: std::time::Duration::ZERO,
+                heartbeat: std::time::Duration::from_secs(30),
+            },
+            cancel_grace: std::time::Duration::from_secs(1),
+        };
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        let server_handle = tokio::spawn(async move {
+            serve_mcp(BufReader::new(server_r), server_w, server_cfg)
+                .await
+                .unwrap();
+        });
+
+        // 1. Pre-init tools/list -> JSONRPCError (-32600).
+        send_json(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let pre_init = recv_json(&mut client_lines).await;
+        assert_valid(v_msg, &pre_init, &format!("{rev} pre-init JSONRPCMessage"));
+        assert_valid(v_err, &pre_init, &format!("{rev} pre-init JSONRPCError"));
+        assert_eq!(pre_init["error"]["code"], -32600);
+
+        // 2. initialize (with roots capability so server emits ListRootsRequest).
+        send_json(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": rev,
+                    "capabilities": { "roots": { "listChanged": true } },
+                    "clientInfo": { "name": "conformance-test", "version": "1.0" }
+                }
+            }),
+        )
+        .await;
+        let init_resp = recv_json(&mut client_lines).await;
+        assert_eq!(init_resp["result"]["protocolVersion"], rev);
+        assert_valid(v_msg, &init_resp, &format!("{rev} init JSONRPCMessage"));
+        assert_valid(
+            v_init,
+            &init_resp["result"],
+            &format!("{rev} InitializeResult"),
+        );
+
+        // 3. notifications/initialized -> server sends ListRootsRequest.
+        send_json(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        let roots_req = recv_json(&mut client_lines).await;
+        assert_valid(
+            v_msg,
+            &roots_req,
+            &format!("{rev} roots/list JSONRPCMessage"),
+        );
+        assert_valid(v_roots_req, &roots_req, &format!("{rev} ListRootsRequest"));
+        let roots_req_id = roots_req["id"].clone();
+        send_json(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": roots_req_id,
+                "result": { "roots": [{ "uri": format!("file://{}", tmp.display()) }] }
+            }),
+        )
+        .await;
+
+        // 4. ping -> EmptyResult.
+        send_json(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        )
+        .await;
+        let ping_resp = recv_json(&mut client_lines).await;
+        assert_valid(v_msg, &ping_resp, &format!("{rev} ping JSONRPCMessage"));
+        assert_valid(v_empty, &ping_resp["result"], &format!("{rev} EmptyResult"));
+
+        // 5. tools/list -> ListToolsResult.
+        send_json(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        )
+        .await;
+        let list_resp = recv_json(&mut client_lines).await;
+        assert_valid(
+            v_msg,
+            &list_resp,
+            &format!("{rev} tools/list JSONRPCMessage"),
+        );
+        assert_valid(
+            v_list,
+            &list_resp["result"],
+            &format!("{rev} ListToolsResult"),
+        );
+
+        // 6. tools/call success (`offrig_snap_build` with `_meta.progressToken` -> ProgressNotification + CallToolResult).
+        send_json(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "offrig_snap_build",
+                    "arguments": { "target": "base" },
+                    "_meta": { "progressToken": "tok-build-1" }
+                }
+            }),
+        )
+        .await;
+
+        let mut saw_progress = false;
+        let call_ok_resp = loop {
+            let frame = recv_json(&mut client_lines).await;
+            assert_valid(v_msg, &frame, &format!("{rev} streamed JSONRPCMessage"));
+            if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                assert_valid(v_prog, &frame, &format!("{rev} ProgressNotification"));
+                saw_progress = true;
+                continue;
             }
-        }),
-    )
-    .await;
-    let init_resp = recv_json(&mut client_lines).await;
-    assert_valid(&v25_msg, &init_resp, "init JSONRPCMessage");
-    assert_valid(
-        &v25_init,
-        &init_resp["result"],
-        "2025-11-25 InitializeResult",
-    );
+            break frame;
+        };
+        assert!(
+            saw_progress,
+            "expected >= 1 ProgressNotification under {rev}; response was: {call_ok_resp}"
+        );
+        assert_valid(
+            v_call,
+            &call_ok_resp["result"],
+            &format!("{rev} CallToolResult ok"),
+        );
+        assert_eq!(call_ok_resp["result"]["isError"], false);
 
-    // 3. notifications/initialized -> server sends ListRootsRequest.
-    send_json(
-        &mut client_w,
-        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    )
-    .await;
-    let roots_req = recv_json(&mut client_lines).await;
-    assert_valid(&v25_msg, &roots_req, "roots/list JSONRPCMessage");
-    assert_valid(&v25_roots_req, &roots_req, "2025-11-25 ListRootsRequest");
-    let roots_req_id = roots_req["id"].clone();
-    send_json(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": roots_req_id,
-            "result": { "roots": [{ "uri": format!("file://{}", tmp.display()) }] }
-        }),
-    )
-    .await;
+        // 7. tools/call domain error (`offrig_snap_inspect` missing target -> CallToolResult with isError: true).
+        send_json(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "offrig_snap_inspect",
+                    "arguments": { "target": "does-not-exist" }
+                }
+            }),
+        )
+        .await;
+        let call_err_resp = recv_json(&mut client_lines).await;
+        assert_valid(
+            v_msg,
+            &call_err_resp,
+            &format!("{rev} call err JSONRPCMessage"),
+        );
+        assert_valid(
+            v_call,
+            &call_err_resp["result"],
+            &format!("{rev} CallToolResult err"),
+        );
+        assert_eq!(call_err_resp["result"]["isError"], true);
 
-    // 4. ping -> EmptyResult.
-    send_json(
-        &mut client_w,
-        &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-    )
-    .await;
-    let ping_resp = recv_json(&mut client_lines).await;
-    assert_valid(&v25_msg, &ping_resp, "ping JSONRPCMessage");
-    assert_valid(&v25_empty, &ping_resp["result"], "2025-11-25 EmptyResult");
-
-    // 5. tools/list -> ListToolsResult.
-    send_json(
-        &mut client_w,
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
-    )
-    .await;
-    let list_resp = recv_json(&mut client_lines).await;
-    assert_valid(&v25_msg, &list_resp, "tools/list JSONRPCMessage");
-    assert_valid(
-        &v25_list,
-        &list_resp["result"],
-        "2025-11-25 ListToolsResult",
-    );
-
-    // 6. tools/call success (`offrig_snap_build` with `_meta.progressToken` -> ProgressNotification + CallToolResult).
-    send_json(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_snap_build",
-                "arguments": { "target": "base" },
-                "_meta": { "progressToken": "tok-build-1" }
-            }
-        }),
-    )
-    .await;
-
-    let mut saw_progress = false;
-    let call_ok_resp = loop {
-        let frame = recv_json(&mut client_lines).await;
-        assert_valid(&v25_msg, &frame, "streamed JSONRPCMessage");
-        if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
-            assert_valid(&v25_prog, &frame, "2025-11-25 ProgressNotification");
-            saw_progress = true;
-            continue;
-        }
-        break frame;
-    };
-    assert!(
-        saw_progress,
-        "expected >= 1 ProgressNotification; response was: {call_ok_resp}"
-    );
-    assert_valid(
-        &v25_call,
-        &call_ok_resp["result"],
-        "2025-11-25 CallToolResult ok",
-    );
-    assert_eq!(call_ok_resp["result"]["isError"], false);
-
-    // 7. tools/call domain error (`offrig_snap_inspect` missing target -> CallToolResult with isError: true).
-    send_json(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_snap_inspect",
-                "arguments": { "target": "does-not-exist" }
-            }
-        }),
-    )
-    .await;
-    let call_err_resp = recv_json(&mut client_lines).await;
-    assert_valid(&v25_msg, &call_err_resp, "call err JSONRPCMessage");
-    assert_valid(
-        &v25_call,
-        &call_err_resp["result"],
-        "2025-11-25 CallToolResult err",
-    );
-    assert_eq!(call_err_resp["result"]["isError"], true);
-
-    drop(client_w);
-    server_handle.await.unwrap();
-
-    // Also verify negotiated `2025-06-18` InitializeResult + CallToolResult against schema-2025-06-18.json.
-    let fake2 = Arc::new(FakeProvider::new(
-        PathBuf::from("offrigd"),
-        tmp.join("fake-store-2"),
-    ));
-    let server_cfg_06 = McpServerConfig {
-        default_cwd: Some(tmp.clone()),
-        default_rig: Some("local".to_string()),
-        no_daemon: true,
-        read_only: false,
-        process_cwd: tmp.clone(),
-        max_frame_bytes: 16 * 1024 * 1024,
-        output_limits: OutputByteLimits::from_lookup(|_| None).unwrap(),
-        daemon_config: None,
-        user_config_path: Some(tmp.join("config.toml")),
-        env_overrides: Some(BTreeMap::new()),
-        provider_factory: Arc::new(StaticProviderFactory::new(fake2)),
-        progress_timing: offrig::progress::ProgressTiming::default(),
-        cancel_grace: std::time::Duration::from_secs(1),
-    };
-    let (mut cw2, sr2) = tokio::io::duplex(64 * 1024);
-    let (sw2, cr2) = tokio::io::duplex(64 * 1024);
-    let mut cl2 = BufReader::new(cr2).lines();
-    let h2 = tokio::spawn(async move {
-        serve_mcp(BufReader::new(sr2), sw2, server_cfg_06)
-            .await
-            .unwrap();
-    });
-    send_json(
-        &mut cw2,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": { "name": "older-client", "version": "1.0" }
-            }
-        }),
-    )
-    .await;
-    let init06 = recv_json(&mut cl2).await;
-    assert_eq!(init06["result"]["protocolVersion"], "2025-06-18");
-    assert_valid(&v06_msg, &init06, "2025-06-18 init msg");
-    assert_valid(&v06_init, &init06["result"], "2025-06-18 InitializeResult");
-
-    send_json(
-        &mut cw2,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "offrig_rig_list", "arguments": {} }
-        }),
-    )
-    .await;
-    let call06 = recv_json(&mut cl2).await;
-    assert_valid(&v06_msg, &call06, "2025-06-18 call msg");
-    assert_valid(&v06_call, &call06["result"], "2025-06-18 CallToolResult");
-
-    drop(cw2);
-    h2.await.unwrap();
+        drop(client_w);
+        server_handle.await.unwrap();
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -609,6 +594,10 @@ fn skill_bundle_parity_frontmatter_tool_names_and_glossary_vocabulary() {
         "imperative snapshot",
         "max uptime",
         "hard timeout",
+        "layer 0",
+        "layer 1",
+        "layer-0",
+        "layer-1",
     ];
 
     for f in BUNDLED_SKILL_FILES {

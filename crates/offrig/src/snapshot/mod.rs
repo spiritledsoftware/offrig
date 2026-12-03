@@ -34,7 +34,9 @@ use crate::provider::{
     SnapshotMeta, SnapshotRef, TargetArch,
 };
 use crate::secrets::SecretResolver;
-use crate::secrets::{LocalSecretResolver, SecretValue, redact_secrets, resolve_named_secrets};
+use crate::secrets::{
+    LocalSecretResolver, SecretValue, redact_secrets_with_base64, resolve_named_secrets,
+};
 use crate::sync::{SyncEngine, WorktreeLayout};
 use crate::tunnels::{SessionClientInboundHandler, TunnelManager};
 
@@ -490,11 +492,26 @@ pub async fn resolve_local_deps_auth(
     ),
     OffrigError,
 > {
+    let resolver = LocalSecretResolver::new();
+    resolve_local_deps_auth_with_resolver(cfg, quiet, &resolver).await
+}
+
+/// Injectable variant of [`resolve_local_deps_auth`] accepting an explicit [`SecretResolver`].
+pub async fn resolve_local_deps_auth_with_resolver(
+    cfg: &ResolvedConfig,
+    quiet: bool,
+    resolver: &dyn SecretResolver,
+) -> Result<
+    (
+        Vec<(String, SecretValue)>,
+        Option<Arc<dyn GitCredentialProvider>>,
+    ),
+    OffrigError,
+> {
     let resolved_secrets = if cfg.run.secrets.is_empty() {
         Vec::new()
     } else {
-        let resolver = LocalSecretResolver::new();
-        resolve_named_secrets(&resolver, &cfg.secrets, &cfg.run.secrets).await?
+        resolve_named_secrets(resolver, &cfg.secrets, &cfg.run.secrets).await?
     };
     let git_provider: Option<Arc<dyn GitCredentialProvider>> =
         if cfg.git.credential_hosts.is_empty() {
@@ -1359,7 +1376,7 @@ pub async fn run_deps_command_on_session_with_events(
             .collect::<Vec<_>>()
             .join("\n");
         let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-        let clean_snippet = redact_secrets(&snippet, &refs);
+        let clean_snippet = redact_secrets_with_base64(&snippet, &refs);
         return Err(OffrigError::Config(format!(
             "`[deps].command` (`{command}`) failed with exit code {}{}",
             c.exit_code,

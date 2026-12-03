@@ -246,6 +246,24 @@ pub fn build_daemon_run_request(
     io_cfg: RunIoConfig,
     skip_sync: bool,
 ) -> Result<DaemonRunRequest, OffrigError> {
+    build_daemon_run_request_with_env(cfg, layout, args, cmd, io_cfg, skip_sync, |k| {
+        std::env::var(k).ok()
+    })
+}
+
+/// Injectable-env variant of [`build_daemon_run_request`] avoiding ambient `std::env` reads.
+pub fn build_daemon_run_request_with_env<F>(
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    args: &RunArgs,
+    cmd: &[String],
+    io_cfg: RunIoConfig,
+    skip_sync: bool,
+    mut env_lookup: F,
+) -> Result<DaemonRunRequest, OffrigError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let effective_rig = cfg.effective_rig(args.rig.as_deref());
     cfg.validate_run_activation(&effective_rig)?;
 
@@ -253,8 +271,8 @@ pub fn build_daemon_run_request(
         validate_report_file_path(report_path)?;
     }
 
-    let mut remote_env = cfg.resolve_run_env(&args.env, |k| std::env::var(k).ok())?;
-    let deps_env = cfg.resolve_run_env(&[], |k| std::env::var(k).ok())?;
+    let mut remote_env = cfg.resolve_run_env(&args.env, &mut env_lookup)?;
+    let deps_env = cfg.resolve_run_env(&[], &mut env_lookup)?;
 
     let requested_secrets = cfg.effective_secret_names(&args.secret)?;
     for name in &requested_secrets {
@@ -1587,21 +1605,37 @@ async fn acquire_sandbox_for_run(
             Duration::ZERO,
             timing.heartbeat,
             async {
-                let created = provider.create_sandbox(&create_req).await?;
-                let iso_id = created.id.clone();
-                if let Err(err) = provider.start_sandbox(&iso_id).await {
-                    let _ = tokio::time::timeout(
-                        ISOLATED_CLEANUP_TIMEOUT,
-                        provider.delete_sandbox(&iso_id),
-                    )
-                    .await;
-                    return Err(err.into());
-                }
-                Ok(created)
+                provider
+                    .create_sandbox(&create_req)
+                    .await
+                    .map_err(OffrigError::from)
             },
         )
         .await?;
         let iso_id = created.id.clone();
+        // Record the ephemeral Sandbox BEFORE `start_sandbox` so cancelling or timing out
+        // while the Sandbox is starting can still clean it up cleanly.
+        let _ = sink.sandbox_acquired(&created, true).await;
+        if let Err(err) = run_phase_with_heartbeat(
+            &mut ExecutionProgressSink(sink),
+            ProgressPhase::StartSandbox,
+            None,
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                provider
+                    .start_sandbox(&iso_id)
+                    .await
+                    .map_err(OffrigError::from)
+            },
+        )
+        .await
+        {
+            let _ =
+                tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
+                    .await;
+            return Err(err);
+        }
         return Ok(AcquiredSandbox {
             sandbox: created,
             ephemeral_id: Some(iso_id),

@@ -132,6 +132,7 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     let mut buf = Vec::new();
     let mut overflowed = false;
     let mut saw_any_byte = false;
+    let mut pending_cr = false;
 
     loop {
         let available = reader.fill_buf().await?;
@@ -139,9 +140,33 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             if !saw_any_byte {
                 return Ok(ReadLineOutcome::Eof);
             }
+            if pending_cr && !overflowed {
+                if buf.len().saturating_add(1) > max_bytes {
+                    overflowed = true;
+                    buf.clear();
+                } else {
+                    buf.push(b'\r');
+                }
+            }
             break;
         }
         saw_any_byte = true;
+
+        if pending_cr {
+            pending_cr = false;
+            if available[0] == b'\n' {
+                reader.consume(1);
+                break;
+            }
+            if !overflowed {
+                if buf.len().saturating_add(1) > max_bytes {
+                    overflowed = true;
+                    buf.clear();
+                } else {
+                    buf.push(b'\r');
+                }
+            }
+        }
 
         let newline_pos = available.iter().position(|&b| b == b'\n');
         let chunk = match newline_pos {
@@ -150,8 +175,10 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         };
 
         if !overflowed {
-            // Strip a single trailing `\r` right before `\n` without penalizing the limit.
-            let effective_chunk = if newline_pos.is_some() && chunk.ends_with(b"\r") {
+            let effective_chunk = if chunk.ends_with(b"\r") {
+                if newline_pos.is_none() {
+                    pending_cr = true;
+                }
                 &chunk[..chunk.len() - 1]
             } else {
                 chunk
@@ -172,10 +199,6 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         reader.consume(consume_len);
 
         if newline_pos.is_some() {
-            // Handle `\r` sitting at the end of a previous chunk right before `\n`.
-            if !overflowed && buf.ends_with(b"\r") {
-                buf.pop();
-            }
             break;
         }
     }
@@ -233,5 +256,30 @@ mod tests {
         let line = frame.to_json_line().unwrap();
         assert!(!line.contains('\n'));
         assert!(!line.contains('\r'));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_handles_split_crlf_at_exact_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader_stream) = tokio::io::duplex(64);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(b"12345\r").await.unwrap();
+            writer.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.write_all(b"\nnext\n").await.unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let mut reader = BufReader::new(reader_stream);
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).await.unwrap(),
+            ReadLineOutcome::Line(b"12345".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).await.unwrap(),
+            ReadLineOutcome::Line(b"next".to_vec())
+        );
+        write_task.await.unwrap();
     }
 }

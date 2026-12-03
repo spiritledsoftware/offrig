@@ -7,7 +7,7 @@ Load this reference when configuring `offrig.toml`, triaging `offrig doctor` / *
 `offrig` layers configuration in ascending precedence:
 
 1. User-global `~/.config/offrig/config.toml` (override path via `OFFRIG_CONFIG`): **Rigs**, `default_rig`, user-local `[secrets.<NAME>]`, and **Shim** policy.
-2. Repository `offrig.toml` (checked in): declarative **Environment** (`[env]`), Layer-1 dependencies (`[deps]`), `[sync]`, `[resources]`, and `[run]`.
+2. Repository `offrig.toml` (checked in): declarative **Environment** (`[env]`), **Deps Snapshot** dependencies (`[deps]`), `[sync]`, `[resources]`, and `[run]`.
 3. Worktree-local gitignored `offrig.local.toml`: per-machine overrides and local `[secrets.<NAME>]`.
 
 Generate a starter `offrig.toml` from detected lockfiles and `mise` files with `offrig init` (or preview with `offrig init --stdout`).
@@ -16,9 +16,9 @@ Generate a starter `offrig.toml` from detected lockfiles and `mise` files with `
 
 - `[env]`: `image` or `dockerfile` (omit both for curated Ubuntu 24.04 + `mise`), `packages`, `setup`.
 - `[deps]`: `enabled`, `lockfiles`, `command`, `auto_update` (set `true` to auto-apply incremental dependency updates when lockfiles change).
-- `[sync]`: `remote_only` (**Remote-only paths** kept exclusively in **Deps Snapshots** and **Sandboxes**, e.g. `node_modules`, `/target`, `.venv`), `include` (gitignored paths inside the **Worktree** root), `conflict` (`fail`, `overwrite`, `keep-local`), `git` (`metadata`, `none`).
+- `[sync]`: `remote_only` (**Remote-only paths** kept exclusively in **Deps Snapshots** and **Sandboxes**, e.g. `node_modules`, `/target`, `.venv`), `include` (gitignored paths inside the **Worktree** root), `conflict` (`fail`, `overwrite`, `keep-local`), `git` (`auto`, `full`, `off`).
 - `[resources]`: `cpu`, `memory_mib`, `disk_mib`, `idle_minutes`, `hold_cap_minutes`, `memory_guard`.
-- `[run]`: `ports`, `docker` (`"none"`, `"dind"`, or `"host"`), `secrets` (names only), `[run.env]` (string literals or `true` for host env passthrough).
+- `[run]`: `ports`, `docker` (`"off"`, `"dind"`, or `"host"`), `secrets` (names only), `[run.env]` (string literals or `true` for host env passthrough).
 
 ## Diagnostics & Local Daemon Triage
 
@@ -45,7 +45,7 @@ If a client registers multiple MCP roots, always pass `cwd` explicitly on **Work
 
 - **`local` & `ssh` (Docker / Podman):** Full **Base Snapshot** and **Deps Snapshot** sharing, live `offrig_sandbox_resize` for CPU/memory, and optional `docker = "dind"` or `docker = "host"`. `docker = "host"` requires explicit user-local opt-in (`allow_host_docker = true` in `[rigs.<NAME>]` or `offrig rig add --allow-host-docker`).
 - **`daytona` / `boat` / `cloudflare` / `modal` / `e2b`:** Managed cloud **Providers** with remote **Snapshots** and automatic idle stop. Check `offrig_rig_status` for per-**Provider** `supports_resize`, `max_cpu`, `max_memory_mib`, and `max_disk_mib`.
-- **`sprites` (Fly Sprites):** Does not share Layer-0/Layer-1 **Snapshots** across **Sandboxes**; dependencies are installed per-**Sandbox**, and **Saved Snapshots** are scoped per-**Sandbox** and restored in place via `offrig_snap_rollback`.
+- **`sprites` (Fly Sprites):** Does not share **Base Snapshots** or **Deps Snapshots** across **Sandboxes**; dependencies are installed per-**Sandbox**, and **Saved Snapshots** are scoped per-**Sandbox** and restored in place via `offrig_snap_rollback`.
 
 ## Operations Kept CLI-Only
 

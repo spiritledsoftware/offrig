@@ -18,18 +18,17 @@ use crate::cli::{DoctorArgs, McpArgs, RunArgs, SnapBuildTarget};
 use crate::commands::doctor::run_doctor_envelope_with_env;
 use crate::commands::rig::{execute_rig_list_envelope, execute_rig_status_envelope};
 use crate::commands::{
-    CommandErrorEnvelope, execute_sandbox_list_envelope, execute_sandbox_reset_envelope,
-    execute_sandbox_resize_envelope, execute_sandbox_rm_envelope, execute_sandbox_status_envelope,
-    execute_sandbox_stop_envelope, execute_snap_build_envelope, execute_snap_inspect_envelope,
-    execute_snap_list_envelope, execute_snap_prune_envelope, execute_snap_rm_envelope,
-    execute_snap_rollback_envelope, execute_snap_save_envelope_with_resolver,
-    execute_status_envelope,
+    CommandErrorEnvelope, DaemonInvalidation, execute_sandbox_list_envelope,
+    execute_sandbox_reset_envelope_with_options, execute_sandbox_resize_envelope_with_invalidation,
+    execute_sandbox_rm_envelope_with_invalidation, execute_sandbox_status_envelope,
+    execute_sandbox_stop_envelope_with_invalidation, execute_snap_build_envelope_with_resolver,
+    execute_snap_inspect_envelope, execute_snap_list_envelope, execute_snap_prune_envelope,
+    execute_snap_rm_envelope, execute_snap_rollback_envelope_with_invalidation,
+    execute_snap_save_envelope_with_resolver, execute_status_envelope,
 };
 use crate::config::ResolvedConfig;
 use crate::daemon::DaemonConfig;
-use crate::daemon::client::{
-    DaemonConnectOutcome, best_effort_invalidate_sandbox_at, connect_or_start,
-};
+use crate::daemon::client::{DaemonConnectOutcome, connect_or_start};
 use crate::daemon::ipc::DaemonSyncPullRequest;
 use crate::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use crate::error::OffrigError;
@@ -48,7 +47,7 @@ use crate::progress::{ProgressEvent, ProgressSink, ProgressTiming, render_progre
 use crate::provider::{Provider, ProviderRuntimeEnv, SandboxId, SandboxInfo, resolve_ssh_bin};
 use crate::runner::{
     CoreRunError, CoreSyncPullError, ExecutionSink, RunExecutionResult, RunInputControl,
-    RunIoConfig, SyncPullEnvelope, build_daemon_run_request, execute_run_core_with_timing,
+    RunIoConfig, SyncPullEnvelope, build_daemon_run_request_with_env, execute_run_core_with_timing,
     populate_run_request_secrets, run_via_daemon_stream_with_sink,
     sync_pull_via_daemon_stream_with_sink, sync_pull_with_provider_and_sink,
 };
@@ -150,6 +149,12 @@ impl McpServerConfig {
         if let Some(ref p) = self.user_config_path {
             return Ok(p.clone());
         }
+        if self.env_overrides.is_some()
+            && let Some(raw) = self.lookup_env(crate::config::ENV_OFFRIG_CONFIG)
+            && !raw.trim().is_empty()
+        {
+            return Ok(PathBuf::from(raw));
+        }
         ResolvedConfig::user_config_write_path()
     }
 
@@ -162,6 +167,21 @@ impl McpServerConfig {
         } else {
             DaemonConfig::from_env()
         }
+    }
+
+    /// Resolve daemon invalidation target for mutating Sandbox/Snapshot tools so isolated
+    /// test configs never touch the host's ambient `daemon.sock`.
+    fn daemon_invalidation_config(&self) -> Option<DaemonConfig> {
+        if let Some(ref cfg) = self.daemon_config {
+            return Some(cfg.clone());
+        }
+        if self.env_overrides.is_some() {
+            if self.no_daemon {
+                return None;
+            }
+            return DaemonConfig::from_lookup(|k| self.lookup_env(k)).ok();
+        }
+        DaemonConfig::from_env().ok()
     }
 
     async fn resolve_provider_runtime_env(
@@ -188,24 +208,6 @@ impl McpServerConfig {
         self.provider_factory
             .provider_for_rig(rig_cfg, provider_env)
             .await
-    }
-
-    async fn best_effort_invalidate(
-        &self,
-        rig: &str,
-        sandbox_id: Option<&str>,
-        worktree_hash: Option<&str>,
-    ) {
-        if let Some(ref dcfg) = self.daemon_config {
-            best_effort_invalidate_sandbox_at(
-                &dcfg.paths,
-                &dcfg.build_digest,
-                rig,
-                sandbox_id,
-                worktree_hash,
-            )
-            .await;
-        }
     }
 }
 
@@ -240,6 +242,7 @@ struct ServerShared {
     next_server_req_id: AtomicU64,
     roots: RwLock<RootsState>,
     roots_refresh_lock: Mutex<()>,
+    shutting_down: AtomicBool,
     active_tasks: Mutex<HashMap<JsonRpcId, ActiveTask>>,
 }
 
@@ -263,6 +266,9 @@ impl ServerShared {
         // Serialize concurrent refreshes so pipelined tool calls wait for an in-flight
         // `roots/list` round-trip rather than duplicating requests or reading stale roots.
         let _refresh_guard = self.roots_refresh_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let start_gen = {
             let guard = self.roots.read().await;
             if !guard.client_supports_roots || guard.loaded {
@@ -275,6 +281,9 @@ impl ServerShared {
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending_server_requests.lock().await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
             pending.insert(req_id.clone(), tx);
         }
         if self
@@ -407,6 +416,7 @@ where
         next_server_req_id: AtomicU64::new(1),
         roots: RwLock::new(RootsState::default()),
         roots_refresh_lock: Mutex::new(()),
+        shutting_down: AtomicBool::new(false),
         active_tasks: Mutex::new(HashMap::new()),
     });
 
@@ -705,9 +715,21 @@ where
                 let shared_task = Arc::clone(&shared);
                 let id_task = id.clone();
 
-                // Hold `active_tasks` across spawn+insert so a fast task cannot run its
-                // trailing `remove` before this `insert` lands.
+                // Hold `active_tasks` across duplicate check + spawn + insert so a fast task
+                // cannot run its trailing `remove` before this `insert` lands.
                 let mut tasks_guard = shared.active_tasks.lock().await;
+                if tasks_guard.contains_key(&id) {
+                    drop(tasks_guard);
+                    shared
+                        .send_frame(OutboundFrame::Error {
+                            id: Some(id),
+                            code: JSONRPC_INVALID_REQUEST,
+                            message: "duplicate in-flight JSON-RPC request `id`".to_string(),
+                            data: None,
+                        })
+                        .await;
+                    continue;
+                }
                 let handle = tokio::spawn(async move {
                     let result = dispatch_tool_call(
                         Arc::clone(&shared_task),
@@ -766,9 +788,13 @@ where
         }
     }
 
-    // On stdin EOF: drain in-flight tasks cleanly so pipelined requests finish emitting
-    // responses. If the client's stdout pipe broke (client exited) or the drain window
-    // elapses, cancel remaining tasks cleanly so `--isolated` Sandbox cleanup runs.
+    // On stdin EOF: wake any detached `refresh_roots()` tasks immediately (no client can
+    // reply after stdin closes), then drain in-flight tasks cleanly so pipelined requests
+    // finish emitting responses. If the client's stdout pipe broke (client exited) or the
+    // drain window elapses, cancel remaining tasks cleanly so `--isolated` Sandbox cleanup runs.
+    shared.shutting_down.store(true, Ordering::SeqCst);
+    shared.pending_server_requests.lock().await.clear();
+
     let pending_tasks: Vec<ActiveTask> = {
         let mut guard = shared.active_tasks.lock().await;
         guard.drain().map(|(_, active)| active).collect()
@@ -968,7 +994,7 @@ impl ExecutionSink for McpExecutionSink {
         sandbox: &SandboxInfo,
         is_ephemeral: bool,
     ) -> Result<(), OffrigError> {
-        self.sandbox_seen = Some(sandbox.id.0.clone());
+        self.sandbox_seen = Some(sandbox.name.clone());
         if is_ephemeral {
             self.ephemeral_sandbox_id = Some(sandbox.id.clone());
         }
@@ -1218,23 +1244,6 @@ async fn dispatch_management(
             } else {
                 ProviderRuntimeEnv::from_process_env()
             };
-            let secret_vals =
-                runtime_env.collect_ambient_credential_values(|k| shared.config.lookup_env(k));
-            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-
-            let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
-                Ok(c) => c,
-                Err(err) => return command_error_result(&err, &refs),
-            };
-            let current_exe = std::env::current_exe().ok();
-            let ssh_bin = resolve_ssh_bin();
-            let rig_arg = if args.all { None } else { args.rig.clone() };
-            let doctor_args = DoctorArgs {
-                rig: rig_arg,
-                all: args.all,
-                offline: args.offline,
-                json: true,
-            };
             let user_cfg_override = shared
                 .config
                 .user_config_path
@@ -1247,6 +1256,37 @@ async fn dispatch_management(
                     return Some(p.clone());
                 }
                 shared.config.lookup_env(k)
+            };
+            let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
+                Ok(c) => c,
+                Err(err) => {
+                    let secret_vals =
+                        runtime_env.collect_ambient_credential_values(None, env_lookup);
+                    let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+                    return command_error_result(&err, &refs);
+                }
+            };
+            let configured_rigs = ResolvedConfig::load_with_env(&cwd, env_lookup)
+                .ok()
+                .map(|c| c.rigs);
+            let secret_vals =
+                runtime_env.collect_ambient_credential_values(configured_rigs.as_ref(), env_lookup);
+            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+
+            let current_exe = std::env::current_exe().ok();
+            let ssh_bin = resolve_ssh_bin();
+            let rig_arg = if args.all {
+                None
+            } else {
+                args.rig
+                    .clone()
+                    .or_else(|| shared.config.default_rig.clone())
+            };
+            let doctor_args = DoctorArgs {
+                rig: rig_arg,
+                all: args.all,
+                offline: args.offline,
+                json: true,
             };
             match run_doctor_envelope_with_env(
                 &doctor_args,
@@ -1280,14 +1320,31 @@ async fn dispatch_management(
             } else {
                 ProviderRuntimeEnv::from_process_env()
             };
-            let secret_vals =
-                runtime_env.collect_ambient_credential_values(|k| shared.config.lookup_env(k));
-            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-
             let config_path = match shared.config.effective_user_config_path() {
                 Ok(p) => p,
-                Err(err) => return command_error_result(&err, &refs),
+                Err(err) => {
+                    let secret_vals = runtime_env
+                        .collect_ambient_credential_values(None, |k| shared.config.lookup_env(k));
+                    let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+                    return command_error_result(&err, &refs);
+                }
             };
+            let cfg_path_str = config_path.to_string_lossy().into_owned();
+            let configured_rigs = ResolvedConfig::load_with_env(&shared.config.process_cwd, |k| {
+                if k == crate::config::ENV_OFFRIG_CONFIG {
+                    Some(cfg_path_str.clone())
+                } else {
+                    shared.config.lookup_env(k)
+                }
+            })
+            .ok()
+            .map(|c| c.rigs);
+            let secret_vals = runtime_env
+                .collect_ambient_credential_values(configured_rigs.as_ref(), |k| {
+                    shared.config.lookup_env(k)
+                });
+            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+
             let ssh_bin = resolve_ssh_bin();
             let state_dir = crate::deploy::resolve_state_dir().ok();
             let target_name = if args.all {
@@ -1351,13 +1408,17 @@ async fn dispatch_management(
         }
 
         ParsedToolCall::SandboxResize(args) => {
-            let shared_ref = &shared;
+            let daemon_cfg = shared.config.daemon_invalidation_config();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 |ctx| async move {
-                    let env = execute_sandbox_resize_envelope(
+                    let invalidation = match daemon_cfg.as_ref() {
+                        Some(cfg) => DaemonInvalidation::Explicit(cfg),
+                        None => DaemonInvalidation::Skip,
+                    };
+                    execute_sandbox_resize_envelope_with_invalidation(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
@@ -1366,34 +1427,33 @@ async fn dispatch_management(
                         args.memory_mib,
                         args.disk_mib,
                         Some(&ctx.rig),
+                        invalidation,
                     )
-                    .await?;
-                    shared_ref
-                        .config
-                        .best_effort_invalidate(&ctx.rig, Some(&env.sandbox.id.0), None)
-                        .await;
-                    Ok(env)
+                    .await
                 },
             )
             .await
         }
 
         ParsedToolCall::SandboxReset(args) => {
-            let shared_ref = &shared;
+            let resolver = shared.config.secret_resolver();
+            let daemon_cfg = shared.config.daemon_invalidation_config();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 |ctx| async move {
-                    shared_ref
-                        .config
-                        .best_effort_invalidate(&ctx.rig, None, Some(&ctx.layout.worktree_hash))
-                        .await;
-                    execute_sandbox_reset_envelope(
+                    let invalidation = match daemon_cfg.as_ref() {
+                        Some(cfg) => DaemonInvalidation::Explicit(cfg),
+                        None => DaemonInvalidation::Skip,
+                    };
+                    execute_sandbox_reset_envelope_with_options(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
                         Some(&ctx.rig),
+                        &resolver,
+                        invalidation,
                         timing,
                         &mut sink,
                     )
@@ -1404,57 +1464,53 @@ async fn dispatch_management(
         }
 
         ParsedToolCall::SandboxStop(args) => {
-            let shared_ref = &shared;
+            let daemon_cfg = shared.config.daemon_invalidation_config();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 |ctx| async move {
-                    let env = execute_sandbox_stop_envelope(
+                    let invalidation = match daemon_cfg.as_ref() {
+                        Some(cfg) => DaemonInvalidation::Explicit(cfg),
+                        None => DaemonInvalidation::Skip,
+                    };
+                    execute_sandbox_stop_envelope_with_invalidation(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
                         args.target.as_deref(),
                         false,
                         Some(&ctx.rig),
+                        invalidation,
                     )
-                    .await?;
-                    for sb in &env.stopped {
-                        shared_ref
-                            .config
-                            .best_effort_invalidate(&ctx.rig, Some(&sb.id.0), None)
-                            .await;
-                    }
-                    Ok(env)
+                    .await
                 },
             )
             .await
         }
 
         ParsedToolCall::SandboxRm(args) => {
-            let shared_ref = &shared;
+            let daemon_cfg = shared.config.daemon_invalidation_config();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 |ctx| async move {
-                    let env = execute_sandbox_rm_envelope(
+                    let invalidation = match daemon_cfg.as_ref() {
+                        Some(cfg) => DaemonInvalidation::Explicit(cfg),
+                        None => DaemonInvalidation::Skip,
+                    };
+                    execute_sandbox_rm_envelope_with_invalidation(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
                         args.target.as_deref(),
                         false,
                         Some(&ctx.rig),
+                        invalidation,
                         &mut sink,
                     )
-                    .await?;
-                    for sb in &env.removed {
-                        shared_ref
-                            .config
-                            .best_effort_invalidate(&ctx.rig, Some(&sb.id.0), None)
-                            .await;
-                    }
-                    Ok(env)
+                    .await
                 },
             )
             .await
@@ -1503,12 +1559,13 @@ async fn dispatch_management(
                 .target
                 .map(|t| t.to_cli())
                 .unwrap_or(SnapBuildTarget::All);
+            let resolver = shared.config.secret_resolver();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 |ctx| async move {
-                    execute_snap_build_envelope(
+                    execute_snap_build_envelope_with_resolver(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
@@ -1516,6 +1573,7 @@ async fn dispatch_management(
                         args.force,
                         args.no_cache,
                         Some(&ctx.rig),
+                        &resolver,
                         timing,
                         &mut sink,
                     )
@@ -1551,22 +1609,23 @@ async fn dispatch_management(
         }
 
         ParsedToolCall::SnapRollback(args) => {
-            let shared_ref = &shared;
+            let daemon_cfg = shared.config.daemon_invalidation_config();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 |ctx| async move {
-                    shared_ref
-                        .config
-                        .best_effort_invalidate(&ctx.rig, None, Some(&ctx.layout.worktree_hash))
-                        .await;
-                    execute_snap_rollback_envelope(
+                    let invalidation = match daemon_cfg.as_ref() {
+                        Some(cfg) => DaemonInvalidation::Explicit(cfg),
+                        None => DaemonInvalidation::Skip,
+                    };
+                    execute_snap_rollback_envelope_with_invalidation(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
                         &args.name,
                         Some(&ctx.rig),
+                        invalidation,
                         timing,
                         &mut sink,
                     )
@@ -1907,52 +1966,17 @@ async fn prepare_run(
         forward_local_stdin: false,
     };
 
-    let mut daemon_req =
-        match build_daemon_run_request(&cfg, &layout, &cli_run_args, &args.cmd, io_cfg, false) {
-            Ok(r) => r,
-            Err(err) => {
-                let p_refs = provider_env.secret_values();
-                return Err(build_early_run_error(
-                    &effective_rig,
-                    &err,
-                    &p_refs,
-                    max_output_bytes,
-                ));
-            }
-        };
-    // Re-resolve env using `shared.config.lookup_env` when test `env_overrides` are installed.
-    if shared.config.env_overrides.is_some() {
-        match cfg.resolve_run_env(&cli_run_args.env, |k| shared.config.lookup_env(k)) {
-            Ok(resolved) => daemon_req.remote_env = resolved,
-            Err(err) => {
-                let p_refs = provider_env.secret_values();
-                return Err(build_early_run_error(
-                    &effective_rig,
-                    &err,
-                    &p_refs,
-                    max_output_bytes,
-                ));
-            }
-        }
-        match cfg.resolve_run_env(&[], |k| shared.config.lookup_env(k)) {
-            Ok(resolved) => daemon_req.deps_env = resolved,
-            Err(err) => {
-                let p_refs = provider_env.secret_values();
-                return Err(build_early_run_error(
-                    &effective_rig,
-                    &err,
-                    &p_refs,
-                    max_output_bytes,
-                ));
-            }
-        }
-        let requested_secrets = cfg
-            .effective_secret_names(&cli_run_args.secret)
-            .unwrap_or_default();
-        if let Err(err) = crate::config::validate_env_secret_collisions(
-            &daemon_req.remote_env,
-            &requested_secrets,
-        ) {
+    let mut daemon_req = match build_daemon_run_request_with_env(
+        &cfg,
+        &layout,
+        &cli_run_args,
+        &args.cmd,
+        io_cfg,
+        false,
+        |k| shared.config.lookup_env(k),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
             let p_refs = provider_env.secret_values();
             return Err(build_early_run_error(
                 &effective_rig,
@@ -1961,7 +1985,7 @@ async fn prepare_run(
                 max_output_bytes,
             ));
         }
-    }
+    };
 
     // Stream stdout/stderr chunks directly to `McpExecutionSink` (zero unbounded daemon buffering).
     daemon_req.capture_streams = false;

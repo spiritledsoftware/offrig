@@ -242,50 +242,49 @@ impl RedactingOutputBuffer {
             return;
         }
         self.pending.extend_from_slice(bytes);
-        self.redact_pending_in_place();
-        let keep_overlap = self.max_needle_len.saturating_sub(1);
-        if self.pending.len() > keep_overlap {
-            let flush_len = self.pending.len() - keep_overlap;
-            self.inner.push(&self.pending[..flush_len]);
-            self.pending.drain(..flush_len);
-        }
+        self.drain_safe(false);
     }
 
     pub fn finish(mut self) -> BoundedOutputResult {
         if !self.pending.is_empty() {
-            self.redact_pending_in_place();
-            self.inner.push(&self.pending);
-            self.pending.clear();
+            self.drain_safe(true);
+            debug_assert!(self.pending.is_empty());
         }
         self.inner.finish()
     }
 
-    fn redact_pending_in_place(&mut self) {
+    fn drain_safe(&mut self, flush_all: bool) {
         const REPLACEMENT: &[u8] = b"<redacted>";
-        for needle in &self.needles {
-            if needle.is_empty() || self.pending.len() < needle.len() {
-                continue;
-            }
-            let mut search_from = 0;
-            let mut out: Option<Vec<u8>> = None;
-            while search_from + needle.len() <= self.pending.len() {
-                if let Some(rel) = self.pending[search_from..]
-                    .windows(needle.len())
-                    .position(|w| w == needle.as_slice())
-                {
-                    let hit = search_from + rel;
-                    let buf = out.get_or_insert_with(|| Vec::with_capacity(self.pending.len()));
-                    buf.extend_from_slice(&self.pending[search_from..hit]);
-                    buf.extend_from_slice(REPLACEMENT);
-                    search_from = hit + needle.len();
-                } else {
-                    break;
+        let min_remaining = if flush_all { 1 } else { self.max_needle_len };
+        let mut pos = 0usize;
+        let mut plain_start = 0usize;
+
+        while self.pending.len().saturating_sub(pos) >= min_remaining {
+            let tail = &self.pending[pos..];
+            // `self.needles` is sorted longest-first, and while `!flush_all` at least
+            // `max_needle_len` bytes remain in `pending`, so the first matching needle is
+            // guaranteed to be the longest match across chunk boundaries. Replacements are
+            // emitted directly into `self.inner` so `<redacted>` is never re-scanned.
+            if let Some(needle) = self
+                .needles
+                .iter()
+                .find(|n| !n.is_empty() && tail.starts_with(n.as_slice()))
+            {
+                if pos > plain_start {
+                    self.inner.push(&self.pending[plain_start..pos]);
                 }
+                self.inner.push(REPLACEMENT);
+                pos += needle.len();
+                plain_start = pos;
+            } else {
+                pos += 1;
             }
-            if let Some(mut buf) = out {
-                buf.extend_from_slice(&self.pending[search_from..]);
-                self.pending = buf;
-            }
+        }
+        if pos > plain_start {
+            self.inner.push(&self.pending[plain_start..pos]);
+        }
+        if pos > 0 {
+            self.pending.drain(..pos);
         }
     }
 }
@@ -387,5 +386,25 @@ mod tests {
             res.text
         );
         assert!(res.text.contains("<redacted>"));
+    }
+
+    #[test]
+    fn redacting_buffer_preserves_longest_first_across_chunks_and_never_re_redacts_marker() {
+        // Shared-prefix secrets split across chunks must match the longer secret intact.
+        let short_secret = "tok_prod_";
+        let long_secret = "tok_prod_s3cr3t_9988";
+        let mut buf = RedactingOutputBuffer::new(4096, &[short_secret, long_secret]);
+        buf.push(b"hdr=tok_prod_");
+        buf.push(b"s3cr3t_9988 end");
+        let res = buf.finish();
+        assert_eq!(res.text, "hdr=<redacted> end");
+
+        // A secret that is a substring of `<redacted>` must not trigger recursive re-redaction.
+        let mut buf2 = RedactingOutputBuffer::new(4096, &["redacted"]);
+        for b in b"val=redacted tail_padding_here_1234567890".chunks(3) {
+            buf2.push(b);
+        }
+        let res2 = buf2.finish();
+        assert_eq!(res2.text, "val=<redacted> tail_padding_here_1234567890");
     }
 }
