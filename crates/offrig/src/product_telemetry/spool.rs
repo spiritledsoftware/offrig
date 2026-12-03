@@ -6,10 +6,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::product_telemetry::state::write_private_file_atomic;
 use crate::update::install::{ensure_private_dir_euid, try_acquire_nonblocking_lock};
 
 pub const TELEMETRY_QUEUE_FILENAME: &str = "telemetry-queue.jsonl";
@@ -25,8 +25,6 @@ pub const FLUSH_BATCH_THRESHOLD_EVENTS: usize = 20;
 pub const FLUSH_BATCH_THRESHOLD_BYTES: usize = 16 * 1024;
 pub const FLUSH_COOLDOWN_SECS: i64 = 30;
 pub const FUTURE_SKEW_TOLERANCE_SECS: i64 = 300;
-
-static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Pre-scrubbed telemetry record stored as one JSONL line in `telemetry-queue.jsonl`.
 /// Never contains PostHog API keys or Sentry DSNs (attached at flush time).
@@ -301,25 +299,6 @@ pub fn write_spool_records_atomic(
         return Ok(());
     }
 
-    ensure_private_dir_euid(cache_dir).map_err(|err| {
-        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
-    })?;
-
-    if let Ok(meta) = fs::symlink_metadata(&qpath)
-        && meta.file_type().is_symlink()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing to overwrite symlinked `{}`", qpath.display()),
-        ));
-    }
-
-    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!(
-        ".telemetry-queue.jsonl.tmp.{}.{nonce}",
-        std::process::id()
-    ));
-
     let mut buf = Vec::new();
     for rec in records {
         if let Ok(bytes) = serde_json::to_vec(rec) {
@@ -327,21 +306,7 @@ pub fn write_spool_records_atomic(
             buf.push(b'\n');
         }
     }
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(&buf)?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp, &qpath) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    write_private_file_atomic(cache_dir, TELEMETRY_QUEUE_FILENAME, &buf)
 }
 
 /// Purge all or channel-scoped records from `telemetry-queue.jsonl` under `flock`.
@@ -407,40 +372,10 @@ pub fn read_flush_state(cache_dir: &Path) -> FlushState {
 
 /// Atomically write `telemetry-flush-state.json`.
 pub fn write_flush_state_atomic(cache_dir: &Path, state: &FlushState) -> std::io::Result<()> {
-    ensure_private_dir_euid(cache_dir).map_err(|err| {
-        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
-    })?;
-    let path = flush_state_path(cache_dir);
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing to overwrite symlinked `{}`", path.display()),
-        ));
-    }
-    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!(
-        ".telemetry-flush-state.json.tmp.{}.{nonce}",
-        std::process::id()
-    ));
-    let payload = serde_json::to_vec_pretty(state)
+    let mut payload = serde_json::to_vec_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(&payload)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    payload.push(b'\n');
+    write_private_file_atomic(cache_dir, TELEMETRY_FLUSH_STATE_FILENAME, &payload)
 }
 
 /// Decide whether a short-lived foreground CLI command should spawn detached

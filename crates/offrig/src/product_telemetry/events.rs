@@ -10,7 +10,6 @@ use crate::cli::{
     SnapCommand, SyncCommand, TelemetryCommand,
 };
 use crate::config::RigProviderConfig;
-use crate::error::OffrigError;
 use crate::product_telemetry::consent::SentryEndpoint;
 use crate::update::origin::InstallOrigin;
 
@@ -508,18 +507,6 @@ pub fn exit_category_from_code(code: u8, interrupted: bool) -> &'static str {
         126 => "not_executable",
         127 => "not_found",
         _ => "remote_nonzero",
-    }
-}
-
-pub fn exit_category_from_error(err: &OffrigError) -> &'static str {
-    match err {
-        OffrigError::Interrupted { .. } => "interrupted",
-        OffrigError::WritebackConflict { .. } => "writeback_conflict",
-        other => match other.exit_code() {
-            126 => "not_executable",
-            127 => "not_found",
-            _ => "offrig_error",
-        },
     }
 }
 

@@ -18,7 +18,7 @@ use crate::config::ResolvedConfig;
 use crate::product_telemetry::consent::is_do_not_track;
 use crate::update::install::{
     ensure_private_dir_euid, resolve_cache_root_from_lookup, try_acquire_nonblocking_lock,
-    violates_sudo_cache_boundary,
+    violates_sudo_dir_boundary,
 };
 use crate::update::origin::{DetectedInstall, InstallOrigin, detect_install_origin_with_env};
 use crate::update::source::{HttpReleaseSource, ReleaseSource, UpdateLimits};
@@ -155,7 +155,7 @@ where
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return suppressed;
     };
-    if violates_sudo_cache_boundary(&cache_root, ctx.euid_is_root, &mut env_lookup) {
+    if violates_sudo_dir_boundary(&cache_root, ctx.euid_is_root, &mut env_lookup) {
         return suppressed;
     }
 
@@ -298,7 +298,7 @@ pub async fn run_refresh_cache_with_source<F>(
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return;
     };
-    if violates_sudo_cache_boundary(&cache_root, euid_is_root, &mut env_lookup) {
+    if violates_sudo_dir_boundary(&cache_root, euid_is_root, &mut env_lookup) {
         return;
     }
     if ensure_private_dir_euid(&cache_root).is_err() {
@@ -375,7 +375,7 @@ pub fn best_effort_record_explicit_latest<F>(
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return;
     };
-    if violates_sudo_cache_boundary(&cache_root, euid_is_root, &mut env_lookup) {
+    if violates_sudo_dir_boundary(&cache_root, euid_is_root, &mut env_lookup) {
         return;
     }
     if !create_dir && !cache_root.is_dir() {

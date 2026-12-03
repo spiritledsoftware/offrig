@@ -1,12 +1,11 @@
 //! Compile-time key inclusion, runtime env override validation, strict fail-closed consent
 //! precedence, and shared `DO_NOT_TRACK` / `CI` / `sudo` boundary helpers (`ADR-0023`).
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::cli::{ParsedCommand, ShimCommand, TelemetryCommand};
 use crate::config::{ResolvedConfig, ResolvedTelemetryConfig};
+pub(crate) use crate::update::install::violates_sudo_dir_boundary;
 use crate::update::origin::{InstallOrigin, detect_install_origin_with_env};
 
 include!(concat!(env!("OUT_DIR"), "/product_telemetry_config.rs"));
@@ -125,26 +124,6 @@ where
         }
     }
     false
-}
-
-/// Generalized `sudo` ownership boundary guard for both state and cache directories.
-/// Returns `true` when running as root (`euid == 0`) with a non-empty `SUDO_USER` or
-/// when `dir` already exists and is not owned by uid `0`.
-pub(crate) fn violates_sudo_dir_boundary<F>(
-    dir: &Path,
-    euid_is_root: bool,
-    env_lookup: &mut F,
-) -> bool
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if !euid_is_root {
-        return false;
-    }
-    if env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    fs::metadata(dir).ok().is_some_and(|m| m.uid() != 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,13 +432,18 @@ where
     }
 }
 
-/// Returns `true` when `cmd` must never emit or transmit telemetry.
+/// Returns `true` when `cmd` must never emit, persist state, or transmit telemetry
+/// (offline diagnostics, internal helpers, and strictly read-only telemetry inspection commands).
 pub fn is_hard_excluded_command(cmd: &ParsedCommand) -> bool {
     match cmd {
         ParsedCommand::Doctor(args) => args.offline,
         ParsedCommand::Loopback { .. } => true,
         ParsedCommand::Update(args) => args.refresh_cache,
-        ParsedCommand::Telemetry(TelemetryCommand::Flush) => true,
+        ParsedCommand::Telemetry(
+            TelemetryCommand::Flush
+            | TelemetryCommand::Status { .. }
+            | TelemetryCommand::Preview { .. },
+        ) => true,
         _ => false,
     }
 }
@@ -479,9 +463,12 @@ pub fn is_tty_notice_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Update(_) => false,
         ParsedCommand::Shim(ShimCommand::Exec { .. } | ShimCommand::Env { .. }) => false,
         ParsedCommand::Doctor(args) => !args.offline,
-        ParsedCommand::Telemetry(TelemetryCommand::Flush | TelemetryCommand::Disable { .. }) => {
-            false
-        }
+        ParsedCommand::Telemetry(
+            TelemetryCommand::Flush
+            | TelemetryCommand::Disable { .. }
+            | TelemetryCommand::Status { .. }
+            | TelemetryCommand::Preview { .. },
+        ) => false,
         _ => true,
     }
 }
@@ -497,9 +484,12 @@ pub fn is_cli_usage_event_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Shim(ShimCommand::Exec { .. }) => false,
         ParsedCommand::Update(args) => !args.refresh_cache,
         ParsedCommand::Doctor(args) => !args.offline,
-        ParsedCommand::Telemetry(TelemetryCommand::Flush | TelemetryCommand::Disable { .. }) => {
-            false
-        }
+        ParsedCommand::Telemetry(
+            TelemetryCommand::Flush
+            | TelemetryCommand::Disable { .. }
+            | TelemetryCommand::Status { .. }
+            | TelemetryCommand::Preview { .. },
+        ) => false,
         _ => true,
     }
 }

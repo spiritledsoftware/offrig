@@ -3,7 +3,7 @@
 //! Always runs **before** any record touches `telemetry-queue.jsonl` on disk so raw error
 //! messages containing secrets, URLs, emails, IPs, or local paths are never persisted.
 
-use crate::secrets::redact_secrets;
+use crate::secrets::redact_secrets_with_base64;
 
 pub const MAX_SCRUBBED_MESSAGE_BYTES: usize = 512;
 
@@ -50,7 +50,7 @@ const URL_SCHEMES: &[&str] = &[
 ];
 
 /// Scrub an error or panic message in strict order before spooling:
-/// 1. Runtime resolved secrets (raw + base64) via `crate::secrets::redact_secrets`
+/// 1. Runtime resolved secrets (raw + base64) via `crate::secrets::redact_secrets_with_base64`
 /// 2. Auth headers (`Bearer`, `Basic`, `Authorization:`) & known token prefixes
 /// 3. URLs/URIs & `git@host:path` → `<url>`
 /// 4. Emails / `user@host` → `<addr>`
@@ -58,7 +58,7 @@ const URL_SCHEMES: &[&str] = &[
 /// 6. `$HOME`, `~/...`, Unix/Windows/backtick-quoted paths → `<path>`
 /// 7. Strip control chars/newlines and UTF-8-safely truncate to `<= 512` bytes.
 pub fn scrub_message(raw: &str, secret_values: &[&str], home_dir: Option<&str>) -> String {
-    let step1 = redact_secrets(raw, secret_values);
+    let step1 = redact_secrets_with_base64(raw, secret_values);
     let step2 = scrub_auth_and_tokens(&step1);
     let step3 = scrub_urls(&step2);
     let step4 = scrub_emails(&step3);
@@ -99,12 +99,26 @@ pub fn scrub_panic_filename(raw_file: &str, home_dir: Option<&str>) -> String {
 }
 
 /// Parse the first bounded `OFFRIGD_PANIC location=<file>:<line>:<col> msg=<msg>` marker line
-/// from a Worker `stderr` tail.
+/// from a Worker `stderr` tail (including when wrapped mid-line inside a Provider error string
+/// like `... (stderr: OFFRIGD_PANIC location=... msg=...)`).
 pub fn parse_offrigd_panic_marker(stderr_tail: &str) -> Option<WorkerPanicMarker> {
+    const MARKER: &str = "OFFRIGD_PANIC location=";
     for line in stderr_tail.lines() {
-        let Some(rest) = line.trim().strip_prefix("OFFRIGD_PANIC location=") else {
+        let trimmed = line.trim();
+        let Some(idx) = trimmed.find(MARKER) else {
             continue;
         };
+        let prefix = &trimmed[..idx];
+        let mut rest = &trimmed[idx + MARKER.len()..];
+        // Providers commonly wrap Worker stderr in `(stderr: ...)` or similar parenthesized
+        // suffixes; strip a single matching trailing `)` when the prefix opened an unclosed `(`.
+        if prefix
+            .rfind('(')
+            .is_some_and(|open| prefix[open + 1..].find(')').is_none())
+            && let Some(stripped) = rest.strip_suffix(')')
+        {
+            rest = stripped;
+        }
         let (loc_part, msg_part) = match rest.split_once(" msg=") {
             Some((l, m)) => (l, m),
             None => (rest, ""),

@@ -214,31 +214,17 @@ pub fn set_telemetry_config(
 
     let current = {
         let existing_table = doc.get("telemetry").and_then(Item::as_table_like);
-        let cur_enabled = existing_table
-            .and_then(|t| t.get("enabled"))
-            .and_then(Item::as_bool)
-            .unwrap_or(true);
-        let cur_usage = if cur_enabled {
+        ResolvedTelemetryConfig::from_raw(
+            existing_table
+                .and_then(|t| t.get("enabled"))
+                .and_then(Item::as_bool),
             existing_table
                 .and_then(|t| t.get("usage"))
-                .and_then(Item::as_bool)
-                .unwrap_or(true)
-        } else {
-            false
-        };
-        let cur_errors = if cur_enabled {
+                .and_then(Item::as_bool),
             existing_table
                 .and_then(|t| t.get("errors"))
-                .and_then(Item::as_bool)
-                .unwrap_or(true)
-        } else {
-            false
-        };
-        ResolvedTelemetryConfig {
-            enabled: cur_enabled && (cur_usage || cur_errors),
-            usage: cur_usage,
-            errors: cur_errors,
-        }
+                .and_then(Item::as_bool),
+        )
     };
 
     let next = match (enable, scope) {

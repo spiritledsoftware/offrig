@@ -37,9 +37,8 @@ use crate::product_telemetry::events::{
     CliCommandCompletedProperties, CommonEventProperties, McpSessionCompletedProperties,
     McpToolCompletedProperties, PostHogBatchPayload, PostHogEvent, SentryEventInput,
     ShimDecisionProperties, build_sentry_event_json, closed_mcp_protocol_version,
-    closed_mcp_tool_name, error_fingerprint, exit_category_from_error, format_rfc3339_utc,
-    format_sentry_envelope, normalized_arch, normalized_os, panic_fingerprint,
-    worker_panic_fingerprint,
+    closed_mcp_tool_name, error_fingerprint, format_rfc3339_utc, format_sentry_envelope,
+    normalized_arch, normalized_os, panic_fingerprint, worker_panic_fingerprint,
 };
 use crate::product_telemetry::scrub::{
     parse_offrigd_panic_marker, scrub_message, scrub_panic_filename,
@@ -58,7 +57,6 @@ use crate::product_telemetry::state::{
 use crate::telemetry::TELEMETRY_SCHEMA_VERSION;
 use crate::update::install::{resolve_cache_root_from_lookup, try_acquire_nonblocking_lock};
 use crate::update::notify::ENV_NO_UPDATE_NOTIFIER;
-use crate::update::origin::InstallOrigin;
 
 pub const FIRST_RUN_TTY_NOTICE: &str = "\
 offrig collects anonymous usage and crash telemetry to improve reliability (no commands, file paths, or secrets).\n\
@@ -167,6 +165,137 @@ pub fn install_panic_hook() {
     });
 }
 
+struct LiveTelemetryContext {
+    exe: PathBuf,
+    state_dir: PathBuf,
+    cache_dir: PathBuf,
+    decision: ConsentDecision,
+}
+
+fn resolve_live_context_with_env<F>(
+    raw_exe: &Path,
+    euid_is_root: bool,
+    mut env_lookup: F,
+) -> Option<LiveTelemetryContext>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let state_dir = resolve_state_dir_from_lookup(&mut env_lookup)?;
+    let cache_dir = resolve_cache_root_from_lookup(&mut env_lookup)?;
+    let ctx = ConsentContext {
+        raw_exe,
+        euid_is_root,
+        state_dir: Some(&state_dir),
+        cache_dir: Some(&cache_dir),
+        offline: false,
+        internal_helper: false,
+    };
+    let decision = evaluate_consent(&ctx, env_lookup);
+    Some(LiveTelemetryContext {
+        exe: raw_exe.to_path_buf(),
+        state_dir,
+        cache_dir,
+        decision,
+    })
+}
+
+fn resolve_live_context() -> Option<LiveTelemetryContext> {
+    let exe = std::env::current_exe().ok()?;
+    let euid_is_root = rustix::process::geteuid().is_root();
+    resolve_live_context_with_env(&exe, euid_is_root, |k| std::env::var(k).ok())
+}
+
+struct SentryRecordContext<'a> {
+    now_unix: i64,
+    anonymous_id: &'a str,
+    install_origin: &'static str,
+    command: Option<&'static str>,
+    provider_kind: Option<&'static str>,
+    execution_mode: Option<&'static str>,
+    home_dir: Option<&'a str>,
+}
+
+fn build_worker_or_reportable_sentry_record(
+    ctx: &SentryRecordContext<'_>,
+    worker_stderr_tail: Option<&str>,
+    reportable_error: Option<&ReportableErrorCapture>,
+) -> Option<SpoolRecord> {
+    // Best-effort parsed `offrigd` Worker panic marker takes precedence if present.
+    // Callers pre-redact runtime secrets (raw + base64) via `capture_worker_stderr_tail`;
+    // `scrub_message` runs here as defense-in-depth for tokens, URLs, emails, IPs, and paths.
+    if let Some(tail) = worker_stderr_tail
+        && let Some(marker) = parse_offrigd_panic_marker(tail)
+        && let Ok(event_id) = generate_sentry_event_id()
+    {
+        let scrubbed_msg = scrub_message(&marker.message, &[], ctx.home_dir);
+        let input = SentryEventInput {
+            event_id: event_id.clone(),
+            timestamp_unix: ctx.now_unix,
+            anonymous_id: ctx.anonymous_id,
+            level: "fatal",
+            mechanism: "worker_panic",
+            handled: false,
+            exception_type: "WorkerPanic",
+            scrubbed_message: &scrubbed_msg,
+            panic_location: Some((&marker.file, marker.line, marker.col)),
+            os: normalized_os(),
+            arch: normalized_arch(),
+            install_origin: ctx.install_origin,
+            command: ctx.command,
+            provider_kind: ctx.provider_kind,
+            execution_mode: ctx.execution_mode,
+            component: "worker",
+            error_code: Some("worker_panic"),
+            fingerprint: worker_panic_fingerprint(&marker.file, marker.line),
+        };
+        if let Ok(event_json) = build_sentry_event_json(&input) {
+            return Some(SpoolRecord::Sentry {
+                queued_at_unix: ctx.now_unix,
+                event_id,
+                event: event_json,
+            });
+        }
+    }
+
+    if let Some(err_cap) = reportable_error
+        && let Ok(event_id) = generate_sentry_event_id()
+    {
+        let input = SentryEventInput {
+            event_id: event_id.clone(),
+            timestamp_unix: ctx.now_unix,
+            anonymous_id: ctx.anonymous_id,
+            level: "error",
+            mechanism: "offrig_error",
+            handled: true,
+            exception_type: err_cap.exception_type,
+            scrubbed_message: &err_cap.scrubbed_message,
+            panic_location: None,
+            os: normalized_os(),
+            arch: normalized_arch(),
+            install_origin: ctx.install_origin,
+            command: ctx.command,
+            provider_kind: ctx.provider_kind,
+            execution_mode: ctx.execution_mode,
+            component: err_cap.component,
+            error_code: Some(err_cap.error_code),
+            fingerprint: error_fingerprint(
+                err_cap.component,
+                ctx.provider_kind,
+                err_cap.error_code,
+            ),
+        };
+        if let Ok(event_json) = build_sentry_event_json(&input) {
+            return Some(SpoolRecord::Sentry {
+                queued_at_unix: ctx.now_unix,
+                event_id,
+                event: event_json,
+            });
+        }
+    }
+
+    None
+}
+
 fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
     if ACTIVE_COMMAND_IS_FLUSH.load(Ordering::Acquire) {
         return;
@@ -178,31 +307,15 @@ fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
         return;
     }
 
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(live) = resolve_live_context() else {
         return;
     };
-    let mut env_lookup = |k: &str| std::env::var(k).ok();
-    let state_dir = resolve_state_dir_from_lookup(&mut env_lookup);
-    let cache_dir = resolve_cache_root_from_lookup(&mut env_lookup);
-    let (Some(state_dir), Some(cache_dir)) = (state_dir, cache_dir) else {
-        return;
-    };
-
-    let ctx = ConsentContext {
-        raw_exe: &exe,
-        euid_is_root: rustix::process::geteuid().is_root(),
-        state_dir: Some(&state_dir),
-        cache_dir: Some(&cache_dir),
-        offline: false,
-        internal_helper: false,
-    };
-    let decision = evaluate_consent(&ctx, |k| std::env::var(k).ok());
-    if !decision.errors_enabled {
+    if !live.decision.errors_enabled {
         return;
     }
 
     let now = now_unix_secs();
-    let Ok(state) = load_or_init_state(&state_dir, now) else {
+    let Ok(state) = load_or_init_state(&live.state_dir, now) else {
         return;
     };
     let Ok(event_id) = generate_sentry_event_id() else {
@@ -241,7 +354,7 @@ fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
         panic_location: Some((&file, line, col)),
         os: normalized_os(),
         arch: normalized_arch(),
-        install_origin: decision.install_origin.as_str(),
+        install_origin: live.decision.install_origin.as_str(),
         command: None,
         provider_kind: None,
         execution_mode: None,
@@ -258,10 +371,10 @@ fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
         event_id,
         event: event_json,
     };
-    if let Ok(appended) = append_spool_record(&cache_dir, &record, now)
+    if let Ok(appended) = append_spool_record(&live.cache_dir, &record, now)
         && appended.appended
     {
-        let flush_state = read_flush_state(&cache_dir);
+        let flush_state = read_flush_state(&live.cache_dir);
         if should_spawn_detached_flush(
             true,
             appended.approx_events,
@@ -269,7 +382,7 @@ fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
             &flush_state,
             now,
         ) {
-            let _ = spawn_detached_flush(&exe);
+            let _ = spawn_detached_flush(&live.exe);
         }
     }
 }
@@ -290,65 +403,84 @@ pub fn finish_cli_telemetry(
     duration_ms: u64,
     meta: &CliExecutionMetadata,
 ) {
-    if cmd_ctx.hard_excluded {
-        return;
-    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut env_lookup = |k: &str| std::env::var(k).ok();
-    let (Some(state_dir), Some(cache_dir)) = (
-        resolve_state_dir_from_lookup(&mut env_lookup),
-        resolve_cache_root_from_lookup(&mut env_lookup),
-    ) else {
-        return;
-    };
-
-    let ctx = ConsentContext {
-        raw_exe: &exe,
-        euid_is_root: rustix::process::geteuid().is_root(),
-        state_dir: Some(&state_dir),
-        cache_dir: Some(&cache_dir),
-        offline: false,
-        internal_helper: false,
-    };
-    let decision = evaluate_consent(&ctx, |k| std::env::var(k).ok());
-    if !decision.enabled {
-        return;
+    let euid_is_root = rustix::process::geteuid().is_root();
+    if let Some(notice) = finish_cli_telemetry_with_env(
+        cmd_ctx,
+        exit_code,
+        interrupted,
+        duration_ms,
+        meta,
+        &exe,
+        euid_is_root,
+        now_unix_secs(),
+        true,
+        |k| std::env::var(k).ok(),
+    ) {
+        eprintln!("{notice}");
     }
+}
 
-    let now = now_unix_secs();
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_cli_telemetry_with_env<F>(
+    cmd_ctx: &CliTelemetryContext,
+    exit_code: u8,
+    interrupted: bool,
+    duration_ms: u64,
+    meta: &CliExecutionMetadata,
+    raw_exe: &Path,
+    euid_is_root: bool,
+    now_unix: i64,
+    allow_spawn_flush: bool,
+    mut env_lookup: F,
+) -> Option<&'static str>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if cmd_ctx.hard_excluded {
+        return None;
+    }
+    let home = env_lookup("HOME");
+    let live = resolve_live_context_with_env(raw_exe, euid_is_root, &mut env_lookup)?;
+    if !live.decision.enabled {
+        return None;
+    }
 
     // First-run interactive TTY notice & grace period (zero events sent on that invocation).
     if cmd_ctx.notice_eligible && cmd_ctx.is_tty && !interrupted {
-        let existing = read_state_file_readonly(&state_dir.join(TELEMETRY_STATE_FILENAME))
+        let existing = read_state_file_readonly(&live.state_dir.join(TELEMETRY_STATE_FILENAME))
             .ok()
             .flatten();
         let notice_already_shown = existing
             .as_ref()
             .is_some_and(|s| s.notice_shown_at_unix.is_some());
         if !notice_already_shown {
-            if mark_notice_shown(&state_dir, now).is_ok() {
-                eprintln!("{FIRST_RUN_TTY_NOTICE}");
+            if mark_notice_shown(&live.state_dir, now_unix).is_ok() {
+                return Some(FIRST_RUN_TTY_NOTICE);
             }
-            return;
+            return None;
         }
     }
 
-    let Ok(state) = load_or_init_state(&state_dir, now) else {
-        return;
+    let Ok(state) = load_or_init_state(&live.state_dir, now_unix) else {
+        return None;
     };
 
     let mut last_append: Option<(bool, spool::AppendResult)> = None;
 
-    if decision.usage_enabled && cmd_ctx.usage_eligible {
+    if live.decision.usage_enabled && cmd_ctx.usage_eligible {
         let exit_category = events::exit_category_from_code(exit_code, interrupted);
         let event = PostHogEvent {
             event: "cli_command_completed",
             distinct_id: state.anonymous_id.clone(),
-            timestamp: format_rfc3339_utc(now),
+            timestamp: format_rfc3339_utc(now_unix),
             properties: CliCommandCompletedProperties {
-                common: CommonEventProperties::current(decision.install_origin, cmd_ctx.is_tty),
+                common: CommonEventProperties::current(
+                    live.decision.install_origin,
+                    cmd_ctx.is_tty,
+                ),
                 command: cmd_ctx.command,
                 provider_kind: meta.provider_kind,
                 execution_mode: meta.execution_mode,
@@ -363,10 +495,10 @@ pub fn finish_cli_telemetry(
         };
         if let Ok(event_json) = serde_json::to_value(event) {
             let rec = SpoolRecord::Posthog {
-                queued_at_unix: now,
+                queued_at_unix: now_unix,
                 event: event_json,
             };
-            if let Ok(res) = append_spool_record(&cache_dir, &rec, now)
+            if let Ok(res) = append_spool_record(&live.cache_dir, &rec, now_unix)
                 && res.appended
             {
                 last_append = Some((false, res));
@@ -374,98 +506,37 @@ pub fn finish_cli_telemetry(
         }
     }
 
-    if decision.errors_enabled {
-        // Best-effort parsed `offrigd` Worker panic marker takes precedence if present.
-        if let Some(ref tail) = meta.worker_stderr_tail
-            && let Some(marker) = parse_offrigd_panic_marker(tail)
-            && let Ok(event_id) = generate_sentry_event_id()
-        {
-            let home = std::env::var("HOME").ok();
-            let scrubbed_msg = scrub_message(&marker.message, &[], home.as_deref());
-            let input = SentryEventInput {
-                event_id: event_id.clone(),
-                timestamp_unix: now,
+    if live.decision.errors_enabled
+        && let Some(rec) = build_worker_or_reportable_sentry_record(
+            &SentryRecordContext {
+                now_unix,
                 anonymous_id: &state.anonymous_id,
-                level: "fatal",
-                mechanism: "worker_panic",
-                handled: false,
-                exception_type: "WorkerPanic",
-                scrubbed_message: &scrubbed_msg,
-                panic_location: Some((&marker.file, marker.line, marker.col)),
-                os: normalized_os(),
-                arch: normalized_arch(),
-                install_origin: decision.install_origin.as_str(),
+                install_origin: live.decision.install_origin.as_str(),
                 command: Some(cmd_ctx.command),
                 provider_kind: meta.provider_kind,
                 execution_mode: meta.execution_mode,
-                component: "worker",
-                error_code: Some("worker_panic"),
-                fingerprint: worker_panic_fingerprint(&marker.file, marker.line),
-            };
-            if let Ok(event_json) = build_sentry_event_json(&input) {
-                let rec = SpoolRecord::Sentry {
-                    queued_at_unix: now,
-                    event_id,
-                    event: event_json,
-                };
-                if let Ok(res) = append_spool_record(&cache_dir, &rec, now)
-                    && res.appended
-                {
-                    last_append = Some((true, res));
-                }
-            }
-        } else if let Some(ref err_cap) = meta.reportable_error
-            && let Ok(event_id) = generate_sentry_event_id()
-        {
-            let input = SentryEventInput {
-                event_id: event_id.clone(),
-                timestamp_unix: now,
-                anonymous_id: &state.anonymous_id,
-                level: "error",
-                mechanism: "offrig_error",
-                handled: true,
-                exception_type: err_cap.exception_type,
-                scrubbed_message: &err_cap.scrubbed_message,
-                panic_location: None,
-                os: normalized_os(),
-                arch: normalized_arch(),
-                install_origin: decision.install_origin.as_str(),
-                command: Some(cmd_ctx.command),
-                provider_kind: meta.provider_kind,
-                execution_mode: meta.execution_mode,
-                component: err_cap.component,
-                error_code: Some(err_cap.error_code),
-                fingerprint: error_fingerprint(
-                    err_cap.component,
-                    meta.provider_kind,
-                    err_cap.error_code,
-                ),
-            };
-            if let Ok(event_json) = build_sentry_event_json(&input) {
-                let rec = SpoolRecord::Sentry {
-                    queued_at_unix: now,
-                    event_id,
-                    event: event_json,
-                };
-                if let Ok(res) = append_spool_record(&cache_dir, &rec, now)
-                    && res.appended
-                {
-                    last_append = Some((true, res));
-                }
-            }
-        }
+                home_dir: home.as_deref(),
+            },
+            meta.worker_stderr_tail.as_deref(),
+            meta.reportable_error.as_ref(),
+        )
+        && let Ok(res) = append_spool_record(&live.cache_dir, &rec, now_unix)
+        && res.appended
+    {
+        last_append = Some((true, res));
     }
 
-    if let Some((is_sentry, res)) = last_append {
+    if allow_spawn_flush && let Some((is_sentry, res)) = last_append {
         maybe_spawn_detached_flush(
-            &exe,
-            &cache_dir,
+            &live.exe,
+            &live.cache_dir,
             is_sentry,
             res.approx_events,
             res.approx_bytes,
-            now,
+            now_unix,
         );
     }
+    None
 }
 
 /// Record a `shim_decision` event (emitted by `offrig shim exec` instead of `cli_command_completed`).
@@ -478,32 +549,15 @@ pub fn record_shim_decision(
     exit_code: u8,
     interrupted: bool,
 ) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(live) = resolve_live_context() else {
         return;
     };
-    let mut env_lookup = |k: &str| std::env::var(k).ok();
-    let (Some(state_dir), Some(cache_dir)) = (
-        resolve_state_dir_from_lookup(&mut env_lookup),
-        resolve_cache_root_from_lookup(&mut env_lookup),
-    ) else {
-        return;
-    };
-
-    let ctx = ConsentContext {
-        raw_exe: &exe,
-        euid_is_root: rustix::process::geteuid().is_root(),
-        state_dir: Some(&state_dir),
-        cache_dir: Some(&cache_dir),
-        offline: false,
-        internal_helper: false,
-    };
-    let decision = evaluate_consent(&ctx, |k| std::env::var(k).ok());
-    if !decision.usage_enabled {
+    if !live.decision.usage_enabled {
         return;
     }
 
     let now = now_unix_secs();
-    let Ok(state) = load_or_init_state(&state_dir, now) else {
+    let Ok(state) = load_or_init_state(&live.state_dir, now) else {
         return;
     };
 
@@ -513,7 +567,7 @@ pub fn record_shim_decision(
         timestamp: format_rfc3339_utc(now),
         properties: ShimDecisionProperties {
             common: CommonEventProperties::current(
-                decision.install_origin,
+                live.decision.install_origin,
                 std::io::stderr().is_terminal(),
             ),
             shim_mode,
@@ -529,12 +583,12 @@ pub fn record_shim_decision(
             queued_at_unix: now,
             event: event_json,
         };
-        if let Ok(res) = append_spool_record(&cache_dir, &rec, now)
+        if let Ok(res) = append_spool_record(&live.cache_dir, &rec, now)
             && res.appended
         {
             maybe_spawn_detached_flush(
-                &exe,
-                &cache_dir,
+                &live.exe,
+                &live.cache_dir,
                 false,
                 res.approx_events,
                 res.approx_bytes,
@@ -544,8 +598,9 @@ pub fn record_shim_decision(
     }
 }
 
-/// Record a single `mcp_tool_completed` event (and optional Sentry error if `err` is reportable).
+/// Record a single `mcp_tool_completed` event (and optional Sentry error/worker panic).
 /// Does not spawn detached flush processes because `offrig mcp` drains in-process every 60s and on shutdown.
+#[allow(clippy::too_many_arguments)]
 pub fn record_mcp_tool(
     raw_tool_name: &str,
     provider_kind: Option<&'static str>,
@@ -553,45 +608,30 @@ pub fn record_mcp_tool(
     is_error: bool,
     error_code: Option<&'static str>,
     read_only_server: bool,
-    reportable_err: Option<&OffrigError>,
+    reportable_error: Option<&ReportableErrorCapture>,
+    worker_stderr_tail: Option<&str>,
 ) {
     let Some(tool_name) = closed_mcp_tool_name(raw_tool_name) else {
         return;
     };
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(live) = resolve_live_context() else {
         return;
     };
-    let mut env_lookup = |k: &str| std::env::var(k).ok();
-    let (Some(state_dir), Some(cache_dir)) = (
-        resolve_state_dir_from_lookup(&mut env_lookup),
-        resolve_cache_root_from_lookup(&mut env_lookup),
-    ) else {
-        return;
-    };
-    let ctx = ConsentContext {
-        raw_exe: &exe,
-        euid_is_root: rustix::process::geteuid().is_root(),
-        state_dir: Some(&state_dir),
-        cache_dir: Some(&cache_dir),
-        offline: false,
-        internal_helper: false,
-    };
-    let decision = evaluate_consent(&ctx, |k| std::env::var(k).ok());
-    if !decision.enabled {
+    if !live.decision.enabled {
         return;
     }
     let now = now_unix_secs();
-    let Ok(state) = load_or_init_state(&state_dir, now) else {
+    let Ok(state) = load_or_init_state(&live.state_dir, now) else {
         return;
     };
 
-    if decision.usage_enabled {
+    if live.decision.usage_enabled {
         let event = PostHogEvent {
             event: "mcp_tool_completed",
             distinct_id: state.anonymous_id.clone(),
             timestamp: format_rfc3339_utc(now),
             properties: McpToolCompletedProperties {
-                common: CommonEventProperties::current(decision.install_origin, false),
+                common: CommonEventProperties::current(live.decision.install_origin, false),
                 tool_name,
                 provider_kind,
                 duration_ms,
@@ -602,7 +642,7 @@ pub fn record_mcp_tool(
         };
         if let Ok(event_json) = serde_json::to_value(event) {
             let _ = append_spool_record(
-                &cache_dir,
+                &live.cache_dir,
                 &SpoolRecord::Posthog {
                     queued_at_unix: now,
                     event: event_json,
@@ -612,44 +652,22 @@ pub fn record_mcp_tool(
         }
     }
 
-    if decision.errors_enabled
-        && let Some(err) = reportable_err
-    {
+    if live.decision.errors_enabled {
         let home = std::env::var("HOME").ok();
-        if let Some(cap) = ReportableErrorCapture::from_error(err, &[], home.as_deref())
-            && let Ok(event_id) = generate_sentry_event_id()
-        {
-            let input = SentryEventInput {
-                event_id: event_id.clone(),
-                timestamp_unix: now,
+        if let Some(rec) = build_worker_or_reportable_sentry_record(
+            &SentryRecordContext {
+                now_unix: now,
                 anonymous_id: &state.anonymous_id,
-                level: "error",
-                mechanism: "offrig_error",
-                handled: true,
-                exception_type: cap.exception_type,
-                scrubbed_message: &cap.scrubbed_message,
-                panic_location: None,
-                os: normalized_os(),
-                arch: normalized_arch(),
-                install_origin: decision.install_origin.as_str(),
+                install_origin: live.decision.install_origin.as_str(),
                 command: Some("mcp"),
                 provider_kind,
                 execution_mode: None,
-                component: cap.component,
-                error_code: Some(cap.error_code),
-                fingerprint: error_fingerprint(cap.component, provider_kind, cap.error_code),
-            };
-            if let Ok(event_json) = build_sentry_event_json(&input) {
-                let _ = append_spool_record(
-                    &cache_dir,
-                    &SpoolRecord::Sentry {
-                        queued_at_unix: now,
-                        event_id,
-                        event: event_json,
-                    },
-                    now,
-                );
-            }
+                home_dir: home.as_deref(),
+            },
+            worker_stderr_tail,
+            reportable_error,
+        ) {
+            let _ = append_spool_record(&live.cache_dir, &rec, now);
         }
     }
 }
@@ -662,30 +680,14 @@ pub fn record_mcp_session(
     read_only_server: bool,
     protocol_version: Option<&str>,
 ) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(live) = resolve_live_context() else {
         return;
     };
-    let mut env_lookup = |k: &str| std::env::var(k).ok();
-    let (Some(state_dir), Some(cache_dir)) = (
-        resolve_state_dir_from_lookup(&mut env_lookup),
-        resolve_cache_root_from_lookup(&mut env_lookup),
-    ) else {
-        return;
-    };
-    let ctx = ConsentContext {
-        raw_exe: &exe,
-        euid_is_root: rustix::process::geteuid().is_root(),
-        state_dir: Some(&state_dir),
-        cache_dir: Some(&cache_dir),
-        offline: false,
-        internal_helper: false,
-    };
-    let decision = evaluate_consent(&ctx, |k| std::env::var(k).ok());
-    if !decision.usage_enabled {
+    if !live.decision.usage_enabled {
         return;
     }
     let now = now_unix_secs();
-    let Ok(state) = load_or_init_state(&state_dir, now) else {
+    let Ok(state) = load_or_init_state(&live.state_dir, now) else {
         return;
     };
 
@@ -694,7 +696,7 @@ pub fn record_mcp_session(
         distinct_id: state.anonymous_id,
         timestamp: format_rfc3339_utc(now),
         properties: McpSessionCompletedProperties {
-            common: CommonEventProperties::current(decision.install_origin, false),
+            common: CommonEventProperties::current(live.decision.install_origin, false),
             duration_ms,
             tool_calls_total,
             tool_calls_error,
@@ -704,7 +706,7 @@ pub fn record_mcp_session(
     };
     if let Ok(event_json) = serde_json::to_value(event) {
         let _ = append_spool_record(
-            &cache_dir,
+            &live.cache_dir,
             &SpoolRecord::Posthog {
                 queued_at_unix: now,
                 event: event_json,
@@ -758,31 +760,15 @@ pub fn spawn_detached_flush(exe: &Path) -> std::io::Result<()> {
 /// Drain the local spool from process environment under `flock` with an optional cap on
 /// wall-clock duration (used by `offrig telemetry --flush`, `daemon`, and `mcp`).
 pub async fn drain_spool_from_env(max_timeout_override: Option<Duration>) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(live) = resolve_live_context() else {
         return;
     };
-    let mut env_lookup = |k: &str| std::env::var(k).ok();
-    let (Some(state_dir), Some(cache_dir)) = (
-        resolve_state_dir_from_lookup(&mut env_lookup),
-        resolve_cache_root_from_lookup(&mut env_lookup),
-    ) else {
-        return;
-    };
-    if read_spool_pending_count_readonly(&cache_dir) == 0 {
+    if read_spool_pending_count_readonly(&live.cache_dir) == 0 {
         return;
     }
 
-    let ctx = ConsentContext {
-        raw_exe: &exe,
-        euid_is_root: rustix::process::geteuid().is_root(),
-        state_dir: Some(&state_dir),
-        cache_dir: Some(&cache_dir),
-        offline: false,
-        internal_helper: false,
-    };
-    let decision = evaluate_consent(&ctx, |k| std::env::var(k).ok());
     let timeout = {
-        let configured = Duration::from_secs(decision.endpoints.flush_timeout_secs);
+        let configured = Duration::from_secs(live.decision.endpoints.flush_timeout_secs);
         match max_timeout_override {
             Some(cap) => configured.min(cap),
             None => configured,
@@ -790,8 +776,8 @@ pub async fn drain_spool_from_env(max_timeout_override: Option<Duration>) {
     };
 
     let Ok(sink) = HttpTelemetrySink::new(
-        decision.endpoints.posthog.clone(),
-        decision.endpoints.sentry.clone(),
+        live.decision.endpoints.posthog.clone(),
+        live.decision.endpoints.sentry.clone(),
         timeout,
     ) else {
         return;
@@ -799,7 +785,7 @@ pub async fn drain_spool_from_env(max_timeout_override: Option<Duration>) {
 
     let _ = tokio::time::timeout(
         timeout,
-        drain_spool_with_sink(&cache_dir, &decision, &sink, now_unix_secs()),
+        drain_spool_with_sink(&live.cache_dir, &live.decision, &sink, now_unix_secs()),
     )
     .await;
 }
@@ -1424,13 +1410,16 @@ pub fn capture_reportable_error(
     ReportableErrorCapture::from_error(err, secret_values, home.as_deref())
 }
 
-/// Convenience helper for mapping an `InstallOrigin` from `current_exe` safely.
-pub fn current_install_origin() -> InstallOrigin {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("offrig"));
-    crate::update::origin::detect_install_origin_with_env(&exe, |k| std::env::var(k).ok()).origin
-}
-
-/// Convenience helper mapping an `OffrigError` to `exit_category`.
-pub fn error_exit_category(err: &OffrigError) -> &'static str {
-    exit_category_from_error(err)
+/// Extract a pre-redacted `OFFRIGD_PANIC` tail from `err` (raw + base64 runtime secrets removed)
+/// when an `offrigd` Worker panic marker is present.
+pub fn capture_worker_stderr_tail(err: &OffrigError, secret_values: &[&str]) -> Option<String> {
+    let raw = err.to_string();
+    if raw.contains("OFFRIGD_PANIC location=") {
+        Some(crate::secrets::redact_secrets_with_base64(
+            &raw,
+            secret_values,
+        ))
+    } else {
+        None
+    }
 }

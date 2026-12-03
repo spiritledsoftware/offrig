@@ -141,14 +141,18 @@ pub fn read_state_file_readonly(path: &Path) -> Result<Option<TelemetryState>, S
     Ok(Some(parsed))
 }
 
-/// Atomically persist `state` to `<state_dir>/telemetry.json` (`0700` dir, `0600` file,
-/// symlink-rejected, temp + `fsync` + `rename`).
-pub fn write_state_file_atomic(state_dir: &Path, state: &TelemetryState) -> std::io::Result<()> {
-    ensure_private_dir_euid(state_dir).map_err(|err| {
+/// Atomically write `payload` to `<dir>/<filename>` (`0700` dir, `0600` file, symlink-rejected,
+/// temp + `fsync` + `rename`).
+pub(crate) fn write_private_file_atomic(
+    dir: &Path,
+    filename: &str,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    ensure_private_dir_euid(dir).map_err(|err| {
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
     })?;
 
-    let target = state_dir.join(TELEMETRY_STATE_FILENAME);
+    let target = dir.join(filename);
     if let Ok(meta) = fs::symlink_metadata(&target)
         && meta.file_type().is_symlink()
     {
@@ -159,20 +163,14 @@ pub fn write_state_file_atomic(state_dir: &Path, state: &TelemetryState) -> std:
     }
 
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = state_dir.join(format!(
-        ".telemetry.json.tmp.{}.{nonce}",
-        std::process::id()
-    ));
-    let payload = serde_json::to_vec_pretty(state)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = dir.join(format!(".{filename}.tmp.{}.{nonce}", std::process::id()));
 
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(&payload)?;
-    file.write_all(b"\n")?;
+    file.write_all(payload)?;
     file.sync_all()?;
     drop(file);
 
@@ -181,6 +179,15 @@ pub fn write_state_file_atomic(state_dir: &Path, state: &TelemetryState) -> std:
         return Err(err);
     }
     Ok(())
+}
+
+/// Atomically persist `state` to `<state_dir>/telemetry.json` (`0700` dir, `0600` file,
+/// symlink-rejected, temp + `fsync` + `rename`).
+pub fn write_state_file_atomic(state_dir: &Path, state: &TelemetryState) -> std::io::Result<()> {
+    let mut payload = serde_json::to_vec_pretty(state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    payload.push(b'\n');
+    write_private_file_atomic(state_dir, TELEMETRY_STATE_FILENAME, &payload)
 }
 
 /// Load existing `telemetry.json` or mint and atomically persist a new UUIDv4 state.

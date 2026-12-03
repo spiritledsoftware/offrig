@@ -808,6 +808,7 @@ async fn cli_telemetry_commands_status_disable_reset_id_preview_and_doctor() {
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::write(&exe, b"bin").unwrap();
     let cfg_path = tmp.0.join("config.toml");
+    fs::write(&cfg_path, "").unwrap();
     let state_dir = tmp.0.join("state");
     let cache_dir = tmp.0.join("cache");
     let now = 1_750_000_000i64;
@@ -954,4 +955,279 @@ async fn cli_telemetry_commands_status_disable_reset_id_preview_and_doctor() {
     let chk = build_doctor_telemetry_check(Some(&exe), false, &mut |k| env.get(k).cloned());
     assert_eq!(chk.id, "telemetry");
     assert_eq!(chk.status, DoctorCheckStatus::Warn);
+}
+
+#[test]
+fn scrub_message_redacts_base64_encoded_runtime_secrets_and_midline_worker_panic() {
+    // Base64 of "super-secret-value-42" is "c3VwZXItc2VjcmV0LXZhbHVlLTQy"
+    let raw = "failed authenticating with payload c3VwZXItc2VjcmV0LXZhbHVlLTQy and raw super-secret-value-42";
+    let scrubbed = scrub_message(raw, &["super-secret-value-42"], None);
+    assert!(
+        !scrubbed.contains("super-secret-value-42"),
+        "raw secret leaked: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("c3VwZXItc2VjcmV0LXZhbHVlLTQy"),
+        "base64 secret leaked: {scrubbed}"
+    );
+
+    // Mid-line provider-wrapped `OFFRIGD_PANIC` markers (e.g. Docker / E2B stderr wrapping).
+    let docker_wrapped = "worker exited unexpectedly (stderr: OFFRIGD_PANIC location=/src/crates/offrigd/src/main.rs:88:5 msg=unexpected EOF on frame)";
+    let marker = parse_offrigd_panic_marker(docker_wrapped).expect("should parse mid-line panic");
+    assert_eq!(marker.file, "/src/crates/offrigd/src/main.rs");
+    assert_eq!(marker.line, 88);
+    assert_eq!(marker.col, 5);
+    assert_eq!(marker.message, "unexpected EOF on frame");
+
+    let e2b_wrapped = "command failed stderr=OFFRIGD_PANIC location=crates/offrigd/src/exec.rs:19:3 msg=boom (inner)";
+    let marker2 = parse_offrigd_panic_marker(e2b_wrapped).expect("should parse stderr= panic");
+    assert_eq!(marker2.file, "crates/offrigd/src/exec.rs");
+    assert_eq!(marker2.line, 19);
+    assert_eq!(marker2.col, 3);
+    assert_eq!(marker2.message, "boom (inner)");
+}
+
+#[test]
+fn first_run_tty_notice_grace_period_and_non_tty_default() {
+    let tmp = TempDir::new("tty-notice");
+    let exe = tmp.0.join("local/bin/offrig");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"bin").unwrap();
+    let cfg_path = tmp.0.join("config.toml");
+    fs::write(&cfg_path, "").unwrap();
+    let state_dir = tmp.0.join("state");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+
+    let env = BTreeMap::from([
+        (
+            ENV_OFFRIG_CONFIG.to_string(),
+            cfg_path.display().to_string(),
+        ),
+        (ENV_STATE_DIR.to_string(), state_dir.display().to_string()),
+        (
+            "OFFRIG_CACHE_DIR".to_string(),
+            cache_dir.display().to_string(),
+        ),
+        (
+            ENV_TELEMETRY_POSTHOG_API_KEY.to_string(),
+            TEST_PH_KEY.to_string(),
+        ),
+        (
+            ENV_TELEMETRY_POSTHOG_HOST.to_string(),
+            "https://us.i.posthog.com".to_string(),
+        ),
+    ]);
+
+    // 1. Non-TTY non-CI invocation spools immediately and defers notice (`notice_shown_at_unix: None`).
+    let non_tty_ctx = CliTelemetryContext {
+        command: "rig.ls",
+        json_mode: "summary",
+        isolated: None,
+        ro: None,
+        usage_eligible: true,
+        notice_eligible: false,
+        hard_excluded: false,
+        is_tty: false,
+    };
+    let notice = finish_cli_telemetry_with_env(
+        &non_tty_ctx,
+        0,
+        false,
+        12,
+        &CliExecutionMetadata::default(),
+        &exe,
+        false,
+        now,
+        false,
+        |k| env.get(k).cloned(),
+    );
+    assert!(notice.is_none(), "non-TTY run must not print notice");
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 1);
+    let st_after_non_tty = read_state_file_readonly(&state_dir.join(TELEMETRY_STATE_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert!(
+        st_after_non_tty.notice_shown_at_unix.is_none(),
+        "non-TTY run must leave notice_shown_at_unix unset"
+    );
+
+    // 2. First interactive TTY run prints the 2-line notice, persists `notice_shown_at_unix`,
+    //    and applies the grace period (spools zero new events).
+    let tty_ctx = CliTelemetryContext {
+        command: "run",
+        json_mode: "none",
+        isolated: Some(false),
+        ro: Some(false),
+        usage_eligible: true,
+        notice_eligible: true,
+        hard_excluded: false,
+        is_tty: true,
+    };
+    let notice1 = finish_cli_telemetry_with_env(
+        &tty_ctx,
+        0,
+        false,
+        50,
+        &CliExecutionMetadata::default(),
+        &exe,
+        false,
+        now + 10,
+        false,
+        |k| env.get(k).cloned(),
+    );
+    assert_eq!(notice1, Some(FIRST_RUN_TTY_NOTICE));
+    assert_eq!(
+        read_spool_pending_count_readonly(&cache_dir),
+        1,
+        "first TTY notice run must not spool an event (grace period)"
+    );
+    let st_after_notice = read_state_file_readonly(&state_dir.join(TELEMETRY_STATE_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_after_notice.notice_shown_at_unix, Some(now + 10));
+    assert_eq!(st_after_notice.anonymous_id, st_after_non_tty.anonymous_id);
+
+    // 3. Subsequent interactive TTY run spools `cli_command_completed` and does not reprint notice.
+    let notice2 = finish_cli_telemetry_with_env(
+        &tty_ctx,
+        0,
+        false,
+        65,
+        &CliExecutionMetadata::default(),
+        &exe,
+        false,
+        now + 20,
+        false,
+        |k| env.get(k).cloned(),
+    );
+    assert!(notice2.is_none(), "second TTY run must not reprint notice");
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 2);
+}
+
+#[test]
+fn spool_enforces_256_kib_byte_cap_and_drops_16_kib_single_items() {
+    let tmp = TempDir::new("spool-byte-caps");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+
+    // 1. Single item > 16 KiB is dropped on append.
+    let huge = SpoolRecord::Posthog {
+        queued_at_unix: now,
+        event: serde_json::json!({"blob": "x".repeat(MAX_SINGLE_EVENT_BYTES + 128)}),
+    };
+    let append_res = append_spool_record(&cache_dir, &huge, now).unwrap();
+    assert!(!append_res.appended, ">16 KiB record must be dropped");
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
+
+    // 2. Total bytes > 256 KiB evicts oldest PostHog records first while preserving Sentry records.
+    let mut records = Vec::new();
+    for i in 0..4 {
+        records.push(SpoolRecord::Sentry {
+            queued_at_unix: now - 100,
+            event_id: format!("sentry-{i:02}"),
+            event: serde_json::json!({"blob": "s".repeat(2_000), "i": i}),
+        });
+    }
+    // 40 * ~8 KiB = ~320 KiB > 256 KiB (well under 200-event count cap).
+    for i in 0..40 {
+        records.push(SpoolRecord::Posthog {
+            queued_at_unix: now - 50,
+            event: serde_json::json!({"blob": "p".repeat(8_000), "i": i}),
+        });
+    }
+
+    let compacted = compact_records(records, now);
+    let total_bytes: usize = compacted
+        .iter()
+        .map(|r| serde_json::to_vec(r).unwrap().len() + 1)
+        .sum();
+    assert!(
+        total_bytes <= MAX_SPOOL_BYTES,
+        "compacted bytes {total_bytes} exceeded {MAX_SPOOL_BYTES}"
+    );
+    let sentry_count = compacted.iter().filter(|r| r.is_sentry()).count();
+    assert_eq!(
+        sentry_count, 4,
+        "all Sentry records must survive 256 KiB cap"
+    );
+    assert!(
+        compacted.len() < 44,
+        "oldest PostHog records must be evicted under 256 KiB cap"
+    );
+}
+
+#[tokio::test]
+async fn drain_spool_skips_when_flock_is_held() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new("flock-contention");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+
+    append_spool_record(
+        &cache_dir,
+        &SpoolRecord::Posthog {
+            queued_at_unix: now,
+            event: serde_json::json!({"event": "cli_command_completed"}),
+        },
+        now,
+    )
+    .unwrap();
+
+    // Hold exclusive flock on `telemetry-flush.lock` simulating another active flusher.
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path(&cache_dir))
+        .unwrap();
+    rustix::fs::flock(
+        &lock_file,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+
+    let sink = FakeTelemetrySink::new(SinkOutcome::Sent, SinkOutcome::Sent);
+    let decision = ConsentDecision {
+        enabled: true,
+        usage_enabled: true,
+        errors_enabled: true,
+        reason: "enabled",
+        endpoints: ResolvedEndpoints {
+            posthog: Some(PostHogEndpoint {
+                host: "https://us.i.posthog.com".to_string(),
+                api_key: TEST_PH_KEY.to_string(),
+            }),
+            sentry: None,
+            flush_timeout_secs: 3,
+            runtime_override_active: true,
+            compile_time_configured: CompileTimeConfigured {
+                posthog: false,
+                sentry: false,
+            },
+            warnings: vec![],
+        },
+        install_origin: InstallOrigin::Standalone,
+        warnings: vec![],
+    };
+
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now).await;
+    assert_eq!(
+        sink.posthog_batches.lock().unwrap().len(),
+        0,
+        "contended drain must not call sink"
+    );
+    assert_eq!(
+        read_spool_pending_count_readonly(&cache_dir),
+        1,
+        "contended drain must leave spool untouched"
+    );
+
+    drop(lock_file);
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now).await;
+    assert_eq!(sink.posthog_batches.lock().unwrap().len(), 1);
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
 }

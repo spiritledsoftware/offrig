@@ -39,11 +39,11 @@ Primary-source findings verified on 2026-12-03 to ground privacy-respecting erro
 ## 2. `sentry` Crate vs. Direct HTTP + `panic = "abort"` / `strip = "symbols"`
 
 - **`sentry` crate (`0.49.6` on crates.io & `getsentry/sentry-rust`):**
-  - **MSRV blocker:** `sentry 0.49.6` declares `rust-version = "1.89"`, which exceeds `offrig`'s workspace MSRV (`rust-version = "1.88"` in [Cargo.toml](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/Cargo.toml#L12)).
+  - **MSRV blocker:** `sentry 0.49.6` declares `rust-version = "1.89"`, which exceeds `offrig`'s workspace MSRV (`rust-version = "1.88"` in [`Cargo.toml`](../../Cargo.toml)).
   - **Dependency footprint:** `default` features enable `backtrace`, `contexts`, `debug-images`, `logs`, `metrics`, `panic`, `transport` (`reqwest` + `native-tls`), and `release-health`. `sentry-rust 0.49.6` `Cargo.lock` also resolves `rustls` with `aws-lc-rs` / `aws-lc-sys` (`cc` C build dependency).
-  - **Direct HTTP advantage:** [crates/offrig/Cargo.toml](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/crates/offrig/Cargo.toml) already depends on `reqwest` (`rustls-no-provider`, `json`, `stream`, `http2`), `rustls` (`ring`), `serde_json`, `time`, and `tokio`, so direct Envelope submission adds zero new TLS/HTTP/C dependencies.
+  - **Direct HTTP advantage:** [`crates/offrig/Cargo.toml`](../../crates/offrig/Cargo.toml) already depends on `reqwest` (`rustls-no-provider`, `json`, `stream`, `http2`), `rustls` (`ring`), `serde_json`, `time`, and `tokio`, so direct Envelope submission adds zero new TLS/HTTP/C dependencies.
 - **`std::panic::set_hook` with `panic = "abort"` (`doc.rust-lang.org/std/panic/fn.set_hook.html`):**
-  - [Cargo.toml](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/Cargo.toml#L59-L63) sets `opt-level = "z"`, `lto = "thin"`, `strip = "symbols"`, and `panic = "abort"` in `[profile.release]`.
+  - [`Cargo.toml`](../../Cargo.toml) sets `opt-level = "z"`, `lto = "thin"`, `strip = "symbols"`, and `panic = "abort"` in `[profile.release]`.
   - Rust's `std::panic::set_hook` runs **before** the panic runtime (both unwinding and aborting), so a custom panic hook **does** execute under `panic = "abort"`.
 - **Effect of `strip = "symbols"` + `opt-level = "z"`:**
   - **`std::backtrace::Backtrace`:** `std::backtrace` documents that filenames and line numbers on most platforms require debug info; with `strip = "symbols"`, `Backtrace` captures raw instruction pointers only and renders frames as `<unknown>` / raw addresses without symbol names, files, or lines.
@@ -99,7 +99,7 @@ Primary-source findings verified on 2026-12-03 to ground privacy-respecting erro
 ## 5. `posthog-js` & `@sentry/browser` on Static Astro 7 + Starlight (`site/`)
 
 - **Navigation model in `site/`:**
-  - [site/package.json](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/site/package.json) uses `astro ^7.4.14` and `@astrojs/starlight ^0.43.2`; [site/astro.config.mjs](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/site/astro.config.mjs) sets `output: "static"` with **no** `<ClientRouter />` or `ViewTransitions` anywhere in `site/src/`.
+  - [`site/package.json`](../../site/package.json) uses `astro ^7.4.14` and `@astrojs/starlight ^0.43.2`; [`site/astro.config.mjs`](../../site/astro.config.mjs) sets `output: "static"` with **no** `<ClientRouter />` or `ViewTransitions` anywhere in `site/src/`.
   - Therefore `site/` uses standard MPA full-page loads—pageview capture on initial load works cleanly without SPA route-change listeners.
 - **`posthog-js` cookieless / minimal-privacy configuration (`posthog.com/docs/libraries/js/config`):**
   - `persistence: 'memory'` — keeps state strictly in page RAM for the current page load (no cookies, `localStorage`, or `sessionStorage`).
@@ -122,4 +122,4 @@ Primary-source findings verified on 2026-12-03 to ground privacy-respecting erro
 - Rust stdlib & Cargo: `doc.rust-lang.org/std/panic/fn.set_hook.html`, `doc.rust-lang.org/std/backtrace/`, `doc.rust-lang.org/cargo/reference/unstable.html` (`--remap-path-prefix`, `trim-paths` stabilized in Cargo 1.101)
 - PostHog Capture API & `posthog-js`: `posthog.com/docs/api/capture`, `posthog.com/docs/api/overview`, `posthog.com/docs/libraries/js/config`
 - Console Do Not Track & W3C GPC: `donottrack.sh`, `w3c.github.io/gpc/`
-- Local workspace files: [Cargo.toml](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/Cargo.toml), [crates/offrig/Cargo.toml](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/crates/offrig/Cargo.toml), [site/astro.config.mjs](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/site/astro.config.mjs), [site/package.json](file:///Users/ianpascoe/.worktrees/offrig/t3-26fb5e57-564370551acf27c6/site/package.json)
+- Local workspace files: [`Cargo.toml`](../../Cargo.toml), [`crates/offrig/Cargo.toml`](../../crates/offrig/Cargo.toml), [`site/astro.config.mjs`](../../site/astro.config.mjs), [`site/package.json`](../../site/package.json)

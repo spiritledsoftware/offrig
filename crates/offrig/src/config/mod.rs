@@ -1584,6 +1584,28 @@ impl Default for ResolvedTelemetryConfig {
     }
 }
 
+impl ResolvedTelemetryConfig {
+    /// Normalize raw optional `[telemetry]` fields into consistent effective channel flags.
+    pub fn from_raw(enabled: Option<bool>, usage: Option<bool>, errors: Option<bool>) -> Self {
+        let enabled_flag = enabled.unwrap_or(true);
+        let usage_flag = if enabled_flag {
+            usage.unwrap_or(true)
+        } else {
+            false
+        };
+        let errors_flag = if enabled_flag {
+            errors.unwrap_or(true)
+        } else {
+            false
+        };
+        Self {
+            enabled: enabled_flag && (usage_flag || errors_flag),
+            usage: usage_flag,
+            errors: errors_flag,
+        }
+    }
+}
+
 /// Fully merged and validated configuration for a **Worktree**.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
@@ -3840,22 +3862,11 @@ impl ConfigLayerMerger {
             self.update.notify = notify.into_inner();
         }
         if let Some(tel) = cfg.telemetry {
-            let enabled = tel.enabled.map(Spanned::into_inner).unwrap_or(true);
-            let usage = if enabled {
-                tel.usage.map(Spanned::into_inner).unwrap_or(true)
-            } else {
-                false
-            };
-            let errors = if enabled {
-                tel.errors.map(Spanned::into_inner).unwrap_or(true)
-            } else {
-                false
-            };
-            self.telemetry = ResolvedTelemetryConfig {
-                enabled: enabled && (usage || errors),
-                usage,
-                errors,
-            };
+            self.telemetry = ResolvedTelemetryConfig::from_raw(
+                tel.enabled.map(Spanned::into_inner),
+                tel.usage.map(Spanned::into_inner),
+                tel.errors.map(Spanned::into_inner),
+            );
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(

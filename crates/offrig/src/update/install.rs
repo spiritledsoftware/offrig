@@ -85,20 +85,22 @@ where
 }
 
 /// Returns `true` when running as root (`euid == 0`) against a `SUDO_USER` session or a
-/// non-root-owned cache root directory.
-pub(crate) fn violates_sudo_cache_boundary<F>(
-    cache_root: &Path,
+/// non-root-owned directory (used for both cache and XDG state directories).
+pub(crate) fn violates_sudo_dir_boundary<F>(
+    dir: &Path,
     euid_is_root: bool,
     env_lookup: &mut F,
 ) -> bool
 where
     F: FnMut(&str) -> Option<String>,
 {
-    crate::product_telemetry::consent::violates_sudo_dir_boundary(
-        cache_root,
-        euid_is_root,
-        env_lookup,
-    )
+    if !euid_is_root {
+        return false;
+    }
+    if env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    fs::metadata(dir).ok().is_some_and(|m| m.uid() != 0)
 }
 
 /// Open a symlink-checked `0o600` lockfile and acquire a non-blocking exclusive `flock`.
@@ -143,7 +145,7 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     if let Some(cache_root) = resolve_cache_root_from_lookup(env_lookup)
-        && !violates_sudo_cache_boundary(&cache_root, euid_is_root, env_lookup)
+        && !violates_sudo_dir_boundary(&cache_root, euid_is_root, env_lookup)
     {
         return Ok(cache_root);
     }

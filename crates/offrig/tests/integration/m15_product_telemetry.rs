@@ -106,7 +106,8 @@ async fn cli_subprocesses_spool_flush_disable_and_respect_offline_doctor() {
         c
     };
 
-    // 1. `offrig doctor --offline --json` must not create state/cache dirs or send HTTP.
+    // 1. `offrig doctor --offline --json`, `offrig telemetry status`, and `offrig telemetry preview`
+    //    must not create state/cache dirs or send HTTP even when telemetry is active.
     let doc_out = base_cmd()
         .args(["doctor", "--offline", "--json"])
         .output()
@@ -117,6 +118,37 @@ async fn cli_subprocesses_spool_flush_disable_and_respect_offline_doctor() {
     assert!(ws.iter().any(|c| c["id"] == "telemetry"));
     assert!(!state_dir.exists());
     assert!(!cache_dir.exists());
+    assert!(captured.lock().unwrap().is_empty());
+
+    let status_out = base_cmd()
+        .args(["telemetry", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(status_out.status.success());
+    assert!(
+        !state_dir.exists(),
+        "`telemetry status` must not create state dir"
+    );
+    assert!(
+        !cache_dir.exists(),
+        "`telemetry status` must not create cache dir"
+    );
+
+    let preview_out = base_cmd()
+        .args(["telemetry", "preview", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(preview_out.status.success());
+    assert!(
+        !state_dir.exists(),
+        "`telemetry preview` must not create state dir"
+    );
+    assert!(
+        !cache_dir.exists(),
+        "`telemetry preview` must not create cache dir"
+    );
     assert!(captured.lock().unwrap().is_empty());
 
     // 2. Normal command (`offrig rig ls --json`) spools one `cli_command_completed` event.
@@ -175,4 +207,72 @@ async fn cli_subprocesses_spool_flush_disable_and_respect_offline_doctor() {
     assert!(!cache_dir.join("telemetry-queue.jsonl").exists());
 
     server.abort();
+}
+
+#[tokio::test]
+async fn telemetry_flush_honors_timeout_and_preserves_spool_on_stalled_server() {
+    let bin = env!("CARGO_BIN_EXE_offrig");
+    let tmp = TempDir::new("flush-timeout");
+    let cfg_path = tmp.0.join("config.toml");
+    let state_dir = tmp.0.join("state");
+    let cache_dir = tmp.0.join("cache");
+
+    // Loopback server that accepts TCP connections and intentionally stalls without replying.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stalled_server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let base_cmd = || {
+        let mut c = Command::new(bin);
+        c.env_clear()
+            .env("HOME", &tmp.0)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("OFFRIG_CONFIG", &cfg_path)
+            .env("OFFRIG_STATE_DIR", &state_dir)
+            .env("OFFRIG_CACHE_DIR", &cache_dir)
+            .env("OFFRIG_NO_UPDATE_NOTIFIER", "1")
+            .env("OFFRIG_TELEMETRY", "1")
+            .env("OFFRIG_TELEMETRY_POSTHOG_HOST", format!("http://{addr}"))
+            .env("OFFRIG_TELEMETRY_POSTHOG_API_KEY", "phc_timeout_test_123")
+            .env("OFFRIG_TELEMETRY_FLUSH_TIMEOUT_SECS", "1")
+            .env("OFFRIG_NO_TELEMETRY_FLUSH", "1");
+        c
+    };
+
+    // Spool one event first.
+    let rig_out = base_cmd()
+        .args(["rig", "ls", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(rig_out.status.success());
+    assert!(cache_dir.join("telemetry-queue.jsonl").exists());
+
+    // `--flush` must time out promptly (~1s, well under 5s), exit 0 silently, and preserve spool.
+    let started = std::time::Instant::now();
+    let flush_out = base_cmd()
+        .args(["telemetry", "--flush"])
+        .output()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(flush_out.status.success());
+    assert!(flush_out.stdout.is_empty());
+    assert!(flush_out.stderr.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "flush took {elapsed:?}, expected ~1s timeout"
+    );
+    assert!(
+        cache_dir.join("telemetry-queue.jsonl").exists(),
+        "stalled flush must preserve queued event for retry"
+    );
+
+    stalled_server.abort();
 }
