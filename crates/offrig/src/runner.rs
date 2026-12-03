@@ -402,6 +402,32 @@ pub fn shell_args_to_run_args(args: &ShellArgs) -> RunArgs {
     }
 }
 
+/// Execute `offrig sync pull` directly against any `Provider` (`--no-daemon` or tests),
+/// routing progress and warnings through a caller-supplied [`ExecutionSink`].
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_pull_with_provider_and_sink(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    rig: &str,
+    provider_env: ProviderRuntimeEnv,
+    pull_globs: Vec<String>,
+    conflict_policy: SyncConflictPolicy,
+    quiet: bool,
+    sink: &mut dyn ExecutionSink,
+) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
+    let req = DaemonSyncPullRequest {
+        layout: layout.clone(),
+        config: cfg.clone(),
+        rig: rig.to_string(),
+        provider_env,
+        pull_globs,
+        conflict_policy,
+        quiet,
+    };
+    execute_sync_pull_core(provider, None, req, sink).await
+}
+
 /// Execute `offrig sync pull` directly against any `Provider` (`--no-daemon` or tests).
 pub async fn sync_pull_with_provider(
     provider: &dyn Provider,
@@ -412,19 +438,20 @@ pub async fn sync_pull_with_provider(
     conflict_policy: SyncConflictPolicy,
     quiet: bool,
 ) -> Result<(String, WritebackStats), OffrigError> {
-    let req = DaemonSyncPullRequest {
-        layout: layout.clone(),
-        config: cfg.clone(),
-        rig: rig.to_string(),
-        provider_env: ProviderRuntimeEnv::from_process_env(),
+    let mut sink = LocalTerminalSink::new(None, rig, &[], quiet, quiet, None);
+    sync_pull_with_provider_and_sink(
+        provider,
+        cfg,
+        layout,
+        rig,
+        ProviderRuntimeEnv::from_process_env(),
         pull_globs,
         conflict_policy,
         quiet,
-    };
-    let mut sink = LocalTerminalSink::new(None, rig, &[], quiet, quiet, None);
-    execute_sync_pull_core(provider, None, req, &mut sink)
-        .await
-        .map_err(|e| e.error)
+        &mut sink,
+    )
+    .await
+    .map_err(|e| e.error)
 }
 
 /// Core direct (`--no-daemon`) **Run** engine accepting an already-loaded `ResolvedConfig`
@@ -621,21 +648,20 @@ pub async fn run_via_daemon_stream_tracked(
     finalize_tracked_run(inner, &secret_values)
 }
 
-async fn execute_daemon_stream_inner(
+/// Proxy a **Run** over an already-connected `daemon.sock` stream using a caller-supplied
+/// [`ExecutionSink`] and [`RunInputControl`] channel (shared between CLI `LocalTerminalSink`
+/// and `offrig mcp`).
+pub async fn run_via_daemon_stream_with_sink(
     stream: UnixStream,
-    args: &RunArgs,
     req: DaemonRunRequest,
-    io_cfg: RunIoConfig,
+    mut input_rx: mpsc::Receiver<RunInputControl>,
     git_provider: Arc<dyn GitCredentialProvider>,
-) -> InnerRunOutcome {
+    sink: &mut dyn ExecutionSink,
+) -> (
+    Result<Result<RunExecutionResult, Box<CoreRunError>>, OffrigError>,
+    bool,
+) {
     let limits = ProtocolLimits::from_env().unwrap_or_default();
-    let use_pty = req.pty.is_some();
-    let effective_rig = req.rig.clone();
-    let cmd = req.cmd.clone();
-    let quiet = req.quiet;
-    let suppress_progress = req.suppress_progress;
-    let stdin_closed = req.stdin_closed;
-
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
 
@@ -644,22 +670,9 @@ async fn execute_daemon_stream_inner(
         if let Err(err) =
             write_ipc_control(&mut *w, &DaemonRequest::Run(Box::new(req)), &limits).await
         {
-            return InnerRunOutcome {
-                result: Err(err),
-                remote_command_started: false,
-                daemon_disconnected: true,
-            };
+            return (Err(err), true);
         }
     }
-
-    let (input_tx, mut input_rx) = mpsc::channel::<RunInputControl>(32);
-    let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
-        io_cfg,
-        stdin_closed,
-        use_pty,
-        print_signal_notice: !quiet,
-        input_tx,
-    });
 
     let writer_for_ctl = Arc::clone(&writer);
     let ctl_limits = limits.clone();
@@ -703,14 +716,6 @@ async fn execute_daemon_stream_inner(
         }
     });
 
-    let mut sink = LocalTerminalSink::new(
-        args.json,
-        &effective_rig,
-        &cmd,
-        quiet,
-        suppress_progress,
-        Some(deferred_input),
-    );
     let mut outcome: Option<Result<RunExecutionResult, Box<CoreRunError>>> = None;
     let mut git_tasks = tokio::task::JoinSet::new();
 
@@ -815,35 +820,17 @@ async fn execute_daemon_stream_inner(
     }
     .await;
 
-    sink.deactivate_input();
     forward_task.abort();
     git_tasks.abort_all();
-    let remote_command_started = sink.remote_command_started;
-    let finish_res = sink.finish_streams();
 
     if let Err(err) = loop_res {
-        return InnerRunOutcome {
-            result: Err(err),
-            remote_command_started,
-            daemon_disconnected: false,
-        };
-    }
-    if let Err(err) = finish_res {
-        return InnerRunOutcome {
-            result: Err(err),
-            remote_command_started,
-            daemon_disconnected: false,
-        };
+        return (Err(err), false);
     }
 
     match outcome {
-        Some(final_res) => InnerRunOutcome {
-            result: Ok(final_res),
-            remote_command_started,
-            daemon_disconnected: false,
-        },
-        None => InnerRunOutcome {
-            result: Ok(Err(Box::new(CoreRunError {
+        Some(final_res) => (Ok(final_res), false),
+        None => (
+            Ok(Err(Box::new(CoreRunError {
                 error: OffrigError::Sync(
                     "Local daemon disconnected before RunFinished was received".to_string(),
                 ),
@@ -855,42 +842,112 @@ async fn execute_daemon_stream_inner(
                 stderr: String::new(),
                 remote_exit_code: None,
             }))),
-            remote_command_started,
-            daemon_disconnected: true,
-        },
+            true,
+        ),
     }
 }
 
-/// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream.
-pub async fn sync_pull_via_daemon_stream(
+async fn execute_daemon_stream_inner(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Arc<dyn GitCredentialProvider>,
+) -> InnerRunOutcome {
+    let use_pty = req.pty.is_some();
+    let effective_rig = req.rig.clone();
+    let cmd = req.cmd.clone();
+    let quiet = req.quiet;
+    let suppress_progress = req.suppress_progress;
+    let stdin_closed = req.stdin_closed;
+
+    let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+    let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
+        io_cfg,
+        stdin_closed,
+        use_pty,
+        print_signal_notice: !quiet,
+        input_tx,
+    });
+
+    let mut sink = LocalTerminalSink::new(
+        args.json,
+        &effective_rig,
+        &cmd,
+        quiet,
+        suppress_progress,
+        Some(deferred_input),
+    );
+    let (res, daemon_disconnected) =
+        run_via_daemon_stream_with_sink(stream, req, input_rx, git_provider, &mut sink).await;
+
+    sink.deactivate_input();
+    let remote_command_started = sink.remote_command_started;
+    let finish_res = sink.finish_streams();
+
+    if let Err(err) = res {
+        return InnerRunOutcome {
+            result: Err(err),
+            remote_command_started,
+            daemon_disconnected,
+        };
+    }
+    if let Err(err) = finish_res {
+        return InnerRunOutcome {
+            result: Err(err),
+            remote_command_started,
+            daemon_disconnected,
+        };
+    }
+
+    InnerRunOutcome {
+        result: res,
+        remote_command_started,
+        daemon_disconnected,
+    }
+}
+
+/// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream, routing progress
+/// and warnings through a caller-supplied [`ExecutionSink`].
+pub async fn sync_pull_via_daemon_stream_with_sink(
     mut stream: UnixStream,
     req: DaemonSyncPullRequest,
-) -> Result<(String, WritebackStats), OffrigError> {
+    sink: &mut dyn ExecutionSink,
+) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
     let limits = ProtocolLimits::from_env().unwrap_or_default();
-    let quiet = req.quiet;
+    let early_err = |error: OffrigError| {
+        Box::new(CoreSyncPullError {
+            error,
+            sandbox: None,
+            writeback: None,
+        })
+    };
     write_ipc_control(
         &mut stream,
         &DaemonRequest::SyncPull(Box::new(req)),
         &limits,
     )
-    .await?;
+    .await
+    .map_err(early_err)?;
 
-    while let Some((kind, payload)) = read_ipc_envelope(&mut stream, &limits).await? {
+    while let Some((kind, payload)) = read_ipc_envelope(&mut stream, &limits)
+        .await
+        .map_err(early_err)?
+    {
         if kind != IPC_KIND_CONTROL {
             continue;
         }
-        let ev: DaemonEvent = rmp_serde::from_slice(&payload)
-            .map_err(|err| OffrigError::Sync(format!("malformed DaemonEvent frame: {err}")))?;
+        let ev: DaemonEvent = rmp_serde::from_slice(&payload).map_err(|err| {
+            early_err(OffrigError::Sync(format!(
+                "malformed DaemonEvent frame: {err}"
+            )))
+        })?;
         match ev {
             DaemonEvent::Progress { event } => {
-                if !quiet {
-                    eprintln!("{}", render_progress_event(&event));
-                }
+                sink.progress(event).await.map_err(early_err)?;
             }
             DaemonEvent::Warning { message } => {
-                if !quiet {
-                    eprintln!("offrig: warning: {message}");
-                }
+                sink.warning(message).await.map_err(early_err)?;
             }
             DaemonEvent::SyncPullFinished { sandbox, writeback } => {
                 return Ok((sandbox, writeback));
@@ -898,24 +955,46 @@ pub async fn sync_pull_via_daemon_stream(
             DaemonEvent::Error {
                 kind,
                 message,
+                sandbox,
                 writeback,
                 remote_exit_code,
                 ..
             } => {
-                return Err(reconstruct_ipc_error(
+                let err = reconstruct_ipc_error(
                     kind,
                     message,
-                    writeback.map(|w| w.conflicts).unwrap_or_default(),
+                    writeback
+                        .as_ref()
+                        .map(|w| w.conflicts.clone())
+                        .unwrap_or_default(),
                     remote_exit_code,
-                ));
+                );
+                return Err(Box::new(CoreSyncPullError {
+                    error: err,
+                    sandbox,
+                    writeback,
+                }));
             }
             _ => {}
         }
     }
 
-    Err(OffrigError::Sync(
+    Err(early_err(OffrigError::Sync(
         "Local daemon disconnected before SyncPullFinished was received".to_string(),
-    ))
+    )))
+}
+
+/// Proxy `offrig sync pull` over an already-connected `daemon.sock` stream.
+pub async fn sync_pull_via_daemon_stream(
+    stream: UnixStream,
+    req: DaemonSyncPullRequest,
+) -> Result<(String, WritebackStats), OffrigError> {
+    let quiet = req.quiet;
+    let rig = req.rig.clone();
+    let mut sink = LocalTerminalSink::new(None, &rig, &[], quiet, quiet, None);
+    sync_pull_via_daemon_stream_with_sink(stream, req, &mut sink)
+        .await
+        .map_err(|e| e.error)
 }
 
 fn reconstruct_ipc_error(

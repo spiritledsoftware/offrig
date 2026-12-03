@@ -16,6 +16,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`../research/m3-daemon-and-sync-crates.md`](../research/m3-daemon-and-sync-crates.md) | `rustix` `flock` portability, `notify` 8.2.x MSRV/APIs, `ignore::gitignore` top-down matching gotchas, Git `repositoryformatversion` / `[extensions]` rules |
 | [`../research/m4a-ssh-rig-and-nested-docker.md`](../research/m4a-ssh-rig-and-nested-docker.md) | `toml_edit` 0.25 MSRV, OpenSSH `-W` / `ControlPath` 104-byte cap, `bollard` 0.21.1 version negotiation & Podman compat, Docker APT packages, DinD/host-socket bridging |
 | [`../research/m6-shims-doctor-and-release.md`](../research/m6-shims-doctor-and-release.md) | `sysinfo` 0.38 / `sha2` 0.11 MSRV (`1.88`), `aws-lc-sys` Linux `musl` build deps, `spiritledsoftware` release & `homebrew-tap` conventions |
+| [`../research/mcp-server-and-skill.md`](../research/mcp-server-and-skill.md) | MCP `2025-11-25` / `2025-06-18` stdio spec, vendored JSON Schema conformance via dev-only `jsonschema`, Agent Skills standard & `offrig skill` embedding |
 
 ## Scope
 
@@ -61,8 +62,10 @@ crates/
 └── offrig/            Local CLI + Local daemon binary (darwin & linux).
     └── src/
         ├── cli/       Argument parsing, implicit run dispatch, output formatting, shims
+        ├── commands/  Management subcommands (`snap`, `sandbox`, `rig`, `doctor`, `status`, `init`, `skill`)
         ├── config/    Strict schema, ~/.config/offrig + offrig.toml + offrig.local.toml override resolver
         ├── daemon/    Unix socket IPC, atomic lockfile auto-start, FSEvents/inotify watcher
+        ├── mcp/       Built-in stdio MCP JSON-RPC 2.0 server, 19 `offrig_*` tools, bounded capture
         ├── provider/  Provider seam + DockerProvider (local & ssh) + DaytonaProvider
         ├── sync/      BLAKE3 index, Remote-only paths, .git worktree synthesizer, conflict guard
         ├── secrets/   Local-only env/file/cmd resolvers and ephemeral git credential handler
@@ -88,7 +91,7 @@ Each major seam hides substantial machinery behind a narrow interface and has at
 
 - **Direct offload:** `offrig [flags] <cmd...>` offloads `<cmd...>` directly whenever `<cmd>` is not a reserved subcommand. Near-miss built-in subcommand typos fail fast with exit `125` unless `--` or `run` is used.
 - **Unambiguous offload (recommended for agents and scripts):** `offrig [flags] -- <cmd...>` or `offrig run [flags] <cmd...>`.
-- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `version`.
+- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `mcp`, `skill`, `version`.
 
 Key **Run** flags:
 - `--rig <name>` — target **Rig** (defaults to `default_rig` or repo override)
@@ -110,6 +113,8 @@ Management subcommands:
 - `offrig daemon <start | stop | status>` — control the **Local daemon**
 - `offrig doctor [--rig <name> | --all] [--offline] [--json]` — read-only workstation, `libexec/` sidecar SHA-256, and **Rig** diagnostics
 - `offrig shim <install | remove | ls | env>` — manage opt-in load-aware PATH **Shims**
+- `offrig mcp [--cwd <PATH>] [--rig <NAME>] [--no-daemon] [--read-only]` — run the built-in stdio MCP server exposing 19 `offrig_*` tools ([ADR-0021](../adr/0021-mcp-stdio-server-security-boundary-and-agent-skill.md))
+- `offrig skill <install | remove | show | status>` — install, inspect, and manage the bundled `offrig` coding-agent skill (also installable from GitHub via `npx skills add spiritledsoftware/offrig`)
 - `offrig init` — scaffold `offrig.toml` from detected `mise.toml` and lockfiles
 
 ### Exit Codes
@@ -146,7 +151,7 @@ Tracked as GitHub Issues in `spiritledsoftware/offrig`:
 3. **Cold Snapshot Store (S3 / R2 / OCI Registry push & pull)** ([`#29`](https://github.com/spiritledsoftware/offrig/issues/29)) — behind `SnapshotStore`
 4. **Native `containerd` + `btrfs`/`zfs` host runtime** ([`#30`](https://github.com/spiritledsoftware/offrig/issues/30)) — sub-second block-level CoW on dedicated Linux VMs
 5. **MicroVM isolation runtime (`microsandbox` / Firecracker / Kata)** ([`#31`](https://github.com/spiritledsoftware/offrig/issues/31)) — KVM hosts and untrusted workloads
-6. **Built-in MCP server (`offrig mcp`)** ([`#32`](https://github.com/spiritledsoftware/offrig/issues/32)) — structured agent tool invocation
+6. ~~**Built-in MCP server (`offrig mcp`)**~~ ([`#32`](https://github.com/spiritledsoftware/offrig/issues/32), shipped in [ADR-0021](../adr/0021-mcp-stdio-server-security-boundary-and-agent-skill.md)) — structured stdio MCP server (`offrig mcp`) and bundled agent skill (`offrig skill`)
 7. **Additional environment formats (`devcontainer.json` & Nix flakes)** ([`#33`](https://github.com/spiritledsoftware/offrig/issues/33)) — Environment adapters
 8. **Continuous live bidirectional sync mode** ([`#34`](https://github.com/spiritledsoftware/offrig/issues/34)) — long-running remote file watchers
 9. **Read-only virtual/FUSE access for oversized datasets** ([`#35`](https://github.com/spiritledsoftware/offrig/issues/35)) — on-demand dataset access outside `/workspace`

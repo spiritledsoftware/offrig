@@ -966,6 +966,25 @@ impl ProviderRuntimeEnv {
         }
     }
 
+    /// Return all resolved memory-only **Provider** credential values for output/error redaction.
+    pub fn secret_values(&self) -> Vec<&str> {
+        [
+            self.daytona_api_key.as_ref(),
+            self.boat_api_key.as_ref(),
+            self.cloudflare_token.as_ref(),
+            self.cloudflare_cf_access_client_id.as_ref(),
+            self.cloudflare_cf_access_client_secret.as_ref(),
+            self.modal_token_id.as_ref(),
+            self.modal_token_secret.as_ref(),
+            self.e2b_api_key.as_ref(),
+            self.sprites_token.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(SecretValue::expose)
+        .collect()
+    }
+
     /// Snapshot caller env fallbacks and, when `rig` uses `daytona`, `boat`, or `cloudflare`,
     /// resolve its local credentials via [`LocalSecretResolver`] so the detached **Local daemon**
     /// never depends on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`,

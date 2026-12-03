@@ -30,7 +30,7 @@ Every flag before the command (or before `--`) belongs to `offrig`; every token 
 offrig --rig box --json --report-file /tmp/run.json -- cargo test -- --nocapture
 ```
 
-Use `--` whenever the target command starts with a reserved subcommand name (`run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `version`).
+Use `--` whenever the target command starts with a reserved subcommand name (`run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `mcp`, `skill`, `version`).
 
 ## Machine-readable telemetry (`--json` and `--report-file`)
 
@@ -53,6 +53,38 @@ Agent harnesses can consume structured telemetry (`schema_version: 1`) without s
 | `125` | `offrig` CLI parse, configuration, trust-boundary, or **Provider** infrastructure error. |
 | `126` | Remote executable found but could not be invoked (permission / exec format error). |
 | `127` | Remote command not found inside the **Sandbox**. |
+
+## Built-in MCP Server (`offrig mcp`)
+
+`offrig` ships a built-in stdio MCP server (`offrig mcp [--cwd <PATH>] [--rig <NAME>] [--no-daemon] [--read-only]`) exposing 19 structured `offrig_*` tools directly over `offrig`'s core library and **Local daemon**:
+
+```json
+{
+  "mcpServers": {
+    "offrig": {
+      "command": "offrig",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- **Execution & Write-back recovery:** `offrig_run`, `offrig_sync_pull` (reusing `daemon.sock`, bounded UTF-8-safe head+tail output capture via `OFFRIG_MCP_MAX_OUTPUT_BYTES`, raw + base64 secret redaction, and `notifications/progress` + `notifications/cancelled` support).
+- **Read-only inspection (the exact `--read-only` set):** `offrig_status`, `offrig_doctor`, `offrig_rig_list`, `offrig_rig_status`, `offrig_sandbox_list`, `offrig_sandbox_status`, `offrig_snap_list`, `offrig_snap_inspect`.
+- **Sandbox & Snapshot management:** `offrig_sandbox_resize`, `offrig_sandbox_reset`, `offrig_sandbox_stop`, `offrig_sandbox_rm`, `offrig_snap_build`, `offrig_snap_save`, `offrig_snap_rollback`, `offrig_snap_prune`, `offrig_snap_rm`.
+
+## Official `offrig` Agent Skill
+
+Install the bundled `offrig` coding-agent skill (teaching agents when to offload, how to recover from exit `124` **Write-back** conflicts and OOM events, and how to respect the local trust boundary) with either the bundled CLI or `npx skills`:
+
+```bash
+# Offline install directly from the offrig binary (defaults to ~/.agents/skills/offrig)
+offrig skill install
+offrig skill install --agent claude --agent codex --project
+
+# Or directly from GitHub via the Agent Skills CLI
+npx skills add spiritledsoftware/offrig
+```
 
 ## Zero-prompt routing with Load-Aware Shims
 

@@ -833,11 +833,13 @@ pub(crate) fn collect_all_rigs(cfg: &ResolvedConfig) -> Vec<(RigConfig, bool)> {
     out
 }
 
-fn run_rig_ls(
-    cfg: &ResolvedConfig,
-    config_path: &Path,
-    json: bool,
-) -> Result<RigCommandOutcome, OffrigError> {
+/// Execute `offrig rig ls` and return its structured `schema_version: 1` envelope.
+pub fn execute_rig_list_envelope(config_path: &Path) -> Result<RigListEnvelope, OffrigError> {
+    let cfg = load_user_config_allowing_missing(config_path)?;
+    Ok(build_rig_list_envelope(&cfg, config_path))
+}
+
+fn build_rig_list_envelope(cfg: &ResolvedConfig, config_path: &Path) -> RigListEnvelope {
     let default_rig = cfg
         .default_rig
         .clone()
@@ -846,16 +848,24 @@ fn run_rig_ls(
         .into_iter()
         .map(|(rig, implicit)| rig_list_entry_from_config(rig, implicit, &default_rig))
         .collect();
+    RigListEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        default_rig,
+        config_path: config_path
+            .exists()
+            .then(|| config_path.display().to_string()),
+        rigs: entries,
+    }
+}
+
+fn run_rig_ls(
+    cfg: &ResolvedConfig,
+    config_path: &Path,
+    json: bool,
+) -> Result<RigCommandOutcome, OffrigError> {
+    let env = build_rig_list_envelope(cfg, config_path);
 
     if json {
-        let env = RigListEnvelope {
-            schema_version: TELEMETRY_SCHEMA_VERSION,
-            default_rig,
-            config_path: config_path
-                .exists()
-                .then(|| config_path.display().to_string()),
-            rigs: entries,
-        };
         let text = serde_json::to_string_pretty(&env)
             .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
         return Ok(RigCommandOutcome {
@@ -863,6 +873,8 @@ fn run_rig_ls(
             exit_code: 0,
         });
     }
+
+    let entries = env.rigs;
 
     let mut out = format!(
         "{:<18} {:<10} {:<40} {:<12}\n",
@@ -1931,15 +1943,28 @@ fn reject_boat_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), Of
     Ok(())
 }
 
-async fn run_rig_status(
-    cfg: &ResolvedConfig,
+/// Execute `offrig rig status` and return its structured `schema_version: 1` envelope
+/// plus exit code (`0` if all probed Rigs are reachable, `125` otherwise).
+pub async fn execute_rig_status_envelope(
+    config_path: &Path,
     name: Option<&str>,
     all: bool,
-    json: bool,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
     state_dir: Option<&Path>,
-) -> Result<RigCommandOutcome, OffrigError> {
+) -> Result<(RigStatusEnvelope, u8), OffrigError> {
+    let cfg = load_user_config_allowing_missing(config_path)?;
+    build_rig_status_envelope(&cfg, name, all, runtime_env, ssh_bin, state_dir).await
+}
+
+async fn build_rig_status_envelope(
+    cfg: &ResolvedConfig,
+    name: Option<&str>,
+    all: bool,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: &str,
+    state_dir: Option<&Path>,
+) -> Result<(RigStatusEnvelope, u8), OffrigError> {
     let default_rig = cfg
         .default_rig
         .clone()
@@ -1965,11 +1990,27 @@ async fn run_rig_status(
     }
 
     let exit_code = if all_reachable { 0 } else { 125 };
-    if json {
-        let env = RigStatusEnvelope {
+    Ok((
+        RigStatusEnvelope {
             schema_version: TELEMETRY_SCHEMA_VERSION,
             rigs: entries,
-        };
+        },
+        exit_code,
+    ))
+}
+
+async fn run_rig_status(
+    cfg: &ResolvedConfig,
+    name: Option<&str>,
+    all: bool,
+    json: bool,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: &str,
+    state_dir: Option<&Path>,
+) -> Result<RigCommandOutcome, OffrigError> {
+    let (env, exit_code) =
+        build_rig_status_envelope(cfg, name, all, runtime_env, ssh_bin, state_dir).await?;
+    if json {
         let text = serde_json::to_string_pretty(&env)
             .map_err(|e| OffrigError::ReportFile(e.to_string()))?;
         return Ok(RigCommandOutcome {
@@ -1977,6 +2018,8 @@ async fn run_rig_status(
             exit_code,
         });
     }
+
+    let entries = env.rigs;
 
     let mut out = String::new();
     for (idx, e) in entries.iter().enumerate() {
