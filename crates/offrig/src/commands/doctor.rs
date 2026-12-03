@@ -64,15 +64,16 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<DoctorOutcome, OffrigError>
     .await
 }
 
-/// Fully injectable, strictly read-only `offrig doctor` entrypoint for deterministic tests.
-pub async fn run_doctor_with_env<F>(
+/// Fully injectable, strictly read-only `offrig doctor` entrypoint returning the structured
+/// [`DoctorEnvelope`] directly (shared between CLI formatting and `offrig mcp`).
+pub async fn run_doctor_envelope_with_env<F>(
     args: &DoctorArgs,
     cwd: &Path,
     current_exe: Option<&Path>,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
     mut env_lookup: F,
-) -> Result<DoctorOutcome, OffrigError>
+) -> Result<(DoctorEnvelope, u8), OffrigError>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -154,6 +155,25 @@ where
         workstation,
         rigs,
     };
+
+    Ok((envelope, exit_code))
+}
+
+/// Fully injectable, strictly read-only `offrig doctor` entrypoint for deterministic tests.
+pub async fn run_doctor_with_env<F>(
+    args: &DoctorArgs,
+    cwd: &Path,
+    current_exe: Option<&Path>,
+    runtime_env: &ProviderRuntimeEnv,
+    ssh_bin: &str,
+    env_lookup: F,
+) -> Result<DoctorOutcome, OffrigError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let (envelope, exit_code) =
+        run_doctor_envelope_with_env(args, cwd, current_exe, runtime_env, ssh_bin, env_lookup)
+            .await?;
 
     if args.json {
         let text = serde_json::to_string_pretty(&envelope)

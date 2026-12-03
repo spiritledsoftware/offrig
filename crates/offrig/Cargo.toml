@@ -50,5 +50,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 h2 = "0.4"
+jsonschema = { version = "0.64", default-features = false }
 tokio = { workspace = true, features = ["test-util", "time"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }

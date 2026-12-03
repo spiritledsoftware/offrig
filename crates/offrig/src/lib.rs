@@ -6,6 +6,7 @@ pub mod deploy;
 pub mod error;
 pub mod git_cred;
 pub mod loopback;
+pub mod mcp;
 pub mod progress;
 pub mod provider;
 pub mod runner;
@@ -22,11 +23,12 @@ use std::sync::Arc;
 use offrig_protocol::PROTOCOL_VERSION;
 
 use crate::cli::{
-    DaemonCommand, JsonMode, ParsedCommand, RigCommand, SandboxCommand, ShimCommand, SnapCommand,
-    SyncCommand, parse_argv,
+    DaemonCommand, JsonMode, ParsedCommand, RigCommand, SandboxCommand, ShimCommand, SkillCommand,
+    SnapCommand, SyncCommand, parse_argv,
 };
 use crate::commands::doctor::run_doctor;
 use crate::commands::rig::run_rig;
+use crate::commands::skill::run_skill;
 use crate::commands::{emit_management_error, run_init, run_sandbox, run_snap, run_status};
 use crate::config::{ResolvedConfig, SyncConflictPolicy};
 use crate::daemon::DaemonConfig;
@@ -132,6 +134,32 @@ pub async fn run_cli() -> ExitCode {
                         print!("{out}");
                     }
                     ExitCode::from(code)
+                }
+                Err(err) => {
+                    emit_management_error(wants_json, &err);
+                    ExitCode::from(err.exit_code())
+                }
+            }
+        }
+        ParsedCommand::Mcp(args) => match mcp::run_mcp(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("offrig mcp: {err}");
+                ExitCode::from(err.exit_code())
+            }
+        },
+        ParsedCommand::Skill(cmd) => {
+            let wants_json = matches!(
+                cmd,
+                SkillCommand::Install { json: true, .. }
+                    | SkillCommand::Remove { json: true, .. }
+                    | SkillCommand::Show { json: true, .. }
+                    | SkillCommand::Status { json: true, .. }
+            );
+            match run_skill(&cmd) {
+                Ok(out) => {
+                    print!("{out}");
+                    ExitCode::SUCCESS
                 }
                 Err(err) => {
                     emit_management_error(wants_json, &err);

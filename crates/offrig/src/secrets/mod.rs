@@ -173,6 +173,31 @@ impl fmt::Display for SecretValue {
     }
 }
 
+/// Encode `bytes` as standard RFC 4648 base64 (`+`, `/`, `=` padding) with zero extra deps.
+pub fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Redact every non-empty secret (of length `>= 4`) from `text`, replacing occurrences
 /// with `"<redacted>"`.
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
@@ -180,6 +205,51 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     for secret in secrets {
         if secret.len() >= MIN_REDACT_LEN && out.contains(*secret) {
             out = out.replace(*secret, "<redacted>");
+        }
+    }
+    out
+}
+
+/// Build the deduplicated, longest-first list of redaction needles (raw + standard padded,
+/// unpadded, and trailing-LF RFC 4648 base64) for secrets of length `>= 4`.
+pub fn build_redaction_needles(secrets: &[&str]) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 5);
+    for secret in secrets {
+        if secret.len() < MIN_REDACT_LEN {
+            continue;
+        }
+        candidates.push((*secret).to_string());
+        let b64 = encode_base64_standard(secret.as_bytes());
+        let unpadded = b64.trim_end_matches('=').to_string();
+        let mut with_lf = Vec::with_capacity(secret.len() + 1);
+        with_lf.extend_from_slice(secret.as_bytes());
+        with_lf.push(b'\n');
+        let b64_lf = encode_base64_standard(&with_lf);
+        let unpadded_lf = b64_lf.trim_end_matches('=').to_string();
+        candidates.push(b64);
+        if unpadded.len() >= MIN_REDACT_LEN {
+            candidates.push(unpadded);
+        }
+        candidates.push(b64_lf);
+        if unpadded_lf.len() >= MIN_REDACT_LEN {
+            candidates.push(unpadded_lf);
+        }
+    }
+    // Replace longest needles first so shorter prefixes (e.g. unpadded base64) never
+    // partially consume longer forms (e.g. padded or trailing-LF base64).
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    candidates
+}
+
+/// Redact every secret (of length `>= 4`) in both raw form and RFC 4648 base64 forms
+/// (standard padded, unpadded, and trailing-LF `echo "$SECRET" | base64` form).
+pub fn redact_secrets_with_base64(text: &str, secrets: &[&str]) -> String {
+    let candidates = build_redaction_needles(secrets);
+    let mut out = text.to_string();
+    for needle in &candidates {
+        if needle.len() >= MIN_REDACT_LEN && out.contains(needle.as_str()) {
+            out = out.replace(needle.as_str(), "<redacted>");
         }
     }
     out
@@ -534,6 +604,25 @@ mod tests {
         );
         // Short strings (< 4 chars) are not aggressively replaced.
         assert_eq!(redact_secrets("abc def", &["abc"]), "abc def");
+
+        // RFC 4648 base64 encoding + redaction (padded, unpadded, and trailing-LF).
+        assert_eq!(encode_base64_standard(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64_standard(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64_standard(b"foob"), "Zm9vYg==");
+        let secret = "sk_live_secret_token_99";
+        let b64 = encode_base64_standard(secret.as_bytes());
+        let b64_unpadded = b64.trim_end_matches('=');
+        let b64_lf = encode_base64_standard(format!("{secret}\n").as_bytes());
+        let mixed = format!("raw={secret} b64={b64} nopad={b64_unpadded} lf={b64_lf}");
+        let cleaned = redact_secrets_with_base64(&mixed, &[secret]);
+        assert!(!cleaned.contains(secret));
+        assert!(!cleaned.contains(&b64));
+        assert!(!cleaned.contains(b64_unpadded));
+        assert!(!cleaned.contains(&b64_lf));
+        assert_eq!(
+            cleaned,
+            "raw=<redacted> b64=<redacted> nopad=<redacted> lf=<redacted>"
+        );
     }
 
     #[tokio::test]

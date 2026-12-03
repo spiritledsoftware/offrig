@@ -5,10 +5,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::config::SyncConflictPolicy;
 use crate::error::OffrigError;
 
-/// All 12 reserved management subcommands from `docs/architecture/overview.md`.
+/// All 14 reserved management subcommands from `docs/architecture/overview.md` and `ADR-0021`.
 pub const RESERVED_SUBCOMMANDS: &[&str] = &[
     "run", "shell", "snap", "sandbox", "sync", "rig", "daemon", "init", "status", "doctor", "shim",
-    "version",
+    "mcp", "skill", "version",
 ];
 
 /// CLI value enum for `--conflict <fail|overwrite|keep-local>`.
@@ -43,7 +43,7 @@ pub enum JsonMode {
     name = "offrig",
     version,
     about = "Offload local commands onto snapshotted remote containers and VMs",
-    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|version> [ARGS]..."
+    override_usage = "offrig [OPTIONS] [--] <COMMAND>...\n       offrig run [OPTIONS] [--] <COMMAND>...\n       offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|mcp|skill|version> [ARGS]..."
 )]
 pub struct RunArgs {
     /// Target Rig name (overrides `offrig.local.toml`, `offrig.toml`, and `config.toml`).
@@ -966,6 +966,131 @@ pub struct DoctorArgs {
     pub json: bool,
 }
 
+/// Arguments for top-level `offrig mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig mcp",
+    about = "Run the built-in stdio MCP server for coding agents"
+)]
+pub struct McpArgs {
+    /// Default working directory for Worktree-scoped tools (overrides MCP roots and process cwd).
+    #[arg(long, value_name = "PATH")]
+    pub cwd: Option<PathBuf>,
+    /// Default Rig name for tools (overrides config default; per-call `rig` still wins).
+    #[arg(long, value_name = "NAME")]
+    pub rig: Option<String>,
+    /// Bypass the Local daemon and execute Runs / sync pulls in-process.
+    #[arg(long = "no-daemon")]
+    pub no_daemon: bool,
+    /// Expose and permit only the 8 read-only inspection tools server-side.
+    #[arg(long = "read-only")]
+    pub read_only: bool,
+}
+
+/// Target coding-agent skill directory family for `offrig skill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum)]
+pub enum SkillAgentArg {
+    Agents,
+    Claude,
+    Codex,
+    Cursor,
+}
+
+impl SkillAgentArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    pub fn dot_dir(self) -> &'static str {
+        match self {
+            Self::Agents => ".agents",
+            Self::Claude => ".claude",
+            Self::Codex => ".codex",
+            Self::Cursor => ".cursor",
+        }
+    }
+}
+
+/// Arguments for top-level `offrig skill`.
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "offrig skill",
+    about = "Install, inspect, and manage the bundled offrig coding-agent skill"
+)]
+pub struct SkillCli {
+    #[command(subcommand)]
+    pub command: SkillCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SkillCommand {
+    /// Install the bundled `offrig` skill into `~/.agents/skills/offrig` (or target agent/project/dir).
+    Install {
+        /// Target agent skill directory family (`agents`, `claude`, `codex`, `cursor`; repeatable, defaults to `agents`).
+        #[arg(long = "agent", value_enum, conflicts_with = "dir")]
+        agent: Vec<SkillAgentArg>,
+        /// Install into the current Worktree root instead of `$HOME`.
+        #[arg(long, conflicts_with = "dir")]
+        project: bool,
+        /// Explicit parent skills directory (installs into `<SKILLS_DIR>/offrig/`).
+        #[arg(long, value_name = "SKILLS_DIR", conflicts_with_all = ["agent", "project"])]
+        dir: Option<PathBuf>,
+        /// Overwrite modified or outdated files in the target skill directory.
+        #[arg(long)]
+        force: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the installed `offrig` skill directory (idempotent when absent).
+    Remove {
+        /// Target agent skill directory family (`agents`, `claude`, `codex`, `cursor`; repeatable, defaults to `agents`).
+        #[arg(long = "agent", value_enum, conflicts_with = "dir")]
+        agent: Vec<SkillAgentArg>,
+        /// Remove from the current Worktree root instead of `$HOME`.
+        #[arg(long, conflicts_with = "dir")]
+        project: bool,
+        /// Explicit parent skills directory (removes `<SKILLS_DIR>/offrig/`).
+        #[arg(long, value_name = "SKILLS_DIR", conflicts_with_all = ["agent", "project"])]
+        dir: Option<PathBuf>,
+        /// Remove even when files were modified or extra files exist inside `<target>/offrig/`.
+        #[arg(long)]
+        force: bool,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the bundled `SKILL.md` (or `--file <REL_PATH>`) or emit the full bundle as JSON.
+    Show {
+        /// Relative path inside the bundled skill (defaults to `SKILL.md`).
+        #[arg(long, value_name = "REL_PATH")]
+        file: Option<String>,
+        /// Emit schema_version 1 JSON output with all bundled files and BLAKE3 digests.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check whether the bundled `offrig` skill is installed and up to date at target path(s).
+    Status {
+        /// Target agent skill directory family (`agents`, `claude`, `codex`, `cursor`; repeatable, defaults to `agents`).
+        #[arg(long = "agent", value_enum, conflicts_with = "dir")]
+        agent: Vec<SkillAgentArg>,
+        /// Check the current Worktree root instead of `$HOME`.
+        #[arg(long, conflicts_with = "dir")]
+        project: bool,
+        /// Explicit parent skills directory (checks `<SKILLS_DIR>/offrig/`).
+        #[arg(long, value_name = "SKILLS_DIR", conflicts_with_all = ["agent", "project"])]
+        dir: Option<PathBuf>,
+        /// Emit schema_version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Top-level parsed CLI dispatch result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -986,6 +1111,8 @@ pub enum ParsedCommand {
     Status(StatusArgs),
     Doctor(DoctorArgs),
     Shim(ShimCommand),
+    Mcp(McpArgs),
+    Skill(SkillCommand),
     Loopback {
         worker: Option<PathBuf>,
         cmd: Vec<String>,
@@ -1175,6 +1302,18 @@ fn parse_tokens(
                     Err(help) => Ok(ParsedCommand::Help(help)),
                 };
             }
+            "mcp" => {
+                return match parse_subcommand_clap::<McpArgs>("offrig mcp", &tokens[1..])? {
+                    Ok(args) => Ok(ParsedCommand::Mcp(args)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
+            "skill" => {
+                return match parse_subcommand_clap::<SkillCli>("offrig skill", &tokens[1..])? {
+                    Ok(cli) => Ok(ParsedCommand::Skill(cli.command)),
+                    Err(help) => Ok(ParsedCommand::Help(help)),
+                };
+            }
             _ => {}
         }
     } else if matches!(first, "-h" | "--help") && tokens.len() == 1 {
@@ -1350,7 +1489,10 @@ fn suggest_reserved_subcommand_typo(first_cmd: &str) -> Option<&'static str> {
     let lower = first_cmd.to_ascii_lowercase();
 
     // 1. Real-binary allowlist (never block).
-    if matches!(lower.as_str(), "jshell" | "rshell" | "spell") {
+    if matches!(
+        lower.as_str(),
+        "jshell" | "rshell" | "spell" | "kill" | "pkill" | "xkill"
+    ) {
         return None;
     }
 
@@ -1375,6 +1517,8 @@ fn suggest_reserved_subcommand_typo(first_cmd: &str) -> Option<&'static str> {
         "versions" => Some("version"),
         "inits" => Some("init"),
         "syncs" => Some("sync"),
+        "mcps" => Some("mcp"),
+        "skills" => Some("skill"),
         _ => None,
     };
     if alias.is_some() {
@@ -1488,6 +1632,10 @@ fn render_top_level_help() -> String {
     );
     text.push_str("  doctor    Run read-only end-to-end workstation and Rig diagnostics\n");
     text.push_str("  shim      Manage opt-in load-aware PATH Shims (install/remove/ls/env)\n");
+    text.push_str("  mcp       Run the built-in stdio MCP server for coding agents\n");
+    text.push_str(
+        "  skill     Install, inspect, and manage the bundled offrig coding-agent skill\n",
+    );
     text.push_str("  version   Print CLI and wire protocol version information\n");
     text
 }
@@ -1865,6 +2013,8 @@ mod tests {
             (vec!["offrig", "versions"], "versions", "version"),
             (vec!["offrig", "inits"], "inits", "init"),
             (vec!["offrig", "syncs"], "syncs", "sync"),
+            (vec!["offrig", "mcps"], "mcps", "mcp"),
+            (vec!["offrig", "skills"], "skills", "skill"),
             (vec!["offrig", "docter"], "docter", "doctor"),
             (vec!["offrig", "staus"], "staus", "status"),
             (vec!["offrig", "shlel"], "shlel", "shell"),
@@ -1971,8 +2121,9 @@ mod tests {
     #[test]
     fn subcommand_typo_guard_never_blocks_real_binaries_or_non_matches() {
         let safe_cmds = [
-            "jshell", "rshell", "spell", "rg", "dig", "bun", "rpm", "rsync", "nmap", "sb", "sh",
-            "vim", "docker", "stat", "cargo", "pnpm", "git", "python", "help",
+            "jshell", "rshell", "spell", "kill", "pkill", "xkill", "cp", "scp", "cmp", "rg", "dig",
+            "bun", "rpm", "rsync", "nmap", "sb", "sh", "vim", "docker", "stat", "cargo", "pnpm",
+            "git", "python", "help",
         ];
 
         for bin in safe_cmds {
@@ -1987,5 +2138,121 @@ mod tests {
                 "unexpected parsed result for `{bin}`: {parsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_mcp_and_skill_subcommands_and_guards_reserved_names() {
+        assert_eq!(RESERVED_SUBCOMMANDS.len(), 14);
+        assert!(RESERVED_SUBCOMMANDS.contains(&"mcp"));
+        assert!(RESERVED_SUBCOMMANDS.contains(&"skill"));
+
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "mcp",
+                "--cwd",
+                "/tmp/work",
+                "--rig",
+                "daytona",
+                "--no-daemon",
+                "--read-only",
+            ])
+            .unwrap(),
+            ParsedCommand::Mcp(McpArgs {
+                cwd: Some(PathBuf::from("/tmp/work")),
+                rig: Some("daytona".to_string()),
+                no_daemon: true,
+                read_only: true,
+            })
+        );
+
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "skill",
+                "install",
+                "--agent",
+                "claude",
+                "--agent",
+                "codex",
+                "--project",
+                "--force",
+                "--json",
+            ])
+            .unwrap(),
+            ParsedCommand::Skill(SkillCommand::Install {
+                agent: vec![SkillAgentArg::Claude, SkillAgentArg::Codex],
+                project: true,
+                dir: None,
+                force: true,
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "skill",
+                "remove",
+                "--dir",
+                "/tmp/skills",
+                "--force"
+            ])
+            .unwrap(),
+            ParsedCommand::Skill(SkillCommand::Remove {
+                agent: Vec::new(),
+                project: false,
+                dir: Some(PathBuf::from("/tmp/skills")),
+                force: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "skill",
+                "show",
+                "--file",
+                "references/troubleshooting-and-config.md",
+                "--json",
+            ])
+            .unwrap(),
+            ParsedCommand::Skill(SkillCommand::Show {
+                file: Some("references/troubleshooting-and-config.md".to_string()),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "skill", "status", "--json"]).unwrap(),
+            ParsedCommand::Skill(SkillCommand::Status {
+                agent: Vec::new(),
+                project: false,
+                dir: None,
+                json: true,
+            })
+        );
+
+        // `--dir` conflicts with `--agent` and `--project`.
+        assert!(
+            parse_argv([
+                "offrig", "skill", "install", "--dir", "/tmp/s", "--agent", "claude"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_argv(["offrig", "skill", "install", "--dir", "/tmp/s", "--project"]).is_err()
+        );
+
+        // `mcp` and `skill` are reserved when preceded by Run flags without `--`, and allowed after `--`.
+        assert!(parse_argv(["offrig", "--json", "mcp"]).is_err());
+        assert!(parse_argv(["offrig", "--json", "skill"]).is_err());
+        assert!(matches!(
+            parse_argv(["offrig", "--", "mcp", "--version"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["mcp", "--version"]
+        ));
+        assert!(matches!(
+            parse_argv(["offrig", "--", "skill", "test"]).unwrap(),
+            ParsedCommand::Run { cmd, .. } if cmd == vec!["skill", "test"]
+        ));
     }
 }

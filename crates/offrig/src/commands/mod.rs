@@ -3,35 +3,77 @@
 
 pub mod doctor;
 pub mod rig;
+pub mod skill;
 
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use offrig_protocol::OomEvent;
 use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::cli::{InitArgs, SandboxCommand, SnapBuildTarget, SnapCommand, SnapKindArg, StatusArgs};
 use crate::config::{BaseImageSource, DockerMode, LoadedConfigLayers, ResolvedConfig};
-use crate::daemon::client::best_effort_invalidate_sandbox;
+use crate::daemon::DaemonConfig;
+use crate::daemon::client::{best_effort_invalidate_sandbox, best_effort_invalidate_sandbox_at};
 use crate::error::OffrigError;
 use crate::progress::{
-    ProgressPhase, ProgressSink, ProgressTiming, StderrProgressSink, run_phase_with_heartbeat,
+    ProgressEvent, ProgressPhase, ProgressSink, ProgressTiming, StderrProgressSink,
+    run_phase_with_heartbeat,
 };
 use crate::provider::{
     CreateSandboxReq, Provider, ProviderError, ResourceSpec, SandboxFilter, SandboxInfo,
-    SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta, TargetArch,
+    SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch,
     hash_prefix_matches,
 };
+use crate::secrets::{LocalSecretResolver, SecretResolver};
 use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore,
     apply_incremental_deps_on_sandbox_with_progress, detect_mise_files, detect_root_lockfiles,
     ensure_snapshot_not_in_use, parse_older_than, plan_base_snapshot, plan_prune,
-    resolve_deps_plan, resolve_local_deps_auth, resolve_snapshot_target,
-    scan_sandbox_before_save_with_progress, snapshot_info_to_ref, validate_saved_snapshot_name,
+    resolve_deps_plan, resolve_local_deps_auth_with_resolver, resolve_snapshot_target,
+    scan_sandbox_before_save_with_progress_and_resolver, snapshot_info_to_ref,
+    validate_saved_snapshot_name,
 };
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
+
+/// Controls how mutating Snapshot/Sandbox commands invalidate pooled **Local daemon** sessions.
+#[derive(Clone, Copy)]
+pub enum DaemonInvalidation<'a> {
+    /// Resolve `DaemonConfig::from_env()` (default CLI behavior).
+    DefaultEnv,
+    /// Invalidate against an explicit `DaemonConfig` (e.g. MCP isolated daemon config).
+    Explicit(&'a DaemonConfig),
+    /// Skip daemon invalidation (e.g. isolated `--no-daemon` test configurations).
+    Skip,
+}
+
+async fn invalidate_daemon_sandbox(
+    mode: DaemonInvalidation<'_>,
+    rig: &str,
+    sandbox_id: Option<&str>,
+    worktree_hash: Option<&str>,
+) {
+    match mode {
+        DaemonInvalidation::DefaultEnv => {
+            best_effort_invalidate_sandbox(rig, sandbox_id, worktree_hash).await;
+        }
+        DaemonInvalidation::Explicit(cfg) => {
+            best_effort_invalidate_sandbox_at(
+                &cfg.paths,
+                &cfg.build_digest,
+                rig,
+                sandbox_id,
+                worktree_hash,
+            )
+            .await;
+        }
+        DaemonInvalidation::Skip => {}
+    }
+}
 
 /// Generic `schema_version: 1` error envelope for management commands invoked with `--json`.
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +132,68 @@ pub struct SnapPruneEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BuiltSnapshotSummary {
+    pub id: String,
+    pub tag: String,
+    pub env_hash: String,
+    pub arch: TargetArch,
+    pub virtual_only: bool,
+}
+
+impl BuiltSnapshotSummary {
+    fn from_ref(snap: &SnapshotRef, virtual_only: bool) -> Self {
+        Self {
+            id: snap.id.0.clone(),
+            tag: snap.tag.clone(),
+            env_hash: snap.env_hash.clone(),
+            arch: snap.arch,
+            virtual_only,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapBuildEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_snapshot: Option<BuiltSnapshotSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deps_snapshot: Option<BuiltSnapshotSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapSaveEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub name: String,
+    pub snapshot: BuiltSnapshotSummary,
+    pub allow_secrets: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapRollbackEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub sandbox: SandboxInfo,
+    pub snapshot: SnapshotInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapRmEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub deleted: SnapshotInfo,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SandboxListEnvelope {
     pub schema_version: u32,
     pub rig: String,
@@ -105,6 +209,71 @@ pub struct SandboxStatusEnvelope {
     pub env_drifted: Option<bool>,
     pub lock_drifted: Option<bool>,
     pub docker_drifted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxStopEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub stopped: Vec<SandboxInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxRmEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub removed: Vec<SandboxInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxResetEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub sandbox: SandboxInfo,
+    pub parent_snapshot_tag: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxResizeEnvelope {
+    pub schema_version: u32,
+    pub rig: String,
+    pub sandbox: SandboxInfo,
+}
+
+/// Internal `ProgressSink` wrapper that forwards all events to `inner` while recording
+/// emitted warning messages into `warnings` for structured `schema_version: 1` envelopes.
+struct WarningTeeSink<'a> {
+    inner: &'a mut dyn ProgressSink,
+    warnings: Vec<String>,
+}
+
+impl<'a> WarningTeeSink<'a> {
+    fn new(inner: &'a mut dyn ProgressSink) -> Self {
+        Self {
+            inner,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl ProgressSink for WarningTeeSink<'_> {
+    async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
+        self.inner.progress(event).await
+    }
+
+    async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
+        self.warnings.push(message.clone());
+        self.inner.warning(message).await
+    }
+
+    async fn oom_event(&mut self, sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
+        self.inner.oom_event(sandbox, event).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -255,13 +424,13 @@ pub async fn run_status(
     run_status_with_config(provider, &cfg, &layout, args).await
 }
 
-pub async fn run_status_with_config(
+pub async fn execute_status_envelope(
     provider: &dyn Provider,
     cfg: &ResolvedConfig,
     layout: &WorktreeLayout,
-    args: &StatusArgs,
-) -> Result<String, OffrigError> {
-    let rig = cfg.effective_rig(args.rig.as_deref());
+    cli_rig: Option<&str>,
+) -> Result<StatusEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
 
     let caps = provider.probe().await?;
@@ -342,7 +511,7 @@ pub async fn run_status_with_config(
         .as_ref()
         .is_some_and(|sb| sb.docker_mode != cfg.run.docker);
 
-    let envelope = StatusEnvelope {
+    Ok(StatusEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
         rig,
         arch: caps.arch,
@@ -378,7 +547,16 @@ pub async fn run_status_with_config(
             lock_drifted,
             docker_drifted,
         },
-    };
+    })
+}
+
+pub async fn run_status_with_config(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    args: &StatusArgs,
+) -> Result<String, OffrigError> {
+    let envelope = execute_status_envelope(provider, cfg, layout, args.rig.as_deref()).await?;
 
     if args.json {
         return Ok(format!(
@@ -502,6 +680,559 @@ pub async fn run_snap_with_config(
     .await
 }
 
+pub async fn execute_snap_list_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    kind: Option<SnapKindArg>,
+    all: bool,
+    cli_rig: Option<&str>,
+) -> Result<SnapListEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let filter_kind = kind.map(|k| match k {
+        SnapKindArg::Base => SnapshotKind::Base,
+        SnapKindArg::Deps => SnapshotKind::Deps,
+        SnapKindArg::Saved => SnapshotKind::Saved,
+    });
+    let mut snaps = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: filter_kind,
+            include_intermediate: false,
+            ..Default::default()
+        })
+        .await?;
+    if !all {
+        snaps.retain(|s| match s.kind {
+            SnapshotKind::Base => true,
+            SnapshotKind::Deps | SnapshotKind::Saved => s
+                .repo
+                .as_deref()
+                .is_none_or(|r| crate::provider::repo_id_matches(r, &layout.repo_id)),
+            SnapshotKind::BaseIntermediate => false,
+        });
+    }
+    snaps.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.tag.cmp(&b.tag))
+    });
+    Ok(SnapListEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        snapshots: snaps,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_build_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: SnapBuildTarget,
+    force: bool,
+    no_cache: bool,
+    cli_rig: Option<&str>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapBuildEnvelope, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    execute_snap_build_envelope_with_resolver(
+        provider, cfg, layout, target, force, no_cache, cli_rig, &resolver, false, timing, sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_build_envelope_with_resolver(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: SnapBuildTarget,
+    force: bool,
+    no_cache: bool,
+    cli_rig: Option<&str>,
+    resolver: &dyn SecretResolver,
+    non_interactive_git: bool,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapBuildEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.validate_run_activation(&rig)?;
+    let mut tee = WarningTeeSink::new(sink);
+
+    let caps = provider.probe().await?;
+    let store = SnapshotStore::with_timing(provider, timing);
+    if !caps.supports_shared_snapshots && target == SnapBuildTarget::Deps {
+        return Err(OffrigError::Provider(ProviderError::Unsupported {
+            provider: caps.runtime_kind.as_str(),
+            operation: "shared Deps Snapshots (dependencies are applied per-Sandbox on first Run)"
+                .into(),
+        }));
+    }
+    let base_force = force && matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All);
+    let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, base_force, no_cache)?;
+    let deps_plan = if caps.supports_shared_snapshots
+        && matches!(target, SnapBuildTarget::Deps | SnapBuildTarget::All)
+    {
+        let plan = resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
+        for w in plan.warnings() {
+            tee.warning(w.to_string()).await?;
+        }
+        if target == SnapBuildTarget::Deps && matches!(plan, DepsPlan::Disabled | DepsPlan::None) {
+            return Err(OffrigError::Config(
+                "cannot build Deps Snapshot: `[deps]` is disabled or no lockfiles were detected"
+                    .to_string(),
+            ));
+        }
+        Some(plan)
+    } else {
+        None
+    };
+
+    let base_ref = store
+        .ensure_base_with_progress(&base_spec, &mut tee)
+        .await?;
+
+    let base_snapshot = matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All)
+        .then(|| BuiltSnapshotSummary::from_ref(&base_ref, !caps.supports_shared_snapshots));
+
+    if !caps.supports_shared_snapshots && target == SnapBuildTarget::All {
+        tee.warning(format!(
+            "skipping shared Deps Snapshot (Provider `{}` applies `[deps]` per-Sandbox on first Run)",
+            caps.runtime_kind.as_str()
+        ))
+        .await?;
+    }
+
+    let mut deps_snapshot = None;
+    if let Some(deps_plan) = deps_plan {
+        match &deps_plan {
+            DepsPlan::Active { lock_hash, .. } => {
+                let existing = if force {
+                    None
+                } else {
+                    match store
+                        .lookup_deps_for_resources(
+                            caps.arch,
+                            &base_ref.env_hash,
+                            &layout.repo_id,
+                            lock_hash,
+                            Some(cfg.resources.to_resource_spec()),
+                        )
+                        .await?
+                    {
+                        DepsSnapshotLookup::Exact(s) => Some(snapshot_info_to_ref(&s, caps.arch)),
+                        _ => None,
+                    }
+                };
+                let deps_ref = match existing {
+                    Some(hit) => hit,
+                    None => {
+                        let (resolved_secrets, git_provider) =
+                            resolve_local_deps_auth_with_resolver(
+                                cfg,
+                                non_interactive_git,
+                                resolver,
+                            )
+                            .await?;
+                        store
+                            .build_deps_snapshot_with_progress(
+                                layout,
+                                cfg,
+                                &base_ref,
+                                &deps_plan,
+                                None,
+                                Some(&resolved_secrets),
+                                git_provider,
+                                false,
+                                &mut tee,
+                            )
+                            .await?
+                    }
+                };
+                deps_snapshot = Some(BuiltSnapshotSummary::from_ref(&deps_ref, false));
+            }
+            DepsPlan::Disabled | DepsPlan::None => {
+                tee.warning(
+                    "skipping Deps Snapshot (no lockfiles detected or `[deps]` disabled)"
+                        .to_string(),
+                )
+                .await?;
+            }
+        }
+    }
+
+    let target_str = match target {
+        SnapBuildTarget::Base => "base",
+        SnapBuildTarget::Deps => "deps",
+        SnapBuildTarget::All => "all",
+    };
+
+    Ok(SnapBuildEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        target: target_str.to_string(),
+        base_snapshot,
+        deps_snapshot,
+        warnings: tee.warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_save_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    name: &str,
+    force: bool,
+    allow_secrets: bool,
+    cli_rig: Option<&str>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapSaveEnvelope, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    execute_snap_save_envelope_with_resolver(
+        provider,
+        cfg,
+        layout,
+        name,
+        force,
+        allow_secrets,
+        cli_rig,
+        &resolver,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_save_envelope_with_resolver(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    name: &str,
+    force: bool,
+    allow_secrets: bool,
+    cli_rig: Option<&str>,
+    resolver: &dyn SecretResolver,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapSaveEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let mut tee = WarningTeeSink::new(sink);
+
+    validate_saved_snapshot_name(name)?;
+    provider.validate_saved_snapshot_name(name)?;
+    let existing = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await?;
+    if !force && existing.iter().any(|s| s.name.as_deref() == Some(name)) {
+        return Err(OffrigError::Cli(format!(
+            "Saved Snapshot `{name}` already exists (pass `--force` to overwrite)"
+        )));
+    }
+
+    let sb = find_current_worktree_sandbox(provider, layout).await?;
+    let woke_for_scan = scan_sandbox_before_save_with_progress_and_resolver(
+        provider,
+        &sb,
+        cfg,
+        allow_secrets,
+        resolver,
+        timing,
+        &mut tee,
+    )
+    .await?;
+
+    let capture_res = async {
+        let caps = provider.probe().await?;
+        let arch = sb.arch.unwrap_or(caps.arch);
+        let meta = SnapshotMeta {
+            kind: SnapshotKind::Saved,
+            name: Some(name.to_string()),
+            env_hash: sb.env_hash.clone(),
+            repo: sb.repo_id.clone().or_else(|| Some(layout.repo_id.clone())),
+            lock_hash: sb.effective_lock_hash().map(str::to_owned),
+            arch,
+            source_sandbox: Some(sb.name.clone()),
+        };
+        run_phase_with_heartbeat(
+            &mut tee,
+            ProgressPhase::CaptureSavedSnapshot,
+            Some(name.to_string()),
+            Duration::ZERO,
+            timing.heartbeat,
+            async {
+                provider
+                    .capture_snapshot(&sb.id, &meta)
+                    .await
+                    .map_err(OffrigError::from)
+            },
+        )
+        .await
+    }
+    .await;
+
+    if woke_for_scan {
+        let _ = provider.stop_sandbox(&sb.id).await;
+    }
+
+    let captured = capture_res?;
+    Ok(SnapSaveEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        name: name.to_string(),
+        snapshot: BuiltSnapshotSummary::from_ref(&captured, false),
+        allow_secrets,
+        warnings: tee.warnings,
+    })
+}
+
+pub async fn execute_snap_inspect_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    target: &str,
+    cli_rig: Option<&str>,
+) -> Result<SnapInspectEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let snaps = provider
+        .list_snapshots(&SnapshotFilter {
+            include_intermediate: false,
+            ..Default::default()
+        })
+        .await?;
+    let found = resolve_snapshot_target(&snaps, target)?;
+    Ok(SnapInspectEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        snapshot: found,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_rollback_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    name: &str,
+    cli_rig: Option<&str>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapRollbackEnvelope, OffrigError> {
+    execute_snap_rollback_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        name,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_rollback_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    name: &str,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapRollbackEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let rig_cfg = cfg.validate_run_activation(&rig)?;
+    let mut tee = WarningTeeSink::new(sink);
+
+    validate_saved_snapshot_name(name)?;
+    let snaps = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await?;
+    let saved = snaps
+        .into_iter()
+        .find(|s| s.name.as_deref() == Some(name))
+        .ok_or_else(|| OffrigError::Provider(ProviderError::SnapshotNotFound(name.to_string())))?;
+
+    let caps = provider.probe().await?;
+    let snap_ref = snapshot_info_to_ref(&saved, caps.arch);
+
+    let existing = provider
+        .list_sandboxes(&SandboxFilter {
+            kind: Some(SandboxKind::Sandbox),
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            repo_id: None,
+            include_ephemeral: false,
+        })
+        .await?;
+    for old in &existing {
+        invalidate_daemon_sandbox(
+            invalidation,
+            &rig,
+            Some(&old.id.0),
+            Some(&layout.worktree_hash),
+        )
+        .await;
+    }
+    let primary_idx = existing
+        .iter()
+        .position(|sb| {
+            saved
+                .source_sandbox
+                .as_deref()
+                .is_some_and(|src| src == sb.id.0 || src == sb.name)
+        })
+        .unwrap_or(0);
+    let mut primary_id: Option<crate::provider::SandboxId> = None;
+    let mut extras = Vec::new();
+    for (idx, old) in existing.into_iter().enumerate() {
+        if idx == primary_idx {
+            primary_id = Some(old.id);
+        } else {
+            extras.push(old);
+        }
+    }
+
+    let create_req = CreateSandboxReq {
+        kind: SandboxKind::Sandbox,
+        snapshot: snap_ref,
+        worktree_hash: layout.worktree_hash.clone(),
+        worktree_path: layout.root.to_string_lossy().into_owned(),
+        repo_id: layout.repo_id.clone(),
+        repo_slug: layout.repo_slug.clone(),
+        lock_hash: saved.lock_hash.clone().unwrap_or_default(),
+        resources: cfg.resources.to_resource_spec(),
+        docker_mode: cfg.run.docker,
+        allow_host_docker: rig_cfg.allow_host_docker,
+        quiet_warnings: false,
+        runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
+    };
+    let created = run_phase_with_heartbeat(
+        &mut tee,
+        ProgressPhase::CreateSandbox,
+        None,
+        Duration::ZERO,
+        timing.heartbeat,
+        async {
+            provider
+                .rollback_sandbox(primary_id.as_ref(), &saved, &create_req)
+                .await
+                .map_err(OffrigError::from)
+        },
+    )
+    .await?;
+    for extra in extras {
+        if let Some(msg) = provider.delete_sandbox_warning(&extra) {
+            tee.warning(msg).await?;
+        }
+        provider.delete_sandbox(&extra.id).await?;
+    }
+    Ok(SnapRollbackEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        sandbox: created,
+        snapshot: saved,
+        warnings: tee.warnings,
+    })
+}
+
+pub async fn execute_snap_prune_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    keep: usize,
+    older_than: Option<&str>,
+    dry_run: bool,
+    cli_rig: Option<&str>,
+) -> Result<SnapPruneEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let parsed_age = older_than.map(parse_older_than).transpose()?;
+    let caps = provider.probe().await?;
+    let current_env_hash = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)
+        .ok()
+        .map(|spec| spec.env_hash);
+
+    let snapshots = provider
+        .list_snapshots(&SnapshotFilter {
+            include_intermediate: true,
+            ..Default::default()
+        })
+        .await?;
+    let sandboxes = provider
+        .list_sandboxes(&SandboxFilter {
+            include_ephemeral: true,
+            ..Default::default()
+        })
+        .await?;
+
+    let plan = plan_prune(
+        &snapshots,
+        &sandboxes,
+        keep,
+        parsed_age,
+        current_env_hash.as_deref(),
+        OffsetDateTime::now_utc(),
+    );
+
+    let mut deleted = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+    for snap in plan.to_delete {
+        if !dry_run {
+            provider.delete_snapshot(&snap.id).await?;
+        }
+        reclaimed_bytes = reclaimed_bytes.saturating_add(snap.size_bytes.unwrap_or(0));
+        deleted.push(snap);
+    }
+
+    Ok(SnapPruneEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        dry_run,
+        keep,
+        older_than: older_than.map(str::to_owned),
+        deleted,
+        kept_count: plan.kept.len(),
+        reclaimed_bytes,
+    })
+}
+
+pub async fn execute_snap_rm_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    target: &str,
+    cli_rig: Option<&str>,
+) -> Result<SnapRmEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let snaps = provider
+        .list_snapshots(&SnapshotFilter {
+            include_intermediate: false,
+            ..Default::default()
+        })
+        .await?;
+    let found = resolve_snapshot_target(&snaps, target)?;
+    ensure_snapshot_not_in_use(provider, &found).await?;
+    provider.delete_snapshot(&found.id).await?;
+    Ok(SnapRmEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        deleted: found,
+    })
+}
+
 /// Same as [`run_snap_with_config`], accepting an explicit [`ProgressTiming`] and [`ProgressSink`].
 pub async fn run_snap_with_progress(
     provider: &dyn Provider,
@@ -511,59 +1242,28 @@ pub async fn run_snap_with_progress(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<String, OffrigError> {
-    let rig = cfg.effective_rig(cmd.rig());
-    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
-
     match cmd {
         SnapCommand::Ls {
-            kind, all, json, ..
+            kind,
+            all,
+            json,
+            rig,
         } => {
-            let filter_kind = kind.map(|k| match k {
-                SnapKindArg::Base => SnapshotKind::Base,
-                SnapKindArg::Deps => SnapshotKind::Deps,
-                SnapKindArg::Saved => SnapshotKind::Saved,
-            });
-            let mut snaps = provider
-                .list_snapshots(&SnapshotFilter {
-                    kind: filter_kind,
-                    include_intermediate: false,
-                    ..Default::default()
-                })
-                .await?;
-            if !*all {
-                snaps.retain(|s| match s.kind {
-                    SnapshotKind::Base => true,
-                    SnapshotKind::Deps | SnapshotKind::Saved => s
-                        .repo
-                        .as_deref()
-                        .is_none_or(|r| crate::provider::repo_id_matches(r, &layout.repo_id)),
-                    SnapshotKind::BaseIntermediate => false,
-                });
-            }
-            snaps.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| a.tag.cmp(&b.tag))
-            });
-
+            let env =
+                execute_snap_list_envelope(provider, cfg, layout, *kind, *all, rig.as_deref())
+                    .await?;
             if *json {
-                let env = SnapListEnvelope {
-                    schema_version: TELEMETRY_SCHEMA_VERSION,
-                    rig,
-                    snapshots: snaps,
-                };
                 return Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&env)
                         .map_err(|e| OffrigError::ReportFile(e.to_string()))?
                 ));
             }
-
-            if snaps.is_empty() {
+            if env.snapshots.is_empty() {
                 return Ok("No Snapshots found.\n".to_string());
             }
             let mut out = format!("{:<8} {:<44} {:<10} {:<14}\n", "KIND", "TAG", "ARCH", "ID");
-            for s in snaps {
+            for s in env.snapshots {
                 out.push_str(&format!(
                     "{:<8} {:<44} {:<10} {:<14}\n",
                     s.kind.as_label(),
@@ -579,125 +1279,43 @@ pub async fn run_snap_with_progress(
             target,
             force,
             no_cache,
-            ..
+            rig,
         } => {
-            let _rig_cfg = cfg.validate_run_activation(&rig)?;
-            let caps = provider.probe().await?;
-            let store = SnapshotStore::with_timing(provider, timing);
-            if !caps.supports_shared_snapshots && *target == SnapBuildTarget::Deps {
-                return Err(OffrigError::Provider(ProviderError::Unsupported {
-                    provider: caps.runtime_kind.as_str(),
-                    operation:
-                        "shared Deps Snapshots (dependencies are applied per-Sandbox on first Run)"
-                            .into(),
-                }));
-            }
-            let base_force =
-                *force && matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All);
-            let base_spec =
-                plan_base_snapshot(&layout.root, cfg, caps.arch, base_force, *no_cache)?;
-            let deps_plan = if caps.supports_shared_snapshots
-                && matches!(target, SnapBuildTarget::Deps | SnapBuildTarget::All)
-            {
-                let plan =
-                    resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
-                for w in plan.warnings() {
-                    sink.warning(w.to_string()).await?;
-                }
-                if *target == SnapBuildTarget::Deps
-                    && matches!(plan, DepsPlan::Disabled | DepsPlan::None)
-                {
-                    return Err(OffrigError::Config(
-                        "cannot build Deps Snapshot: `[deps]` is disabled or no lockfiles were detected"
-                            .to_string(),
-                    ));
-                }
-                Some(plan)
-            } else {
-                None
-            };
-
-            let base_ref = store.ensure_base_with_progress(&base_spec, sink).await?;
-
+            let env = execute_snap_build_envelope(
+                provider,
+                cfg,
+                layout,
+                *target,
+                *force,
+                *no_cache,
+                rig.as_deref(),
+                timing,
+                sink,
+            )
+            .await?;
             let mut out = String::new();
-            if matches!(target, SnapBuildTarget::Base | SnapBuildTarget::All) {
-                if caps.supports_shared_snapshots {
+            if let Some(ref base) = env.base_snapshot {
+                if base.virtual_only {
                     out.push_str(&format!(
-                        "Base Snapshot: {} ({})\n",
-                        base_ref.tag,
-                        short_id(&base_ref.id.0)
+                        "Base Snapshot: {} ({}) [virtual; applied per-Sandbox on creation]\n",
+                        base.tag,
+                        short_id(&base.id)
                     ));
                 } else {
                     out.push_str(&format!(
-                        "Base Snapshot: {} ({}) [virtual; applied per-Sandbox on creation]\n",
-                        base_ref.tag,
-                        short_id(&base_ref.id.0)
+                        "Base Snapshot: {} ({})\n",
+                        base.tag,
+                        short_id(&base.id)
                     ));
                 }
             }
-            if !caps.supports_shared_snapshots && *target == SnapBuildTarget::All {
-                eprintln!(
-                    "offrig: skipping shared Deps Snapshot (Provider `{}` applies `[deps]` per-Sandbox on first Run)",
-                    caps.runtime_kind.as_str()
-                );
+            if let Some(ref deps) = env.deps_snapshot {
+                out.push_str(&format!(
+                    "Deps Snapshot: {} ({})\n",
+                    deps.tag,
+                    short_id(&deps.id)
+                ));
             }
-
-            if let Some(deps_plan) = deps_plan {
-                match &deps_plan {
-                    DepsPlan::Active { lock_hash, .. } => {
-                        let existing = if *force {
-                            None
-                        } else {
-                            match store
-                                .lookup_deps_for_resources(
-                                    caps.arch,
-                                    &base_ref.env_hash,
-                                    &layout.repo_id,
-                                    lock_hash,
-                                    Some(cfg.resources.to_resource_spec()),
-                                )
-                                .await?
-                            {
-                                DepsSnapshotLookup::Exact(s) => {
-                                    Some(snapshot_info_to_ref(&s, caps.arch))
-                                }
-                                _ => None,
-                            }
-                        };
-                        let deps_ref = match existing {
-                            Some(hit) => hit,
-                            None => {
-                                let (resolved_secrets, git_provider) =
-                                    resolve_local_deps_auth(cfg, false).await?;
-                                store
-                                    .build_deps_snapshot_with_progress(
-                                        layout,
-                                        cfg,
-                                        &base_ref,
-                                        &deps_plan,
-                                        None,
-                                        Some(&resolved_secrets),
-                                        git_provider,
-                                        false,
-                                        sink,
-                                    )
-                                    .await?
-                            }
-                        };
-                        out.push_str(&format!(
-                            "Deps Snapshot: {} ({})\n",
-                            deps_ref.tag,
-                            short_id(&deps_ref.id.0)
-                        ));
-                    }
-                    DepsPlan::Disabled | DepsPlan::None => {
-                        eprintln!(
-                            "offrig: skipping Deps Snapshot (no lockfiles detected or `[deps]` disabled)"
-                        );
-                    }
-                }
-            }
-
             Ok(out)
         }
 
@@ -705,98 +1323,37 @@ pub async fn run_snap_with_progress(
             name,
             force,
             allow_secrets,
-            ..
+            rig,
         } => {
-            validate_saved_snapshot_name(name)?;
-            provider.validate_saved_snapshot_name(name)?;
-            let existing = provider
-                .list_snapshots(&SnapshotFilter {
-                    kind: Some(SnapshotKind::Saved),
-                    ..Default::default()
-                })
-                .await?;
-            if !*force
-                && existing
-                    .iter()
-                    .any(|s| s.name.as_deref() == Some(name.as_str()))
-            {
-                return Err(OffrigError::Cli(format!(
-                    "Saved Snapshot `{name}` already exists (pass `--force` to overwrite)"
-                )));
-            }
-
-            let sb = find_current_worktree_sandbox(provider, layout).await?;
-            let woke_for_scan = scan_sandbox_before_save_with_progress(
+            let env = execute_snap_save_envelope(
                 provider,
-                &sb,
                 cfg,
+                layout,
+                name,
+                *force,
                 *allow_secrets,
+                rig.as_deref(),
                 timing,
                 sink,
             )
             .await?;
-
-            let capture_res = async {
-                let caps = provider.probe().await?;
-                let arch = sb.arch.unwrap_or(caps.arch);
-                let meta = SnapshotMeta {
-                    kind: SnapshotKind::Saved,
-                    name: Some(name.clone()),
-                    env_hash: sb.env_hash.clone(),
-                    repo: sb.repo_id.clone().or_else(|| Some(layout.repo_id.clone())),
-                    lock_hash: sb.effective_lock_hash().map(str::to_owned),
-                    arch,
-                    source_sandbox: Some(sb.name.clone()),
-                };
-                run_phase_with_heartbeat(
-                    sink,
-                    ProgressPhase::CaptureSavedSnapshot,
-                    Some(name.clone()),
-                    Duration::ZERO,
-                    timing.heartbeat,
-                    async {
-                        provider
-                            .capture_snapshot(&sb.id, &meta)
-                            .await
-                            .map_err(OffrigError::from)
-                    },
-                )
-                .await
-            }
-            .await;
-
-            if woke_for_scan {
-                let _ = provider.stop_sandbox(&sb.id).await;
-            }
-
-            let captured = capture_res?;
             Ok(format!(
                 "Saved Snapshot `{}` ({})\n",
-                captured.tag,
-                short_id(&captured.id.0)
+                env.snapshot.tag,
+                short_id(&env.snapshot.id)
             ))
         }
 
-        SnapCommand::Inspect { target, json, .. } => {
-            let snaps = provider
-                .list_snapshots(&SnapshotFilter {
-                    include_intermediate: false,
-                    ..Default::default()
-                })
-                .await?;
-            let found = resolve_snapshot_target(&snaps, target)?;
+        SnapCommand::Inspect { target, json, rig } => {
+            let env = execute_snap_inspect_envelope(provider, cfg, target, rig.as_deref()).await?;
             if *json {
-                let env = SnapInspectEnvelope {
-                    schema_version: TELEMETRY_SCHEMA_VERSION,
-                    rig,
-                    snapshot: found,
-                };
                 return Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&env)
                         .map_err(|e| OffrigError::ReportFile(e.to_string()))?
                 ));
             }
+            let found = env.snapshot;
             let mut out = String::new();
             out.push_str(&format!("ID:          {}\n", found.id.0));
             out.push_str(&format!("Tag:         {}\n", found.tag));
@@ -825,97 +1382,20 @@ pub async fn run_snap_with_progress(
             Ok(out)
         }
 
-        SnapCommand::Rollback { name, .. } => {
-            let rig_cfg = cfg.validate_run_activation(&rig)?;
-            validate_saved_snapshot_name(name)?;
-            let snaps = provider
-                .list_snapshots(&SnapshotFilter {
-                    kind: Some(SnapshotKind::Saved),
-                    ..Default::default()
-                })
-                .await?;
-            let saved = snaps
-                .into_iter()
-                .find(|s| s.name.as_deref() == Some(name.as_str()))
-                .ok_or_else(|| {
-                    OffrigError::Provider(ProviderError::SnapshotNotFound(name.clone()))
-                })?;
-
-            let caps = provider.probe().await?;
-            let snap_ref = snapshot_info_to_ref(&saved, caps.arch);
-
-            // Replace or restore current Worktree's persistent Sandbox non-interactively.
-            let existing = provider
-                .list_sandboxes(&SandboxFilter {
-                    kind: Some(SandboxKind::Sandbox),
-                    worktree_hash: Some(layout.worktree_hash.clone()),
-                    repo_id: None,
-                    include_ephemeral: false,
-                })
-                .await?;
-            for old in &existing {
-                best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash))
-                    .await;
-            }
-            // Pick the owning (or first) Sandbox as the rollback target; defer removing any
-            // duplicate persistent Sandboxes until rollback succeeds so a rejected cross-Sandbox
-            // rollback never deletes anything.
-            let primary_idx = existing
-                .iter()
-                .position(|sb| {
-                    saved
-                        .source_sandbox
-                        .as_deref()
-                        .is_some_and(|src| src == sb.id.0 || src == sb.name)
-                })
-                .unwrap_or(0);
-            let mut primary_id: Option<crate::provider::SandboxId> = None;
-            let mut extras = Vec::new();
-            for (idx, old) in existing.into_iter().enumerate() {
-                if idx == primary_idx {
-                    primary_id = Some(old.id);
-                } else {
-                    extras.push(old);
-                }
-            }
-
-            let create_req = CreateSandboxReq {
-                kind: SandboxKind::Sandbox,
-                snapshot: snap_ref,
-                worktree_hash: layout.worktree_hash.clone(),
-                worktree_path: layout.root.to_string_lossy().into_owned(),
-                repo_id: layout.repo_id.clone(),
-                repo_slug: layout.repo_slug.clone(),
-                lock_hash: saved.lock_hash.clone().unwrap_or_default(),
-                resources: cfg.resources.to_resource_spec(),
-                docker_mode: cfg.run.docker,
-                allow_host_docker: rig_cfg.allow_host_docker,
-                quiet_warnings: false,
-                runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
-            };
-            let created = run_phase_with_heartbeat(
+        SnapCommand::Rollback { name, rig } => {
+            let env = execute_snap_rollback_envelope(
+                provider,
+                cfg,
+                layout,
+                name,
+                rig.as_deref(),
+                timing,
                 sink,
-                ProgressPhase::CreateSandbox,
-                None,
-                Duration::ZERO,
-                timing.heartbeat,
-                async {
-                    provider
-                        .rollback_sandbox(primary_id.as_ref(), &saved, &create_req)
-                        .await
-                        .map_err(OffrigError::from)
-                },
             )
             .await?;
-            for extra in extras {
-                if let Some(msg) = provider.delete_sandbox_warning(&extra) {
-                    eprintln!("offrig: warning: {msg}");
-                }
-                provider.delete_sandbox(&extra.id).await?;
-            }
             Ok(format!(
                 "Rolled back Sandbox `{}` to Saved Snapshot `{}`\n",
-                created.name, saved.tag
+                env.sandbox.name, env.snapshot.tag
             ))
         }
 
@@ -924,89 +1404,42 @@ pub async fn run_snap_with_progress(
             older_than,
             dry_run,
             json,
-            ..
+            rig,
         } => {
-            let parsed_age = older_than.as_deref().map(parse_older_than).transpose()?;
-            let caps = provider.probe().await?;
-            let current_env_hash = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)
-                .ok()
-                .map(|spec| spec.env_hash);
-
-            let snapshots = provider
-                .list_snapshots(&SnapshotFilter {
-                    include_intermediate: true,
-                    ..Default::default()
-                })
-                .await?;
-            let sandboxes = provider
-                .list_sandboxes(&SandboxFilter {
-                    include_ephemeral: true,
-                    ..Default::default()
-                })
-                .await?;
-
-            let plan = plan_prune(
-                &snapshots,
-                &sandboxes,
+            let env = execute_snap_prune_envelope(
+                provider,
+                cfg,
+                layout,
                 *keep,
-                parsed_age,
-                current_env_hash.as_deref(),
-                OffsetDateTime::now_utc(),
-            );
-
-            let mut deleted = Vec::new();
-            let mut reclaimed_bytes = 0u64;
-            for snap in plan.to_delete {
-                if !*dry_run {
-                    provider.delete_snapshot(&snap.id).await?;
-                }
-                reclaimed_bytes = reclaimed_bytes.saturating_add(snap.size_bytes.unwrap_or(0));
-                deleted.push(snap);
-            }
-
+                older_than.as_deref(),
+                *dry_run,
+                rig.as_deref(),
+            )
+            .await?;
             if *json {
-                let env = SnapPruneEnvelope {
-                    schema_version: TELEMETRY_SCHEMA_VERSION,
-                    rig,
-                    dry_run: *dry_run,
-                    keep: *keep,
-                    older_than: older_than.clone(),
-                    deleted,
-                    kept_count: plan.kept.len(),
-                    reclaimed_bytes,
-                };
                 return Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&env)
                         .map_err(|e| OffrigError::ReportFile(e.to_string()))?
                 ));
             }
-
-            if deleted.is_empty() {
+            if env.deleted.is_empty() {
                 return Ok("Nothing to prune.\n".to_string());
             }
-            let verb = if *dry_run { "Would prune" } else { "Pruned" };
-            let mut out = format!("{verb} {} Snapshot(s):\n", deleted.len());
-            for s in &deleted {
+            let verb = if env.dry_run { "Would prune" } else { "Pruned" };
+            let mut out = format!("{verb} {} Snapshot(s):\n", env.deleted.len());
+            for s in &env.deleted {
                 out.push_str(&format!("  {} ({})\n", s.tag, short_id(&s.id.0)));
             }
             Ok(out)
         }
 
-        SnapCommand::Rm { target, .. } => {
-            let snaps = provider
-                .list_snapshots(&SnapshotFilter {
-                    include_intermediate: false,
-                    ..Default::default()
-                })
-                .await?;
-            let found = resolve_snapshot_target(&snaps, target)?;
-            ensure_snapshot_not_in_use(provider, &found).await?;
-            provider.delete_snapshot(&found.id).await?;
+        SnapCommand::Rm { target, rig } => {
+            let env = execute_snap_rm_envelope(provider, cfg, target, rig.as_deref()).await?;
             Ok(format!(
                 "Deleted Snapshot `{}` ({})\n",
-                found.tag,
-                short_id(&found.id.0)
+                env.deleted.tag,
+                short_id(&env.deleted.id.0)
             ))
         }
     }
@@ -1050,6 +1483,417 @@ pub async fn run_sandbox_with_config(
     .await
 }
 
+pub async fn execute_sandbox_list_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    all: bool,
+    cli_rig: Option<&str>,
+) -> Result<SandboxListEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let sandboxes = provider
+        .list_sandboxes(&SandboxFilter {
+            kind: None,
+            worktree_hash: None,
+            repo_id: (!all).then(|| layout.repo_id.clone()),
+            include_ephemeral: all,
+        })
+        .await?;
+    Ok(SandboxListEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        sandboxes,
+    })
+}
+
+pub async fn execute_sandbox_status_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    cli_rig: Option<&str>,
+) -> Result<SandboxStatusEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let sb = resolve_sandbox_target(provider, layout, target).await?;
+    let (env_drifted, lock_drifted, docker_drifted) = if !sb.worktree_hash.is_empty()
+        && hash_prefix_matches(&sb.worktree_hash, &layout.worktree_hash)
+    {
+        let caps = provider.probe().await?;
+        let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
+        let deps_plan = resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
+        let ed = !sb.env_hash.is_empty() && !hash_prefix_matches(&sb.env_hash, &base_spec.env_hash);
+        let ld = deps_plan.lock_hash().is_some_and(|h| {
+            !sb.effective_lock_hash()
+                .is_some_and(|applied| hash_prefix_matches(applied, h))
+        });
+        let dd = sb.docker_mode != cfg.run.docker;
+        (Some(ed), Some(ld), Some(dd))
+    } else {
+        (None, None, None)
+    };
+    let effective_lock_hash = sb.effective_lock_hash().map(str::to_owned);
+    Ok(SandboxStatusEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        sandbox: sb,
+        effective_lock_hash,
+        env_drifted,
+        lock_drifted,
+        docker_drifted,
+    })
+}
+
+pub async fn execute_sandbox_stop_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    all: bool,
+    cli_rig: Option<&str>,
+) -> Result<SandboxStopEnvelope, OffrigError> {
+    execute_sandbox_stop_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        target,
+        all,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+    )
+    .await
+}
+
+pub async fn execute_sandbox_stop_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    all: bool,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+) -> Result<SandboxStopEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    if all {
+        let sandboxes = provider
+            .list_sandboxes(&SandboxFilter {
+                kind: Some(SandboxKind::Sandbox),
+                ..Default::default()
+            })
+            .await?;
+        let mut stopped = Vec::with_capacity(sandboxes.len());
+        for sb in sandboxes {
+            invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
+            provider.stop_sandbox(&sb.id).await?;
+            stopped.push(sb);
+        }
+        return Ok(SandboxStopEnvelope {
+            schema_version: TELEMETRY_SCHEMA_VERSION,
+            rig,
+            stopped,
+        });
+    }
+    let sb = resolve_sandbox_target(provider, layout, target).await?;
+    invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
+    provider.stop_sandbox(&sb.id).await?;
+    Ok(SandboxStopEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        stopped: vec![sb],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_rm_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    all: bool,
+    cli_rig: Option<&str>,
+    sink: &mut dyn ProgressSink,
+) -> Result<SandboxRmEnvelope, OffrigError> {
+    execute_sandbox_rm_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        target,
+        all,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_rm_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    all: bool,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+    sink: &mut dyn ProgressSink,
+) -> Result<SandboxRmEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    let mut tee = WarningTeeSink::new(sink);
+    if all {
+        let sandboxes = provider
+            .list_sandboxes(&SandboxFilter {
+                kind: Some(SandboxKind::Sandbox),
+                ..Default::default()
+            })
+            .await?;
+        let mut removed = Vec::with_capacity(sandboxes.len());
+        for sb in sandboxes {
+            if let Some(msg) = provider.delete_sandbox_warning(&sb) {
+                tee.warning(msg).await?;
+            }
+            invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
+            provider.delete_sandbox(&sb.id).await?;
+            removed.push(sb);
+        }
+        return Ok(SandboxRmEnvelope {
+            schema_version: TELEMETRY_SCHEMA_VERSION,
+            rig,
+            removed,
+            warnings: tee.warnings,
+        });
+    }
+    let sb = resolve_sandbox_target(provider, layout, target).await?;
+    if let Some(msg) = provider.delete_sandbox_warning(&sb) {
+        tee.warning(msg).await?;
+    }
+    invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
+    provider.delete_sandbox(&sb.id).await?;
+    Ok(SandboxRmEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        removed: vec![sb],
+        warnings: tee.warnings,
+    })
+}
+
+pub async fn execute_sandbox_reset_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    cli_rig: Option<&str>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SandboxResetEnvelope, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    execute_sandbox_reset_envelope_with_options(
+        provider,
+        cfg,
+        layout,
+        cli_rig,
+        &resolver,
+        false,
+        DaemonInvalidation::DefaultEnv,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_reset_envelope_with_options(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    cli_rig: Option<&str>,
+    resolver: &dyn SecretResolver,
+    non_interactive_git: bool,
+    invalidation: DaemonInvalidation<'_>,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SandboxResetEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let rig_cfg = cfg.validate_run_activation(&rig)?;
+    let mut tee = WarningTeeSink::new(sink);
+
+    let caps = provider.probe().await?;
+    let store = SnapshotStore::with_timing(provider, timing);
+    let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
+    let base_ref = store
+        .ensure_base_with_progress(&base_spec, &mut tee)
+        .await?;
+    let deps_plan = resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_ref.env_hash)?;
+    for w in deps_plan.warnings() {
+        tee.warning(w.to_string()).await?;
+    }
+
+    let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
+        resolve_local_deps_auth_with_resolver(cfg, non_interactive_git, resolver).await?
+    } else {
+        (Vec::new(), None)
+    };
+
+    // Build/ensure target Snapshots BEFORE deleting the old persistent Sandbox.
+    let parent = store
+        .resolve_parent_for_new_sandbox_with_progress(
+            layout,
+            cfg,
+            &base_ref,
+            &deps_plan,
+            None,
+            Some(&deps_secrets),
+            deps_git_provider.clone(),
+            false,
+            &mut tee,
+        )
+        .await?;
+
+    let existing = provider
+        .list_sandboxes(&SandboxFilter {
+            kind: Some(SandboxKind::Sandbox),
+            worktree_hash: Some(layout.worktree_hash.clone()),
+            repo_id: None,
+            include_ephemeral: false,
+        })
+        .await?;
+    for old in existing {
+        if let Some(msg) = provider.delete_sandbox_warning(&old) {
+            tee.warning(msg).await?;
+        }
+        invalidate_daemon_sandbox(
+            invalidation,
+            &rig,
+            Some(&old.id.0),
+            Some(&layout.worktree_hash),
+        )
+        .await;
+        provider.delete_sandbox(&old.id).await?;
+    }
+
+    let parent_tag = parent.snapshot.tag.clone();
+    let create_req = CreateSandboxReq {
+        kind: SandboxKind::Sandbox,
+        snapshot: parent.snapshot,
+        worktree_hash: layout.worktree_hash.clone(),
+        worktree_path: layout.root.to_string_lossy().into_owned(),
+        repo_id: layout.repo_id.clone(),
+        repo_slug: layout.repo_slug.clone(),
+        lock_hash: parent.initial_lock_hash,
+        resources: cfg.resources.to_resource_spec(),
+        docker_mode: cfg.run.docker,
+        allow_host_docker: rig_cfg.allow_host_docker,
+        quiet_warnings: false,
+        runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
+    };
+    let created = run_phase_with_heartbeat(
+        &mut tee,
+        ProgressPhase::CreateSandbox,
+        None,
+        Duration::ZERO,
+        timing.heartbeat,
+        async {
+            let created = provider.create_sandbox(&create_req).await?;
+            provider.start_sandbox(&created.id).await?;
+            Ok(created)
+        },
+    )
+    .await?;
+
+    if parent.needs_incremental_deps
+        && let DepsPlan::Active {
+            command, lock_hash, ..
+        } = &deps_plan
+    {
+        apply_incremental_deps_on_sandbox_with_progress(
+            provider,
+            &created.id,
+            &created.name,
+            layout,
+            cfg,
+            command,
+            lock_hash,
+            Some(&deps_secrets),
+            deps_git_provider,
+            timing,
+            &mut tee,
+        )
+        .await?;
+    }
+
+    Ok(SandboxResetEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        sandbox: created,
+        parent_snapshot_tag: parent_tag,
+        warnings: tee.warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_resize_envelope(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    cpu: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_mib: Option<u64>,
+    cli_rig: Option<&str>,
+) -> Result<SandboxResizeEnvelope, OffrigError> {
+    execute_sandbox_resize_envelope_with_invalidation(
+        provider,
+        cfg,
+        layout,
+        target,
+        cpu,
+        memory_mib,
+        disk_mib,
+        cli_rig,
+        DaemonInvalidation::DefaultEnv,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sandbox_resize_envelope_with_invalidation(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    target: Option<&str>,
+    cpu: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_mib: Option<u64>,
+    cli_rig: Option<&str>,
+    invalidation: DaemonInvalidation<'_>,
+) -> Result<SandboxResizeEnvelope, OffrigError> {
+    let rig = cfg.effective_rig(cli_rig);
+    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+    if cpu.is_none() && memory_mib.is_none() && disk_mib.is_none() {
+        return Err(OffrigError::Cli(
+            "specify at least one of `--cpu`, `--memory`, or `--disk`".to_string(),
+        ));
+    }
+    let sb = resolve_sandbox_target(provider, layout, target).await?;
+    let updated = provider
+        .resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu,
+                memory_mib,
+                disk_mib,
+            },
+        )
+        .await?;
+    invalidate_daemon_sandbox(invalidation, &rig, Some(&sb.id.0), None).await;
+    Ok(SandboxResizeEnvelope {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        rig,
+        sandbox: updated,
+    })
+}
+
 /// Same as [`run_sandbox_with_config`], accepting an explicit [`ProgressTiming`] and [`ProgressSink`].
 pub async fn run_sandbox_with_progress(
     provider: &dyn Provider,
@@ -1059,39 +1903,25 @@ pub async fn run_sandbox_with_progress(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<String, OffrigError> {
-    let rig = cfg.effective_rig(cmd.rig());
-    let _rig_cfg = cfg.resolve_active_rig(&rig)?;
-
     match cmd {
-        SandboxCommand::Ls { all, json, .. } => {
-            let sandboxes = provider
-                .list_sandboxes(&SandboxFilter {
-                    kind: None,
-                    worktree_hash: None,
-                    repo_id: (!*all).then(|| layout.repo_id.clone()),
-                    include_ephemeral: *all,
-                })
-                .await?;
+        SandboxCommand::Ls { all, json, rig } => {
+            let env =
+                execute_sandbox_list_envelope(provider, cfg, layout, *all, rig.as_deref()).await?;
             if *json {
-                let env = SandboxListEnvelope {
-                    schema_version: TELEMETRY_SCHEMA_VERSION,
-                    rig,
-                    sandboxes,
-                };
                 return Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&env)
                         .map_err(|e| OffrigError::ReportFile(e.to_string()))?
                 ));
             }
-            if sandboxes.is_empty() {
+            if env.sandboxes.is_empty() {
                 return Ok("No Sandboxes found.\n".to_string());
             }
             let mut out = format!(
                 "{:<32} {:<10} {:<10} {:<14}\n",
                 "NAME", "STATE", "KIND", "WORKTREE"
             );
-            for sb in sandboxes {
+            for sb in env.sandboxes {
                 out.push_str(&format!(
                     "{:<32} {:<10} {:<10} {}\n",
                     sb.name,
@@ -1103,45 +1933,23 @@ pub async fn run_sandbox_with_progress(
             Ok(out)
         }
 
-        SandboxCommand::Status { target, json, .. } => {
-            let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            let (env_drifted, lock_drifted, docker_drifted) = if !sb.worktree_hash.is_empty()
-                && hash_prefix_matches(&sb.worktree_hash, &layout.worktree_hash)
-            {
-                let caps = provider.probe().await?;
-                let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
-                let deps_plan =
-                    resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_spec.env_hash)?;
-                let ed = !sb.env_hash.is_empty()
-                    && !hash_prefix_matches(&sb.env_hash, &base_spec.env_hash);
-                let ld = deps_plan.lock_hash().is_some_and(|h| {
-                    !sb.effective_lock_hash()
-                        .is_some_and(|applied| hash_prefix_matches(applied, h))
-                });
-                let dd = sb.docker_mode != cfg.run.docker;
-                (Some(ed), Some(ld), Some(dd))
-            } else {
-                (None, None, None)
-            };
-            let effective_lock_hash = sb.effective_lock_hash().map(str::to_owned);
-
+        SandboxCommand::Status { target, json, rig } => {
+            let env = execute_sandbox_status_envelope(
+                provider,
+                cfg,
+                layout,
+                target.as_deref(),
+                rig.as_deref(),
+            )
+            .await?;
             if *json {
-                let env = SandboxStatusEnvelope {
-                    schema_version: TELEMETRY_SCHEMA_VERSION,
-                    rig,
-                    sandbox: sb,
-                    effective_lock_hash,
-                    env_drifted,
-                    lock_drifted,
-                    docker_drifted,
-                };
                 return Ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&env)
                         .map_err(|e| OffrigError::ReportFile(e.to_string()))?
                 ));
             }
-
+            let sb = env.sandbox;
             let mut out = String::new();
             out.push_str(&format!("Name:        {}\n", sb.name));
             out.push_str(&format!("ID:          {}\n", sb.id.0));
@@ -1155,7 +1963,7 @@ pub async fn run_sandbox_with_progress(
             if !sb.env_hash.is_empty() {
                 out.push_str(&format!("Env hash:    {}\n", sb.env_hash));
             }
-            if let Some(ref lh) = effective_lock_hash {
+            if let Some(ref lh) = env.effective_lock_hash {
                 out.push_str(&format!("Lock hash:   {lh}\n"));
             }
             if sb.resources.cpu.is_some()
@@ -1189,161 +1997,46 @@ pub async fn run_sandbox_with_progress(
             Ok(out)
         }
 
-        SandboxCommand::Stop { target, all, .. } => {
-            if *all {
-                let sandboxes = provider
-                    .list_sandboxes(&SandboxFilter {
-                        kind: Some(SandboxKind::Sandbox),
-                        ..Default::default()
-                    })
-                    .await?;
-                let mut count = 0usize;
-                for sb in sandboxes {
-                    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
-                    provider.stop_sandbox(&sb.id).await?;
-                    count += 1;
-                }
-                return Ok(format!("Stopped {count} Sandbox(es).\n"));
-            }
-            let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
-            provider.stop_sandbox(&sb.id).await?;
-            Ok(format!("Stopped Sandbox `{}`\n", sb.name))
-        }
-
-        SandboxCommand::Rm { target, all, .. } => {
-            if *all {
-                let sandboxes = provider
-                    .list_sandboxes(&SandboxFilter {
-                        kind: Some(SandboxKind::Sandbox),
-                        ..Default::default()
-                    })
-                    .await?;
-                let mut count = 0usize;
-                for sb in sandboxes {
-                    if let Some(msg) = provider.delete_sandbox_warning(&sb) {
-                        eprintln!("offrig: warning: {msg}");
-                    }
-                    best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
-                    provider.delete_sandbox(&sb.id).await?;
-                    count += 1;
-                }
-                return Ok(format!("Removed {count} Sandbox(es).\n"));
-            }
-            let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            if let Some(msg) = provider.delete_sandbox_warning(&sb) {
-                eprintln!("offrig: warning: {msg}");
-            }
-            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
-            provider.delete_sandbox(&sb.id).await?;
-            Ok(format!("Removed Sandbox `{}`\n", sb.name))
-        }
-
-        SandboxCommand::Reset { .. } => {
-            let rig_cfg = cfg.validate_run_activation(&rig)?;
-            let caps = provider.probe().await?;
-            let store = SnapshotStore::with_timing(provider, timing);
-            let base_spec = plan_base_snapshot(&layout.root, cfg, caps.arch, false, false)?;
-            let base_ref = store.ensure_base_with_progress(&base_spec, sink).await?;
-            let deps_plan =
-                resolve_deps_plan(&layout.root, &cfg.deps, caps.arch, &base_ref.env_hash)?;
-            for w in deps_plan.warnings() {
-                sink.warning(w.to_string()).await?;
-            }
-
-            let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. })
-            {
-                resolve_local_deps_auth(cfg, false).await?
-            } else {
-                (Vec::new(), None)
-            };
-
-            // Build/ensure target Snapshots BEFORE deleting the old persistent Sandbox.
-            let parent = store
-                .resolve_parent_for_new_sandbox_with_progress(
-                    layout,
-                    cfg,
-                    &base_ref,
-                    &deps_plan,
-                    None,
-                    Some(&deps_secrets),
-                    deps_git_provider.clone(),
-                    false,
-                    sink,
-                )
-                .await?;
-
-            let existing = provider
-                .list_sandboxes(&SandboxFilter {
-                    kind: Some(SandboxKind::Sandbox),
-                    worktree_hash: Some(layout.worktree_hash.clone()),
-                    repo_id: None,
-                    include_ephemeral: false,
-                })
-                .await?;
-            for old in existing {
-                if let Some(msg) = provider.delete_sandbox_warning(&old) {
-                    eprintln!("offrig: warning: {msg}");
-                }
-                best_effort_invalidate_sandbox(&rig, Some(&old.id.0), Some(&layout.worktree_hash))
-                    .await;
-                provider.delete_sandbox(&old.id).await?;
-            }
-
-            let parent_tag = parent.snapshot.tag.clone();
-            let create_req = CreateSandboxReq {
-                kind: SandboxKind::Sandbox,
-                snapshot: parent.snapshot,
-                worktree_hash: layout.worktree_hash.clone(),
-                worktree_path: layout.root.to_string_lossy().into_owned(),
-                repo_id: layout.repo_id.clone(),
-                repo_slug: layout.repo_slug.clone(),
-                lock_hash: parent.initial_lock_hash,
-                resources: cfg.resources.to_resource_spec(),
-                docker_mode: cfg.run.docker,
-                allow_host_docker: rig_cfg.allow_host_docker,
-                quiet_warnings: false,
-                runtime_policy: Some(cfg.effective_runtime_policy(&rig_cfg)),
-            };
-            let created = run_phase_with_heartbeat(
-                sink,
-                ProgressPhase::CreateSandbox,
-                None,
-                Duration::ZERO,
-                timing.heartbeat,
-                async {
-                    let created = provider.create_sandbox(&create_req).await?;
-                    provider.start_sandbox(&created.id).await?;
-                    Ok(created)
-                },
+        SandboxCommand::Stop { target, all, rig } => {
+            let env = execute_sandbox_stop_envelope(
+                provider,
+                cfg,
+                layout,
+                target.as_deref(),
+                *all,
+                rig.as_deref(),
             )
             .await?;
-
-            // If we forked from a closest Deps Snapshot, sync and apply incremental deps now.
-            if parent.needs_incremental_deps
-                && let DepsPlan::Active {
-                    command, lock_hash, ..
-                } = &deps_plan
-            {
-                apply_incremental_deps_on_sandbox_with_progress(
-                    provider,
-                    &created.id,
-                    &created.name,
-                    layout,
-                    cfg,
-                    command,
-                    lock_hash,
-                    Some(&deps_secrets),
-                    deps_git_provider,
-                    timing,
-                    sink,
-                )
-                .await?;
+            if *all {
+                return Ok(format!("Stopped {} Sandbox(es).\n", env.stopped.len()));
             }
+            Ok(format!("Stopped Sandbox `{}`\n", env.stopped[0].name))
+        }
 
+        SandboxCommand::Rm { target, all, rig } => {
+            let env = execute_sandbox_rm_envelope(
+                provider,
+                cfg,
+                layout,
+                target.as_deref(),
+                *all,
+                rig.as_deref(),
+                sink,
+            )
+            .await?;
+            if *all {
+                return Ok(format!("Removed {} Sandbox(es).\n", env.removed.len()));
+            }
+            Ok(format!("Removed Sandbox `{}`\n", env.removed[0].name))
+        }
+
+        SandboxCommand::Reset { rig } => {
+            let env =
+                execute_sandbox_reset_envelope(provider, cfg, layout, rig.as_deref(), timing, sink)
+                    .await?;
             Ok(format!(
-                "Reset Sandbox `{}` from `{parent_tag}`\n",
-                created.name
+                "Reset Sandbox `{}` from `{}`\n",
+                env.sandbox.name, env.parent_snapshot_tag
             ))
         }
 
@@ -1352,25 +2045,20 @@ pub async fn run_sandbox_with_progress(
             cpu,
             memory,
             disk,
-            ..
+            rig,
         } => {
-            if cpu.is_none() && memory.is_none() && disk.is_none() {
-                return Err(OffrigError::Cli(
-                    "specify at least one of `--cpu`, `--memory`, or `--disk`".to_string(),
-                ));
-            }
-            let sb = resolve_sandbox_target(provider, layout, target.as_deref()).await?;
-            let updated = provider
-                .resize_sandbox(
-                    &sb.id,
-                    &ResourceSpec {
-                        cpu: *cpu,
-                        memory_mib: *memory,
-                        disk_mib: *disk,
-                    },
-                )
-                .await?;
-            best_effort_invalidate_sandbox(&rig, Some(&sb.id.0), None).await;
+            let env = execute_sandbox_resize_envelope(
+                provider,
+                cfg,
+                layout,
+                target.as_deref(),
+                *cpu,
+                *memory,
+                *disk,
+                rig.as_deref(),
+            )
+            .await?;
+            let updated = env.sandbox;
             Ok(format!(
                 "Resized Sandbox `{}` (cpu={}, memory_mib={})\n",
                 updated.name,
@@ -1392,8 +2080,11 @@ pub async fn run_sandbox_with_progress(
             reverse_port,
             no_ports,
             json,
+            rig,
             ..
         } => {
+            let rig = cfg.effective_rig(rig.as_deref());
+            let _rig_cfg = cfg.resolve_active_rig(&rig)?;
             crate::runner::forward_with_provider(
                 provider,
                 cfg,

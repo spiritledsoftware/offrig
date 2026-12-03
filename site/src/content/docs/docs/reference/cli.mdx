@@ -8,12 +8,12 @@ description: Complete reference for offrig v0.2.0 commands, flags, and exit code
 ```text
 offrig [OPTIONS] [--] <COMMAND>...
 offrig run [OPTIONS] [--] <COMMAND>...
-offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|version> [ARGS]...
+offrig <shell|snap|sandbox|sync|rig|daemon|init|status|doctor|shim|mcp|skill|version> [ARGS]...
 ```
 
 Flags before `<COMMAND>` (or `--`) belong to `offrig`; every token from `<COMMAND>` onward passes verbatim to the remote **Sandbox**.
 
-## Reserved subcommands (12)
+## Reserved subcommands (14)
 
 | Subcommand | Sub-actions | Summary |
 | --- | --- | --- |
@@ -28,6 +28,8 @@ Flags before `<COMMAND>` (or `--`) belong to `offrig`; every token from `<COMMAN
 | `status` | `--json`, `--rig` | Show active **Rig**, **Worktree**, **Environment**, **Deps Snapshot**, and **Sandbox** status. |
 | `doctor` | `--rig`, `--all`, `--offline`, `--json` | Run read-only workstation and **Rig** diagnostics. |
 | `shim` | `install`, `remove`, `ls`, `env` | Manage opt-in load-aware `PATH` **Shims**. |
+| `mcp` | `--cwd`, `--rig`, `--no-daemon`, `--read-only` | Run the built-in stdio MCP server exposing 19 `offrig_*` tools for coding agents. |
+| `skill` | `install`, `remove`, `show`, `status` | Install, inspect, and manage the bundled `offrig` coding-agent skill. |
 | `version` | — | Print CLI and wire protocol version (`-V`, `--version`). |
 
 ## Run flags (`offrig [OPTIONS] <COMMAND>...`)

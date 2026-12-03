@@ -81,6 +81,8 @@ cat <<'EOF'
   def caveats
     <<~EOS
       Run `offrig doctor` to verify Docker/SSH Rigs and bundled Linux offrigd sidecars.
+      To install the bundled coding-agent skill, run:
+        offrig skill install
       To enable opt-in load-aware command Shims, run:
         offrig shim install pnpm cargo
         eval "$(offrig shim env)"
@@ -94,6 +96,9 @@ cat <<'EOF'
     assert_equal 1, report["schema_version"]
     assert_equal true, report["ok"]
     assert_equal 0, report["fail"]
+    skill = JSON.parse(shell_output("#{bin}/offrig skill show --json"))
+    assert_equal 1, skill["schema_version"]
+    assert_equal "offrig", skill["name"]
   end
 end
 EOF

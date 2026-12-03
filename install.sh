@@ -115,4 +115,5 @@ case ":$PATH:" in
 *) say "$bin_dir isn't on your PATH; add it to use offrig" ;;
 esac
 say "run 'offrig doctor' to verify Rigs and bundled Linux offrigd sidecars"
+say "run 'offrig skill install' to install the bundled coding-agent skill (or connect 'offrig mcp')"
 say "a running Local daemon keeps the binary it started with: run 'offrig daemon stop' to pick up the new version"
