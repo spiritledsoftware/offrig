@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/spiritledsoftware/offrig/compare/v0.5.0...v0.6.0) (2026-12-03)
+
+
+### Features
+
+* **telemetry:** add privacy-respecting Sentry & PostHog telemetry ([#62](https://github.com/spiritledsoftware/offrig/issues/62)) ([#64](https://github.com/spiritledsoftware/offrig/issues/64)) ([d6058a1](https://github.com/spiritledsoftware/offrig/commit/d6058a1f0f8de1f3f18f37ed5cb995ccbb58d12c))
+
 ## [0.5.0](https://github.com/spiritledsoftware/offrig/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
