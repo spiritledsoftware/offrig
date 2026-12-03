@@ -900,3 +900,79 @@ async fn timeout_error_names_env_var_and_does_not_retry_timeout() {
         "timed-out request must not be retried"
     );
 }
+
+#[tokio::test]
+async fn redirect_hop_diagnostics_redact_userinfo_and_query_tokens() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hop_location = format!("http://user:hopsecret@{addr}/hop2?sig=tokensecret");
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let loc = hop_location.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let raw = if path == "/releases/latest" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(raw.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new("redirect-redact");
+    let (_, bin) = setup_standalone_prefix(&tmp.0, "0.4.0");
+    let limits = UpdateLimits {
+        base_url: format!("http://{addr}/releases"),
+        ..UpdateLimits::default()
+    };
+    let source = HttpReleaseSource::new(limits.clone()).unwrap();
+    let runtime = UpdateRuntime {
+        current_version: "0.4.0",
+        raw_exe: &bin,
+        target_triple: Ok("aarch64-apple-darwin"),
+        euid_is_root: false,
+        limits,
+        source: &source,
+    };
+
+    let err = run_update_with_env(
+        &UpdateArgs {
+            check: true,
+            version: None,
+            force: false,
+            json: false,
+            refresh_cache: false,
+        },
+        &runtime,
+        |_| None,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("500"), "{msg}");
+    assert!(
+        !msg.contains("hopsecret") && !msg.contains("tokensecret"),
+        "redirect diagnostic leaked secret: {msg}"
+    );
+}

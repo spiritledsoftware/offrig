@@ -158,6 +158,17 @@ fn redact_url_for_display(url: &Url) -> String {
     clean.to_string()
 }
 
+fn redact_url_str_for_display(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(parsed) => redact_url_for_display(&parsed),
+        Err(_) => raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("<redacted>")
+            .to_string(),
+    }
+}
+
 /// Validate `OFFRIG_UPDATE_BASE_URL` (`https://` or loopback `http://127.0.0.1` / `[::1]` / `localhost`;
 /// rejects `file://`, credentials, query/fragment, and whitespace/control characters).
 pub fn validate_update_base_url(raw: &str) -> Result<String, OffrigError> {
@@ -360,12 +371,13 @@ impl HttpReleaseSource {
         method: reqwest::Method,
         url: &str,
     ) -> Result<reqwest::Response, OffrigError> {
+        let safe_url = redact_url_str_for_display(url);
         let mut last_err = None;
         for attempt in 0..=MAX_TRANSIENT_RETRIES {
             match client.request(method.clone(), url).send().await {
                 Ok(resp) => {
                     if is_transient_status(resp.status()) && attempt < MAX_TRANSIENT_RETRIES {
-                        last_err = Some(format!("HTTP {} from `{url}`", resp.status()));
+                        last_err = Some(format!("HTTP {} from `{safe_url}`", resp.status()));
                         tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -375,7 +387,7 @@ impl HttpReleaseSource {
                     if err.is_timeout() {
                         return Err(format_timeout_error(
                             "HTTP request",
-                            url,
+                            &safe_url,
                             self.limits.timeout,
                         ));
                     }
@@ -387,13 +399,13 @@ impl HttpReleaseSource {
                         continue;
                     }
                     return Err(OffrigError::Sync(format!(
-                        "HTTP request to `{url}` failed: {safe_err}"
+                        "HTTP request to `{safe_url}` failed: {safe_err}"
                     )));
                 }
             }
         }
         Err(OffrigError::Sync(format!(
-            "HTTP request to `{url}` failed after retries: {}",
+            "HTTP request to `{safe_url}` failed after retries: {}",
             last_err.unwrap_or_else(|| "unknown error".to_string())
         )))
     }
@@ -407,20 +419,25 @@ impl HttpReleaseSource {
         limit_env: &'static str,
         sink: &mut W,
     ) -> Result<u64, OffrigError> {
+        let safe_url = redact_url_str_for_display(url);
         if let Some(len) = resp.content_length()
             && len > limit
         {
             return Err(OffrigError::Sync(format!(
-                "{label} from `{url}` ({len} bytes) exceeds limit of {limit} bytes (configure `{limit_env}`)"
+                "{label} from `{safe_url}` ({len} bytes) exceeds limit of {limit} bytes (configure `{limit_env}`)"
             )));
         }
         let mut written = 0u64;
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
             if err.is_timeout() {
-                format_timeout_error(&format!("streaming {label}"), url, self.limits.timeout)
+                format_timeout_error(
+                    &format!("streaming {label}"),
+                    &safe_url,
+                    self.limits.timeout,
+                )
             } else {
                 OffrigError::Sync(format!(
-                    "failed streaming {label} from `{url}`: {}",
+                    "failed streaming {label} from `{safe_url}`: {}",
                     err.without_url()
                 ))
             }
@@ -428,11 +445,11 @@ impl HttpReleaseSource {
             written = written.saturating_add(chunk.len() as u64);
             if written > limit {
                 return Err(OffrigError::Sync(format!(
-                    "{label} from `{url}` exceeded limit of {limit} bytes while streaming (configure `{limit_env}`)"
+                    "{label} from `{safe_url}` exceeded limit of {limit} bytes while streaming (configure `{limit_env}`)"
                 )));
             }
             sink.write_all(&chunk).map_err(|err| {
-                OffrigError::Sync(format!("failed writing {label} from `{url}`: {err}"))
+                OffrigError::Sync(format!("failed writing {label} from `{safe_url}`: {err}"))
             })?;
         }
         sink.flush()?;
@@ -446,12 +463,13 @@ impl HttpReleaseSource {
         limit: u64,
         limit_env: &'static str,
     ) -> Result<String, OffrigError> {
+        let safe_url = redact_url_str_for_display(url);
         let mut buf = Vec::new();
         self.stream_bounded_into(resp, url, "checksum manifest", limit, limit_env, &mut buf)
             .await?;
         String::from_utf8(buf).map_err(|err| {
             OffrigError::Sync(format!(
-                "checksum manifest from `{url}` is not valid UTF-8: {err}"
+                "checksum manifest from `{safe_url}` is not valid UTF-8: {err}"
             ))
         })
     }
@@ -489,6 +507,7 @@ impl ReleaseSource for HttpReleaseSource {
         let mut saw_https = current.scheme() == "https";
 
         for _hop in 0..MAX_DISCOVERY_REDIRECTS {
+            let safe_current = redact_url_for_display(&current);
             let resp = self
                 .send_with_retries(
                     &self.discovery_client,
@@ -505,7 +524,7 @@ impl ReleaseSource for HttpReleaseSource {
                     ));
                 }
                 return Err(OffrigError::Sync(format!(
-                    "unexpected HTTP {} from `{current}` while discovering latest release",
+                    "unexpected HTTP {} from `{safe_current}` while discovering latest release",
                     resp.status()
                 )));
             }
@@ -516,15 +535,14 @@ impl ReleaseSource for HttpReleaseSource {
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
                     OffrigError::Sync(format!(
-                        "redirect HTTP {} from `{current}` missing Location header",
+                        "redirect HTTP {} from `{safe_current}` missing Location header",
                         resp.status()
                     ))
                 })?;
 
             let next = current.join(location).map_err(|err| {
                 OffrigError::Sync(format!(
-                    "invalid redirect Location from `{}`: {err}",
-                    redact_url_for_display(&current)
+                    "invalid redirect Location from `{safe_current}`: {err}"
                 ))
             })?;
             validate_url_scheme_and_host(&next, "redirect target", saw_https)?;

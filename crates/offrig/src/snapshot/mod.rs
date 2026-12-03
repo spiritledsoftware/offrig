@@ -1040,8 +1040,8 @@ impl<'a> SnapshotStore<'a> {
 
         tokio::select! {
             res = work => res,
-            _ = sigint.recv() => Err(OffrigError::Cli("Deps Snapshot build interrupted by SIGINT".to_string())),
-            _ = sigterm.recv() => Err(OffrigError::Cli("Deps Snapshot build interrupted by SIGTERM".to_string())),
+            _ = sigint.recv() => Err(OffrigError::Interrupted { signal: "SIGINT", exit_code: 130 }),
+            _ = sigterm.recv() => Err(OffrigError::Interrupted { signal: "SIGTERM", exit_code: 143 }),
         }
     }
 }

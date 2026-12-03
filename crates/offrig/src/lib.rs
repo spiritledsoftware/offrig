@@ -858,7 +858,10 @@ async fn handle_sandbox_forward(
     };
 
     match result {
-        Ok(()) => CliOutcome::success(),
+        Ok(interrupted) => CliOutcome {
+            exit_code: ExitCode::SUCCESS,
+            interrupted,
+        },
         Err(err) => {
             emit_management_error(json, &err);
             CliOutcome::from_error(&err)

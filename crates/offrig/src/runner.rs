@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -3775,7 +3776,7 @@ pub async fn forward_with_provider(
     cli_reverse_ports: &[String],
     no_ports: bool,
     json: bool,
-) -> Result<(), OffrigError> {
+) -> Result<bool, OffrigError> {
     let req = build_daemon_forward_request(
         cfg,
         layout,
@@ -3786,24 +3787,26 @@ pub async fn forward_with_provider(
         json,
     )?;
     let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
-    let sig_task = spawn_forward_signal_pump(stop_tx);
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let sig_task = spawn_forward_signal_pump(stop_tx, Arc::clone(&interrupted));
     let mut sink = LocalForwardSink::new(rig, json);
     let res = execute_forward_core(provider, None, req, stop_rx, &mut sink).await;
     sig_task.abort();
-    res
+    res.map(|()| interrupted.load(Ordering::Acquire))
 }
 
 /// Proxy `offrig sandbox forward` over an already-connected `daemon.sock` stream.
 pub async fn forward_via_daemon_stream(
     stream: UnixStream,
     req: DaemonForwardRequest,
-) -> Result<(), OffrigError> {
+) -> Result<bool, OffrigError> {
     let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
-    let sig_task = spawn_forward_signal_pump(stop_tx);
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let sig_task = spawn_forward_signal_pump(stop_tx, Arc::clone(&interrupted));
     let mut sink = LocalForwardSink::new(req.rig.clone(), req.json);
     let res = forward_via_daemon_stream_with_sink(stream, req, stop_rx, &mut sink).await;
     sig_task.abort();
-    res
+    res.map(|()| interrupted.load(Ordering::Acquire))
 }
 
 /// Deterministic test seam for `forward_via_daemon_stream` accepting a custom stop channel
@@ -3887,7 +3890,10 @@ pub async fn forward_via_daemon_stream_with_sink(
     result
 }
 
-fn spawn_forward_signal_pump(tx: mpsc::Sender<ForwardStopSignal>) -> tokio::task::JoinHandle<()> {
+fn spawn_forward_signal_pump(
+    tx: mpsc::Sender<ForwardStopSignal>,
+    interrupted: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
             return;
@@ -3897,9 +3903,11 @@ fn spawn_forward_signal_pump(tx: mpsc::Sender<ForwardStopSignal>) -> tokio::task
         };
         tokio::select! {
             _ = sigint.recv() => {
+                interrupted.store(true, Ordering::Release);
                 let _ = tx.send(ForwardStopSignal::Interrupted).await;
             }
             _ = sigterm.recv() => {
+                interrupted.store(true, Ordering::Release);
                 let _ = tx.send(ForwardStopSignal::Interrupted).await;
             }
         }
