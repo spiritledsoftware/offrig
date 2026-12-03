@@ -1824,7 +1824,11 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
         (
             2,
             "offrig_run",
-            json!({ "cmd": ["echo", "hi"], "rig": "cloud" }),
+            json!({
+                "cmd": ["echo", "hi"],
+                "rig": "cloud",
+                "report_file": "early-err-report.json"
+            }),
         ),
     ] {
         c3.send(&json!({
@@ -1849,6 +1853,12 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
             "{name} leaked b64 key: {msg}"
         );
     }
+    let early_rf = fs::read_to_string(wt.join("early-err-report.json")).unwrap();
+    assert!(early_rf.contains("<redacted>"), "early_rf={early_rf}");
+    assert!(
+        !early_rf.contains(provider_secret) && !early_rf.contains(&provider_secret_b64),
+        "early report_file leaked provider credential: {early_rf}"
+    );
 
     c3.send(&json!({
         "jsonrpc": "2.0",

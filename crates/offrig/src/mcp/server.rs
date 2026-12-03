@@ -149,11 +149,8 @@ impl McpServerConfig {
         if let Some(ref p) = self.user_config_path {
             return Ok(p.clone());
         }
-        if self.env_overrides.is_some()
-            && let Some(raw) = self.lookup_env(crate::config::ENV_OFFRIG_CONFIG)
-            && !raw.trim().is_empty()
-        {
-            return Ok(PathBuf::from(raw));
+        if self.env_overrides.is_some() {
+            return ResolvedConfig::user_config_write_path_with_env(|k| self.lookup_env(k));
         }
         ResolvedConfig::user_config_write_path()
     }
@@ -806,6 +803,10 @@ where
             .unzip();
 
         let mut remaining_handles = handles;
+        let abort_handles: Vec<tokio::task::AbortHandle> = remaining_handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
         let mut all_finished = false;
 
         let drain_fut = async {
@@ -828,7 +829,21 @@ where
                 flag.store(true, Ordering::SeqCst);
                 let _ = tx.send(true);
             }
-            let _ = tokio::time::timeout(FORCED_ABORT_DRAIN_TIMEOUT, drain_fut).await;
+            // Budget full `dispatch_run` signal escalation + forced abort + ephemeral Sandbox
+            // cleanup; if any task still wedges past the outer bound, abort its JoinHandle so
+            // it releases `Arc<ServerShared>` / `out_tx` and `writer_task.await` cannot hang.
+            let cancel_drain_budget = shared.config.cancel_grace
+                + FORCED_ABORT_DRAIN_TIMEOUT
+                + EPHEMERAL_CLEANUP_TIMEOUT
+                + Duration::from_secs(2);
+            if tokio::time::timeout(cancel_drain_budget, drain_fut)
+                .await
+                .is_err()
+            {
+                for ah in abort_handles {
+                    ah.abort();
+                }
+            }
         }
     }
 
@@ -1266,7 +1281,7 @@ async fn dispatch_management(
                     return command_error_result(&err, &refs);
                 }
             };
-            let configured_rigs = ResolvedConfig::load_with_env(&cwd, env_lookup)
+            let configured_rigs = ResolvedConfig::load_user_only_with_env(env_lookup)
                 .ok()
                 .map(|c| c.rigs);
             let secret_vals =
@@ -1330,7 +1345,7 @@ async fn dispatch_management(
                 }
             };
             let cfg_path_str = config_path.to_string_lossy().into_owned();
-            let configured_rigs = ResolvedConfig::load_with_env(&shared.config.process_cwd, |k| {
+            let configured_rigs = ResolvedConfig::load_user_only_with_env(|k| {
                 if k == crate::config::ENV_OFFRIG_CONFIG {
                     Some(cfg_path_str.clone())
                 } else {
@@ -1453,6 +1468,7 @@ async fn dispatch_management(
                         &ctx.layout,
                         Some(&ctx.rig),
                         &resolver,
+                        true,
                         invalidation,
                         timing,
                         &mut sink,
@@ -1574,6 +1590,7 @@ async fn dispatch_management(
                         args.no_cache,
                         Some(&ctx.rig),
                         &resolver,
+                        true,
                         timing,
                         &mut sink,
                     )
@@ -1834,10 +1851,17 @@ fn build_early_run_error(
     err: &OffrigError,
     secrets: &[&str],
     max_output_bytes: usize,
+    report_file_path: Option<&Path>,
 ) -> Result<Value, String> {
     let mut report = RunReport::error_envelope(ErrorEnvelopeContext::early(rig, true), err);
     if let Some(ref mut re) = report.error {
         re.message = redact_secrets_with_base64(&re.message, secrets);
+    }
+    let mut warnings = Vec::new();
+    if let Some(rf_path) = report_file_path
+        && let Err(write_err) = write_report_file_atomic(rf_path, &report)
+    {
+        warnings.push(redact_secrets_with_base64(&write_err.to_string(), secrets));
     }
     let env = McpRunEnvelope {
         report,
@@ -1846,7 +1870,7 @@ fn build_early_run_error(
         stdout_total_bytes: 0,
         stderr_total_bytes: 0,
         max_output_bytes,
-        warnings: Vec::new(),
+        warnings,
     };
     serde_json::to_value(env)
         .map_err(|e| e.to_string())
@@ -1867,6 +1891,7 @@ async fn prepare_run(
                 &err,
                 &[],
                 max_output_bytes,
+                None,
             ));
         }
     };
@@ -1883,8 +1908,10 @@ async fn prepare_run(
             &err,
             &[],
             max_output_bytes,
+            None,
         ));
     }
+    let rf_ref = report_file_path.as_deref();
 
     let layout = match WorktreeLayout::discover(&cwd) {
         Ok(l) => l,
@@ -1894,6 +1921,7 @@ async fn prepare_run(
                 &err,
                 &[],
                 max_output_bytes,
+                rf_ref,
             ));
         }
     };
@@ -1905,6 +1933,7 @@ async fn prepare_run(
                 &err,
                 &[],
                 max_output_bytes,
+                rf_ref,
             ));
         }
     };
@@ -1918,6 +1947,7 @@ async fn prepare_run(
                 &err,
                 &[],
                 max_output_bytes,
+                rf_ref,
             ));
         }
     };
@@ -1929,6 +1959,7 @@ async fn prepare_run(
                 &err,
                 &[],
                 max_output_bytes,
+                rf_ref,
             ));
         }
     };
@@ -1983,6 +2014,7 @@ async fn prepare_run(
                 &err,
                 &p_refs,
                 max_output_bytes,
+                rf_ref,
             ));
         }
     };
@@ -2005,6 +2037,7 @@ async fn prepare_run(
             &err,
             &p_refs,
             max_output_bytes,
+            rf_ref,
         ));
     }
     daemon_req.provider_env = provider_env.clone();
@@ -2043,6 +2076,7 @@ async fn prepare_run(
                         &err,
                         &redaction_refs,
                         max_output_bytes,
+                        rf_ref,
                     ));
                 }
             },
@@ -2052,6 +2086,7 @@ async fn prepare_run(
                     &err,
                     &redaction_refs,
                     max_output_bytes,
+                    rf_ref,
                 ));
             }
         }
@@ -2068,6 +2103,7 @@ async fn prepare_run(
                     &err,
                     &redaction_refs,
                     max_output_bytes,
+                    rf_ref,
                 ));
             }
         }

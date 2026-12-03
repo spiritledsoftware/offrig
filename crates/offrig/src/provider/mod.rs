@@ -1036,6 +1036,7 @@ impl ProviderRuntimeEnv {
                     }
                 }
                 crate::config::SecretSource::File { path } => {
+                    use std::io::Read;
                     let expanded = if let Some(rest) = path.strip_prefix("~/")
                         && let Some(ref home) = home_dir
                     {
@@ -1043,10 +1044,20 @@ impl ProviderRuntimeEnv {
                     } else {
                         std::path::PathBuf::from(path)
                     };
-                    if let Ok(raw) = std::fs::read_to_string(&expanded) {
-                        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
-                        if !trimmed.is_empty() {
-                            vals.push(trimmed.to_string());
+                    if let Ok(file) = std::fs::File::open(&expanded) {
+                        let max_bytes = crate::secrets::DEFAULT_MAX_SECRET_BYTES;
+                        let mut buf = Vec::new();
+                        if file
+                            .take((max_bytes + 1) as u64)
+                            .read_to_end(&mut buf)
+                            .is_ok()
+                            && buf.len() <= max_bytes
+                            && let Ok(raw) = String::from_utf8(buf)
+                        {
+                            let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+                            if !trimmed.is_empty() {
+                                vals.push(trimmed.to_string());
+                            }
                         }
                     }
                 }

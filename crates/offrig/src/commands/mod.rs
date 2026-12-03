@@ -37,6 +37,8 @@ use crate::snapshot::{
     scan_sandbox_before_save_with_progress_and_resolver, snapshot_info_to_ref,
     validate_saved_snapshot_name,
 };
+use crate::sync::WorktreeLayout;
+use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
 
 /// Controls how mutating Snapshot/Sandbox commands invalidate pooled **Local daemon** sessions.
 #[derive(Clone, Copy)]
@@ -72,8 +74,6 @@ async fn invalidate_daemon_sandbox(
         DaemonInvalidation::Skip => {}
     }
 }
-use crate::sync::WorktreeLayout;
-use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
 
 /// Generic `schema_version: 1` error envelope for management commands invoked with `--json`.
 #[derive(Debug, Clone, Serialize)]
@@ -738,7 +738,7 @@ pub async fn execute_snap_build_envelope(
 ) -> Result<SnapBuildEnvelope, OffrigError> {
     let resolver = LocalSecretResolver::new();
     execute_snap_build_envelope_with_resolver(
-        provider, cfg, layout, target, force, no_cache, cli_rig, &resolver, timing, sink,
+        provider, cfg, layout, target, force, no_cache, cli_rig, &resolver, false, timing, sink,
     )
     .await
 }
@@ -753,6 +753,7 @@ pub async fn execute_snap_build_envelope_with_resolver(
     no_cache: bool,
     cli_rig: Option<&str>,
     resolver: &dyn SecretResolver,
+    non_interactive_git: bool,
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<SnapBuildEnvelope, OffrigError> {
@@ -829,7 +830,12 @@ pub async fn execute_snap_build_envelope_with_resolver(
                     Some(hit) => hit,
                     None => {
                         let (resolved_secrets, git_provider) =
-                            resolve_local_deps_auth_with_resolver(cfg, false, resolver).await?;
+                            resolve_local_deps_auth_with_resolver(
+                                cfg,
+                                non_interactive_git,
+                                resolver,
+                            )
+                            .await?;
                         store
                             .build_deps_snapshot_with_progress(
                                 layout,
@@ -1688,6 +1694,7 @@ pub async fn execute_sandbox_reset_envelope(
         layout,
         cli_rig,
         &resolver,
+        false,
         DaemonInvalidation::DefaultEnv,
         timing,
         sink,
@@ -1702,6 +1709,7 @@ pub async fn execute_sandbox_reset_envelope_with_options(
     layout: &WorktreeLayout,
     cli_rig: Option<&str>,
     resolver: &dyn SecretResolver,
+    non_interactive_git: bool,
     invalidation: DaemonInvalidation<'_>,
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
@@ -1722,7 +1730,7 @@ pub async fn execute_sandbox_reset_envelope_with_options(
     }
 
     let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
-        resolve_local_deps_auth_with_resolver(cfg, false, resolver).await?
+        resolve_local_deps_auth_with_resolver(cfg, non_interactive_git, resolver).await?
     } else {
         (Vec::new(), None)
     };
