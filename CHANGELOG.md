@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/spiritledsoftware/offrig/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* **cli:** add native offrig update self-updater and passive TTY notifier ([#58](https://github.com/spiritledsoftware/offrig/issues/58)) ([a2f14c9](https://github.com/spiritledsoftware/offrig/commit/a2f14c982beda77946d3bba954757532e4a25ffc))
+
 ## [0.4.0](https://github.com/spiritledsoftware/offrig/compare/v0.3.1...v0.4.0) (2026-12-03)
 
 
