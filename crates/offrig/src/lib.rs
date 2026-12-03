@@ -106,10 +106,7 @@ pub async fn run_cli() -> ExitCode {
 
     let notifier_eligible = update::notify::is_command_notifier_eligible(&parsed);
     let outcome = dispatch_parsed_command(parsed).await;
-    update::notify::maybe_emit_passive_update_notice_checked(
-        notifier_eligible,
-        outcome.interrupted,
-    );
+    update::notify::maybe_emit_passive_update_notice(notifier_eligible, outcome.interrupted);
     outcome.exit_code
 }
 

@@ -357,6 +357,17 @@ pub async fn query_daemon_status(cfg: &DaemonConfig) -> Result<DaemonStatusRepor
     })
 }
 
+/// Machine-readable daemon action reported in `offrig update --json` (`ADR-0022`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonUpdateAction {
+    NotRunning,
+    Stopped,
+    BusyDeferred,
+    AlreadyCurrent,
+    RestartRequired,
+}
+
 /// Outcome of post-update idle-only **Local daemon** handshake (`ADR-0011`, `ADR-0022`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonUpdateOutcome {
@@ -368,13 +379,13 @@ pub enum DaemonUpdateOutcome {
 }
 
 impl DaemonUpdateOutcome {
-    pub fn as_str(&self) -> &'static str {
+    pub fn action(&self) -> DaemonUpdateAction {
         match self {
-            Self::NotRunning => "not_running",
-            Self::Stopped => "stopped",
-            Self::BusyDeferred { .. } => "busy_deferred",
-            Self::AlreadyCurrent => "already_current",
-            Self::RestartRequired { .. } => "restart_required",
+            Self::NotRunning => DaemonUpdateAction::NotRunning,
+            Self::Stopped => DaemonUpdateAction::Stopped,
+            Self::BusyDeferred { .. } => DaemonUpdateAction::BusyDeferred,
+            Self::AlreadyCurrent => DaemonUpdateAction::AlreadyCurrent,
+            Self::RestartRequired { .. } => DaemonUpdateAction::RestartRequired,
         }
     }
 }

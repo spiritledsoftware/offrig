@@ -17,7 +17,7 @@ use semver::Version;
 use serde::Serialize;
 
 use crate::cli::UpdateArgs;
-use crate::daemon::client::DaemonUpdateOutcome;
+use crate::daemon::client::{DaemonUpdateAction, DaemonUpdateOutcome};
 use crate::error::OffrigError;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
 use crate::update::install::{
@@ -66,7 +66,7 @@ pub struct UpdateEnvelope {
     pub executable_path: String,
     pub target_triple: Option<String>,
     pub prefix: Option<String>,
-    pub daemon_action: Option<String>,
+    pub daemon_action: Option<DaemonUpdateAction>,
     pub outdated_skills: Vec<String>,
     pub remediation_command: Option<String>,
     pub warnings: Vec<String>,
@@ -365,7 +365,7 @@ where
     env.target_version = Some(target_ver_str);
     env.latest_version = latest_ver_str;
     env.target_triple = Some(target_triple.to_string());
-    env.daemon_action = Some(daemon_outcome.as_str().to_string());
+    env.daemon_action = Some(daemon_outcome.action());
     env.outdated_skills = outdated_skills;
     env.warnings = warnings;
 

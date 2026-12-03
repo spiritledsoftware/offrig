@@ -62,18 +62,18 @@ impl InstallOrigin {
 
     /// Human-readable guidance phrase for refusals and passive update notices.
     pub fn update_instruction(self) -> String {
+        if let Some(cmd) = self.remediation_command() {
+            return format!("run '{cmd}'");
+        }
         match self {
             Self::Standalone => "run 'offrig update'".to_string(),
-            Self::Homebrew | Self::Mise | Self::Aqua | Self::Cargo | Self::CargoTarget => {
-                let cmd = self
-                    .remediation_command()
-                    .expect("manager origin has remediation command");
-                format!("run '{cmd}'")
-            }
             Self::Nix => "update via Nix".to_string(),
             Self::Asdf => "update via asdf".to_string(),
             Self::SystemPackage => "update via your package manager".to_string(),
             Self::UnsupportedLayout => "reinstall via https://offrig.dev/install.sh".to_string(),
+            Self::Homebrew | Self::Mise | Self::Aqua | Self::Cargo | Self::CargoTarget => {
+                unreachable!("covered by remediation_command()")
+            }
         }
     }
 

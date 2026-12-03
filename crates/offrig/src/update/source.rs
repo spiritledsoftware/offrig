@@ -147,19 +147,28 @@ where
     })
 }
 
+/// Strip embedded userinfo, query parameters, and fragments from a URL before including it in
+/// CLI/JSON diagnostics so credentials and pre-signed CDN query tokens are never leaked.
+fn redact_url_for_display(url: &Url) -> String {
+    let mut clean = url.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.set_query(None);
+    clean.set_fragment(None);
+    clean.to_string()
+}
+
 /// Validate `OFFRIG_UPDATE_BASE_URL` (`https://` or loopback `http://127.0.0.1` / `[::1]` / `localhost`;
 /// rejects `file://`, credentials, query/fragment, and whitespace/control characters).
 pub fn validate_update_base_url(raw: &str) -> Result<String, OffrigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(OffrigError::Config(format!(
-            "invalid {ENV_UPDATE_BASE_URL}={raw:?}: URL must be non-empty without whitespace or control characters"
+            "invalid {ENV_UPDATE_BASE_URL}: URL must be non-empty without whitespace or control characters"
         )));
     }
-    let parsed = Url::parse(trimmed).map_err(|err| {
-        OffrigError::Config(format!("invalid {ENV_UPDATE_BASE_URL}={raw:?}: {err}"))
-    })?;
-    validate_url_scheme_and_host(&parsed, ENV_UPDATE_BASE_URL, false)?;
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| OffrigError::Config(format!("invalid {ENV_UPDATE_BASE_URL}: {err}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(OffrigError::Config(format!(
             "invalid {ENV_UPDATE_BASE_URL}: must not contain embedded userinfo credentials"
@@ -170,6 +179,7 @@ pub fn validate_update_base_url(raw: &str) -> Result<String, OffrigError> {
             "invalid {ENV_UPDATE_BASE_URL}: must not contain query or fragment components"
         )));
     }
+    validate_url_scheme_and_host(&parsed, ENV_UPDATE_BASE_URL, false)?;
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
@@ -178,10 +188,11 @@ fn validate_url_scheme_and_host(
     context: &str,
     require_https: bool,
 ) -> Result<(), OffrigError> {
+    let safe_url = redact_url_for_display(url);
     let host = url.host_str().unwrap_or("");
     if host.is_empty() {
         return Err(OffrigError::Config(format!(
-            "invalid {context} `{url}`: missing host"
+            "invalid {context} `{safe_url}`: missing host"
         )));
     }
     match url.scheme() {
@@ -189,18 +200,18 @@ fn validate_url_scheme_and_host(
         "http" => {
             if require_https {
                 return Err(OffrigError::Sync(format!(
-                    "refusing HTTPS-to-HTTP redirect downgrade to `{url}`"
+                    "refusing HTTPS-to-HTTP redirect downgrade to `{safe_url}`"
                 )));
             }
             if !is_loopback_host(host) {
                 return Err(OffrigError::Config(format!(
-                    "invalid {context} `{url}`: `http://` is only allowed for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`); use `https://`"
+                    "invalid {context} `{safe_url}`: `http://` is only allowed for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`); use `https://`"
                 )));
             }
             Ok(())
         }
         other => Err(OffrigError::Config(format!(
-            "invalid {context} `{url}`: unsupported URL scheme `{other}` (expected `https://` or loopback `http://`)"
+            "invalid {context} `{safe_url}`: unsupported URL scheme `{other}` (expected `https://` or loopback `http://`)"
         ))),
     }
 }
@@ -369,13 +380,14 @@ impl HttpReleaseSource {
                         ));
                     }
                     let retryable = err.is_connect() || err.is_body();
+                    let safe_err = err.without_url();
                     if retryable && attempt < MAX_TRANSIENT_RETRIES {
-                        last_err = Some(err.to_string());
+                        last_err = Some(safe_err.to_string());
                         tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
                         continue;
                     }
                     return Err(OffrigError::Sync(format!(
-                        "HTTP request to `{url}` failed: {err}"
+                        "HTTP request to `{url}` failed: {safe_err}"
                     )));
                 }
             }
@@ -407,7 +419,10 @@ impl HttpReleaseSource {
             if err.is_timeout() {
                 format_timeout_error(&format!("streaming {label}"), url, self.limits.timeout)
             } else {
-                OffrigError::Sync(format!("failed streaming {label} from `{url}`: {err}"))
+                OffrigError::Sync(format!(
+                    "failed streaming {label} from `{url}`: {}",
+                    err.without_url()
+                ))
             }
         })? {
             written = written.saturating_add(chunk.len() as u64);
@@ -508,7 +523,8 @@ impl ReleaseSource for HttpReleaseSource {
 
             let next = current.join(location).map_err(|err| {
                 OffrigError::Sync(format!(
-                    "invalid redirect Location `{location}` from `{current}`: {err}"
+                    "invalid redirect Location from `{}`: {err}",
+                    redact_url_for_display(&current)
                 ))
             })?;
             validate_url_scheme_and_host(&next, "redirect target", saw_https)?;
@@ -699,12 +715,14 @@ mod tests {
             "file:///tmp/releases",
             "http://example.com/releases",
             "https://user:pass@github.com/releases",
+            "http://user:supersecret@example.com/releases",
             "https://github.com/releases?foo=bar",
             "https://github.com/releases#frag",
         ] {
+            let err = validate_update_base_url(bad).unwrap_err();
             assert!(
-                validate_update_base_url(bad).is_err(),
-                "expected `{bad}` to be rejected"
+                !err.to_string().contains("supersecret") && !err.to_string().contains("pass"),
+                "URL validation error leaked credentials for `{bad}`: {err}"
             );
         }
 

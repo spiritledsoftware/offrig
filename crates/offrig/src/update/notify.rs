@@ -83,7 +83,7 @@ pub fn is_command_notifier_eligible(cmd: &ParsedCommand) -> bool {
 /// Entrypoint called strictly after a foreground CLI command completes (never altering exit code
 /// and silent on all errors) when command eligibility was pre-evaluated before consuming
 /// [`ParsedCommand`].
-pub fn maybe_emit_passive_update_notice_checked(command_eligible: bool, interrupted: bool) {
+pub fn maybe_emit_passive_update_notice(command_eligible: bool, interrupted: bool) {
     use std::io::IsTerminal;
 
     if interrupted || !command_eligible || !std::io::stderr().is_terminal() {
