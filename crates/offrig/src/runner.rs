@@ -1532,6 +1532,43 @@ fn effective_supervisor_runtime_policy(
     policy
 }
 
+async fn drive_with_phase_heartbeat<T, F>(
+    sink: &mut dyn ExecutionSink,
+    phase: ProgressPhase,
+    phase_start: tokio::time::Instant,
+    heartbeat: Duration,
+    next_hb_mult: &mut u64,
+    fut: F,
+) -> Result<T, OffrigError>
+where
+    F: std::future::Future<Output = Result<T, OffrigError>>,
+{
+    tokio::pin!(fut);
+    let hb_ns = heartbeat.as_nanos().max(1);
+    loop {
+        let offset = Duration::from_nanos(
+            u64::try_from(hb_ns.saturating_mul(u128::from(*next_hb_mult))).unwrap_or(u64::MAX),
+        );
+        let sleep = tokio::time::sleep_until(phase_start + offset);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            res = &mut fut => return res,
+            _ = &mut sleep => {
+                let elapsed = phase_start.elapsed();
+                sink.progress(ProgressEvent::PhaseHeartbeat {
+                    phase,
+                    detail: None,
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                })
+                .await?;
+                *next_hb_mult = u64::try_from((elapsed.as_nanos() / hb_ns).saturating_add(1))
+                    .unwrap_or(u64::MAX);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn acquire_sandbox_for_run(
     provider: &dyn Provider,
@@ -1598,12 +1635,20 @@ async fn acquire_sandbox_for_run(
             quiet_warnings: quiet,
             runtime_policy,
         };
-        let created = run_phase_with_heartbeat(
-            &mut ExecutionProgressSink(sink),
+        let phase_start = tokio::time::Instant::now();
+        let heartbeat = timing.heartbeat.max(Duration::from_millis(1));
+        sink.progress(ProgressEvent::PhaseStarted {
+            phase: ProgressPhase::CreateSandbox,
+            detail: None,
+        })
+        .await?;
+        let mut next_hb_mult: u64 = 1;
+        let created = drive_with_phase_heartbeat(
+            sink,
             ProgressPhase::CreateSandbox,
-            None,
-            Duration::ZERO,
-            timing.heartbeat,
+            phase_start,
+            heartbeat,
+            &mut next_hb_mult,
             async {
                 provider
                     .create_sandbox(&create_req)
@@ -1614,14 +1659,15 @@ async fn acquire_sandbox_for_run(
         .await?;
         let iso_id = created.id.clone();
         // Record the ephemeral Sandbox BEFORE `start_sandbox` so cancelling or timing out
-        // while the Sandbox is starting can still clean it up cleanly.
+        // while the Sandbox is starting can still clean it up cleanly, while preserving
+        // the single `CreateSandbox` progress phase.
         let _ = sink.sandbox_acquired(&created, true).await;
-        if let Err(err) = run_phase_with_heartbeat(
-            &mut ExecutionProgressSink(sink),
-            ProgressPhase::StartSandbox,
-            None,
-            Duration::ZERO,
-            timing.heartbeat,
+        if let Err(err) = drive_with_phase_heartbeat(
+            sink,
+            ProgressPhase::CreateSandbox,
+            phase_start,
+            heartbeat,
+            &mut next_hb_mult,
             async {
                 provider
                     .start_sandbox(&iso_id)
@@ -1636,6 +1682,12 @@ async fn acquire_sandbox_for_run(
                     .await;
             return Err(err);
         }
+        sink.progress(ProgressEvent::PhaseCompleted {
+            phase: ProgressPhase::CreateSandbox,
+            detail: None,
+            elapsed_ms: u64::try_from(phase_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+        .await?;
         return Ok(AcquiredSandbox {
             sandbox: created,
             ephemeral_id: Some(iso_id),
