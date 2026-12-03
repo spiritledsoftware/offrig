@@ -167,6 +167,13 @@ pub trait ExecutionSink: Send {
     async fn progress(&mut self, _event: ProgressEvent) -> Result<(), OffrigError> {
         Ok(())
     }
+    async fn sandbox_acquired(
+        &mut self,
+        _sandbox: &SandboxInfo,
+        _is_ephemeral: bool,
+    ) -> Result<(), OffrigError> {
+        Ok(())
+    }
     async fn warning(&mut self, message: String) -> Result<(), OffrigError>;
     async fn sync_complete(&mut self, sandbox: &str, stats: &SyncStats) -> Result<(), OffrigError>;
     async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError>;
@@ -1217,6 +1224,9 @@ pub async fn execute_run_core_with_timing(
 
     let cleanup_id = acquired.ephemeral_id.clone();
     let sandbox_id = acquired.sandbox.id.clone();
+    let _ = sink
+        .sandbox_acquired(&acquired.sandbox, cleanup_id.is_some())
+        .await;
     let use_local_lease_refresh = pool.is_none() || req.isolated;
     let run_fut = execute_on_acquired_sandbox_core(
         provider,

@@ -8,6 +8,7 @@ pub mod tools;
 pub use output::{
     BoundedOutputBuffer, BoundedOutputResult, DEFAULT_MCP_MAX_OUTPUT_BYTES,
     DEFAULT_MCP_MAX_OUTPUT_CEILING, ENV_MCP_MAX_OUTPUT_BYTES, McpRunEnvelope, OutputByteLimits,
+    RedactingOutputBuffer,
 };
 pub use protocol::{
     DEFAULT_MCP_MAX_FRAME_BYTES, ENV_MCP_MAX_FRAME_BYTES, JSONRPC_INTERNAL_ERROR,

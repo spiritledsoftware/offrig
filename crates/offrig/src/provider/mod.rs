@@ -35,7 +35,9 @@ use crate::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::e2b::{E2bProvider, E2bProviderConfig};
-use crate::provider::modal::auth::{ModalAuthInput, resolve_modal_auth};
+use crate::provider::modal::auth::{
+    ModalAuthInput, resolve_modal_auth, resolve_modal_auth_with_env,
+};
 use crate::provider::modal::{ModalProvider, ModalProviderConfig};
 use crate::provider::sprites::{SpritesProvider, SpritesProviderConfig};
 use crate::provider::ssh::SshDockerTransport;
@@ -932,28 +934,36 @@ pub struct ProviderRuntimeEnv {
 impl ProviderRuntimeEnv {
     /// Snapshot non-secret provider env fallbacks from the current process environment.
     pub fn from_process_env() -> Self {
+        Self::from_env_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Snapshot non-secret provider env fallbacks using an injectable lookup closure.
+    pub fn from_env_lookup<F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
         Self {
-            docker_host_env: std::env::var("DOCKER_HOST").ok(),
-            daytona_api_url_env: std::env::var(ENV_DAYTONA_API_URL).ok(),
-            daytona_target_env: std::env::var(ENV_DAYTONA_TARGET).ok(),
+            docker_host_env: lookup("DOCKER_HOST"),
+            daytona_api_url_env: lookup(ENV_DAYTONA_API_URL),
+            daytona_target_env: lookup(ENV_DAYTONA_TARGET),
             daytona_api_key: None,
-            boat_api_url_env: std::env::var(ENV_BOAT_API_URL).ok(),
-            boat_org_env: std::env::var(ENV_BOAT_ORG).ok(),
+            boat_api_url_env: lookup(ENV_BOAT_API_URL),
+            boat_org_env: lookup(ENV_BOAT_ORG),
             boat_api_key: None,
             cloudflare_token: None,
             cloudflare_cf_access_client_id: None,
             cloudflare_cf_access_client_secret: None,
-            modal_server_url_env: std::env::var(ENV_MODAL_SERVER_URL).ok(),
-            modal_environment_env: std::env::var(ENV_MODAL_ENVIRONMENT).ok(),
-            modal_profile_env: std::env::var(ENV_MODAL_PROFILE).ok(),
-            modal_config_path_env: std::env::var(ENV_MODAL_CONFIG_PATH).ok(),
+            modal_server_url_env: lookup(ENV_MODAL_SERVER_URL),
+            modal_environment_env: lookup(ENV_MODAL_ENVIRONMENT),
+            modal_profile_env: lookup(ENV_MODAL_PROFILE),
+            modal_config_path_env: lookup(ENV_MODAL_CONFIG_PATH),
             modal_token_id: None,
             modal_token_secret: None,
-            e2b_domain_env: std::env::var(ENV_E2B_DOMAIN).ok(),
-            e2b_api_url_env: std::env::var(ENV_E2B_API_URL).ok(),
-            e2b_sandbox_url_env: std::env::var(ENV_E2B_SANDBOX_URL).ok(),
+            e2b_domain_env: lookup(ENV_E2B_DOMAIN),
+            e2b_api_url_env: lookup(ENV_E2B_API_URL),
+            e2b_sandbox_url_env: lookup(ENV_E2B_SANDBOX_URL),
             e2b_api_key: None,
-            sprites_api_url_env: std::env::var(ENV_SPRITES_API_URL).ok(),
+            sprites_api_url_env: lookup(ENV_SPRITES_API_URL),
             sprites_token: None,
         }
     }
@@ -985,13 +995,54 @@ impl ProviderRuntimeEnv {
         .collect()
     }
 
-    /// Snapshot caller env fallbacks and, when `rig` uses `daytona`, `boat`, or `cloudflare`,
+    /// Collect non-empty ambient Provider credential env values for best-effort redaction
+    /// on multi-Rig diagnostic operations (`offrig_doctor`, `offrig_rig_status`) without
+    /// spawning interactive `cmd` resolvers.
+    pub fn collect_ambient_credential_values<F>(&self, mut lookup: F) -> Vec<String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut vals: Vec<String> = self
+            .secret_values()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for env_key in [
+            crate::secrets::DEFAULT_DAYTONA_API_KEY_ENV,
+            crate::secrets::DEFAULT_BOAT_API_KEY_ENV,
+            crate::secrets::DEFAULT_CLOUDFLARE_TOKEN_ENV,
+            crate::secrets::DEFAULT_MODAL_TOKEN_ID_ENV,
+            crate::secrets::DEFAULT_MODAL_TOKEN_SECRET_ENV,
+            crate::secrets::DEFAULT_E2B_API_KEY_ENV,
+            crate::secrets::DEFAULT_SPRITES_TOKEN_ENV,
+        ] {
+            if let Some(v) = lookup(env_key).filter(|s| !s.trim().is_empty()) {
+                vals.push(v);
+            }
+        }
+        vals
+    }
+
+    /// Snapshot caller env fallbacks and, when `rig` uses a cloud **Provider**,
     /// resolve its local credentials via [`LocalSecretResolver`] so the detached **Local daemon**
     /// never depends on ambient env vars or interactive `cmd` resolvers (`ADR-0011`, `ADR-0013`,
     /// `ADR-0016`, `ADR-0017`).
     pub async fn resolve_for_rig(rig: &RigConfig) -> Result<Self, OffrigError> {
-        let mut env = Self::from_process_env();
         let resolver = LocalSecretResolver::new();
+        Self::resolve_for_rig_with_env_and_resolver(rig, |k| std::env::var(k).ok(), &resolver).await
+    }
+
+    /// Injectable variant of [`Self::resolve_for_rig`] keeping all **Provider**-specific
+    /// credential resolution behind the `ProviderRuntimeEnv` seam (`AGENTS.md`).
+    pub async fn resolve_for_rig_with_env_and_resolver<F>(
+        rig: &RigConfig,
+        mut env_lookup: F,
+        resolver: &LocalSecretResolver,
+    ) -> Result<Self, OffrigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut env = Self::from_env_lookup(&mut env_lookup);
         match &rig.provider {
             RigProviderConfig::Daytona { api_key, .. } => {
                 let source = effective_daytona_api_key_source(api_key.as_ref());
@@ -1042,7 +1093,7 @@ impl ProviderRuntimeEnv {
                 token_secret,
                 ..
             } => {
-                let auth = resolve_modal_auth(
+                let auth = resolve_modal_auth_with_env(
                     &ModalAuthInput {
                         rig_name: &rig.name,
                         server_url: server_url.as_deref(),
@@ -1052,7 +1103,8 @@ impl ProviderRuntimeEnv {
                         token_secret_source: token_secret.as_ref(),
                     },
                     &env,
-                    &resolver,
+                    resolver,
+                    &mut env_lookup,
                 )
                 .await?;
                 env.modal_token_id = Some(auth.token_id);

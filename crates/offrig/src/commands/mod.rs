@@ -27,12 +27,14 @@ use crate::provider::{
     SandboxKind, SnapshotFilter, SnapshotInfo, SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch,
     hash_prefix_matches,
 };
+use crate::secrets::{LocalSecretResolver, SecretResolver};
 use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore,
     apply_incremental_deps_on_sandbox_with_progress, detect_mise_files, detect_root_lockfiles,
     ensure_snapshot_not_in_use, parse_older_than, plan_base_snapshot, plan_prune,
     resolve_deps_plan, resolve_local_deps_auth, resolve_snapshot_target,
-    scan_sandbox_before_save_with_progress, snapshot_info_to_ref, validate_saved_snapshot_name,
+    scan_sandbox_before_save_with_progress_and_resolver, snapshot_info_to_ref,
+    validate_saved_snapshot_name,
 };
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
@@ -827,6 +829,35 @@ pub async fn execute_snap_save_envelope(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<SnapSaveEnvelope, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    execute_snap_save_envelope_with_resolver(
+        provider,
+        cfg,
+        layout,
+        name,
+        force,
+        allow_secrets,
+        cli_rig,
+        &resolver,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_snap_save_envelope_with_resolver(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    name: &str,
+    force: bool,
+    allow_secrets: bool,
+    cli_rig: Option<&str>,
+    resolver: &dyn SecretResolver,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<SnapSaveEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
     let _rig_cfg = cfg.resolve_active_rig(&rig)?;
     let mut tee = WarningTeeSink::new(sink);
@@ -846,9 +877,16 @@ pub async fn execute_snap_save_envelope(
     }
 
     let sb = find_current_worktree_sandbox(provider, layout).await?;
-    let woke_for_scan =
-        scan_sandbox_before_save_with_progress(provider, &sb, cfg, allow_secrets, timing, &mut tee)
-            .await?;
+    let woke_for_scan = scan_sandbox_before_save_with_progress_and_resolver(
+        provider,
+        &sb,
+        cfg,
+        allow_secrets,
+        resolver,
+        timing,
+        &mut tee,
+    )
+    .await?;
 
     let capture_res = async {
         let caps = provider.probe().await?;

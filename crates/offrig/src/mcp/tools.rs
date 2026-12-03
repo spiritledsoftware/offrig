@@ -751,17 +751,9 @@ pub fn build_call_tool_result(envelope: Value, is_error: bool) -> Result<Value, 
 
 /// Return `true` iff `name` is one of the 8 read-only inspection tools permitted under `--read-only`.
 pub fn is_read_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "offrig_status"
-            | "offrig_doctor"
-            | "offrig_rig_list"
-            | "offrig_rig_status"
-            | "offrig_sandbox_list"
-            | "offrig_sandbox_status"
-            | "offrig_snap_list"
-            | "offrig_snap_inspect"
-    )
+    all_tool_specs()
+        .iter()
+        .any(|spec| spec.name == name && spec.hints.read_only)
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1086,21 @@ pub fn parse_tool_call(
                     return Err("invalid secret name in `secrets`".to_string());
                 }
             }
+            for p in &args.ports {
+                if p.trim().is_empty() {
+                    return Err("`ports` entries must not be empty".to_string());
+                }
+            }
+            for rp in &args.reverse_ports {
+                if rp.trim().is_empty() {
+                    return Err("`reverse_ports` entries must not be empty".to_string());
+                }
+            }
+            for g in &args.pull {
+                if g.trim().is_empty() {
+                    return Err("`pull` glob patterns must not be empty".to_string());
+                }
+            }
             if let Some(ref rf) = args.report_file
                 && rf.trim().is_empty()
             {
@@ -1104,7 +1111,7 @@ pub fn parse_tool_call(
         "offrig_sync_pull" => {
             let args: SyncPullToolArgs = de(name, args_val)?;
             for g in &args.pull {
-                if g.is_empty() {
+                if g.trim().is_empty() {
                     return Err("`pull` glob patterns must not be empty".to_string());
                 }
             }

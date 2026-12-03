@@ -22,7 +22,8 @@ use crate::commands::{
     execute_sandbox_resize_envelope, execute_sandbox_rm_envelope, execute_sandbox_status_envelope,
     execute_sandbox_stop_envelope, execute_snap_build_envelope, execute_snap_inspect_envelope,
     execute_snap_list_envelope, execute_snap_prune_envelope, execute_snap_rm_envelope,
-    execute_snap_rollback_envelope, execute_snap_save_envelope, execute_status_envelope,
+    execute_snap_rollback_envelope, execute_snap_save_envelope_with_resolver,
+    execute_status_envelope,
 };
 use crate::config::ResolvedConfig;
 use crate::daemon::DaemonConfig;
@@ -33,7 +34,7 @@ use crate::daemon::ipc::DaemonSyncPullRequest;
 use crate::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use crate::error::OffrigError;
 use crate::git_cred::{GitCredentialProvider, LocalGitCredentialProvider};
-use crate::mcp::output::{BoundedOutputBuffer, McpRunEnvelope, OutputByteLimits};
+use crate::mcp::output::{McpRunEnvelope, OutputByteLimits, RedactingOutputBuffer};
 use crate::mcp::protocol::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonRpcId, OutboundFrame, ReadLineOutcome,
@@ -44,14 +45,14 @@ use crate::mcp::tools::{
     parse_tool_call,
 };
 use crate::progress::{ProgressEvent, ProgressSink, ProgressTiming, render_progress_event};
-use crate::provider::{Provider, ProviderRuntimeEnv, resolve_ssh_bin};
+use crate::provider::{Provider, ProviderRuntimeEnv, SandboxId, SandboxInfo, resolve_ssh_bin};
 use crate::runner::{
     CoreRunError, CoreSyncPullError, ExecutionSink, RunExecutionResult, RunInputControl,
     RunIoConfig, SyncPullEnvelope, build_daemon_run_request, execute_run_core_with_timing,
     populate_run_request_secrets, run_via_daemon_stream_with_sink,
     sync_pull_via_daemon_stream_with_sink, sync_pull_with_provider_and_sink,
 };
-use crate::secrets::{LocalSecretResolver, SecretResolver, redact_secrets_with_base64};
+use crate::secrets::{LocalSecretResolver, redact_secrets_with_base64};
 use crate::sync::{SyncStats, WorktreeLayout};
 use crate::telemetry::{
     ErrorEnvelopeContext, ReportError, RunReport, TELEMETRY_SCHEMA_VERSION, WritebackStats,
@@ -67,7 +68,8 @@ const STDOUT_CHANNEL_CAPACITY: usize = 256;
 const ROOTS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 const FORCED_ABORT_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
-const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
+const EOF_PIPELINE_GRACE: Duration = Duration::from_secs(2);
+const EPHEMERAL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration and dependency overrides for [`serve_mcp`].
 #[derive(Clone)]
@@ -169,56 +171,13 @@ impl McpServerConfig {
         if self.env_overrides.is_none() {
             return ProviderRuntimeEnv::resolve_for_rig(rig_cfg).await;
         }
-        // In deterministic test mode with `env_overrides`, avoid touching process env.
-        let mut env = ProviderRuntimeEnv {
-            docker_host_env: self.lookup_env("DOCKER_HOST"),
-            ..ProviderRuntimeEnv::default()
-        };
         let resolver = self.secret_resolver();
-        match &rig_cfg.provider {
-            crate::config::RigProviderConfig::Daytona { api_key, .. } => {
-                let src = crate::secrets::effective_daytona_api_key_source(api_key.as_ref());
-                env.daytona_api_key = Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig_cfg.name), &src)
-                        .await?,
-                );
-            }
-            crate::config::RigProviderConfig::Boat { api_key, .. } => {
-                let src = crate::secrets::effective_boat_api_key_source(api_key.as_ref());
-                env.boat_api_key = Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig_cfg.name), &src)
-                        .await?,
-                );
-            }
-            crate::config::RigProviderConfig::Cloudflare { token, .. } => {
-                let src = crate::secrets::effective_cloudflare_token_source(token.as_ref());
-                env.cloudflare_token = Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.token", rig_cfg.name), &src)
-                        .await?,
-                );
-            }
-            crate::config::RigProviderConfig::E2b { api_key, .. } => {
-                let src = crate::secrets::effective_e2b_api_key_source(api_key.as_ref());
-                env.e2b_api_key = Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig_cfg.name), &src)
-                        .await?,
-                );
-            }
-            crate::config::RigProviderConfig::Sprites { token, .. } => {
-                let src = crate::secrets::effective_sprites_token_source(token.as_ref());
-                env.sprites_token = Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.token", rig_cfg.name), &src)
-                        .await?,
-                );
-            }
-            _ => {}
-        }
-        Ok(env)
+        ProviderRuntimeEnv::resolve_for_rig_with_env_and_resolver(
+            rig_cfg,
+            |k| self.lookup_env(k),
+            &resolver,
+        )
+        .await
     }
 
     async fn build_provider(
@@ -264,6 +223,7 @@ type PendingResponseMap = Arc<Mutex<HashMap<JsonRpcId, oneshot::Sender<Result<Va
 struct RootsState {
     client_supports_roots: bool,
     loaded: bool,
+    generation: u64,
     roots: Vec<PathBuf>,
 }
 
@@ -279,6 +239,7 @@ struct ServerShared {
     pending_server_requests: PendingResponseMap,
     next_server_req_id: AtomicU64,
     roots: RwLock<RootsState>,
+    roots_refresh_lock: Mutex<()>,
     active_tasks: Mutex<HashMap<JsonRpcId, ActiveTask>>,
 }
 
@@ -299,9 +260,16 @@ impl ServerShared {
     }
 
     async fn refresh_roots(&self) {
-        if !self.roots.read().await.client_supports_roots {
-            return;
-        }
+        // Serialize concurrent refreshes so pipelined tool calls wait for an in-flight
+        // `roots/list` round-trip rather than duplicating requests or reading stale roots.
+        let _refresh_guard = self.roots_refresh_lock.lock().await;
+        let start_gen = {
+            let guard = self.roots.read().await;
+            if !guard.client_supports_roots || guard.loaded {
+                return;
+            }
+            guard.generation
+        };
         let seq = self.next_server_req_id.fetch_add(1, Ordering::Relaxed);
         let req_id = JsonRpcId::String(format!("offrig-roots-{seq}"));
         let (tx, rx) = oneshot::channel();
@@ -320,6 +288,10 @@ impl ServerShared {
             .is_err()
         {
             self.pending_server_requests.lock().await.remove(&req_id);
+            let mut guard = self.roots.write().await;
+            if guard.generation == start_gen {
+                guard.loaded = true;
+            }
             return;
         }
 
@@ -332,8 +304,13 @@ impl ServerShared {
         };
 
         let mut guard = self.roots.write().await;
-        if let Some(roots) = parsed_roots {
-            guard.roots = roots;
+        // Mark `loaded = true` even on timeout/error so subsequent tool calls do not each
+        // stall 5s waiting on an unresponsive client; a newer `roots/list_changed` bumps
+        // `generation` and leaves `loaded = false` so its follow-up refresh still runs.
+        if guard.generation == start_gen {
+            if let Some(roots) = parsed_roots {
+                guard.roots = roots;
+            }
             guard.loaded = true;
         }
     }
@@ -429,6 +406,7 @@ where
         pending_server_requests: Arc::new(Mutex::new(HashMap::new())),
         next_server_req_id: AtomicU64::new(1),
         roots: RwLock::new(RootsState::default()),
+        roots_refresh_lock: Mutex::new(()),
         active_tasks: Mutex::new(HashMap::new()),
     });
 
@@ -563,10 +541,18 @@ where
                     }
                 }
                 "notifications/roots/list_changed" => {
-                    let shared_clone = Arc::clone(&shared);
-                    tokio::spawn(async move {
-                        shared_clone.refresh_roots().await;
-                    });
+                    let should_refresh = {
+                        let mut guard = shared.roots.write().await;
+                        guard.generation = guard.generation.wrapping_add(1);
+                        guard.loaded = false;
+                        guard.client_supports_roots
+                    };
+                    if should_refresh {
+                        let shared_clone = Arc::clone(&shared);
+                        tokio::spawn(async move {
+                            shared_clone.refresh_roots().await;
+                        });
+                    }
                 }
                 "notifications/cancelled" => {
                     if let Some(target_id_val) = params.get("requestId")
@@ -599,6 +585,7 @@ where
                 {
                     let mut guard = shared.roots.write().await;
                     guard.client_supports_roots = supports_roots;
+                    guard.generation = guard.generation.wrapping_add(1);
                     guard.loaded = false;
                     guard.roots.clear();
                 }
@@ -718,6 +705,9 @@ where
                 let shared_task = Arc::clone(&shared);
                 let id_task = id.clone();
 
+                // Hold `active_tasks` across spawn+insert so a fast task cannot run its
+                // trailing `remove` before this `insert` lands.
+                let mut tasks_guard = shared.active_tasks.lock().await;
                 let handle = tokio::spawn(async move {
                     let result = dispatch_tool_call(
                         Arc::clone(&shared_task),
@@ -753,7 +743,7 @@ where
                     shared_task.active_tasks.lock().await.remove(&id_task);
                 });
 
-                shared.active_tasks.lock().await.insert(
+                tasks_guard.insert(
                     id,
                     ActiveTask {
                         cancelled,
@@ -761,6 +751,7 @@ where
                         handle,
                     },
                 );
+                drop(tasks_guard);
             }
             other => {
                 shared
@@ -803,7 +794,7 @@ where
                 all_finished = true;
             }
             _ = wait_cancelled(&mut writer_closed_rx) => {}
-            _ = tokio::time::sleep(EOF_DRAIN_TIMEOUT) => {}
+            _ = tokio::time::sleep(EOF_PIPELINE_GRACE) => {}
         }
 
         if !all_finished {
@@ -931,14 +922,13 @@ impl ProgressSink for McpProgressSink {
 }
 
 struct McpExecutionSink {
-    shared: Arc<ServerShared>,
-    progress_token: Option<Value>,
-    progress_seq: AtomicU64,
-    stdout_buf: BoundedOutputBuffer,
-    stderr_buf: BoundedOutputBuffer,
+    progress: McpProgressSink,
+    stdout_buf: RedactingOutputBuffer,
+    stderr_buf: RedactingOutputBuffer,
     warnings: Vec<String>,
     oom_events: Vec<OomEvent>,
     sandbox_seen: Option<String>,
+    ephemeral_sandbox_id: Option<SandboxId>,
     sync_seen: Option<SyncStats>,
     writeback_seen: Option<WritebackStats>,
     run_started_tx: Option<oneshot::Sender<()>>,
@@ -949,27 +939,20 @@ impl McpExecutionSink {
         shared: Arc<ServerShared>,
         progress_token: Option<Value>,
         max_output_bytes: usize,
+        redaction_secrets: &[&str],
         run_started_tx: Option<oneshot::Sender<()>>,
     ) -> Self {
         Self {
-            shared,
-            progress_token,
-            progress_seq: AtomicU64::new(0),
-            stdout_buf: BoundedOutputBuffer::new(max_output_bytes),
-            stderr_buf: BoundedOutputBuffer::new(max_output_bytes),
+            progress: McpProgressSink::new(shared, progress_token),
+            stdout_buf: RedactingOutputBuffer::new(max_output_bytes, redaction_secrets),
+            stderr_buf: RedactingOutputBuffer::new(max_output_bytes, redaction_secrets),
             warnings: Vec::new(),
             oom_events: Vec::new(),
             sandbox_seen: None,
+            ephemeral_sandbox_id: None,
             sync_seen: None,
             writeback_seen: None,
             run_started_tx,
-        }
-    }
-
-    fn emit_progress_msg(&self, message: String) {
-        if let Some(ref token) = self.progress_token {
-            let seq = self.progress_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            self.shared.try_send_progress(token, seq, message);
         }
     }
 }
@@ -977,7 +960,18 @@ impl McpExecutionSink {
 #[async_trait]
 impl ExecutionSink for McpExecutionSink {
     async fn progress(&mut self, event: ProgressEvent) -> Result<(), OffrigError> {
-        self.emit_progress_msg(render_progress_event(&event));
+        self.progress.progress(event).await
+    }
+
+    async fn sandbox_acquired(
+        &mut self,
+        sandbox: &SandboxInfo,
+        is_ephemeral: bool,
+    ) -> Result<(), OffrigError> {
+        self.sandbox_seen = Some(sandbox.id.0.clone());
+        if is_ephemeral {
+            self.ephemeral_sandbox_id = Some(sandbox.id.clone());
+        }
         Ok(())
     }
 
@@ -1000,8 +994,8 @@ impl ExecutionSink for McpExecutionSink {
         Ok(())
     }
 
-    async fn oom_event(&mut self, _sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
-        self.emit_progress_msg(crate::telemetry::format_oom_diagnostic(event));
+    async fn oom_event(&mut self, sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
+        self.progress.oom_event(sandbox, event).await?;
         self.oom_events.push(event.clone());
         Ok(())
     }
@@ -1111,21 +1105,19 @@ fn effective_rig_arg<'a>(tool_rig: Option<&'a str>, cli_rig: Option<&'a str>) ->
     tool_rig.or(cli_rig)
 }
 
+struct WorktreeToolContext {
+    layout: WorktreeLayout,
+    cfg: ResolvedConfig,
+    rig: String,
+    provider_env: ProviderRuntimeEnv,
+    provider: Arc<dyn Provider>,
+}
+
 async fn resolve_worktree_provider(
     shared: &ServerShared,
     tool_cwd: Option<&str>,
     tool_rig: Option<&str>,
-) -> Result<
-    (
-        PathBuf,
-        WorktreeLayout,
-        ResolvedConfig,
-        String,
-        ProviderRuntimeEnv,
-        Arc<dyn Provider>,
-    ),
-    (OffrigError, Vec<String>),
-> {
+) -> Result<WorktreeToolContext, (OffrigError, Vec<String>)> {
     let cwd = shared
         .resolve_cwd(tool_cwd)
         .await
@@ -1153,7 +1145,44 @@ async fn resolve_worktree_provider(
         .build_provider(&rig_cfg, &provider_env)
         .await
         .map_err(|e| (e, secret_vals.clone()))?;
-    Ok((cwd, layout, cfg, rig, provider_env, provider))
+    Ok(WorktreeToolContext {
+        layout,
+        cfg,
+        rig,
+        provider_env,
+        provider,
+    })
+}
+
+async fn run_worktree_tool<T, F, Fut>(
+    shared: &ServerShared,
+    tool_cwd: Option<&str>,
+    tool_rig: Option<&str>,
+    op: F,
+) -> Result<Value, String>
+where
+    T: Serialize,
+    F: FnOnce(WorktreeToolContext) -> Fut,
+    Fut: std::future::Future<Output = Result<T, OffrigError>>,
+{
+    let ctx = match resolve_worktree_provider(shared, tool_cwd, tool_rig).await {
+        Ok(ctx) => ctx,
+        Err((err, secrets)) => {
+            let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            return command_error_result(&err, &refs);
+        }
+    };
+    let secret_vals: Vec<String> = ctx
+        .provider_env
+        .secret_values()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+    match op(ctx).await {
+        Ok(env) => ok_envelope_result(env, &refs),
+        Err(err) => command_error_result(&err, &refs),
+    }
 }
 
 async fn dispatch_management(
@@ -1166,39 +1195,38 @@ async fn dispatch_management(
 
     match call {
         ParsedToolCall::Status(args) => {
-            let (_cwd, layout, cfg, rig, _penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_status_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let secret_vals: Vec<String> = _penv
-                .secret_values()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-            match execute_status_envelope(provider.as_ref(), &cfg, &layout, Some(&rig)).await {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
+                },
+            )
+            .await
         }
 
         ParsedToolCall::Doctor(args) => {
-            let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
-                Ok(c) => c,
-                Err(err) => return command_error_result(&err, &[]),
-            };
-            let current_exe = std::env::current_exe().ok();
             let runtime_env = if shared.config.env_overrides.is_some() {
-                ProviderRuntimeEnv::with_docker_host(shared.config.lookup_env("DOCKER_HOST"))
+                ProviderRuntimeEnv::from_env_lookup(|k| shared.config.lookup_env(k))
             } else {
                 ProviderRuntimeEnv::from_process_env()
             };
+            let secret_vals =
+                runtime_env.collect_ambient_credential_values(|k| shared.config.lookup_env(k));
+            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+
+            let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
+                Ok(c) => c,
+                Err(err) => return command_error_result(&err, &refs),
+            };
+            let current_exe = std::env::current_exe().ok();
             let ssh_bin = resolve_ssh_bin();
             let rig_arg = if args.all { None } else { args.rig.clone() };
             let doctor_args = DoctorArgs {
@@ -1230,8 +1258,8 @@ async fn dispatch_management(
             )
             .await
             {
-                Ok((env, _exit_code)) => ok_envelope_result(env, &[]),
-                Err(err) => command_error_result(&err, &[]),
+                Ok((env, _exit_code)) => ok_envelope_result(env, &refs),
+                Err(err) => command_error_result(&err, &refs),
             }
         }
 
@@ -1247,14 +1275,18 @@ async fn dispatch_management(
         }
 
         ParsedToolCall::RigStatus(args) => {
-            let config_path = match shared.config.effective_user_config_path() {
-                Ok(p) => p,
-                Err(err) => return command_error_result(&err, &[]),
-            };
             let runtime_env = if shared.config.env_overrides.is_some() {
-                ProviderRuntimeEnv::with_docker_host(shared.config.lookup_env("DOCKER_HOST"))
+                ProviderRuntimeEnv::from_env_lookup(|k| shared.config.lookup_env(k))
             } else {
                 ProviderRuntimeEnv::from_process_env()
+            };
+            let secret_vals =
+                runtime_env.collect_ambient_credential_values(|k| shared.config.lookup_env(k));
+            let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+
+            let config_path = match shared.config.effective_user_config_path() {
+                Ok(p) => p,
+                Err(err) => return command_error_result(&err, &refs),
             };
             let ssh_bin = resolve_ssh_bin();
             let state_dir = crate::deploy::resolve_state_dir().ok();
@@ -1275,388 +1307,312 @@ async fn dispatch_management(
             )
             .await
             {
-                Ok((env, _exit_code)) => ok_envelope_result(env, &[]),
-                Err(err) => command_error_result(&err, &[]),
+                Ok((env, _exit_code)) => ok_envelope_result(env, &refs),
+                Err(err) => command_error_result(&err, &refs),
             }
         }
 
         ParsedToolCall::SandboxList(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_sandbox_list_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.all,
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_sandbox_list_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.all,
-                Some(&rig),
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SandboxStatus(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_sandbox_status_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.target.as_deref(),
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_sandbox_status_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.target.as_deref(),
-                Some(&rig),
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SandboxResize(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_sandbox_resize_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.target.as_deref(),
-                args.cpu,
-                args.memory_mib,
-                args.disk_mib,
-                Some(&rig),
+            let shared_ref = &shared;
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    let env = execute_sandbox_resize_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.target.as_deref(),
+                        args.cpu,
+                        args.memory_mib,
+                        args.disk_mib,
+                        Some(&ctx.rig),
+                    )
+                    .await?;
+                    shared_ref
+                        .config
+                        .best_effort_invalidate(&ctx.rig, Some(&env.sandbox.id.0), None)
+                        .await;
+                    Ok(env)
+                },
             )
             .await
-            {
-                Ok(env) => {
-                    shared
-                        .config
-                        .best_effort_invalidate(&rig, Some(&env.sandbox.id.0), None)
-                        .await;
-                    ok_envelope_result(env, &refs)
-                }
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SandboxReset(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            let shared_ref = &shared;
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    shared_ref
+                        .config
+                        .best_effort_invalidate(&ctx.rig, None, Some(&ctx.layout.worktree_hash))
+                        .await;
+                    execute_sandbox_reset_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        Some(&ctx.rig),
+                        timing,
+                        &mut sink,
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            shared
-                .config
-                .best_effort_invalidate(&rig, None, Some(&layout.worktree_hash))
-                .await;
-            match execute_sandbox_reset_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                Some(&rig),
-                timing,
-                &mut sink,
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SandboxStop(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_sandbox_stop_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.target.as_deref(),
-                false,
-                Some(&rig),
-            )
-            .await
-            {
-                Ok(env) => {
+            let shared_ref = &shared;
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    let env = execute_sandbox_stop_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.target.as_deref(),
+                        false,
+                        Some(&ctx.rig),
+                    )
+                    .await?;
                     for sb in &env.stopped {
-                        shared
+                        shared_ref
                             .config
-                            .best_effort_invalidate(&rig, Some(&sb.id.0), None)
+                            .best_effort_invalidate(&ctx.rig, Some(&sb.id.0), None)
                             .await;
                     }
-                    ok_envelope_result(env, &refs)
-                }
-                Err(err) => command_error_result(&err, &refs),
-            }
+                    Ok(env)
+                },
+            )
+            .await
         }
 
         ParsedToolCall::SandboxRm(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_sandbox_rm_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.target.as_deref(),
-                false,
-                Some(&rig),
-                &mut sink,
-            )
-            .await
-            {
-                Ok(env) => {
+            let shared_ref = &shared;
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    let env = execute_sandbox_rm_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.target.as_deref(),
+                        false,
+                        Some(&ctx.rig),
+                        &mut sink,
+                    )
+                    .await?;
                     for sb in &env.removed {
-                        shared
+                        shared_ref
                             .config
-                            .best_effort_invalidate(&rig, Some(&sb.id.0), None)
+                            .best_effort_invalidate(&ctx.rig, Some(&sb.id.0), None)
                             .await;
                     }
-                    ok_envelope_result(env, &refs)
-                }
-                Err(err) => command_error_result(&err, &refs),
-            }
+                    Ok(env)
+                },
+            )
+            .await
         }
 
         ParsedToolCall::SnapList(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_snap_list_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.kind.map(|k| k.to_cli()),
+                        args.all,
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_snap_list_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.kind.map(|k| k.to_cli()),
-                args.all,
-                Some(&rig),
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SnapInspect(args) => {
-            let (_cwd, _layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_snap_inspect_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &args.target,
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_snap_inspect_envelope(provider.as_ref(), &cfg, &args.target, Some(&rig))
-                .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
+                },
+            )
+            .await
         }
 
         ParsedToolCall::SnapBuild(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
             let target = args
                 .target
                 .map(|t| t.to_cli())
                 .unwrap_or(SnapBuildTarget::All);
-            match execute_snap_build_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                target,
-                args.force,
-                args.no_cache,
-                Some(&rig),
-                timing,
-                &mut sink,
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_snap_build_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        target,
+                        args.force,
+                        args.no_cache,
+                        Some(&ctx.rig),
+                        timing,
+                        &mut sink,
+                    )
+                    .await
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SnapSave(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            let resolver = shared.config.secret_resolver();
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_snap_save_envelope_with_resolver(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        &args.name,
+                        args.force,
+                        args.allow_secrets,
+                        Some(&ctx.rig),
+                        &resolver,
+                        timing,
+                        &mut sink,
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_snap_save_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                &args.name,
-                args.force,
-                args.allow_secrets,
-                Some(&rig),
-                timing,
-                &mut sink,
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SnapRollback(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            let shared_ref = &shared;
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    shared_ref
+                        .config
+                        .best_effort_invalidate(&ctx.rig, None, Some(&ctx.layout.worktree_hash))
+                        .await;
+                    execute_snap_rollback_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        &args.name,
+                        Some(&ctx.rig),
+                        timing,
+                        &mut sink,
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            shared
-                .config
-                .best_effort_invalidate(&rig, None, Some(&layout.worktree_hash))
-                .await;
-            match execute_snap_rollback_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                &args.name,
-                Some(&rig),
-                timing,
-                &mut sink,
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SnapPrune(args) => {
-            let (_cwd, layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_snap_prune_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &ctx.layout,
+                        args.keep.unwrap_or(2),
+                        args.older_than.as_deref(),
+                        args.dry_run,
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_snap_prune_envelope(
-                provider.as_ref(),
-                &cfg,
-                &layout,
-                args.keep.unwrap_or(2),
-                args.older_than.as_deref(),
-                args.dry_run,
-                Some(&rig),
+                },
             )
             .await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
         }
 
         ParsedToolCall::SnapRm(args) => {
-            let (_cwd, _layout, cfg, rig, penv, provider) =
-                match resolve_worktree_provider(&shared, args.cwd.as_deref(), args.rig.as_deref())
+            run_worktree_tool(
+                &shared,
+                args.cwd.as_deref(),
+                args.rig.as_deref(),
+                |ctx| async move {
+                    execute_snap_rm_envelope(
+                        ctx.provider.as_ref(),
+                        &ctx.cfg,
+                        &args.target,
+                        Some(&ctx.rig),
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err((err, secrets)) => {
-                        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                        return command_error_result(&err, &refs);
-                    }
-                };
-            let refs = penv.secret_values();
-            match execute_snap_rm_envelope(provider.as_ref(), &cfg, &args.target, Some(&rig)).await
-            {
-                Ok(env) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
-            }
+                },
+            )
+            .await
         }
 
         ParsedToolCall::Run(_) | ParsedToolCall::SyncPull(_) => {
@@ -1714,6 +1670,7 @@ async fn dispatch_sync_pull(
         Arc::clone(&shared),
         progress_token,
         shared.config.output_limits.default_bytes,
+        &secret_refs,
         None,
     );
 
@@ -1802,44 +1759,57 @@ async fn dispatch_sync_pull(
     }
 }
 
-async fn dispatch_run(
-    shared: Arc<ServerShared>,
-    args: RunToolArgs,
-    progress_token: Option<Value>,
-    mut cancel_rx: watch::Receiver<bool>,
+struct PreparedRun {
+    effective_rig: String,
+    report_file_path: Option<PathBuf>,
+    daemon_req: crate::daemon::ipc::DaemonRunRequest,
+    redaction_owned: Vec<String>,
+    git_provider: Arc<dyn GitCredentialProvider>,
+    pre_warnings: Vec<String>,
+    daemon_stream: Option<tokio::net::UnixStream>,
+    direct_provider: Option<Arc<dyn Provider>>,
+}
+
+fn build_early_run_error(
+    rig: &str,
+    err: &OffrigError,
+    secrets: &[&str],
+    max_output_bytes: usize,
 ) -> Result<Value, String> {
-    let started = Instant::now();
-    let max_output_bytes = args
-        .max_output_bytes
-        .unwrap_or(shared.config.output_limits.default_bytes);
-    let early_rig = args
-        .rig
-        .clone()
-        .or_else(|| shared.config.default_rig.clone())
-        .unwrap_or_else(|| "local".to_string());
-
-    let build_early_error = |rig: &str, err: &OffrigError, secrets: &[&str]| {
-        let mut report = RunReport::error_envelope(ErrorEnvelopeContext::early(rig, true), err);
-        if let Some(ref mut re) = report.error {
-            re.message = redact_secrets_with_base64(&re.message, secrets);
-        }
-        let env = McpRunEnvelope {
-            report,
-            stdout_truncated: false,
-            stderr_truncated: false,
-            stdout_total_bytes: 0,
-            stderr_total_bytes: 0,
-            max_output_bytes,
-            warnings: Vec::new(),
-        };
-        serde_json::to_value(env)
-            .map_err(|e| e.to_string())
-            .and_then(|v| build_call_tool_result(v, true))
+    let mut report = RunReport::error_envelope(ErrorEnvelopeContext::early(rig, true), err);
+    if let Some(ref mut re) = report.error {
+        re.message = redact_secrets_with_base64(&re.message, secrets);
+    }
+    let env = McpRunEnvelope {
+        report,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_total_bytes: 0,
+        stderr_total_bytes: 0,
+        max_output_bytes,
+        warnings: Vec::new(),
     };
+    serde_json::to_value(env)
+        .map_err(|e| e.to_string())
+        .and_then(|v| build_call_tool_result(v, true))
+}
 
+async fn prepare_run(
+    shared: &ServerShared,
+    args: &RunToolArgs,
+    early_rig: &str,
+    max_output_bytes: usize,
+) -> Result<PreparedRun, Result<Value, String>> {
     let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
         Ok(c) => c,
-        Err(err) => return build_early_error(&early_rig, &err, &[]),
+        Err(err) => {
+            return Err(build_early_run_error(
+                early_rig,
+                &err,
+                &[],
+                max_output_bytes,
+            ));
+        }
     };
 
     let report_file_path: Option<PathBuf> = args.report_file.as_deref().map(|raw| {
@@ -1849,26 +1819,59 @@ async fn dispatch_run(
     if let Some(ref rf) = report_file_path
         && let Err(err) = validate_report_file_path(rf)
     {
-        return build_early_error(&early_rig, &err, &[]);
+        return Err(build_early_run_error(
+            early_rig,
+            &err,
+            &[],
+            max_output_bytes,
+        ));
     }
 
     let layout = match WorktreeLayout::discover(&cwd) {
         Ok(l) => l,
-        Err(err) => return build_early_error(&early_rig, &err, &[]),
+        Err(err) => {
+            return Err(build_early_run_error(
+                early_rig,
+                &err,
+                &[],
+                max_output_bytes,
+            ));
+        }
     };
     let cfg = match shared.config.load_worktree_config(&layout.root) {
         Ok(c) => c,
-        Err(err) => return build_early_error(&early_rig, &err, &[]),
+        Err(err) => {
+            return Err(build_early_run_error(
+                early_rig,
+                &err,
+                &[],
+                max_output_bytes,
+            ));
+        }
     };
     let rig_override = effective_rig_arg(args.rig.as_deref(), shared.config.default_rig.as_deref());
     let effective_rig = cfg.effective_rig(rig_override);
     let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
         Ok(r) => r,
-        Err(err) => return build_early_error(&effective_rig, &err, &[]),
+        Err(err) => {
+            return Err(build_early_run_error(
+                &effective_rig,
+                &err,
+                &[],
+                max_output_bytes,
+            ));
+        }
     };
     let provider_env = match shared.config.resolve_provider_runtime_env(&rig_cfg).await {
         Ok(e) => e,
-        Err(err) => return build_early_error(&effective_rig, &err, &[]),
+        Err(err) => {
+            return Err(build_early_run_error(
+                &effective_rig,
+                &err,
+                &[],
+                max_output_bytes,
+            ));
+        }
     };
 
     let mut env_specs: Vec<String> = Vec::with_capacity(args.pass_env.len() + args.env.len());
@@ -1909,7 +1912,12 @@ async fn dispatch_run(
             Ok(r) => r,
             Err(err) => {
                 let p_refs = provider_env.secret_values();
-                return build_early_error(&effective_rig, &err, &p_refs);
+                return Err(build_early_run_error(
+                    &effective_rig,
+                    &err,
+                    &p_refs,
+                    max_output_bytes,
+                ));
             }
         };
     // Re-resolve env using `shared.config.lookup_env` when test `env_overrides` are installed.
@@ -1918,14 +1926,24 @@ async fn dispatch_run(
             Ok(resolved) => daemon_req.remote_env = resolved,
             Err(err) => {
                 let p_refs = provider_env.secret_values();
-                return build_early_error(&effective_rig, &err, &p_refs);
+                return Err(build_early_run_error(
+                    &effective_rig,
+                    &err,
+                    &p_refs,
+                    max_output_bytes,
+                ));
             }
         }
         match cfg.resolve_run_env(&[], |k| shared.config.lookup_env(k)) {
             Ok(resolved) => daemon_req.deps_env = resolved,
             Err(err) => {
                 let p_refs = provider_env.secret_values();
-                return build_early_error(&effective_rig, &err, &p_refs);
+                return Err(build_early_run_error(
+                    &effective_rig,
+                    &err,
+                    &p_refs,
+                    max_output_bytes,
+                ));
             }
         }
         let requested_secrets = cfg
@@ -1936,7 +1954,12 @@ async fn dispatch_run(
             &requested_secrets,
         ) {
             let p_refs = provider_env.secret_values();
-            return build_early_error(&effective_rig, &err, &p_refs);
+            return Err(build_early_run_error(
+                &effective_rig,
+                &err,
+                &p_refs,
+                max_output_bytes,
+            ));
         }
     }
 
@@ -1953,7 +1976,12 @@ async fn dispatch_run(
         populate_run_request_secrets(&mut daemon_req, &cli_run_args.secret, &resolver).await
     {
         let p_refs = provider_env.secret_values();
-        return build_early_error(&effective_rig, &err, &p_refs);
+        return Err(build_early_run_error(
+            &effective_rig,
+            &err,
+            &p_refs,
+            max_output_bytes,
+        ));
     }
     daemon_req.provider_env = provider_env.clone();
 
@@ -1968,21 +1996,11 @@ async fn dispatch_run(
     }
     let redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
 
-    let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(16);
-    let (run_started_tx, run_started_rx) = oneshot::channel::<()>();
-    let mut sink = McpExecutionSink::new(
-        Arc::clone(&shared),
-        progress_token,
-        max_output_bytes,
-        Some(run_started_tx),
-    );
-
     let git_provider: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
         &cfg.git.credential_hosts,
         true,
     ));
 
-    // Resolve daemon connection or direct Provider BEFORE driving execution + timeout/cancel.
     let mut pre_warnings: Vec<String> = Vec::new();
     let daemon_stream = if !shared.config.no_daemon {
         match shared.config.effective_daemon_config() {
@@ -1995,9 +2013,23 @@ async fn dispatch_run(
                     ));
                     None
                 }
-                Err(err) => return build_early_error(&effective_rig, &err, &redaction_refs),
+                Err(err) => {
+                    return Err(build_early_run_error(
+                        &effective_rig,
+                        &err,
+                        &redaction_refs,
+                        max_output_bytes,
+                    ));
+                }
             },
-            Err(err) => return build_early_error(&effective_rig, &err, &redaction_refs),
+            Err(err) => {
+                return Err(build_early_run_error(
+                    &effective_rig,
+                    &err,
+                    &redaction_refs,
+                    max_output_bytes,
+                ));
+            }
         }
     } else {
         None
@@ -2006,11 +2038,114 @@ async fn dispatch_run(
     let direct_provider = if daemon_stream.is_none() {
         match shared.config.build_provider(&rig_cfg, &provider_env).await {
             Ok(p) => Some(p),
-            Err(err) => return build_early_error(&effective_rig, &err, &redaction_refs),
+            Err(err) => {
+                return Err(build_early_run_error(
+                    &effective_rig,
+                    &err,
+                    &redaction_refs,
+                    max_output_bytes,
+                ));
+            }
         }
     } else {
         None
     };
+
+    Ok(PreparedRun {
+        effective_rig,
+        report_file_path,
+        daemon_req,
+        redaction_owned,
+        git_provider,
+        pre_warnings,
+        daemon_stream,
+        direct_provider,
+    })
+}
+
+async fn escalate_run_termination<F, T>(
+    has_started: bool,
+    input_tx: &mpsc::Sender<RunInputControl>,
+    cancel_grace: Duration,
+    mut run_fut: std::pin::Pin<&mut F>,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if !has_started {
+        return None;
+    }
+    let _ = input_tx
+        .send(RunInputControl::Signal {
+            signal: RunSignalKind::Int,
+            forced_abort: false,
+        })
+        .await;
+    match tokio::time::timeout(cancel_grace, run_fut.as_mut()).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            let _ = input_tx
+                .send(RunInputControl::Signal {
+                    signal: RunSignalKind::Term,
+                    forced_abort: true,
+                })
+                .await;
+            tokio::time::timeout(FORCED_ABORT_DRAIN_TIMEOUT, run_fut)
+                .await
+                .ok()
+        }
+    }
+}
+
+async fn dispatch_run(
+    shared: Arc<ServerShared>,
+    args: RunToolArgs,
+    progress_token: Option<Value>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Value, String> {
+    let started = Instant::now();
+    let max_output_bytes = args
+        .max_output_bytes
+        .unwrap_or(shared.config.output_limits.default_bytes);
+    let early_rig = args
+        .rig
+        .clone()
+        .or_else(|| shared.config.default_rig.clone())
+        .unwrap_or_else(|| "local".to_string());
+
+    let prepared = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            return Ok(json!({ "content": [], "isError": true }));
+        }
+        res = prepare_run(&shared, &args, &early_rig, max_output_bytes) => match res {
+            Ok(p) => p,
+            Err(early_err) => return early_err,
+        }
+    };
+
+    let PreparedRun {
+        effective_rig,
+        report_file_path,
+        daemon_req,
+        redaction_owned,
+        git_provider,
+        pre_warnings,
+        daemon_stream,
+        direct_provider,
+    } = prepared;
+    let redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
+    let direct_provider_cleanup = direct_provider.clone();
+
+    let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(16);
+    let (run_started_tx, run_started_rx) = oneshot::channel::<()>();
+    let mut sink = McpExecutionSink::new(
+        Arc::clone(&shared),
+        progress_token,
+        max_output_bytes,
+        &redaction_refs,
+        Some(run_started_tx),
+    );
 
     let timing = shared.config.progress_timing;
     let cancel_grace = shared.config.cancel_grace;
@@ -2071,61 +2206,38 @@ async fn dispatch_run(
                 }
                 _ = &mut timeout_sleep => {
                     timed_out = true;
-                    if !has_started {
-                        break None;
-                    }
-                    let _ = input_tx
-                        .send(RunInputControl::Signal {
-                            signal: RunSignalKind::Int,
-                            forced_abort: false,
-                        })
-                        .await;
-                    match tokio::time::timeout(cancel_grace, &mut run_fut).await {
-                        Ok(res) => break Some(res),
-                        Err(_) => {
-                            let _ = input_tx
-                                .send(RunInputControl::Signal {
-                                    signal: RunSignalKind::Term,
-                                    forced_abort: true,
-                                })
-                                .await;
-                            match tokio::time::timeout(FORCED_ABORT_DRAIN_TIMEOUT, &mut run_fut).await {
-                                Ok(res) => break Some(res),
-                                Err(_) => break None,
-                            }
-                        }
-                    }
+                    break escalate_run_termination(
+                        has_started,
+                        &input_tx,
+                        cancel_grace,
+                        run_fut.as_mut(),
+                    )
+                    .await;
                 }
                 _ = wait_cancelled(&mut cancel_rx) => {
                     cancelled_by_client = true;
-                    if !has_started {
-                        break None;
-                    }
-                    let _ = input_tx
-                        .send(RunInputControl::Signal {
-                            signal: RunSignalKind::Int,
-                            forced_abort: false,
-                        })
-                        .await;
-                    match tokio::time::timeout(cancel_grace, &mut run_fut).await {
-                        Ok(res) => break Some(res),
-                        Err(_) => {
-                            let _ = input_tx
-                                .send(RunInputControl::Signal {
-                                    signal: RunSignalKind::Term,
-                                    forced_abort: true,
-                                })
-                                .await;
-                            match tokio::time::timeout(FORCED_ABORT_DRAIN_TIMEOUT, &mut run_fut).await {
-                                Ok(res) => break Some(res),
-                                Err(_) => break None,
-                            }
-                        }
-                    }
+                    break escalate_run_termination(
+                        has_started,
+                        &input_tx,
+                        cancel_grace,
+                        run_fut.as_mut(),
+                    )
+                    .await;
                 }
             }
         }
     };
+
+    // If an in-process (`--no-daemon`) Run was dropped early (e.g. cancelled or timed out
+    // after acquiring an `--isolated` Sandbox but before `run_started`), explicitly clean up
+    // the ephemeral Sandbox so no orphaned container/VM remains.
+    if exec_result.is_none()
+        && let (Some(provider), Some(sb_id)) =
+            (direct_provider_cleanup, sink.ephemeral_sandbox_id.take())
+    {
+        let _ =
+            tokio::time::timeout(EPHEMERAL_CLEANUP_TIMEOUT, provider.delete_sandbox(&sb_id)).await;
+    }
 
     if cancelled_by_client {
         return Ok(json!({ "content": [], "isError": true }));
@@ -2133,8 +2245,8 @@ async fn dispatch_run(
 
     let stdout_res = sink.stdout_buf.finish();
     let stderr_res = sink.stderr_buf.finish();
-    let redacted_stdout = redact_secrets_with_base64(&stdout_res.text, &redaction_refs);
-    let redacted_stderr = redact_secrets_with_base64(&stderr_res.text, &redaction_refs);
+    let redacted_stdout = stdout_res.text;
+    let redacted_stderr = stderr_res.text;
 
     let mut warnings = pre_warnings;
     warnings.extend(sink.warnings);

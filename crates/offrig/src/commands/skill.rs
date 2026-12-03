@@ -60,7 +60,7 @@ pub struct SkillFileContentEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SkillInstallTargetResult {
+pub struct SkillTargetEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub path: String,
@@ -72,15 +72,7 @@ pub struct SkillInstallEnvelope {
     pub schema_version: u32,
     pub name: String,
     pub digest: String,
-    pub targets: Vec<SkillInstallTargetResult>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SkillRemoveTargetResult {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    pub path: String,
-    pub state: String,
+    pub targets: Vec<SkillTargetEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,7 +80,7 @@ pub struct SkillRemoveEnvelope {
     pub schema_version: u32,
     pub name: String,
     pub digest: String,
-    pub targets: Vec<SkillRemoveTargetResult>,
+    pub targets: Vec<SkillTargetEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,20 +92,44 @@ pub struct SkillShowEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SkillStatusTargetEntry {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    pub path: String,
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct SkillStatusEnvelope {
     pub schema_version: u32,
     pub name: String,
     pub digest: String,
     pub files: Vec<SkillFileDigestEntry>,
-    pub targets: Vec<SkillStatusTargetEntry>,
+    pub targets: Vec<SkillTargetEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillInstallState {
+    Installed,
+    Updated,
+    UpToDate,
+}
+
+impl SkillInstallState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Updated => "updated",
+            Self::UpToDate => "up_to_date",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillRemoveState {
+    Removed,
+    NotInstalled,
+}
+
+impl SkillRemoveState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Removed => "removed",
+            Self::NotInstalled => "not_installed",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -145,12 +161,14 @@ pub fn run_skill_with_paths(
         } => {
             let targets = resolve_skill_targets(agent, *project, dir.as_deref(), cwd, home)?;
             let mut results = Vec::with_capacity(targets.len());
+            let mut states = Vec::with_capacity(targets.len());
             for target in targets {
                 let state = install_skill_at(&target.skill_dir, *force)?;
-                results.push(SkillInstallTargetResult {
+                states.push(state);
+                results.push(SkillTargetEntry {
                     agent: target.agent.map(|a| a.as_str().to_string()),
                     path: target.skill_dir.display().to_string(),
-                    state: state.to_string(),
+                    state: state.as_str().to_string(),
                 });
             }
             let env = SkillInstallEnvelope {
@@ -167,21 +185,21 @@ pub fn run_skill_with_paths(
                 ));
             }
             let mut out = String::new();
-            for t in &env.targets {
-                match t.state.as_str() {
-                    "up_to_date" => {
+            for (t, state) in env.targets.iter().zip(states) {
+                match state {
+                    SkillInstallState::UpToDate => {
                         out.push_str(&format!(
                             "Skill `{}` is already up to date at `{}`\n",
                             BUNDLED_SKILL_NAME, t.path
                         ));
                     }
-                    "updated" => {
+                    SkillInstallState::Updated => {
                         out.push_str(&format!(
                             "Updated skill `{}` at `{}`\n",
                             BUNDLED_SKILL_NAME, t.path
                         ));
                     }
-                    _ => {
+                    SkillInstallState::Installed => {
                         out.push_str(&format!(
                             "Installed skill `{}` at `{}`\n",
                             BUNDLED_SKILL_NAME, t.path
@@ -201,12 +219,14 @@ pub fn run_skill_with_paths(
         } => {
             let targets = resolve_skill_targets(agent, *project, dir.as_deref(), cwd, home)?;
             let mut results = Vec::with_capacity(targets.len());
+            let mut states = Vec::with_capacity(targets.len());
             for target in targets {
                 let state = remove_skill_at(&target.skill_dir, *force)?;
-                results.push(SkillRemoveTargetResult {
+                states.push(state);
+                results.push(SkillTargetEntry {
                     agent: target.agent.map(|a| a.as_str().to_string()),
                     path: target.skill_dir.display().to_string(),
-                    state: state.to_string(),
+                    state: state.as_str().to_string(),
                 });
             }
             let env = SkillRemoveEnvelope {
@@ -223,17 +243,20 @@ pub fn run_skill_with_paths(
                 ));
             }
             let mut out = String::new();
-            for t in &env.targets {
-                if t.state == "not_installed" {
-                    out.push_str(&format!(
-                        "Skill `{}` is not installed at `{}`\n",
-                        BUNDLED_SKILL_NAME, t.path
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "Removed skill `{}` from `{}`\n",
-                        BUNDLED_SKILL_NAME, t.path
-                    ));
+            for (t, state) in env.targets.iter().zip(states) {
+                match state {
+                    SkillRemoveState::NotInstalled => {
+                        out.push_str(&format!(
+                            "Skill `{}` is not installed at `{}`\n",
+                            BUNDLED_SKILL_NAME, t.path
+                        ));
+                    }
+                    SkillRemoveState::Removed => {
+                        out.push_str(&format!(
+                            "Removed skill `{}` from `{}`\n",
+                            BUNDLED_SKILL_NAME, t.path
+                        ));
+                    }
                 }
             }
             Ok(out)
@@ -286,11 +309,11 @@ pub fn run_skill_with_paths(
             json,
         } => {
             let targets = resolve_skill_targets(agent, *project, dir.as_deref(), cwd, home)?;
-            let target_entries: Vec<SkillStatusTargetEntry> = targets
+            let target_entries: Vec<SkillTargetEntry> = targets
                 .into_iter()
                 .map(|t| {
                     let state = inspect_skill_dir_state(&t.skill_dir);
-                    SkillStatusTargetEntry {
+                    SkillTargetEntry {
                         agent: t.agent.map(|a| a.as_str().to_string()),
                         path: t.skill_dir.display().to_string(),
                         state: state.as_str().to_string(),
@@ -487,10 +510,10 @@ fn collect_relative_entries(
     Ok(())
 }
 
-fn install_skill_at(skill_dir: &Path, force: bool) -> Result<&'static str, OffrigError> {
+fn install_skill_at(skill_dir: &Path, force: bool) -> Result<SkillInstallState, OffrigError> {
     let prev_state = inspect_skill_dir_state(skill_dir);
     match prev_state {
-        InstalledDirState::Installed => return Ok("up_to_date"),
+        InstalledDirState::Installed => return Ok(SkillInstallState::UpToDate),
         InstalledDirState::OutdatedOrModified if !force => {
             return Err(OffrigError::Cli(format!(
                 "skill directory `{}` already exists with outdated or modified files \
@@ -520,15 +543,15 @@ fn install_skill_at(skill_dir: &Path, force: bool) -> Result<&'static str, Offri
     }
 
     Ok(if prev_state == InstalledDirState::OutdatedOrModified {
-        "updated"
+        SkillInstallState::Updated
     } else {
-        "installed"
+        SkillInstallState::Installed
     })
 }
 
-fn remove_skill_at(skill_dir: &Path, force: bool) -> Result<&'static str, OffrigError> {
+fn remove_skill_at(skill_dir: &Path, force: bool) -> Result<SkillRemoveState, OffrigError> {
     match inspect_skill_dir_state(skill_dir) {
-        InstalledDirState::NotInstalled => return Ok("not_installed"),
+        InstalledDirState::NotInstalled => return Ok(SkillRemoveState::NotInstalled),
         InstalledDirState::OutdatedOrModified if !force => {
             return Err(OffrigError::Cli(format!(
                 "refusing to remove `{}` because it contains modified or extra files \
@@ -545,7 +568,7 @@ fn remove_skill_at(skill_dir: &Path, force: bool) -> Result<&'static str, Offrig
     } else {
         fs::remove_file(skill_dir)?;
     }
-    Ok("removed")
+    Ok(SkillRemoveState::Removed)
 }
 
 fn write_file_atomic_0644(dest: &Path, bytes: &[u8]) -> Result<(), OffrigError> {

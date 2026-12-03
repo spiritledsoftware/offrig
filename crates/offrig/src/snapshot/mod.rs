@@ -33,6 +33,7 @@ use crate::provider::{
     SandboxInfo, SandboxKind, SandboxState, SnapshotFilter, SnapshotInfo, SnapshotKind,
     SnapshotMeta, SnapshotRef, TargetArch,
 };
+use crate::secrets::SecretResolver;
 use crate::secrets::{LocalSecretResolver, SecretValue, redact_secrets, resolve_named_secrets};
 use crate::sync::{SyncEngine, WorktreeLayout};
 use crate::tunnels::{SessionClientInboundHandler, TunnelManager};
@@ -1088,6 +1089,29 @@ pub async fn scan_sandbox_before_save_with_progress(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<bool, OffrigError> {
+    let resolver = LocalSecretResolver::new();
+    scan_sandbox_before_save_with_progress_and_resolver(
+        provider,
+        sb,
+        cfg,
+        allow_secrets,
+        &resolver,
+        timing,
+        sink,
+    )
+    .await
+}
+
+/// Same as [`scan_sandbox_before_save_with_progress`], accepting an injectable [`SecretResolver`].
+pub async fn scan_sandbox_before_save_with_progress_and_resolver(
+    provider: &dyn Provider,
+    sb: &SandboxInfo,
+    cfg: &ResolvedConfig,
+    allow_secrets: bool,
+    resolver: &dyn SecretResolver,
+    timing: ProgressTiming,
+    sink: &mut dyn ProgressSink,
+) -> Result<bool, OffrigError> {
     if allow_secrets {
         sink.warning("`--allow-secrets` passed; skipping pre-snapshot secret scan".to_string())
             .await?;
@@ -1097,8 +1121,7 @@ pub async fn scan_sandbox_before_save_with_progress(
     let extra_secrets: Vec<(String, String)> = if cfg.run.secrets.is_empty() {
         Vec::new()
     } else {
-        let resolver = LocalSecretResolver::new();
-        resolve_named_secrets(&resolver, &cfg.secrets, &cfg.run.secrets)
+        resolve_named_secrets(resolver, &cfg.secrets, &cfg.run.secrets)
             .await?
             .into_iter()
             .map(|(k, v)| (k, v.expose().to_string()))

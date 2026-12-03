@@ -210,9 +210,9 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     out
 }
 
-/// Redact every secret (of length `>= 4`) in both raw form and RFC 4648 base64 forms
-/// (standard padded, unpadded, and trailing-LF `echo "$SECRET" | base64` form).
-pub fn redact_secrets_with_base64(text: &str, secrets: &[&str]) -> String {
+/// Build the deduplicated, longest-first list of redaction needles (raw + standard padded,
+/// unpadded, and trailing-LF RFC 4648 base64) for secrets of length `>= 4`.
+pub fn build_redaction_needles(secrets: &[&str]) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 5);
     for secret in secrets {
         if secret.len() < MIN_REDACT_LEN {
@@ -239,7 +239,13 @@ pub fn redact_secrets_with_base64(text: &str, secrets: &[&str]) -> String {
     // partially consume longer forms (e.g. padded or trailing-LF base64).
     candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     candidates.dedup();
+    candidates
+}
 
+/// Redact every secret (of length `>= 4`) in both raw form and RFC 4648 base64 forms
+/// (standard padded, unpadded, and trailing-LF `echo "$SECRET" | base64` form).
+pub fn redact_secrets_with_base64(text: &str, secrets: &[&str]) -> String {
+    let candidates = build_redaction_needles(secrets);
     let mut out = text.to_string();
     for needle in &candidates {
         if needle.len() >= MIN_REDACT_LEN && out.contains(needle.as_str()) {

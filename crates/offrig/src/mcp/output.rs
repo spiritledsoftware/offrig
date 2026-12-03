@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::error::OffrigError;
+use crate::secrets::build_redaction_needles;
 use crate::telemetry::RunReport;
 
 /// Default maximum per-stream captured output size (`256 KiB`).
@@ -206,6 +207,89 @@ fn decode_tail_utf8_safe(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
+/// Streaming redacting wrapper around [`BoundedOutputBuffer`] that redacts secrets (raw
+/// and RFC 4648 base64) BEFORE bytes enter head/tail truncation, preventing partial secret
+/// leakage across either chunk boundaries or the 25%/75% truncation cut.
+#[derive(Debug)]
+pub struct RedactingOutputBuffer {
+    inner: BoundedOutputBuffer,
+    needles: Vec<Vec<u8>>,
+    max_needle_len: usize,
+    pending: Vec<u8>,
+}
+
+impl RedactingOutputBuffer {
+    pub fn new(cap: usize, secrets: &[&str]) -> Self {
+        let needles: Vec<Vec<u8>> = build_redaction_needles(secrets)
+            .into_iter()
+            .map(String::into_bytes)
+            .collect();
+        let max_needle_len = needles.iter().map(Vec::len).max().unwrap_or(0);
+        Self {
+            inner: BoundedOutputBuffer::new(cap),
+            needles,
+            max_needle_len,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.needles.is_empty() {
+            self.inner.push(bytes);
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        self.redact_pending_in_place();
+        let keep_overlap = self.max_needle_len.saturating_sub(1);
+        if self.pending.len() > keep_overlap {
+            let flush_len = self.pending.len() - keep_overlap;
+            self.inner.push(&self.pending[..flush_len]);
+            self.pending.drain(..flush_len);
+        }
+    }
+
+    pub fn finish(mut self) -> BoundedOutputResult {
+        if !self.pending.is_empty() {
+            self.redact_pending_in_place();
+            self.inner.push(&self.pending);
+            self.pending.clear();
+        }
+        self.inner.finish()
+    }
+
+    fn redact_pending_in_place(&mut self) {
+        const REPLACEMENT: &[u8] = b"<redacted>";
+        for needle in &self.needles {
+            if needle.is_empty() || self.pending.len() < needle.len() {
+                continue;
+            }
+            let mut search_from = 0;
+            let mut out: Option<Vec<u8>> = None;
+            while search_from + needle.len() <= self.pending.len() {
+                if let Some(rel) = self.pending[search_from..]
+                    .windows(needle.len())
+                    .position(|w| w == needle.as_slice())
+                {
+                    let hit = search_from + rel;
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(self.pending.len()));
+                    buf.extend_from_slice(&self.pending[search_from..hit]);
+                    buf.extend_from_slice(REPLACEMENT);
+                    search_from = hit + needle.len();
+                } else {
+                    break;
+                }
+            }
+            if let Some(mut buf) = out {
+                buf.extend_from_slice(&self.pending[search_from..]);
+                self.pending = buf;
+            }
+        }
+    }
+}
+
 /// Structured `schema_version: 1` envelope returned by `offrig_run` over MCP.
 ///
 /// Flattens [`RunReport`] while adding MCP-specific truncation metadata and warnings
@@ -277,5 +361,31 @@ mod tests {
         assert_eq!(lowered.ceiling_bytes, DEFAULT_MCP_MAX_OUTPUT_CEILING);
 
         assert!(OutputByteLimits::from_lookup(|_| Some("0".to_string())).is_err());
+    }
+
+    #[test]
+    fn redacting_buffer_redacts_secrets_straddling_chunks_and_truncation_cut() {
+        let secret = "sk_straddle_secret_987654321";
+        let b64 = crate::secrets::encode_base64_standard(secret.as_bytes());
+        // Place the secret right across byte 25 (the 25% head cut for cap = 100!) AND
+        // stream it in tiny 7-byte chunks so it straddles chunk boundaries too.
+        let payload = format!(
+            "{prefix}{secret}{middle}{b64}{suffix}",
+            prefix = "A".repeat(18),
+            middle = "M".repeat(200),
+            suffix = "Z".repeat(20)
+        );
+        let mut buf = RedactingOutputBuffer::new(100, &[secret]);
+        for chunk in payload.as_bytes().chunks(7) {
+            buf.push(chunk);
+        }
+        let res = buf.finish();
+        assert!(res.truncated);
+        assert!(
+            !res.text.contains("straddle") && !res.text.contains(&b64[..8]),
+            "straddling secret leaked past truncation cut: {}",
+            res.text
+        );
+        assert!(res.text.contains("<redacted>"));
     }
 }
