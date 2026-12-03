@@ -2147,6 +2147,12 @@ impl E2bProvider {
                 self.cfg.api_key_descriptor
             ));
         }
+        if status == StatusCode::PAYMENT_REQUIRED || status == StatusCode::TOO_MANY_REQUESTS {
+            return ProviderError::Transport(format!(
+                "E2B API {op} rejected with HTTP {}: {detail}",
+                status.as_u16()
+            ));
+        }
         ProviderError::Other(format!(
             "E2B API {op} failed with HTTP {}: {detail}",
             status.as_u16()

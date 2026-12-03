@@ -18,6 +18,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`../research/m6-shims-doctor-and-release.md`](../research/m6-shims-doctor-and-release.md) | `sysinfo` 0.38 / `sha2` 0.11 MSRV (`1.88`), `aws-lc-sys` Linux `musl` build deps, `spiritledsoftware` release & `homebrew-tap` conventions |
 | [`../research/mcp-server-and-skill.md`](../research/mcp-server-and-skill.md) | MCP `2025-11-25` / `2025-06-18` stdio spec, vendored JSON Schema conformance via dev-only `jsonschema`, Agent Skills standard & `offrig skill` embedding |
 | [`../research/self-update.md`](../research/self-update.md) | `flate2` (`miniz_oxide`) & `semver` MSRV/build deps, live GitHub Releases redirect behavior, `reqwest` `Policy::custom` hop-cap caveat, and macOS Apple Silicon `CS_KILL` replacement invariants |
+| [`../research/telemetry.md`](../research/telemetry.md) | Sentry HTTP Envelope API & `429` rate limits, `sentry` crate MSRV `1.89` blocker vs. direct HTTP, `panic = "abort"` / `--remap-path-prefix`, PostHog `/batch/` & `$process_person_profile: false`, `donottrack.sh` / W3C GPC, and cookieless `posthog-js` / `@sentry/browser` on `site/` |
 
 ## Scope
 
@@ -67,6 +68,7 @@ crates/
         ├── config/    Strict schema, ~/.config/offrig + offrig.toml + offrig.local.toml override resolver
         ├── daemon/    Unix socket IPC, atomic lockfile auto-start, FSEvents/inotify watcher
         ├── mcp/       Built-in stdio MCP JSON-RPC 2.0 server, 19 `offrig_*` tools, bounded capture
+        ├── product_telemetry/ Privacy-respecting CLI PostHog & Sentry telemetry (`TelemetrySink`, consent, XDG state, spool, scrubber)
         ├── provider/  Provider seam + DockerProvider (local & ssh) + DaytonaProvider
         ├── sync/      BLAKE3 index, Remote-only paths, .git worktree synthesizer, conflict guard
         ├── secrets/   Local-only env/file/cmd resolvers and ephemeral git credential handler
@@ -86,6 +88,7 @@ Each major seam hides substantial machinery behind a narrow interface and has at
 | **SyncEngine** | `SyncEngine`: compute push deltas, synthesize `.git`, apply guarded **Write-back** | **Local daemon** watched index, `--no-daemon` parallel walk | Continuous live sync, read-only virtual FUSE |
 | **SecretResolver** | `SecretResolver`: resolve user-local secret definitions into memory-only values | `env`, `file`, `cmd` | Native OS Keychain, 1Password SDK |
 | **SnapshotStore** *(internal seam)* | `SnapshotStore`: index, resolve, and prune Layer 0/1/Saved **Snapshots** on a **Rig** | Provider-native OCI labels / Daytona Snapshots | Cold S3 / R2 / OCI Registry push & pull |
+| **TelemetrySink** | `TelemetrySink`: submit PostHog `/batch/` and Sentry Envelope payloads (`Sent`, `Retryable`, `PermanentFailure`) | `HttpTelemetrySink` (direct `reqwest` + `ring`, zero redirects) | `FakeTelemetrySink` (unit tests), loopback HTTP (E2E tests) |
 
 ## CLI Contract
 
@@ -93,7 +96,7 @@ Each major seam hides substantial machinery behind a narrow interface and has at
 
 - **Direct offload:** `offrig [flags] <cmd...>` offloads `<cmd...>` directly whenever `<cmd>` is not a reserved subcommand. Near-miss built-in subcommand typos fail fast with exit `125` unless `--` or `run` is used.
 - **Unambiguous offload (recommended for agents and scripts):** `offrig [flags] -- <cmd...>` or `offrig run [flags] <cmd...>`.
-- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `mcp`, `skill`, `update`, `version`.
+- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `mcp`, `skill`, `update`, `telemetry`, `version`.
 
 Key **Run** flags:
 - `--rig <name>` — target **Rig** (defaults to `default_rig` or repo override)
@@ -117,6 +120,7 @@ Management subcommands:
 - `offrig shim <install | remove | ls | env>` — manage opt-in load-aware PATH **Shims**
 - `offrig mcp [--cwd <PATH>] [--rig <NAME>] [--no-daemon] [--read-only]` — run the built-in stdio MCP server exposing 19 `offrig_*` tools ([ADR-0021](../adr/0021-mcp-stdio-server-security-boundary-and-agent-skill.md))
 - `offrig skill <install | remove | show | status>` — install, inspect, and manage the bundled `offrig` coding-agent skill (also installable from GitHub via `npx skills add spiritledsoftware/offrig`)
+- `offrig telemetry <status | enable | disable | reset-id | preview>` — inspect, preview, rotate ID, or configure anonymous CLI usage and crash telemetry ([ADR-0023](../adr/0023-privacy-respecting-cli-and-site-telemetry.md))
 - `offrig update [--check] [--version <TAG>] [--force] [--json]` — check for or atomically install a standalone `offrig` release and its verified Linux `offrigd` sidecars ([ADR-0022](../adr/0022-native-self-update-sidecar-swap-and-origin-guardrails.md))
 - `offrig init` — scaffold `offrig.toml` from detected `mise.toml` and lockfiles
 

@@ -32,9 +32,26 @@ static NONCE: AtomicU64 = AtomicU64::new(1);
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SKILL_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// RAII guard for an advisory `flock` lockfile that explicitly issues `LOCK_UN` on drop so
+/// parallel `fork()`/`exec()` child processes holding a transiently duplicated open file
+/// description cannot keep the lock pinned past guard drop.
+pub(crate) struct FlockGuard(File);
+
+impl FlockGuard {
+    pub(crate) fn from_locked_file(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 /// Non-blocking exclusive per-prefix update lock guard (`<lock_dir>/update-<blake3_16>.lock`).
 pub struct UpdateLockGuard {
-    _file: File,
+    _file: FlockGuard,
     pub path: PathBuf,
 }
 
@@ -85,9 +102,9 @@ where
 }
 
 /// Returns `true` when running as root (`euid == 0`) against a `SUDO_USER` session or a
-/// non-root-owned cache root directory.
-pub(crate) fn violates_sudo_cache_boundary<F>(
-    cache_root: &Path,
+/// non-root-owned directory (used for both cache and XDG state directories).
+pub(crate) fn violates_sudo_dir_boundary<F>(
+    dir: &Path,
     euid_is_root: bool,
     env_lookup: &mut F,
 ) -> bool
@@ -100,12 +117,14 @@ where
     if env_lookup("SUDO_USER").is_some_and(|v| !v.trim().is_empty()) {
         return true;
     }
-    fs::metadata(cache_root).ok().is_some_and(|m| m.uid() != 0)
+    fs::metadata(dir).ok().is_some_and(|m| m.uid() != 0)
 }
 
 /// Open a symlink-checked `0o600` lockfile and acquire a non-blocking exclusive `flock`.
 /// Returns `Ok(None)` when another process already holds the lock.
-pub(crate) fn try_acquire_nonblocking_lock(lock_path: &Path) -> Result<Option<File>, OffrigError> {
+pub(crate) fn try_acquire_nonblocking_lock(
+    lock_path: &Path,
+) -> Result<Option<FlockGuard>, OffrigError> {
     if let Ok(meta) = fs::symlink_metadata(lock_path)
         && meta.file_type().is_symlink()
     {
@@ -131,7 +150,7 @@ pub(crate) fn try_acquire_nonblocking_lock(lock_path: &Path) -> Result<Option<Fi
     let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
 
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(FlockGuard::from_locked_file(file))),
         Err(err) if err == Errno::WOULDBLOCK || err == Errno::AGAIN => Ok(None),
         Err(err) => Err(OffrigError::Sync(format!(
             "failed acquiring lock `{}`: {err}",
@@ -145,7 +164,7 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     if let Some(cache_root) = resolve_cache_root_from_lookup(env_lookup)
-        && !violates_sudo_cache_boundary(&cache_root, euid_is_root, env_lookup)
+        && !violates_sudo_dir_boundary(&cache_root, euid_is_root, env_lookup)
     {
         return Ok(cache_root);
     }

@@ -44,6 +44,12 @@ pub enum OffrigError {
 
     #[error("interrupted by signal ({signal})")]
     Interrupted { signal: &'static str, exit_code: u8 },
+
+    #[error("internal error ({component}): {message}")]
+    Internal {
+        component: &'static str,
+        message: String,
+    },
 }
 
 impl OffrigError {
@@ -93,6 +99,33 @@ impl OffrigError {
             Self::ReportFile(_) => "report_file_error",
             Self::Io(_) => "io_error",
             Self::Interrupted { .. } => "interrupted",
+            Self::Internal { .. } => "internal_error",
+        }
+    }
+
+    /// Classify whether this error represents an unexpected internal `offrig` bug eligible
+    /// for Sentry error reporting (`ADR-0023`), returning `(component, error_code)`.
+    ///
+    /// Strictly excludes CLI/config/credential/Write-back/interrupt/I/O/network/remote-command
+    /// errors so user and environment failures never reach Sentry.
+    pub fn reportable_bug_kind(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Protocol(
+                ProtocolError::InvalidFrame(_)
+                | ProtocolError::Encode(_)
+                | ProtocolError::Decode(_),
+            ) => Some(("protocol", self.error_code())),
+            Self::Protocol(ProtocolError::Remote {
+                code:
+                    ErrorCode::Internal
+                    | ErrorCode::SyncFailed
+                    | ErrorCode::UnsupportedSubstream
+                    | ErrorCode::InvalidRequest,
+                ..
+            }) => Some(("worker", self.error_code())),
+            Self::Provider(ProviderError::Other(_)) => Some(("provider", self.error_code())),
+            Self::Internal { component, .. } => Some((component, "internal_error")),
+            _ => None,
         }
     }
 
@@ -140,6 +173,13 @@ impl OffrigError {
                 paths: paths.into_iter().map(redact).collect(),
                 remote_exit_code,
             },
+            Self::Internal { component, message } => Self::Internal {
+                component,
+                message: redact(message),
+            },
+            Self::Provider(ProviderError::Other(msg)) => {
+                Self::Provider(ProviderError::Other(redact(msg)))
+            }
             other => {
                 let raw = other.to_string();
                 let cleaned = redact(raw.clone());

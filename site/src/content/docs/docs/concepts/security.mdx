@@ -15,7 +15,7 @@ Cloning and running commands in an unfamiliar repository should never let a chec
 
 Checked-in `<worktree>/offrig.toml` files are enforced against three hard rules:
 
-1. **No user-local sections in checked-in config:** A repository `offrig.toml` may never define `[secrets.*]` (including `env`, `file`, or `cmd` resolvers), `[rigs.*]`, `[git]`, `[shim]`, or `allow_host_docker`. **Rigs** (`[rigs.*]`) may only be declared in `~/.config/offrig/config.toml`; secret resolvers, `[git].credential_hosts`, and `[shim]` may live in `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`; `offrig.toml` can only reference required secret names via `[run] secrets = [...]`.
+1. **No user-local sections in checked-in config:** A repository `offrig.toml` may never define `[secrets.*]` (including `env`, `file`, or `cmd` resolvers), `[rigs.*]`, `[git]`, `[shim]`, `[update]`, `[telemetry]`, or `allow_host_docker`. **Rigs** (`[rigs.*]`), `[update]`, and `[telemetry]` may only be declared in `~/.config/offrig/config.toml`; secret resolvers, `[git].credential_hosts`, and `[shim]` may live in `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`; `offrig.toml` can only reference required secret names via `[run] secrets = [...]`. See [Telemetry & Privacy](/docs/reference/telemetry/) for CLI telemetry scrubbing and opt-out controls.
 2. **No Worktree root escapes:** `[sync].include` and **Write-back** paths cannot traverse outside the local **Worktree** root (`..` traversal and escaping symlinks are rejected).
 3. **No host Docker socket opt-in:** `run.docker = "host"` is rejected unless the target **Rig** explicitly sets `allow_host_docker = true` in user-global `config.toml` (`offrig rig add ... --allow-host-docker`).
 

@@ -69,12 +69,16 @@ Standalone installs update `bin/offrig` and verified Linux `offrigd` sidecars at
 - **Provider-agnostic & client-driven:** No hosted `offrig` control plane. Ships `local` (Docker/OrbStack), `ssh` (BYO Linux VM over SSH/Tailscale), `daytona` (managed cloud **Sandboxes**), `boat` (`boat.dev` KVM VMs over REST API v1 + isolated SSH), `cloudflare` (self-hosted Cloudflare Containers Gateway deployable in one command via `offrig rig deploy`), `modal` (Modal serverless **Sandboxes** over pure-Rust gRPC), and `e2b` (E2B Cloud and BYOC/self-hosted Firecracker microVMs over REST + `envd` Connect-RPC) behind one narrow `Provider` seam.
 - **End-to-end diagnostics:** Run `offrig doctor` (or `offrig doctor --offline --json`) to verify CLI version, config trust boundaries, **Local daemon** health, SHA-256-verified `libexec/` `offrigd` sidecars, OpenSSH client, installed **Shims**, and configured **Rigs**.
 
+## Telemetry
+
+Official release binaries collect minimal, anonymous CLI usage and crash telemetry (PostHog and Sentry) to improve reliability — never command arguments, file paths, repository/Rig names, or secrets, and automatically disabled in CI and source builds. Opt out anytime with `offrig telemetry disable`, `DO_NOT_TRACK=1`, `OFFRIG_TELEMETRY=0`, or `[telemetry] enabled = false` in `~/.config/offrig/config.toml`, or inspect sample payloads with `offrig telemetry preview`. See [Telemetry & Privacy](https://offrig.dev/docs/reference/telemetry/) for full details.
+
 ## Documentation
 
 - **[`offrig.dev/docs`](https://offrig.dev/docs/)** — user guides, **Provider** setup, CLI & configuration reference, and [`/llms.txt`](https://offrig.dev/llms.txt) for coding agents
 - [`docs/architecture/overview.md`](docs/architecture/overview.md) — topology, 3-crate Rust workspace, deep module seams, CLI contract, M0–M6 milestones, and post-v1 backlog
 - [`GLOSSARY.md`](GLOSSARY.md) — canonical domain vocabulary
-- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0022`)
+- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0023`)
 - [`docs/research/`](docs/research/) — primary-source platform notes (Daytona, `boat.dev`, Modal, E2B, Docker/Podman/SSH/CoW, M2–M6 crates & release pipeline)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope

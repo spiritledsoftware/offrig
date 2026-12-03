@@ -406,6 +406,25 @@ where
     });
 
     let max_frame_bytes = config.max_frame_bytes;
+    let enable_live_telemetry = config.env_overrides.is_none();
+    let read_only_server = config.read_only;
+    let session_started = std::time::Instant::now();
+    let tool_calls_total = Arc::new(AtomicU64::new(0));
+    let tool_calls_error = Arc::new(AtomicU64::new(0));
+    let mut negotiated_protocol: Option<&'static str> = None;
+
+    let telemetry_drain_task = enable_live_telemetry.then(|| {
+        tokio::spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                crate::product_telemetry::drain_spool_from_env(Some(Duration::from_secs(2))).await;
+            }
+        })
+    });
+
     let shared = Arc::new(ServerShared {
         config,
         out_tx: out_tx.clone(),
@@ -585,6 +604,7 @@ where
         match method {
             "initialize" => {
                 let negotiated = negotiate_protocol_version(&params);
+                negotiated_protocol = Some(negotiated);
                 let supports_roots = params
                     .get("capabilities")
                     .and_then(|c| c.get("roots"))
@@ -727,14 +747,58 @@ where
                         .await;
                     continue;
                 }
+                let tool_name_owned = tool_name.to_string();
+                let tool_calls_total_task = Arc::clone(&tool_calls_total);
+                let tool_calls_error_task = Arc::clone(&tool_calls_error);
                 let handle = tokio::spawn(async move {
+                    let tool_started = std::time::Instant::now();
+                    let call_telemetry = SharedCallTelemetry::default();
                     let result = dispatch_tool_call(
                         Arc::clone(&shared_task),
                         parsed_call,
                         progress_token,
                         cancel_rx,
+                        &call_telemetry,
                     )
                     .await;
+
+                    let duration_ms =
+                        u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let tel_snapshot = call_telemetry
+                        .lock()
+                        .map(|mut g| std::mem::take(&mut *g))
+                        .unwrap_or_default();
+                    let (is_err, err_code) = match &result {
+                        Ok(call_result) => {
+                            let is_err = call_result
+                                .get("isError")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let code = if is_err {
+                                tel_snapshot.error_code
+                            } else {
+                                None
+                            };
+                            (is_err, code)
+                        }
+                        Err(_) => (true, tel_snapshot.error_code.or(Some("internal_error"))),
+                    };
+                    tool_calls_total_task.fetch_add(1, Ordering::Relaxed);
+                    if is_err {
+                        tool_calls_error_task.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if enable_live_telemetry {
+                        crate::product_telemetry::record_mcp_tool(
+                            &tool_name_owned,
+                            tel_snapshot.provider_kind,
+                            duration_ms,
+                            is_err,
+                            err_code,
+                            read_only_server,
+                            tel_snapshot.reportable_error.as_ref(),
+                            tel_snapshot.worker_stderr_tail.as_deref(),
+                        );
+                    }
 
                     if !cancelled_task.load(Ordering::SeqCst) {
                         match result {
@@ -847,10 +911,58 @@ where
         }
     }
 
+    if let Some(drain_task) = telemetry_drain_task {
+        drain_task.abort();
+    }
+    if enable_live_telemetry {
+        let session_duration_ms =
+            u64::try_from(session_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        crate::product_telemetry::record_mcp_session(
+            session_duration_ms,
+            tool_calls_total.load(Ordering::Relaxed),
+            tool_calls_error.load(Ordering::Relaxed),
+            read_only_server,
+            negotiated_protocol,
+        );
+        crate::product_telemetry::drain_spool_from_env(Some(Duration::from_secs(2))).await;
+    }
+
     drop(shared);
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct McpCallTelemetry {
+    provider_kind: Option<&'static str>,
+    error_code: Option<&'static str>,
+    reportable_error: Option<crate::product_telemetry::ReportableErrorCapture>,
+    worker_stderr_tail: Option<String>,
+}
+
+type SharedCallTelemetry = Arc<std::sync::Mutex<McpCallTelemetry>>;
+
+fn telemetry_set_provider_kind(tel: &SharedCallTelemetry, kind: &'static str) {
+    if let Ok(mut g) = tel.lock() {
+        g.provider_kind = Some(kind);
+    }
+}
+
+fn telemetry_set_error_code(tel: &SharedCallTelemetry, code: &'static str) {
+    if let Ok(mut g) = tel.lock() {
+        g.error_code = Some(code);
+    }
+}
+
+fn telemetry_record_error(tel: &SharedCallTelemetry, err: &OffrigError, secrets: &[&str]) {
+    let reportable = crate::product_telemetry::capture_reportable_error(err, secrets);
+    let worker_tail = crate::product_telemetry::capture_worker_stderr_tail(err, secrets);
+    if let Ok(mut g) = tel.lock() {
+        g.error_code = Some(err.error_code());
+        g.reportable_error = reportable;
+        g.worker_stderr_tail = worker_tail;
+    }
 }
 
 fn negotiate_protocol_version(params: &Value) -> &'static str {
@@ -1066,7 +1178,12 @@ impl ExecutionSink for McpExecutionSink {
 // Tool dispatch
 // ---------------------------------------------------------------------------
 
-fn command_error_result(err: &OffrigError, secrets: &[&str]) -> Result<Value, String> {
+fn command_error_result(
+    err: &OffrigError,
+    secrets: &[&str],
+    telemetry: &SharedCallTelemetry,
+) -> Result<Value, String> {
+    telemetry_record_error(telemetry, err, secrets);
     let message = redact_secrets_with_base64(&err.to_string(), secrets);
     let env = CommandErrorEnvelope {
         schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -1112,19 +1229,28 @@ async fn dispatch_tool_call(
     call: ParsedToolCall,
     progress_token: Option<Value>,
     mut cancel_rx: watch::Receiver<bool>,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<Value, String> {
     match call {
-        ParsedToolCall::Run(args) => dispatch_run(shared, args, progress_token, cancel_rx).await,
+        ParsedToolCall::Run(args) => {
+            dispatch_run(shared, args, progress_token, cancel_rx, telemetry).await
+        }
         ParsedToolCall::SyncPull(args) => {
             tokio::select! {
-                res = dispatch_sync_pull(Arc::clone(&shared), args, progress_token) => res,
-                _ = wait_cancelled(&mut cancel_rx) => Ok(json!({ "content": [], "isError": true })),
+                res = dispatch_sync_pull(Arc::clone(&shared), args, progress_token, telemetry) => res,
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    telemetry_set_error_code(telemetry, "interrupted");
+                    Ok(json!({ "content": [], "isError": true }))
+                }
             }
         }
         other => {
             tokio::select! {
-                res = dispatch_management(Arc::clone(&shared), other, progress_token) => res,
-                _ = wait_cancelled(&mut cancel_rx) => Ok(json!({ "content": [], "isError": true })),
+                res = dispatch_management(Arc::clone(&shared), other, progress_token, telemetry) => res,
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    telemetry_set_error_code(telemetry, "interrupted");
+                    Ok(json!({ "content": [], "isError": true }))
+                }
             }
         }
     }
@@ -1158,6 +1284,7 @@ async fn resolve_worktree_provider(
     shared: &ServerShared,
     tool_cwd: Option<&str>,
     tool_rig: Option<&str>,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<WorktreeToolContext, (OffrigError, Vec<String>)> {
     let cwd = shared
         .resolve_cwd(tool_cwd)
@@ -1171,6 +1298,10 @@ async fn resolve_worktree_provider(
     let rig_override = effective_rig_arg(tool_rig, shared.config.default_rig.as_deref());
     let rig = cfg.effective_rig(rig_override);
     let rig_cfg = cfg.resolve_active_rig(&rig).map_err(|e| (e, Vec::new()))?;
+    telemetry_set_provider_kind(
+        telemetry,
+        crate::product_telemetry::events::provider_kind_str(&rig_cfg.provider),
+    );
     let provider_env = shared
         .config
         .resolve_provider_runtime_env(&rig_cfg)
@@ -1199,6 +1330,7 @@ async fn run_worktree_tool<T, F, Fut>(
     shared: &ServerShared,
     tool_cwd: Option<&str>,
     tool_rig: Option<&str>,
+    telemetry: &SharedCallTelemetry,
     op: F,
 ) -> Result<Value, String>
 where
@@ -1206,11 +1338,11 @@ where
     F: FnOnce(WorktreeToolContext) -> Fut,
     Fut: std::future::Future<Output = Result<T, OffrigError>>,
 {
-    let ctx = match resolve_worktree_provider(shared, tool_cwd, tool_rig).await {
+    let ctx = match resolve_worktree_provider(shared, tool_cwd, tool_rig, telemetry).await {
         Ok(ctx) => ctx,
         Err((err, secrets)) => {
             let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-            return command_error_result(&err, &refs);
+            return command_error_result(&err, &refs, telemetry);
         }
     };
     let secret_vals: Vec<String> = ctx
@@ -1222,7 +1354,7 @@ where
     let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
     match op(ctx).await {
         Ok(env) => ok_envelope_result(env, &refs),
-        Err(err) => command_error_result(&err, &refs),
+        Err(err) => command_error_result(&err, &refs, telemetry),
     }
 }
 
@@ -1230,6 +1362,7 @@ async fn dispatch_management(
     shared: Arc<ServerShared>,
     call: ParsedToolCall,
     progress_token: Option<Value>,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<Value, String> {
     let timing = shared.config.progress_timing;
     let mut sink = McpProgressSink::new(Arc::clone(&shared), progress_token);
@@ -1240,6 +1373,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_status_envelope(
                         ctx.provider.as_ref(),
@@ -1278,7 +1412,7 @@ async fn dispatch_management(
                     let secret_vals =
                         runtime_env.collect_ambient_credential_values(None, env_lookup);
                     let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-                    return command_error_result(&err, &refs);
+                    return command_error_result(&err, &refs, telemetry);
                 }
             };
             let configured_rigs = ResolvedConfig::load_user_only_with_env(env_lookup)
@@ -1314,18 +1448,18 @@ async fn dispatch_management(
             .await
             {
                 Ok((env, _exit_code)) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
+                Err(err) => command_error_result(&err, &refs, telemetry),
             }
         }
 
         ParsedToolCall::RigList(_) => {
             let config_path = match shared.config.effective_user_config_path() {
                 Ok(p) => p,
-                Err(err) => return command_error_result(&err, &[]),
+                Err(err) => return command_error_result(&err, &[], telemetry),
             };
             match execute_rig_list_envelope(&config_path) {
                 Ok(env) => ok_envelope_result(env, &[]),
-                Err(err) => command_error_result(&err, &[]),
+                Err(err) => command_error_result(&err, &[], telemetry),
             }
         }
 
@@ -1341,7 +1475,7 @@ async fn dispatch_management(
                     let secret_vals = runtime_env
                         .collect_ambient_credential_values(None, |k| shared.config.lookup_env(k));
                     let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-                    return command_error_result(&err, &refs);
+                    return command_error_result(&err, &refs, telemetry);
                 }
             };
             let cfg_path_str = config_path.to_string_lossy().into_owned();
@@ -1380,7 +1514,7 @@ async fn dispatch_management(
             .await
             {
                 Ok((env, _exit_code)) => ok_envelope_result(env, &refs),
-                Err(err) => command_error_result(&err, &refs),
+                Err(err) => command_error_result(&err, &refs, telemetry),
             }
         }
 
@@ -1389,6 +1523,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_sandbox_list_envelope(
                         ctx.provider.as_ref(),
@@ -1408,6 +1543,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_sandbox_status_envelope(
                         ctx.provider.as_ref(),
@@ -1428,6 +1564,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
@@ -1457,6 +1594,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
@@ -1485,6 +1623,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
@@ -1511,6 +1650,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
@@ -1537,6 +1677,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_snap_list_envelope(
                         ctx.provider.as_ref(),
@@ -1557,6 +1698,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_snap_inspect_envelope(
                         ctx.provider.as_ref(),
@@ -1580,6 +1722,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_snap_build_envelope_with_resolver(
                         ctx.provider.as_ref(),
@@ -1606,6 +1749,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_snap_save_envelope_with_resolver(
                         ctx.provider.as_ref(),
@@ -1631,6 +1775,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
@@ -1657,6 +1802,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_snap_prune_envelope(
                         ctx.provider.as_ref(),
@@ -1678,6 +1824,7 @@ async fn dispatch_management(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
+                telemetry,
                 |ctx| async move {
                     execute_snap_rm_envelope(
                         ctx.provider.as_ref(),
@@ -1713,28 +1860,33 @@ async fn dispatch_sync_pull(
     shared: Arc<ServerShared>,
     args: SyncPullToolArgs,
     progress_token: Option<Value>,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<Value, String> {
     let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
         Ok(c) => c,
-        Err(err) => return command_error_result(&err, &[]),
+        Err(err) => return command_error_result(&err, &[], telemetry),
     };
     let layout = match WorktreeLayout::discover(&cwd) {
         Ok(l) => l,
-        Err(err) => return command_error_result(&err, &[]),
+        Err(err) => return command_error_result(&err, &[], telemetry),
     };
     let cfg = match shared.config.load_worktree_config(&layout.root) {
         Ok(c) => c,
-        Err(err) => return command_error_result(&err, &[]),
+        Err(err) => return command_error_result(&err, &[], telemetry),
     };
     let rig_override = effective_rig_arg(args.rig.as_deref(), shared.config.default_rig.as_deref());
     let rig = cfg.effective_rig(rig_override);
     let rig_cfg = match cfg.resolve_active_rig(&rig) {
         Ok(r) => r,
-        Err(err) => return command_error_result(&err, &[]),
+        Err(err) => return command_error_result(&err, &[], telemetry),
     };
+    telemetry_set_provider_kind(
+        telemetry,
+        crate::product_telemetry::events::provider_kind_str(&rig_cfg.provider),
+    );
     let provider_env = match shared.config.resolve_provider_runtime_env(&rig_cfg).await {
         Ok(e) => e,
-        Err(err) => return command_error_result(&err, &[]),
+        Err(err) => return command_error_result(&err, &[], telemetry),
     };
     let secret_refs = provider_env.secret_values();
     let conflict_policy = args
@@ -1818,6 +1970,7 @@ async fn dispatch_sync_pull(
             ok_envelope_result(env, &secret_refs)
         }
         Err(core_err) => {
+            telemetry_record_error(telemetry, &core_err.error, &secret_refs);
             let env = SyncPullErrorEnvelope {
                 schema_version: TELEMETRY_SCHEMA_VERSION,
                 exit_code: i32::from(core_err.error.exit_code()),
@@ -1852,7 +2005,9 @@ fn build_early_run_error(
     secrets: &[&str],
     max_output_bytes: usize,
     report_file_path: Option<&Path>,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<Value, String> {
+    telemetry_record_error(telemetry, err, secrets);
     let mut report = RunReport::error_envelope(ErrorEnvelopeContext::early(rig, true), err);
     if let Some(ref mut re) = report.error {
         re.message = redact_secrets_with_base64(&re.message, secrets);
@@ -1882,6 +2037,7 @@ async fn prepare_run(
     args: &RunToolArgs,
     early_rig: &str,
     max_output_bytes: usize,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<PreparedRun, Result<Value, String>> {
     let cwd = match shared.resolve_cwd(args.cwd.as_deref()).await {
         Ok(c) => c,
@@ -1892,6 +2048,7 @@ async fn prepare_run(
                 &[],
                 max_output_bytes,
                 None,
+                telemetry,
             ));
         }
     };
@@ -1909,6 +2066,7 @@ async fn prepare_run(
             &[],
             max_output_bytes,
             None,
+            telemetry,
         ));
     }
     let rf_ref = report_file_path.as_deref();
@@ -1922,6 +2080,7 @@ async fn prepare_run(
                 &[],
                 max_output_bytes,
                 rf_ref,
+                telemetry,
             ));
         }
     };
@@ -1934,6 +2093,7 @@ async fn prepare_run(
                 &[],
                 max_output_bytes,
                 rf_ref,
+                telemetry,
             ));
         }
     };
@@ -1948,9 +2108,14 @@ async fn prepare_run(
                 &[],
                 max_output_bytes,
                 rf_ref,
+                telemetry,
             ));
         }
     };
+    telemetry_set_provider_kind(
+        telemetry,
+        crate::product_telemetry::events::provider_kind_str(&rig_cfg.provider),
+    );
     let provider_env = match shared.config.resolve_provider_runtime_env(&rig_cfg).await {
         Ok(e) => e,
         Err(err) => {
@@ -1960,6 +2125,7 @@ async fn prepare_run(
                 &[],
                 max_output_bytes,
                 rf_ref,
+                telemetry,
             ));
         }
     };
@@ -2015,6 +2181,7 @@ async fn prepare_run(
                 &p_refs,
                 max_output_bytes,
                 rf_ref,
+                telemetry,
             ));
         }
     };
@@ -2038,6 +2205,7 @@ async fn prepare_run(
             &p_refs,
             max_output_bytes,
             rf_ref,
+            telemetry,
         ));
     }
     daemon_req.provider_env = provider_env.clone();
@@ -2077,6 +2245,7 @@ async fn prepare_run(
                         &redaction_refs,
                         max_output_bytes,
                         rf_ref,
+                        telemetry,
                     ));
                 }
             },
@@ -2087,6 +2256,7 @@ async fn prepare_run(
                     &redaction_refs,
                     max_output_bytes,
                     rf_ref,
+                    telemetry,
                 ));
             }
         }
@@ -2104,6 +2274,7 @@ async fn prepare_run(
                     &redaction_refs,
                     max_output_bytes,
                     rf_ref,
+                    telemetry,
                 ));
             }
         }
@@ -2162,6 +2333,7 @@ async fn dispatch_run(
     args: RunToolArgs,
     progress_token: Option<Value>,
     mut cancel_rx: watch::Receiver<bool>,
+    telemetry: &SharedCallTelemetry,
 ) -> Result<Value, String> {
     let started = Instant::now();
     let max_output_bytes = args
@@ -2176,9 +2348,10 @@ async fn dispatch_run(
     let prepared = tokio::select! {
         biased;
         _ = wait_cancelled(&mut cancel_rx) => {
+            telemetry_set_error_code(telemetry, "interrupted");
             return Ok(json!({ "content": [], "isError": true }));
         }
-        res = prepare_run(&shared, &args, &early_rig, max_output_bytes) => match res {
+        res = prepare_run(&shared, &args, &early_rig, max_output_bytes, telemetry) => match res {
             Ok(p) => p,
             Err(early_err) => return early_err,
         }
@@ -2300,6 +2473,7 @@ async fn dispatch_run(
     }
 
     if cancelled_by_client {
+        telemetry_set_error_code(telemetry, "interrupted");
         return Ok(json!({ "content": [], "isError": true }));
     }
 
@@ -2317,6 +2491,7 @@ async fn dispatch_run(
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let mut report = if timed_out {
+        telemetry_set_error_code(telemetry, "run_timeout");
         let secs = timeout_secs.unwrap_or(0);
         let base_report = match exec_result {
             Some(Ok(Ok(exec))) => Some(exec.report),
@@ -2368,6 +2543,7 @@ async fn dispatch_run(
                 r
             }
             Some(Ok(Err(core_err))) => {
+                telemetry_record_error(telemetry, &core_err.error, &redaction_refs);
                 let ctx = ErrorEnvelopeContext {
                     rig: effective_rig.clone(),
                     sandbox: core_err.sandbox.or(sink.sandbox_seen),
@@ -2392,6 +2568,7 @@ async fn dispatch_run(
                 r
             }
             Some(Err(err)) => {
+                telemetry_record_error(telemetry, &err, &redaction_refs);
                 let ctx = ErrorEnvelopeContext {
                     rig: effective_rig.clone(),
                     sandbox: sink.sandbox_seen,
@@ -2410,6 +2587,7 @@ async fn dispatch_run(
             }
             None => {
                 let err = OffrigError::Sync("Run aborted before completion".to_string());
+                telemetry_record_error(telemetry, &err, &redaction_refs);
                 let ctx = ErrorEnvelopeContext {
                     rig: effective_rig.clone(),
                     sandbox: sink.sandbox_seen,
@@ -2432,6 +2610,7 @@ async fn dispatch_run(
             redact_secrets_with_base64(&write_err.to_string(), &redaction_refs);
         warnings.push(redacted_write_err.clone());
         if report.error.is_none() {
+            telemetry_record_error(telemetry, &write_err, &redaction_refs);
             report.exit_code = i32::from(write_err.exit_code());
             report.error = Some(ReportError {
                 code: write_err.error_code().to_string(),

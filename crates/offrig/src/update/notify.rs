@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{ParsedCommand, ShimCommand};
 use crate::config::ResolvedConfig;
+use crate::product_telemetry::consent::is_do_not_track;
 use crate::update::install::{
     ensure_private_dir_euid, resolve_cache_root_from_lookup, try_acquire_nonblocking_lock,
-    violates_sudo_cache_boundary,
+    violates_sudo_dir_boundary,
 };
 use crate::update::origin::{DetectedInstall, InstallOrigin, detect_install_origin_with_env};
 use crate::update::source::{HttpReleaseSource, ReleaseSource, UpdateLimits};
@@ -75,6 +76,7 @@ pub fn is_command_notifier_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Daemon(_)
         | ParsedCommand::Update(_) => false,
         ParsedCommand::Shim(ShimCommand::Exec { .. } | ShimCommand::Env { .. }) => false,
+        ParsedCommand::Telemetry(_) => false,
         ParsedCommand::Doctor(args) => !args.offline,
         _ => true,
     }
@@ -153,7 +155,7 @@ where
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return suppressed;
     };
-    if violates_sudo_cache_boundary(&cache_root, ctx.euid_is_root, &mut env_lookup) {
+    if violates_sudo_dir_boundary(&cache_root, ctx.euid_is_root, &mut env_lookup) {
         return suppressed;
     }
 
@@ -296,7 +298,7 @@ pub async fn run_refresh_cache_with_source<F>(
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return;
     };
-    if violates_sudo_cache_boundary(&cache_root, euid_is_root, &mut env_lookup) {
+    if violates_sudo_dir_boundary(&cache_root, euid_is_root, &mut env_lookup) {
         return;
     }
     if ensure_private_dir_euid(&cache_root).is_err() {
@@ -373,7 +375,7 @@ pub fn best_effort_record_explicit_latest<F>(
     let Some(cache_root) = resolve_cache_root_from_lookup(&mut env_lookup) else {
         return;
     };
-    if violates_sudo_cache_boundary(&cache_root, euid_is_root, &mut env_lookup) {
+    if violates_sudo_dir_boundary(&cache_root, euid_is_root, &mut env_lookup) {
         return;
     }
     if !create_dir && !cache_root.is_dir() {
@@ -405,7 +407,7 @@ where
     if is_truthy_opt_out(env_lookup(ENV_NO_UPDATE_NOTIFIER).as_deref()) {
         return true;
     }
-    if is_truthy_opt_out(env_lookup("DO_NOT_TRACK").as_deref()) {
+    if is_do_not_track(env_lookup("DO_NOT_TRACK").as_deref()) {
         return true;
     }
     if let Some(ci) = env_lookup("CI") {
@@ -667,6 +669,22 @@ mod tests {
 
         // Command eligibility matrix checks.
         assert!(!is_command_notifier_eligible(&ParsedCommand::Version));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Status { json: false }
+        )));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Preview { json: false }
+        )));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Disable {
+                usage_only: false,
+                errors_only: false,
+                json: false,
+            }
+        )));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Flush
+        )));
         assert!(!is_command_notifier_eligible(&ParsedCommand::Mcp(
             McpArgs {
                 cwd: None,

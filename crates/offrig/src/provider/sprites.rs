@@ -544,11 +544,17 @@ impl SpritesProvider {
             ));
         }
 
+        if status == StatusCode::PAYMENT_REQUIRED {
+            return ProviderError::Transport(format!(
+                "Fly Sprites billing/account rejection on {op} (HTTP 402): {redacted_msg}{req_suffix}"
+            ));
+        }
+
         if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_note = retry_after
                 .map(|r| format!(" (retry after {r}s)"))
                 .unwrap_or_default();
-            return ProviderError::Other(format!(
+            return ProviderError::Transport(format!(
                 "Fly Sprites rate/capacity limit on {op} (HTTP 429){retry_note}: {redacted_msg}{req_suffix}"
             ));
         }

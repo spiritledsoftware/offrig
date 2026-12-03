@@ -5,6 +5,7 @@ mod daytona_contract;
 mod e2b_contract;
 mod fake_e2e;
 mod loopback;
+mod m15_product_telemetry;
 mod m4a_rigs_and_docker;
 mod m5_security_memory_and_tunnels;
 mod m6_shims_doctor_and_sidecars;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,6 +19,7 @@ for (const rel of [
   "docs/providers/sprites/index.html",
   "docs/reference/cli/index.html",
   "docs/reference/configuration/index.html",
+  "docs/reference/telemetry/index.html",
   "docs/reference/glossary/index.html",
   "install.sh",
   "llms.txt",
@@ -60,6 +61,10 @@ assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/modal/"), "llms.tx
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/e2b/"), "llms.txt missing e2b");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/sprites/"), "llms.txt missing sprites");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/reference/cli/"), "llms.txt missing cli reference");
+assert.ok(
+  llmsTxt.includes("https://offrig.dev/docs/reference/telemetry/"),
+  "llms.txt missing telemetry reference",
+);
 
 const llmsFull = readFileSync(resolve(distDir, "llms-full.txt"), "utf8");
 assert.ok(llmsFull.length > 20_000, "llms-full.txt unexpectedly short");
@@ -71,4 +76,79 @@ assert.ok(
   "Production robots.txt must allow indexing and reference sitemap-index.xml",
 );
 
-console.log("verify-dist: all static artifacts, install.sh parity, robots.txt, and llms endpoints verified.");
+// Verify default non-prod builds never bake PostHog keys or Sentry DSNs into built JS assets.
+if (!process.env.PUBLIC_POSTHOG_KEY && !process.env.PUBLIC_SENTRY_DSN) {
+  const astroDir = resolve(distDir, "_astro");
+  if (existsSync(astroDir)) {
+    for (const file of readdirSync(astroDir)) {
+      if (!file.endsWith(".js")) continue;
+      const content = readFileSync(resolve(astroDir, file), "utf8");
+      assert.ok(
+        !content.includes("phc_"),
+        `Non-prod bundle _astro/${file} must not contain a PostHog API key`,
+      );
+      assert.ok(
+        !content.includes("ingest.us.sentry.io") && !content.includes("ingest.sentry.io"),
+        `Non-prod bundle _astro/${file} must not contain a Sentry DSN`,
+      );
+    }
+  }
+}
+
+// Verify GPC/DNT browser privacy gate behavior directly against src/lib/telemetry.ts.
+const telemetryMod = await import(resolve(siteDir, "src/lib/telemetry.ts"));
+assert.equal(
+  telemetryMod.isBrowserTelemetryOptedOut({ globalPrivacyControl: true }, {}),
+  true,
+  "GPC=true must opt out",
+);
+assert.equal(
+  telemetryMod.isBrowserTelemetryOptedOut({ doNotTrack: "1" }, {}),
+  true,
+  "navigator.doNotTrack='1' must opt out",
+);
+assert.equal(
+  telemetryMod.isBrowserTelemetryOptedOut({ doNotTrack: "yes" }, {}),
+  true,
+  "navigator.doNotTrack='yes' must opt out",
+);
+assert.equal(
+  telemetryMod.isBrowserTelemetryOptedOut({}, { doNotTrack: "1" }),
+  true,
+  "window.doNotTrack='1' must opt out",
+);
+assert.equal(
+  telemetryMod.isBrowserTelemetryOptedOut({ msDoNotTrack: "1" }, {}),
+  true,
+  "navigator.msDoNotTrack='1' must opt out",
+);
+assert.equal(
+  telemetryMod.isBrowserTelemetryOptedOut({ globalPrivacyControl: false, doNotTrack: "0" }, {}),
+  false,
+  "unset/disabled privacy flags should not opt out",
+);
+assert.equal(
+  telemetryMod.shouldInitSiteTelemetry({
+    isProd: true,
+    hostname: "offrig.dev",
+    hasKeyOrDsn: true,
+    optedOut: false,
+  }),
+  true,
+);
+assert.equal(
+  telemetryMod.shouldInitSiteTelemetry({
+    isProd: true,
+    hostname: "pr-42.offrig.dev",
+    hasKeyOrDsn: true,
+    optedOut: false,
+  }),
+  false,
+  "PR preview hostnames must never initialize site telemetry",
+);
+assert.equal(
+  telemetryMod.sanitizeUrlPathOnly("https://offrig.dev/docs/quickstart/?token=secret#hash"),
+  "https://offrig.dev/docs/quickstart/",
+);
+
+console.log("verify-dist: all static artifacts, install.sh parity, telemetry gates, robots.txt, and llms endpoints verified.");
