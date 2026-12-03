@@ -50,6 +50,15 @@ Note: `cargo install` builds the CLI binary without bundled Linux `offrigd` side
 
 Download `offrig-v<version>-<target>.tar.gz` (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-musl`, or `x86_64-unknown-linux-musl`) from GitHub Releases; each archive bundles `bin/offrig` alongside both Linux `offrigd` sidecars and `libexec/offrigd.sha256`.
 
+### Updating
+
+```sh
+offrig update --check
+offrig update
+```
+
+Standalone installs update `bin/offrig` and verified Linux `offrigd` sidecars atomically in place (pin tags with `--version vX.Y.Z`); Homebrew, Cargo, and other package-manager installs print the owning manager's upgrade command. Disable interactive terminal update notices with `[update] notify = false` in `~/.config/offrig/config.toml` or `OFFRIG_NO_UPDATE_NOTIFIER=1`.
+
 ## What it does
 
 - **Seamless offloading:** Run `offrig pnpm test` or `offrig cargo build` with streamed stdout/stderr/TTY, exit code parity, signal forwarding, relative `cwd`, and guarded source **Write-back**.
@@ -65,7 +74,7 @@ Download `offrig-v<version>-<target>.tar.gz` (`aarch64-apple-darwin`, `x86_64-ap
 - **[`offrig.dev/docs`](https://offrig.dev/docs/)** — user guides, **Provider** setup, CLI & configuration reference, and [`/llms.txt`](https://offrig.dev/llms.txt) for coding agents
 - [`docs/architecture/overview.md`](docs/architecture/overview.md) — topology, 3-crate Rust workspace, deep module seams, CLI contract, M0–M6 milestones, and post-v1 backlog
 - [`GLOSSARY.md`](GLOSSARY.md) — canonical domain vocabulary
-- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0021`)
+- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0022`)
 - [`docs/research/`](docs/research/) — primary-source platform notes (Daytona, `boat.dev`, Modal, E2B, Docker/Podman/SSH/CoW, M2–M6 crates & release pipeline)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope

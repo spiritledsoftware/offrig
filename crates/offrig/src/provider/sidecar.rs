@@ -525,7 +525,7 @@ fn load_verify_candidate(
     })
 }
 
-fn verify_linux_elf_bytes(
+pub fn verify_linux_elf_bytes(
     path: &Path,
     bytes: &[u8],
     expected_arch: TargetArch,

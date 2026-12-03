@@ -386,6 +386,7 @@ jobs:
             ' >/dev/null
 
             run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/offrig" shim env >/dev/null
+            run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/offrig" update --help >/dev/null
             skill_json="$(run_isolated "${target}" "${iso_home}" "${iso_prefix}/bin/offrig" skill show --json)"
             printf '%s\n' "${skill_json}" | jq -e '.schema_version == 1 and .name == "offrig"' >/dev/null
             rm -rf "${smoke_dir}"
@@ -491,6 +492,7 @@ jobs:
           ' >/dev/null
 
           run_isolated "${iso_home}" "${iso_prefix}/bin/offrig" shim env >/dev/null
+          run_isolated "${iso_home}" "${iso_prefix}/bin/offrig" update --help >/dev/null
           skill_json="$(run_isolated "${iso_home}" "${iso_prefix}/bin/offrig" skill show --json)"
           printf '%s\n' "${skill_json}" | jq -e '.schema_version == 1 and .name == "offrig"' >/dev/null
           rm -rf "${smoke_dir}"

@@ -17,6 +17,7 @@ These documents record the settled v1 architecture (settled 2026-11-29). Domain 
 | [`../research/m4a-ssh-rig-and-nested-docker.md`](../research/m4a-ssh-rig-and-nested-docker.md) | `toml_edit` 0.25 MSRV, OpenSSH `-W` / `ControlPath` 104-byte cap, `bollard` 0.21.1 version negotiation & Podman compat, Docker APT packages, DinD/host-socket bridging |
 | [`../research/m6-shims-doctor-and-release.md`](../research/m6-shims-doctor-and-release.md) | `sysinfo` 0.38 / `sha2` 0.11 MSRV (`1.88`), `aws-lc-sys` Linux `musl` build deps, `spiritledsoftware` release & `homebrew-tap` conventions |
 | [`../research/mcp-server-and-skill.md`](../research/mcp-server-and-skill.md) | MCP `2025-11-25` / `2025-06-18` stdio spec, vendored JSON Schema conformance via dev-only `jsonschema`, Agent Skills standard & `offrig skill` embedding |
+| [`../research/self-update.md`](../research/self-update.md) | `flate2` (`miniz_oxide`) & `semver` MSRV/build deps, live GitHub Releases redirect behavior, `reqwest` `Policy::custom` hop-cap caveat, and macOS Apple Silicon `CS_KILL` replacement invariants |
 
 ## Scope
 
@@ -69,7 +70,8 @@ crates/
         ├── provider/  Provider seam + DockerProvider (local & ssh) + DaytonaProvider
         ├── sync/      BLAKE3 index, Remote-only paths, .git worktree synthesizer, conflict guard
         ├── secrets/   Local-only env/file/cmd resolvers and ephemeral git credential handler
-        └── snapshot/  3-layer snapshot planner, content-address hashing, drift detection
+        ├── snapshot/  3-layer snapshot planner, content-address hashing, drift detection
+        └── update/    Native self-updater (`ReleaseSource`, install-origin guardrails, sidecar-first swap, passive TTY notifier)
 ```
 
 ## Deep Modules and Seams
@@ -91,7 +93,7 @@ Each major seam hides substantial machinery behind a narrow interface and has at
 
 - **Direct offload:** `offrig [flags] <cmd...>` offloads `<cmd...>` directly whenever `<cmd>` is not a reserved subcommand. Near-miss built-in subcommand typos fail fast with exit `125` unless `--` or `run` is used.
 - **Unambiguous offload (recommended for agents and scripts):** `offrig [flags] -- <cmd...>` or `offrig run [flags] <cmd...>`.
-- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `mcp`, `skill`, `version`.
+- **Reserved management subcommands:** `run`, `shell`, `snap`, `sandbox`, `sync`, `rig`, `daemon`, `init`, `status`, `doctor`, `shim`, `mcp`, `skill`, `update`, `version`.
 
 Key **Run** flags:
 - `--rig <name>` — target **Rig** (defaults to `default_rig` or repo override)
@@ -115,6 +117,7 @@ Management subcommands:
 - `offrig shim <install | remove | ls | env>` — manage opt-in load-aware PATH **Shims**
 - `offrig mcp [--cwd <PATH>] [--rig <NAME>] [--no-daemon] [--read-only]` — run the built-in stdio MCP server exposing 19 `offrig_*` tools ([ADR-0021](../adr/0021-mcp-stdio-server-security-boundary-and-agent-skill.md))
 - `offrig skill <install | remove | show | status>` — install, inspect, and manage the bundled `offrig` coding-agent skill (also installable from GitHub via `npx skills add spiritledsoftware/offrig`)
+- `offrig update [--check] [--version <TAG>] [--force] [--json]` — check for or atomically install a standalone `offrig` release and its verified Linux `offrigd` sidecars ([ADR-0022](../adr/0022-native-self-update-sidecar-swap-and-origin-guardrails.md))
 - `offrig init` — scaffold `offrig.toml` from detected `mise.toml` and lockfiles
 
 ### Exit Codes

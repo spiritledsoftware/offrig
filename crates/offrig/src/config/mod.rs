@@ -1554,6 +1554,18 @@ pub fn normalize_credential_host(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// Resolved user-global `[update]` section from `~/.config/offrig/config.toml` (`ADR-0022`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedUpdateConfig {
+    pub notify: bool,
+}
+
+impl Default for ResolvedUpdateConfig {
+    fn default() -> Self {
+        Self { notify: true }
+    }
+}
+
 /// Fully merged and validated configuration for a **Worktree**.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
@@ -1569,6 +1581,8 @@ pub struct ResolvedConfig {
     pub git: ResolvedGitConfig,
     #[serde(default)]
     pub shim: ShimConfig,
+    #[serde(default)]
+    pub update: ResolvedUpdateConfig,
     pub env: ResolvedEnvConfig,
     pub deps: ResolvedDepsConfig,
     pub sync: ResolvedSyncConfig,
@@ -1925,6 +1939,13 @@ struct UserConfigFile {
     secrets: BTreeMap<String, Spanned<SecretDefFile>>,
     git: Option<GitConfigFile>,
     shim: Option<ShimSection>,
+    update: Option<UpdateSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSection {
+    notify: Option<Spanned<bool>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2043,6 +2064,7 @@ struct RepoConfigFile {
     rigs: Option<Spanned<toml::Value>>,
     git: Option<Spanned<toml::Value>>,
     shim: Option<Spanned<toml::Value>>,
+    update: Option<Spanned<toml::Value>>,
     allow_host_docker: Option<Spanned<toml::Value>>,
 }
 
@@ -2059,8 +2081,9 @@ struct LocalRepoConfigFile {
     secrets: BTreeMap<String, Spanned<SecretDefFile>>,
     git: Option<GitConfigFile>,
     shim: Option<ShimSection>,
-    // Sentinel: `[rigs.*]` belongs only in user-global config.toml
+    // Sentinels: `[rigs.*]` and `[update]` belong only in user-global config.toml
     rigs: Option<Spanned<toml::Value>>,
+    update: Option<Spanned<toml::Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3309,6 +3332,15 @@ fn validate_repo_config(path: &Path, src: &str, cfg: &RepoConfigFile) -> Result<
              configure `[shim]` in `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`",
         ));
     }
+    if let Some(u) = &cfg.update {
+        return Err(spanned_error(
+            path,
+            src,
+            u.span().start,
+            "`[update]` configuration is forbidden in checked-in `offrig.toml` (ADR-0005); \
+             configure `[update] notify = false` in `~/.config/offrig/config.toml`",
+        ));
+    }
     if let Some(a) = &cfg.allow_host_docker {
         return Err(spanned_error(
             path,
@@ -3344,6 +3376,15 @@ fn validate_local_repo_config(
             r.span().start,
             "`[rigs.*]` definitions are not allowed in `offrig.local.toml`; \
              define Rigs in `~/.config/offrig/config.toml`",
+        ));
+    }
+    if let Some(u) = &cfg.update {
+        return Err(spanned_error(
+            path,
+            src,
+            u.span().start,
+            "`[update]` configuration is not allowed in `offrig.local.toml`; \
+             configure `[update] notify = false` in `~/.config/offrig/config.toml`",
         ));
     }
     for (name, def) in &cfg.secrets {
@@ -3531,6 +3572,7 @@ struct ConfigLayerMerger {
     secrets: BTreeMap<String, SecretSource>,
     git_credential_hosts: Vec<String>,
     shim: ShimConfig,
+    update: ResolvedUpdateConfig,
     env_source: BaseImageSource,
     packages: Vec<String>,
     setup: Option<String>,
@@ -3715,6 +3757,11 @@ impl ConfigLayerMerger {
         }
         if let Some(shim) = cfg.shim {
             self.apply_shim(path, src, shim, ShimModeSource::UserConfig)?;
+        }
+        if let Some(update) = cfg.update
+            && let Some(notify) = update.notify
+        {
+            self.update.notify = notify.into_inner();
         }
         if let Some(defaults) = cfg.defaults {
             self.apply_sections(
@@ -4316,6 +4363,7 @@ impl ConfigLayerMerger {
                 credential_hosts: self.git_credential_hosts,
             },
             shim: self.shim,
+            update: self.update,
             env: ResolvedEnvConfig {
                 source: self.env_source,
                 packages: self.packages,
@@ -5200,5 +5248,52 @@ token_secret = { file = "~/.modal-secret" }
         let cfg_idle = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
         let idle_err = cfg_idle.validate_run_activation("m_cpu").unwrap_err();
         assert!(idle_err.to_string().contains("1440"), "{idle_err}");
+    }
+
+    #[test]
+    fn update_notify_allowed_only_in_user_global_config() {
+        let dir = TempDir::new("update-notify");
+        let repo = dir.path.join("repo");
+        let user_cfg = dir.path.join("config.toml");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            ENV_OFFRIG_CONFIG.to_string(),
+            user_cfg.display().to_string(),
+        );
+
+        // Default when absent is notify = true.
+        fs::write(&user_cfg, "").unwrap();
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert!(cfg.update.notify);
+
+        // User-global config.toml can opt out with `[update] notify = false`.
+        fs::write(&user_cfg, "[update]\nnotify = false\n").unwrap();
+        let cfg = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+        assert!(!cfg.update.notify);
+
+        // Unknown fields under `[update]` are rejected.
+        fs::write(
+            &user_cfg,
+            "[update]\nnotify = false\nbase_url = \"https://evil.test\"\n",
+        )
+        .unwrap();
+        let err = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("base_url"), "{err}");
+
+        // Checked-in `offrig.toml` must reject `[update]` per ADR-0005.
+        fs::write(&user_cfg, "[update]\nnotify = true\n").unwrap();
+        fs::write(repo.join("offrig.toml"), "[update]\nnotify = false\n").unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("[update]"), "{err}");
+        assert!(err.to_string().contains("ADR-0005"), "{err}");
+
+        // Worktree-local `offrig.local.toml` must also reject `[update]`.
+        fs::remove_file(repo.join("offrig.toml")).unwrap();
+        fs::write(repo.join("offrig.local.toml"), "[update]\nnotify = false\n").unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("[update]"), "{err}");
+        assert!(err.to_string().contains("config.toml"), "{err}");
     }
 }
