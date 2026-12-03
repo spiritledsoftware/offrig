@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::product_telemetry::state::write_private_file_atomic;
-use crate::update::install::{ensure_private_dir_euid, try_acquire_nonblocking_lock};
+use crate::update::install::{FlockGuard, ensure_private_dir_euid, try_acquire_nonblocking_lock};
 
 pub const TELEMETRY_QUEUE_FILENAME: &str = "telemetry-queue.jsonl";
 pub const TELEMETRY_FLUSH_LOCK_FILENAME: &str = "telemetry-flush.lock";
@@ -332,7 +332,7 @@ pub fn purge_spool_under_lock(cache_dir: &Path, scope: PurgeScope) -> std::io::R
     Ok(purged)
 }
 
-fn acquire_blocking_lock_with_fallback(lock_file: &Path) -> std::io::Result<fs::File> {
+fn acquire_blocking_lock_with_fallback(lock_file: &Path) -> std::io::Result<FlockGuard> {
     if let Ok(meta) = fs::symlink_metadata(lock_file)
         && meta.file_type().is_symlink()
     {
@@ -352,7 +352,7 @@ fn acquire_blocking_lock_with_fallback(lock_file: &Path) -> std::io::Result<fs::
         .mode(0o600)
         .open(lock_file)?;
     let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive);
-    Ok(file)
+    Ok(FlockGuard::from_locked_file(file))
 }
 
 /// Read `telemetry-flush-state.json` (returning default on missing/corrupt).

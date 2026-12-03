@@ -1322,6 +1322,7 @@ async fn drain_spool_skips_when_flock_is_held() {
         "contended drain must leave spool untouched"
     );
 
+    let _ = rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::Unlock);
     drop(lock_file);
     drain_spool_with_sink(&cache_dir, &decision, &sink, now).await;
     assert_eq!(sink.posthog_batches.lock().unwrap().len(), 1);
