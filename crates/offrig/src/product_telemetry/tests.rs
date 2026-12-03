@@ -950,6 +950,65 @@ async fn cli_telemetry_commands_status_disable_reset_id_preview_and_doctor() {
     assert!(saved_toml.contains("# user comment"));
     assert!(saved_toml.contains("enabled = false"));
 
+    // 4b. `enable --usage-only` / `enable --errors-only` enforce strict channel-only toggles
+    //     and purge queued events for the newly disabled channel.
+    append_spool_record(
+        &cache_dir,
+        &SpoolRecord::Sentry {
+            queued_at_unix: now,
+            event_id: "22222222222242228222222222222222".to_string(),
+            event: serde_json::json!({"event_id": "22222222222242228222222222222222"}),
+        },
+        now,
+    )
+    .unwrap();
+    let en_usage = run_telemetry_command_with_env(
+        &TelemetryCommand::Enable {
+            usage_only: true,
+            errors_only: false,
+            json: true,
+        },
+        &exe,
+        false,
+        now,
+        |k| env.get(k).cloned(),
+    )
+    .await
+    .unwrap();
+    let eu_json: serde_json::Value = serde_json::from_str(&en_usage.stdout).unwrap();
+    assert_eq!(eu_json["config"]["enabled"], true);
+    assert_eq!(eu_json["config"]["usage"], true);
+    assert_eq!(eu_json["config"]["errors"], false);
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
+
+    append_spool_record(
+        &cache_dir,
+        &SpoolRecord::Posthog {
+            queued_at_unix: now,
+            event: serde_json::json!({"event": "cli_command_completed"}),
+        },
+        now,
+    )
+    .unwrap();
+    let en_err = run_telemetry_command_with_env(
+        &TelemetryCommand::Enable {
+            usage_only: false,
+            errors_only: true,
+            json: true,
+        },
+        &exe,
+        false,
+        now,
+        |k| env.get(k).cloned(),
+    )
+    .await
+    .unwrap();
+    let ee_json: serde_json::Value = serde_json::from_str(&en_err.stdout).unwrap();
+    assert_eq!(ee_json["config"]["enabled"], true);
+    assert_eq!(ee_json["config"]["usage"], false);
+    assert_eq!(ee_json["config"]["errors"], true);
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
+
     // 5. `doctor` telemetry check warns on corrupt `telemetry.json` and never fails.
     fs::write(state_dir.join(TELEMETRY_STATE_FILENAME), "{corrupt").unwrap();
     let chk = build_doctor_telemetry_check(Some(&exe), false, &mut |k| env.get(k).cloned());

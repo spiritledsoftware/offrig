@@ -794,6 +794,9 @@ pub async fn drain_spool_from_env(max_timeout_override: Option<Duration>) {
     let Some(live) = resolve_live_context() else {
         return;
     };
+    if live.decision.reason == "sudo_boundary" {
+        return;
+    }
     if read_spool_pending_count_readonly(&live.cache_dir) == 0 {
         return;
     }
@@ -1036,6 +1039,19 @@ where
             };
             let cfg_path = ResolvedConfig::user_config_write_path_with_env(&mut env_lookup)?;
             let updated = set_telemetry_config(&cfg_path, true, scope)?;
+            let purge_scope = match scope {
+                TelemetryChannelScope::UsageOnly => Some(PurgeScope::ErrorsOnly),
+                TelemetryChannelScope::ErrorsOnly => Some(PurgeScope::UsageOnly),
+                TelemetryChannelScope::All => None,
+            };
+            if let Some(ps) = purge_scope
+                && let Some(cache_dir) =
+                    resolve_cache_root_from_lookup(&mut env_lookup).filter(|d| {
+                        !consent::violates_sudo_dir_boundary(d, euid_is_root, &mut env_lookup)
+                    })
+            {
+                let _ = purge_spool_under_lock(&cache_dir, ps);
+            }
             let status = build_status_envelope_readonly(raw_exe, euid_is_root, &mut env_lookup);
             let mut stderr = String::new();
             if !status.enabled {

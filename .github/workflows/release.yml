@@ -242,9 +242,9 @@ jobs:
           set -euo pipefail
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
-            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src" \
+            "--remap-path-prefix=${HOME}=/home" \
             "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
-            "--remap-path-prefix=${HOME}=/home")"
+            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src")"
           cargo build --locked --release -p offrigd -p offrig --target "${TARGET}"
         env:
           TARGET: ${{ matrix.target }}
@@ -344,9 +344,9 @@ jobs:
 
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
-            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src" \
+            "--remap-path-prefix=${HOME}=/home" \
             "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
-            "--remap-path-prefix=${HOME}=/home")"
+            "--remap-path-prefix=${GITHUB_WORKSPACE}=/src")"
 
           mkdir -p dist
           for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do

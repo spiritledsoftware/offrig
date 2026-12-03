@@ -506,6 +506,7 @@ fn replace_path_prefix(input: &str, prefix: &str) -> String {
             if after == bytes.len()
                 || bytes[after] == b'/'
                 || bytes[after] == b'\\'
+                || matches!(bytes[after], b'.' | b':')
                 || is_path_delimiter(bytes[after])
             {
                 let end = if after < bytes.len() && (bytes[after] == b'/' || bytes[after] == b'\\')
