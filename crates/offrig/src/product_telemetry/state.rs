@@ -170,8 +170,11 @@ pub(crate) fn write_private_file_atomic(
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(payload)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     drop(file);
 
     if let Err(err) = fs::rename(&tmp, &target) {

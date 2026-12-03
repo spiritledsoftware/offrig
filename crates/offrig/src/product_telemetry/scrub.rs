@@ -69,7 +69,7 @@ pub fn scrub_message(raw: &str, secret_values: &[&str], home_dir: Option<&str>) 
 
 /// Scrub a panic source filename while preserving compile-time `--remap-path-prefix`
 /// paths (`/src/...` and `/cargo/...`). Any non-remapped absolute path is reduced to `<path>`.
-pub fn scrub_panic_filename(raw_file: &str, home_dir: Option<&str>) -> String {
+pub fn scrub_panic_filename(raw_file: &str, _home_dir: Option<&str>) -> String {
     let cleaned: String = raw_file
         .chars()
         .filter(|c| !c.is_control() && !c.is_whitespace())
@@ -89,12 +89,6 @@ pub fn scrub_panic_filename(raw_file: &str, home_dir: Option<&str>) -> String {
     {
         return truncate_utf8(&cleaned, 256).to_string();
     }
-    if let Some(home) = home_dir
-        && !home.is_empty()
-        && cleaned.starts_with(home)
-    {
-        return "<path>".to_string();
-    }
     "<path>".to_string()
 }
 
@@ -110,11 +104,11 @@ pub fn parse_offrigd_panic_marker(stderr_tail: &str) -> Option<WorkerPanicMarker
         };
         let prefix = &trimmed[..idx];
         let mut rest = &trimmed[idx + MARKER.len()..];
-        // Providers commonly wrap Worker stderr in `(stderr: ...)` or similar parenthesized
-        // suffixes; strip a single matching trailing `)` when the prefix opened an unclosed `(`.
-        if prefix
-            .rfind('(')
-            .is_some_and(|open| prefix[open + 1..].find(')').is_none())
+        // Providers commonly wrap Worker stderr in `(stderr: ...)` or `(exit=Some(101), stderr=...)`;
+        // strip a single matching trailing `)` when `prefix` has more `(` than `)`.
+        let open_parens = prefix.bytes().filter(|&b| b == b'(').count();
+        let close_parens = prefix.bytes().filter(|&b| b == b')').count();
+        if open_parens > close_parens
             && let Some(stripped) = rest.strip_suffix(')')
         {
             rest = stripped;
@@ -514,7 +508,12 @@ fn replace_path_prefix(input: &str, prefix: &str) -> String {
                 || bytes[after] == b'\\'
                 || is_path_delimiter(bytes[after])
             {
-                let end = consume_path(input, i);
+                let end = if after < bytes.len() && (bytes[after] == b'/' || bytes[after] == b'\\')
+                {
+                    consume_path(input, after)
+                } else {
+                    after
+                };
                 out.push_str("<path>");
                 i = end;
                 continue;

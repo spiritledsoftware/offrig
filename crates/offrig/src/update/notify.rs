@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{ParsedCommand, ShimCommand, TelemetryCommand};
+use crate::cli::{ParsedCommand, ShimCommand};
 use crate::config::ResolvedConfig;
 use crate::product_telemetry::consent::is_do_not_track;
 use crate::update::install::{
@@ -76,7 +76,7 @@ pub fn is_command_notifier_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Daemon(_)
         | ParsedCommand::Update(_) => false,
         ParsedCommand::Shim(ShimCommand::Exec { .. } | ShimCommand::Env { .. }) => false,
-        ParsedCommand::Telemetry(TelemetryCommand::Flush) => false,
+        ParsedCommand::Telemetry(_) => false,
         ParsedCommand::Doctor(args) => !args.offline,
         _ => true,
     }
@@ -669,6 +669,22 @@ mod tests {
 
         // Command eligibility matrix checks.
         assert!(!is_command_notifier_eligible(&ParsedCommand::Version));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Status { json: false }
+        )));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Preview { json: false }
+        )));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Disable {
+                usage_only: false,
+                errors_only: false,
+                json: false,
+            }
+        )));
+        assert!(!is_command_notifier_eligible(&ParsedCommand::Telemetry(
+            crate::cli::TelemetryCommand::Flush
+        )));
         assert!(!is_command_notifier_eligible(&ParsedCommand::Mcp(
             McpArgs {
                 cwd: None,

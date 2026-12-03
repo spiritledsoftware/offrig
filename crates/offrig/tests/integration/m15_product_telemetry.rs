@@ -149,6 +149,11 @@ async fn cli_subprocesses_spool_flush_disable_and_respect_offline_doctor() {
         !cache_dir.exists(),
         "`telemetry preview` must not create cache dir"
     );
+
+    let version_out = base_cmd().args(["--version"]).output().await.unwrap();
+    assert!(version_out.status.success());
+    assert!(!state_dir.exists(), "`--version` must not create state dir");
+    assert!(!cache_dir.exists(), "`--version` must not create cache dir");
     assert!(captured.lock().unwrap().is_empty());
 
     // 2. Normal command (`offrig rig ls --json`) spools one `cli_command_completed` event.
@@ -189,7 +194,27 @@ async fn cli_subprocesses_spool_flush_disable_and_respect_offline_doctor() {
         assert_eq!(ev["properties"]["$geoip_disable"], true);
     }
 
-    // 4. `offrig telemetry disable --json` records zero telemetry for itself and purges queued events.
+    // 4. `offrig telemetry reset-id --json` rotates ID, purges spool, and emits zero new events.
+    let _ = base_cmd()
+        .args(["rig", "ls", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(cache_dir.join("telemetry-queue.jsonl").exists());
+    let reset_out = base_cmd()
+        .args(["telemetry", "reset-id", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(reset_out.status.success());
+    let reset_json: serde_json::Value = serde_json::from_slice(&reset_out.stdout).unwrap();
+    assert_eq!(reset_json["purged_events"], 1);
+    assert!(
+        !cache_dir.join("telemetry-queue.jsonl").exists(),
+        "`telemetry reset-id` must not re-populate the spool under the fresh ID"
+    );
+
+    // 5. `offrig telemetry disable --json` records zero telemetry for itself and purges queued events.
     let _ = base_cmd()
         .args(["rig", "ls", "--json"])
         .output()

@@ -191,6 +191,7 @@ export function trackInstallCommandCopied(
     activePostHog.capture("install_command_copied", {
       method,
       location,
+      $current_url: `${window.location.origin}${window.location.pathname}`,
       $geoip_disable: true,
     });
   } catch {

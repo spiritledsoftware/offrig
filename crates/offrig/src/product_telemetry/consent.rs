@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::cli::{ParsedCommand, ShimCommand, TelemetryCommand};
+use crate::cli::{ParsedCommand, ShimCommand};
 use crate::config::{ResolvedConfig, ResolvedTelemetryConfig};
 pub(crate) use crate::update::install::violates_sudo_dir_boundary;
 use crate::update::origin::{InstallOrigin, detect_install_origin_with_env};
@@ -433,17 +433,15 @@ where
 }
 
 /// Returns `true` when `cmd` must never emit, persist state, or transmit telemetry
-/// (offline diagnostics, internal helpers, and strictly read-only telemetry inspection commands).
+/// (version/help, offline diagnostics, internal helpers, and `offrig telemetry *` management
+/// subcommands).
 pub fn is_hard_excluded_command(cmd: &ParsedCommand) -> bool {
     match cmd {
+        ParsedCommand::Version | ParsedCommand::Help(_) => true,
         ParsedCommand::Doctor(args) => args.offline,
         ParsedCommand::Loopback { .. } => true,
         ParsedCommand::Update(args) => args.refresh_cache,
-        ParsedCommand::Telemetry(
-            TelemetryCommand::Flush
-            | TelemetryCommand::Status { .. }
-            | TelemetryCommand::Preview { .. },
-        ) => true,
+        ParsedCommand::Telemetry(_) => true,
         _ => false,
     }
 }
@@ -460,15 +458,10 @@ pub fn is_tty_notice_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Loopback { .. }
         | ParsedCommand::Mcp(_)
         | ParsedCommand::Daemon(_)
-        | ParsedCommand::Update(_) => false,
+        | ParsedCommand::Update(_)
+        | ParsedCommand::Telemetry(_) => false,
         ParsedCommand::Shim(ShimCommand::Exec { .. } | ShimCommand::Env { .. }) => false,
         ParsedCommand::Doctor(args) => !args.offline,
-        ParsedCommand::Telemetry(
-            TelemetryCommand::Flush
-            | TelemetryCommand::Disable { .. }
-            | TelemetryCommand::Status { .. }
-            | TelemetryCommand::Preview { .. },
-        ) => false,
         _ => true,
     }
 }
@@ -481,15 +474,10 @@ pub fn is_cli_usage_event_eligible(cmd: &ParsedCommand) -> bool {
         | ParsedCommand::Loopback { .. }
         | ParsedCommand::Mcp(_)
         | ParsedCommand::Daemon(crate::cli::DaemonCommand::Run)
-        | ParsedCommand::Shim(ShimCommand::Exec { .. }) => false,
+        | ParsedCommand::Shim(ShimCommand::Exec { .. })
+        | ParsedCommand::Telemetry(_) => false,
         ParsedCommand::Update(args) => !args.refresh_cache,
         ParsedCommand::Doctor(args) => !args.offline,
-        ParsedCommand::Telemetry(
-            TelemetryCommand::Flush
-            | TelemetryCommand::Disable { .. }
-            | TelemetryCommand::Status { .. }
-            | TelemetryCommand::Preview { .. },
-        ) => false,
         _ => true,
     }
 }
@@ -560,6 +548,9 @@ pub fn parse_sentry_dsn(
     };
     if public_key.is_empty() || public_key.contains(':') {
         return Err("public key must be non-empty and contain no `:`");
+    }
+    if host_port.contains('@') {
+        return Err("DSN authority must contain a single `@`");
     }
     let (host, _port) = parse_host_port(host_port)?;
     if scheme == "http://" && !is_loopback_host(host) {

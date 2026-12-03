@@ -236,11 +236,11 @@ pub fn set_telemetry_config(
         (true, TelemetryChannelScope::UsageOnly) => ResolvedTelemetryConfig {
             enabled: true,
             usage: true,
-            errors: current.errors,
+            errors: false,
         },
         (true, TelemetryChannelScope::ErrorsOnly) => ResolvedTelemetryConfig {
             enabled: true,
-            usage: current.usage,
+            usage: false,
             errors: true,
         },
         (false, TelemetryChannelScope::All) => ResolvedTelemetryConfig {

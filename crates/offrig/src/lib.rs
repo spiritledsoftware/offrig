@@ -147,6 +147,7 @@ pub async fn run_cli() -> ExitCode {
 
     let notifier_eligible = update::notify::is_command_notifier_eligible(&parsed);
     let tel_ctx = product_telemetry::CliTelemetryContext::from_parsed(&parsed);
+    product_telemetry::set_hard_excluded_command(tel_ctx.hard_excluded);
     let outcome = dispatch_parsed_command(parsed).await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     product_telemetry::finish_cli_telemetry(

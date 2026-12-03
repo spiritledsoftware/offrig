@@ -109,7 +109,7 @@ Primary-source findings verified on 2026-12-03 to ground privacy-respecting erro
   - `respect_dnt: true` — **Gotcha:** `posthog-js` `respect_dnt` checks DNT only, not `navigator.globalPrivacyControl`, so check `navigator.globalPrivacyControl === true` (and DNT) in the wrapper script before calling `posthog.init()`.
   - **Gotcha on `ip`:** `ip: false` is **not** a supported `posthog-js` option, and `property_denylist: ['$ip']` does not strip server-inferred `$ip` from HTTP headers. Rely on PostHog project setting **"Discard client IP data"**.
 - **`@sentry/browser` minimal privacy configuration (`docs.sentry.io`):**
-  - `sendDefaultPii: false` (default; avoids capturing IP/user headers).
+  - On v10: `sendDefaultPii: false`; on v11 (`@sentry/browser@11.x` installed in `site/`), `sendDefaultPii` was replaced by `dataCollection` (whose fields default to `true`), so explicitly set `dataCollection: { userInfo: false, cookies: false, httpHeaders: false, httpBodies: [], urlQueryParams: false }`.
   - Omit `browserTracingIntegration()` and `replayIntegration()` to avoid tracing/session-replay overhead and DOM capture.
   - Use `beforeSend(event)` to scrub any sensitive fields (or return `null` if GPC/DNT is active).
   - **Bundle size:** Base error-only CDN bundle (`bundle.min.js`) is ~21–28 KB gzipped (~70–90 KB minified); installing `@sentry/browser` via npm with Vite/Rollup tree-shaking strips unused integrations further.

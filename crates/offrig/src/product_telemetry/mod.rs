@@ -64,6 +64,14 @@ Disable anytime: `offrig telemetry disable`, `DO_NOT_TRACK=1`, or inspect with `
 
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 static ACTIVE_COMMAND_IS_FLUSH: AtomicBool = AtomicBool::new(false);
+static ACTIVE_COMMAND_HARD_EXCLUDED: AtomicBool = AtomicBool::new(false);
+
+/// Mark whether the currently running CLI command is hard-excluded from all telemetry
+/// (e.g. `doctor --offline`, `--version`, `--help`, `offrig telemetry *`, internal helpers)
+/// so even an unexpected panic during that command cannot write to disk or spawn a flush.
+pub fn set_hard_excluded_command(excluded: bool) {
+    ACTIVE_COMMAND_HARD_EXCLUDED.store(excluded, Ordering::Release);
+}
 
 /// Output of a `offrig telemetry <subcommand>` invocation.
 #[derive(Debug, Clone)]
@@ -297,7 +305,9 @@ fn build_worker_or_reportable_sentry_record(
 }
 
 fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
-    if ACTIVE_COMMAND_IS_FLUSH.load(Ordering::Acquire) {
+    if ACTIVE_COMMAND_IS_FLUSH.load(Ordering::Acquire)
+        || ACTIVE_COMMAND_HARD_EXCLUDED.load(Ordering::Acquire)
+    {
         return;
     }
     if std::env::var(ENV_NO_TELEMETRY_FLUSH)
@@ -464,13 +474,25 @@ where
         }
     }
 
+    let will_emit_usage = live.decision.usage_enabled && cmd_ctx.usage_eligible;
+    let will_emit_error = live.decision.errors_enabled
+        && (meta
+            .worker_stderr_tail
+            .as_deref()
+            .and_then(parse_offrigd_panic_marker)
+            .is_some()
+            || meta.reportable_error.is_some());
+    if !will_emit_usage && !will_emit_error {
+        return None;
+    }
+
     let Ok(state) = load_or_init_state(&live.state_dir, now_unix) else {
         return None;
     };
 
     let mut last_append: Option<(bool, spool::AppendResult)> = None;
 
-    if live.decision.usage_enabled && cmd_ctx.usage_eligible {
+    if will_emit_usage {
         let exit_category = events::exit_category_from_code(exit_code, interrupted);
         let event = PostHogEvent {
             event: "cli_command_completed",
@@ -620,12 +642,21 @@ pub fn record_mcp_tool(
     if !live.decision.enabled {
         return;
     }
+    let will_emit_usage = live.decision.usage_enabled;
+    let will_emit_error = live.decision.errors_enabled
+        && (worker_stderr_tail
+            .and_then(parse_offrigd_panic_marker)
+            .is_some()
+            || reportable_error.is_some());
+    if !will_emit_usage && !will_emit_error {
+        return;
+    }
     let now = now_unix_secs();
     let Ok(state) = load_or_init_state(&live.state_dir, now) else {
         return;
     };
 
-    if live.decision.usage_enabled {
+    if will_emit_usage {
         let event = PostHogEvent {
             event: "mcp_tool_completed",
             distinct_id: state.anonymous_id.clone(),
@@ -1410,9 +1441,19 @@ pub fn capture_reportable_error(
     ReportableErrorCapture::from_error(err, secret_values, home.as_deref())
 }
 
-/// Extract a pre-redacted `OFFRIGD_PANIC` tail from `err` (raw + base64 runtime secrets removed)
-/// when an `offrigd` Worker panic marker is present.
+/// Extract a pre-redacted `OFFRIGD_PANIC` tail from Worker-capable `OffrigError` variants
+/// (raw + base64 runtime secrets removed) when an `offrigd` Worker panic marker is present.
 pub fn capture_worker_stderr_tail(err: &OffrigError, secret_values: &[&str]) -> Option<String> {
+    if !matches!(
+        err,
+        OffrigError::Provider(_)
+            | OffrigError::Protocol(_)
+            | OffrigError::Sync(_)
+            | OffrigError::Io(_)
+            | OffrigError::Internal { .. }
+    ) {
+        return None;
+    }
     let raw = err.to_string();
     if raw.contains("OFFRIGD_PANIC location=") {
         Some(crate::secrets::redact_secrets_with_base64(

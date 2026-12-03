@@ -226,6 +226,9 @@ fn validate_sentry_dsn(raw: &str) {
     if public_key.is_empty() || public_key.contains(':') {
         panic!("{ENV_SENTRY_DSN} public key must be non-empty and must not contain `:`");
     }
+    if host_port.contains('@') {
+        panic!("{ENV_SENTRY_DSN} authority must contain a single `@`");
+    }
     validate_host_port(ENV_SENTRY_DSN, host_port);
     let project_id = path.trim_end_matches('/');
     if project_id.is_empty() || !project_id.bytes().all(|b| b.is_ascii_digit()) {

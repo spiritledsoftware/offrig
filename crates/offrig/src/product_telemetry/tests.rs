@@ -985,6 +985,27 @@ fn scrub_message_redacts_base64_encoded_runtime_secrets_and_midline_worker_panic
     assert_eq!(marker2.line, 19);
     assert_eq!(marker2.col, 3);
     assert_eq!(marker2.message, "boom (inner)");
+
+    // Nested-paren Provider error wrapping (e.g. sprites.rs `(exit=Some(101), stderr=...)`).
+    let sprites_wrapped = "worker failed (exit=Some(101), stderr=OFFRIGD_PANIC location=/src/crates/offrigd/src/main.rs:42:9 msg=boom)";
+    let marker3 =
+        parse_offrigd_panic_marker(sprites_wrapped).expect("should parse nested-paren panic");
+    assert_eq!(marker3.file, "/src/crates/offrigd/src/main.rs");
+    assert_eq!(marker3.line, 42);
+    assert_eq!(marker3.col, 9);
+    assert_eq!(marker3.message, "boom");
+
+    // `$HOME` containing whitespace must scrub the full path without leaking the trailing segment.
+    let home_space = "failed reading /Users/Alice Smith/private-repo/secret.rs while syncing";
+    let scrubbed_space = scrub_message(home_space, &[], Some("/Users/Alice Smith"));
+    assert!(
+        !scrubbed_space.contains("Alice")
+            && !scrubbed_space.contains("Smith")
+            && !scrubbed_space.contains("private-repo")
+            && !scrubbed_space.contains("secret.rs"),
+        "HOME with whitespace leaked: {scrubbed_space}"
+    );
+    assert!(scrubbed_space.contains("<path>"));
 }
 
 #[test]
@@ -1230,4 +1251,73 @@ async fn drain_spool_skips_when_flock_is_held() {
     drain_spool_with_sink(&cache_dir, &decision, &sink, now).await;
     assert_eq!(sink.posthog_batches.lock().unwrap().len(), 1);
     assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
+}
+
+#[test]
+fn zero_emission_runs_do_not_create_telemetry_state_file() {
+    let tmp = TempDir::new("zero-emission");
+    let exe = tmp.0.join("local/bin/offrig");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"bin").unwrap();
+    let cfg_path = tmp.0.join("config.toml");
+    // Usage disabled, errors enabled (errors-only mode).
+    fs::write(
+        &cfg_path,
+        "[telemetry]\nenabled = true\nusage = false\nerrors = true\n",
+    )
+    .unwrap();
+    let state_dir = tmp.0.join("state");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+
+    let env = BTreeMap::from([
+        (
+            ENV_OFFRIG_CONFIG.to_string(),
+            cfg_path.display().to_string(),
+        ),
+        (ENV_STATE_DIR.to_string(), state_dir.display().to_string()),
+        (
+            "OFFRIG_CACHE_DIR".to_string(),
+            cache_dir.display().to_string(),
+        ),
+        (
+            ENV_TELEMETRY_SENTRY_DSN.to_string(),
+            TEST_SENTRY_DSN.to_string(),
+        ),
+    ]);
+
+    // Clean command with no error under errors-only config must not mint `telemetry.json`.
+    let clean_ctx = CliTelemetryContext {
+        command: "rig.ls",
+        json_mode: "summary",
+        isolated: None,
+        ro: None,
+        usage_eligible: true,
+        notice_eligible: false,
+        hard_excluded: false,
+        is_tty: false,
+    };
+    finish_cli_telemetry_with_env(
+        &clean_ctx,
+        0,
+        false,
+        10,
+        &CliExecutionMetadata::default(),
+        &exe,
+        false,
+        now,
+        false,
+        |k| env.get(k).cloned(),
+    );
+    assert!(
+        !state_dir.exists(),
+        "clean run with usage=false must not mint telemetry.json"
+    );
+    assert!(!cache_dir.exists());
+
+    // `capture_worker_stderr_tail` ignores non-Worker error variants like `OffrigError::Config`.
+    let cfg_err = OffrigError::Config(
+        "bad value: OFFRIGD_PANIC location=/src/crates/offrigd/src/main.rs:1:1 msg=fake".into(),
+    );
+    assert!(capture_worker_stderr_tail(&cfg_err, &[]).is_none());
 }
