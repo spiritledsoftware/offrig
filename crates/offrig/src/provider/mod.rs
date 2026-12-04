@@ -491,21 +491,53 @@ impl SandboxInfo {
     }
 }
 
-/// Narrow Provider seam hiding host-pool (`local`/`ssh`) vs. hosted-sandbox (`daytona`/`boat`/`cloudflare`)
-/// implementations (`docs/architecture/providers-and-snapshots.md`).
+/// Narrow **Provider** seam hiding host-pool (`local`/`ssh`) and hosted-sandbox
+/// (`daytona`/`boat`/`cloudflare`/`modal`/`e2b`/`sprites`/`instavm`) implementations.
+///
+/// # Shared Contract Expectations
+///
+/// Every concrete `*Provider` implementation is verified against the shared conformance
+/// suite (`crates/offrig/tests/common/provider_conformance.rs`, guarded structurally by
+/// `crates/offrig/tests/architecture_invariants.rs`) and must uphold these invariants:
+///
+/// - **`probe`**: `RigCapabilities::supports_shared_snapshots` must equal
+///   [`Provider::supports_shared_snapshots`], `runtime_kind` must not be
+///   [`ContainerRuntimeKind::Unknown`], and any `Some` resource ceiling must be valid
+///   (`max_cpu >= 1`, `max_memory_mib >= MIN_MEMORY_MIB`, `max_disk_mib >= 1`).
+/// - **`normalize_resource_spec`**: Must be idempotent
+///   (`normalize(normalize(x)) == normalize(x)`).
+/// - **`lookup_base_snapshot`**: Must validate `spec` upfront (including invalid resource
+///   bounds and unsupported build/arch/Docker modes) even when `spec.force_rebuild` is `true`,
+///   return `Ok(None)` for valid `force_rebuild = true` specs, return `Ok(None)` on cache miss
+///   or non-ready builds when `supports_shared_snapshots()` is `true`, and return
+///   `Ok(Some(ref))` matching `env_hash`/`arch` once ready (or a virtual `SnapshotRef` when
+///   `supports_shared_snapshots()` is `false`).
+/// - **`list_sandboxes`**: When `!include_ephemeral && kind.is_none()`, return only
+///   [`SandboxKind::Sandbox`] entries (hiding [`SandboxKind::Isolated`] and
+///   [`SandboxKind::Builder`]); when `include_ephemeral` is `true` and `kind.is_none()`,
+///   include ephemerals; when `kind` explicitly names an ephemeral kind, return matching
+///   ephemerals even if `include_ephemeral` is `false`; match full-value `worktree_hash` and
+///   `repo_id` query inputs against stored metadata via [`hash_prefix_matches`] /
+///   [`repo_id_matches`].
+/// - **`validate_saved_snapshot_name` / `capture_snapshot` / `rollback_sandbox`**: Any name
+///   rejected by `validate_saved_snapshot_name` must also be rejected by
+///   `capture_snapshot(Saved)`; overwriting a **Saved Snapshot** with the same name must leave
+///   a single active `Saved` entry for that name in `list_snapshots`; `rollback_sandbox`
+///   replaces or creates a Sandbox on shared-snapshot Providers and restores in place (or
+///   returns [`ProviderError::Unsupported`] for cross-Sandbox / `None` targets) on
+///   per-Sandbox in-place Snapshot Providers (`!supports_shared_snapshots()`).
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError>;
 
     /// Check whether a ready **Base Snapshot** matching `spec` already exists on this **Rig**
-    /// without triggering a build. Implementations validate `spec` upfront before cache checks
-    /// and return `Ok(None)` when `spec.force_rebuild` is set or no ready snapshot is cached.
+    /// without triggering a build. Implementations must validate `spec` upfront before cache
+    /// checks and return `Ok(None)` when `spec.force_rebuild` is set or no ready snapshot is
+    /// cached.
     async fn lookup_base_snapshot(
         &self,
-        _spec: &BaseSnapshotSpec,
-    ) -> Result<Option<SnapshotRef>, ProviderError> {
-        Ok(None)
-    }
+        spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError>;
 
     async fn ensure_base_snapshot(
         &self,

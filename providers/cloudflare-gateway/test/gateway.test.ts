@@ -581,6 +581,96 @@ describe("RegistryDO catalog & reconciliation", () => {
     });
     expect(savedList.map((s) => s.id)).toEqual(["snap-saved-2"]);
     expect(h.registry.getSnapshot("snap-saved-1")).toBeNull();
+
+    // Overwriting an in-use `saved` snapshot preserves the referenced row for its active
+    // Sandbox but clears its logical `name` so only the newest row owns the name.
+    h.registry.createSandbox({
+      id: "sb-using-saved-2",
+      name: "offrig-sb-using-saved-2",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "111111111111",
+      lock_hash: "",
+      worktree_hash: "wt-saved-in-use",
+      repo_id: "repo-saved-in-use",
+      arch: "x86_64",
+      created_at: new Date(t0 + 1_500).toISOString(),
+      resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-saved-2",
+    });
+    h.registry.upsertSnapshot({
+      id: "snap-saved-3",
+      tag: "offrig/saved:my-checkpoint",
+      kind: "saved",
+      name: "my-checkpoint",
+      env_hash: "222222222222",
+      arch: "x86_64",
+      created_at: new Date(t0 + 2_000).toISOString(),
+      cf_snapshot_id: "cf-saved-3",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+    expect(h.registry.getSnapshot("snap-saved-2")?.name).toBeNull();
+    expect(h.registry.getSnapshot("snap-saved-2")?.tag).toBe("snap-saved-2");
+    const namedSaved = h.registry
+      .listSnapshots({ kind: "saved", current_image_digest: "sha256:digest-v1" })
+      .filter((s) => s.name === "my-checkpoint");
+    expect(namedSaved.map((s) => s.id)).toEqual(["snap-saved-3"]);
+
+    // listSandboxes: explicit ephemeral `kind` returns matching ephemerals even when
+    // `include_ephemeral` is false, while default `listSandboxes()` hides ephemerals.
+    h.registry.createSandbox({
+      id: "sb-iso-1",
+      name: "offrig-iso-1",
+      kind: "isolated",
+      state: "running",
+      env_hash: "111111111111",
+      lock_hash: "",
+      worktree_hash: "wt-ephem",
+      repo_id: "repo-ephem",
+      arch: "x86_64",
+      created_at: new Date(t0 + 3_000).toISOString(),
+      resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base-1",
+    });
+    h.registry.createSandbox({
+      id: "sb-bldr-1",
+      name: "offrig-bldr-1",
+      kind: "builder",
+      state: "running",
+      env_hash: "111111111111",
+      lock_hash: "",
+      worktree_hash: "",
+      repo_id: "repo-ephem",
+      arch: "x86_64",
+      created_at: new Date(t0 + 3_500).toISOString(),
+      resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base-1",
+    });
+
+    const defaultIds = h.registry.listSandboxes().map((s) => s.id);
+    expect(defaultIds).toContain("sb-using-saved-2");
+    expect(defaultIds).not.toContain("sb-iso-1");
+    expect(defaultIds).not.toContain("sb-bldr-1");
+
+    const allIds = h.registry.listSandboxes({ include_ephemeral: true }).map((s) => s.id);
+    expect(allIds).toContain("sb-using-saved-2");
+    expect(allIds).toContain("sb-iso-1");
+    expect(allIds).toContain("sb-bldr-1");
+
+    expect(
+      h.registry
+        .listSandboxes({ kind: "isolated", include_ephemeral: false, repo_id: "repo-ephem" })
+        .map((s) => s.id),
+    ).toEqual(["sb-iso-1"]);
+    expect(
+      h.registry
+        .listSandboxes({ kind: "builder", include_ephemeral: false, repo_id: "repo-ephem" })
+        .map((s) => s.id),
+    ).toEqual(["sb-bldr-1"]);
   });
 });
 

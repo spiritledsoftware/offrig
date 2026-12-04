@@ -624,13 +624,48 @@ async fn handle_mock_conn(
         }
         ("GET", "/v1/sandboxes") => {
             let st = state.lock().unwrap();
-            let wt_filter = query
-                .split('&')
-                .find_map(|p| p.strip_prefix("worktree_hash="));
+            let pct_decode = |raw: &str| -> String {
+                let bytes = raw.as_bytes();
+                let mut out = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%'
+                        && i + 2 < bytes.len()
+                        && let (Some(hi), Some(lo)) = (
+                            (bytes[i + 1] as char).to_digit(16),
+                            (bytes[i + 2] as char).to_digit(16),
+                        )
+                    {
+                        out.push(((hi << 4) | lo) as u8);
+                        i += 3;
+                        continue;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                String::from_utf8_lossy(&out).into_owned()
+            };
+            let q_param = |key: &str| {
+                query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix(&format!("{key}=")))
+                    .map(pct_decode)
+            };
+            let kind_filter = q_param("kind");
+            let wt_filter = q_param("worktree_hash");
+            let repo_filter = q_param("repo_id");
+            let include_ephemeral = q_param("include_ephemeral").as_deref() == Some("true");
             let list: Vec<Value> = st
                 .sandboxes
                 .values()
-                .filter(|sb| wt_filter.is_none_or(|w| sb.worktree_hash == w))
+                .filter(|sb| {
+                    if !include_ephemeral && kind_filter.is_none() && sb.kind != "sandbox" {
+                        return false;
+                    }
+                    kind_filter.as_deref().is_none_or(|k| sb.kind == k)
+                        && wt_filter.as_deref().is_none_or(|w| sb.worktree_hash == w)
+                        && repo_filter.as_deref().is_none_or(|r| sb.repo_id == r)
+                })
                 .map(sandbox_to_json)
                 .collect();
             (200, json!({ "sandboxes": list }))
@@ -743,6 +778,30 @@ async fn handle_mock_conn(
             let id = st.alloc_id("snap");
             let kind = req["kind"].as_str().unwrap_or("saved").to_string();
             let name = req["name"].as_str().map(str::to_string);
+            if kind == "saved"
+                && let Some(ref saved_name) = name
+            {
+                let dup_ids: Vec<String> = st
+                    .snapshots
+                    .values()
+                    .filter(|s| s.kind == "saved" && s.name.as_deref() == Some(saved_name.as_str()))
+                    .map(|s| s.id.clone())
+                    .collect();
+                for dup_id in dup_ids {
+                    let in_use = st
+                        .sandboxes
+                        .values()
+                        .any(|sb| sb.source_snapshot_id == dup_id);
+                    if in_use {
+                        if let Some(dup) = st.snapshots.get_mut(&dup_id) {
+                            dup.name = None;
+                            dup.tag = dup.id.clone();
+                        }
+                    } else {
+                        st.snapshots.remove(&dup_id);
+                    }
+                }
+            }
             let snap = MockSnapshot {
                 id: id.clone(),
                 tag: format!("offrig/{kind}:{}", name.as_deref().unwrap_or(sb_id)),
@@ -1648,4 +1707,142 @@ async fn cloudflare_rig_cli_doctor_idle_default_docker_host_rejection_and_daemon
     assert!(offrig::config::normalize_cloudflare_url("https://gw.example.com/").is_ok());
 
     srv.abort();
+}
+
+struct CloudflareConformanceFixture {
+    _tmp: TempDir,
+    provider: CloudflareProvider,
+    state: Arc<Mutex<MockGatewayState>>,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CloudflareConformanceFixture {
+    fn drop(&mut self) {
+        self.srv.abort();
+    }
+}
+
+#[async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture
+    for CloudflareConformanceFixture
+{
+    type Provider = CloudflareProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        _arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![
+            (
+                "unsupported_aarch64",
+                self.base_snapshot_spec(env_hash, TargetArch::Aarch64),
+            ),
+            (
+                "unsupported_custom_image",
+                BaseSnapshotSpec {
+                    arch: TargetArch::X86_64,
+                    env_hash: env_hash.to_string(),
+                    build: BaseSnapshotBuild::CustomImage {
+                        image: "alpine:3.20".to_string(),
+                        docker_mode: DockerMode::Off,
+                        packages: vec![],
+                        mise_files: vec![],
+                        setup: None,
+                    },
+                    force_rebuild: false,
+                    no_cache: false,
+                    resources: ResourceSpec::default(),
+                },
+            ),
+        ]
+    }
+
+    async fn seed_non_ready_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<bool, ProviderError> {
+        let mut st = self.state.lock().unwrap();
+        let id = st.alloc_id("snap-nonready");
+        let digest = st.current_image_digest.clone();
+        st.snapshots.insert(
+            id.clone(),
+            MockSnapshot {
+                id,
+                tag: format!(
+                    "offrig/base:{}-{}",
+                    spec.arch.as_str(),
+                    &spec.env_hash[..spec.env_hash.len().min(12)]
+                ),
+                kind: "base".to_string(),
+                name: None,
+                env_hash: spec.env_hash.clone(),
+                repo: None,
+                lock_hash: None,
+                arch: spec.arch.as_str().to_string(),
+                image_digest: digest,
+                age_days: 0,
+                status: "building".to_string(),
+                polls_until_ready: 99,
+                size_bytes: None,
+            },
+        );
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn cloudflare_provider_conformance_suite() {
+    let tmp = TempDir::new("conformance");
+    let fake_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&fake_elf);
+    let token = "cf_conformance_secret_token_1234";
+    let state = Arc::new(Mutex::new(MockGatewayState::new(
+        token,
+        None,
+        None,
+        offrigd_bin(),
+        tmp.path.join("remote"),
+    )));
+    let (base_url, srv) = start_mock_gateway(Arc::clone(&state)).await;
+    let provider = CloudflareProvider::new(CloudflareProviderConfig {
+        rig_name: "cf-cf".into(),
+        url: base_url,
+        token: SecretValue::new(token.into()),
+        token_descriptor: "env:OFFRIG_CLOUDFLARE_TOKEN".into(),
+        cf_access_client_id: None,
+        cf_access_client_secret: None,
+        default_disk_mib: DEFAULT_CLOUDFLARE_DISK_MIB,
+        idle_minutes: Some(2),
+        hold_cap_minutes: Some(60),
+        worker_bin: Some(fake_elf),
+    })
+    .unwrap();
+    let fixture = CloudflareConformanceFixture {
+        _tmp: tmp,
+        provider,
+        state,
+        srv,
+    };
+    crate::common::provider_conformance::run_provider_conformance_suite::<CloudflareProvider, _>(
+        &fixture,
+    )
+    .await;
 }

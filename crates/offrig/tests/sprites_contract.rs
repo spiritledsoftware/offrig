@@ -1,6 +1,8 @@
 //! Offline in-process HTTP + WebSocket contract test suite for `SpritesProvider`
 //! (`ADR-0020`, `docs/research/fly-sprites.md`, GitHub `#42` & `#39` invariants).
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2472,4 +2474,78 @@ fn tempfile_dir(prefix: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+struct SpritesConformanceFixture {
+    _srv: MockSpritesServer,
+    provider: SpritesProvider,
+}
+
+#[async_trait::async_trait]
+impl common::provider_conformance::ProviderConformanceFixture for SpritesConformanceFixture {
+    type Provider = SpritesProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        _arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![
+            (
+                "unsupported_aarch64",
+                self.base_snapshot_spec(env_hash, TargetArch::Aarch64),
+            ),
+            (
+                "unsupported_custom_image",
+                BaseSnapshotSpec {
+                    arch: TargetArch::X86_64,
+                    env_hash: env_hash.to_string(),
+                    build: BaseSnapshotBuild::CustomImage {
+                        image: "alpine:3.20".to_string(),
+                        docker_mode: DockerMode::Off,
+                        packages: vec![],
+                        mise_files: vec![],
+                        setup: None,
+                    },
+                    force_rebuild: false,
+                    no_cache: false,
+                    resources: ResourceSpec::default(),
+                },
+            ),
+        ]
+    }
+
+    fn invalid_saved_snapshot_names(&self) -> &'static [&'static str] {
+        &["-leading-hyphen", "bad/slash", "bad space"]
+    }
+}
+
+#[tokio::test]
+async fn sprites_provider_conformance_suite() {
+    let token = "spr_conformance_secret_token_1234";
+    let srv = MockSpritesServer::start(token).await;
+    let provider = srv.provider(token);
+    let fixture = SpritesConformanceFixture {
+        _srv: srv,
+        provider,
+    };
+    common::provider_conformance::run_provider_conformance_suite::<SpritesProvider, _>(&fixture)
+        .await;
 }

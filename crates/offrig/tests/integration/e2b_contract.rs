@@ -710,7 +710,12 @@ async fn handle_conn(
                 (code, vec![], serde_json::to_vec(&payload).unwrap())
             } else if let Some(sb) = st.sandboxes.get(sb_id).cloned() {
                 let alias = req["name"].as_str().unwrap_or("").to_string();
-                let snap_id = st.alloc_id("snp");
+                let snap_id = st
+                    .templates
+                    .values()
+                    .find(|t| t.is_snapshot_template && t.alias == alias)
+                    .map(|t| t.template_id.clone())
+                    .unwrap_or_else(|| st.alloc_id("snp"));
                 st.templates.insert(
                     snap_id.clone(),
                     MockTemplate {
@@ -2731,4 +2736,116 @@ async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_tea
         Some(Duration::from_secs(300)),
         "deleting the short-idle Sandbox must restore Rig-level 300s refresh interval"
     );
+}
+
+struct E2bConformanceFixture {
+    _tmp: TempDir,
+    server: MockE2bServer,
+    provider: E2bProvider,
+}
+
+#[async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture for E2bConformanceFixture {
+    type Provider = E2bProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        _arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![(
+            "unsupported_aarch64",
+            self.base_snapshot_spec(env_hash, TargetArch::Aarch64),
+        )]
+    }
+
+    fn invalid_saved_snapshot_names(&self) -> &'static [&'static str] {
+        &["UpperCase", "-leading-hyphen", "bad.dot", "bad/slash"]
+    }
+
+    async fn seed_non_ready_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<bool, ProviderError> {
+        let profile = offrig::provider::e2b::E2bResourceProfile {
+            cpu: spec
+                .resources
+                .cpu
+                .unwrap_or(offrig::provider::e2b::DEFAULT_E2B_CPU),
+            memory_mib: spec
+                .resources
+                .memory_mib
+                .unwrap_or(offrig::provider::e2b::DEFAULT_E2B_MEMORY_MIB),
+            disk_mib: spec.resources.disk_mib.unwrap_or(0),
+        };
+        let alias =
+            offrig::provider::e2b::format_e2b_base_alias(spec.arch, &spec.env_hash, profile)?;
+        let mut st = self.server.state.lock().unwrap();
+        let tpl_id = st.alloc_id("tpl");
+        st.templates.insert(
+            tpl_id.clone(),
+            MockTemplate {
+                template_id: tpl_id,
+                alias,
+                is_snapshot_template: false,
+                build_status: "building".to_string(),
+                polls_until_ready: 99,
+                created_at: "2026-12-02T12:00:00Z".to_string(),
+                disk_size_mb: 1024,
+                cpu_count: profile.cpu,
+                memory_mb: profile.memory_mib,
+                min_free_disk_mb: None,
+                from_image: None,
+                from_template: None,
+                steps: Vec::new(),
+            },
+        );
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn e2b_provider_conformance_suite() {
+    let tmp = TempDir::new("conformance");
+    let fake_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&fake_elf);
+    let api_key = "e2b_conformance_secret_key_1234";
+    let server = start_mock_e2b(api_key, offrigd_bin(), tmp.path.join("remote")).await;
+    let provider = E2bProvider::new(E2bProviderConfig {
+        rig_name: "e2b-cf".to_string(),
+        domain: "e2b.app".to_string(),
+        api_url: server.base_url.clone(),
+        sandbox_url: Some(server.base_url.clone()),
+        api_key: SecretValue::new(api_key.to_string()),
+        api_key_descriptor: "env:E2B_API_KEY".to_string(),
+        idle_minutes: Some(15),
+        paused_retention_days: None,
+        worker_bin: Some(fake_elf),
+        lease_refresh_override: None,
+    })
+    .unwrap();
+    let fixture = E2bConformanceFixture {
+        _tmp: tmp,
+        server,
+        provider,
+    };
+    crate::common::provider_conformance::run_provider_conformance_suite::<E2bProvider, _>(&fixture)
+        .await;
 }

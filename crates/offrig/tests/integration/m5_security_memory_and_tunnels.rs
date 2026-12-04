@@ -993,6 +993,13 @@ impl Provider for OomMockProvider {
         })
     }
 
+    async fn lookup_base_snapshot(
+        &self,
+        _spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        Ok(None)
+    }
+
     async fn ensure_base_snapshot(
         &self,
         _spec: &BaseSnapshotSpec,

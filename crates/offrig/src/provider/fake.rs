@@ -251,14 +251,16 @@ impl Provider for FakeProvider {
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
+        validate_resource_spec("FakeProvider", &self.caps(), &spec.resources, false)?;
         let mut guard = self.state.lock().expect("fake provider mutex poisoned");
         let tag = base_snapshot_tag(spec.arch, &spec.env_hash);
 
         if !spec.force_rebuild
-            && let Some(existing) = guard
-                .snapshots
-                .values()
-                .find(|s| s.info.kind == SnapshotKind::Base && s.info.env_hash == spec.env_hash)
+            && let Some(existing) = guard.snapshots.values().find(|s| {
+                s.info.kind == SnapshotKind::Base
+                    && s.info.env_hash == spec.env_hash
+                    && s.info.arch == Some(spec.arch)
+            })
         {
             return Ok(SnapshotRef {
                 id: existing.info.id.clone(),

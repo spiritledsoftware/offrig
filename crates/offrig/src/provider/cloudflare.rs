@@ -32,7 +32,8 @@ use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
     Provider, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
     SandboxKind, SandboxState, SnapshotFilter, SnapshotId, SnapshotInfo, SnapshotKind,
-    SnapshotMeta, SnapshotRef, TargetArch, parse_optional_timeout_env,
+    SnapshotMeta, SnapshotRef, TargetArch, hash_prefix_matches, parse_optional_timeout_env,
+    repo_id_matches,
 };
 use crate::secrets::{SecretValue, redact_secrets};
 
@@ -1439,7 +1440,7 @@ impl Provider for CloudflareProvider {
         if let Some(ref repo_id) = filter.repo_id {
             qs.push(format!("repo_id={}", url_encode_segment(repo_id)));
         }
-        if filter.include_ephemeral {
+        if filter.include_ephemeral || filter.kind.is_some() {
             qs.push("include_ephemeral=true".to_string());
         }
         let path = if qs.is_empty() {
@@ -1460,7 +1461,32 @@ impl Provider for CloudflareProvider {
         let mut out = Vec::with_capacity(list.sandboxes.len());
         for dto in list.sandboxes {
             self.cache_sandbox_meta(&dto);
-            out.push(dto_to_sandbox_info(dto));
+            let info = dto_to_sandbox_info(dto);
+            if !filter.include_ephemeral
+                && filter.kind.is_none()
+                && info.kind != SandboxKind::Sandbox
+            {
+                continue;
+            }
+            if let Some(want_kind) = filter.kind
+                && info.kind != want_kind
+            {
+                continue;
+            }
+            if let Some(ref want_wt) = filter.worktree_hash
+                && !hash_prefix_matches(&info.worktree_hash, want_wt)
+            {
+                continue;
+            }
+            if let Some(ref want_repo) = filter.repo_id
+                && !info
+                    .repo_id
+                    .as_deref()
+                    .is_some_and(|r| repo_id_matches(r, want_repo))
+            {
+                continue;
+            }
+            out.push(info);
         }
         Ok(out)
     }

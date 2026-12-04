@@ -2197,3 +2197,94 @@ async fn instavm_open_worker_stream_rejects_malicious_ssh_targets_without_spawni
         "InstaVM sentinel ssh binary must NEVER be executed for rejected inputs"
     );
 }
+
+struct InstaVmConformanceFixture {
+    harness: TestHarness,
+}
+
+#[async_trait::async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture for InstaVmConformanceFixture {
+    type Provider = InstaVmProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.harness.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        _arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![(
+            "unsupported_aarch64",
+            self.base_snapshot_spec(env_hash, TargetArch::Aarch64),
+        )]
+    }
+
+    fn invalid_saved_snapshot_names(&self) -> &'static [&'static str] {
+        &["UpperCase", "-leading-hyphen", "bad.dot", "bad/slash"]
+    }
+
+    async fn seed_non_ready_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<bool, ProviderError> {
+        let profile = offrig::provider::instavm::InstaVmResourceProfile {
+            cpu: spec
+                .resources
+                .cpu
+                .unwrap_or(offrig::provider::instavm::DEFAULT_INSTAVM_CPU),
+            memory_mib: spec
+                .resources
+                .memory_mib
+                .unwrap_or(offrig::provider::instavm::DEFAULT_INSTAVM_MEMORY_MIB),
+            disk_gb: 0,
+        };
+        let name = offrig::provider::instavm::format_instavm_base_snapshot_name(
+            spec.arch,
+            &spec.env_hash,
+            profile,
+        )?;
+        let mut st = self.harness.server.state.lock().unwrap();
+        st.next_snap_seq += 1;
+        let snap_id = format!("snap-nonready-{}", st.next_snap_seq);
+        st.snapshots.insert(
+            snap_id.clone(),
+            MockSnapshot {
+                snapshot_id: snap_id,
+                name,
+                status: "creating".to_string(),
+                snapshot_type: "user".to_string(),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+                size_bytes: 0,
+                in_use: false,
+                oci_image: Some("ubuntu:24.04".to_string()),
+                build_args: None,
+            },
+        );
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn instavm_provider_conformance_suite() {
+    let harness = TestHarness::new("conformance").await;
+    let fixture = InstaVmConformanceFixture { harness };
+    crate::common::provider_conformance::run_provider_conformance_suite::<InstaVmProvider, _>(
+        &fixture,
+    )
+    .await;
+}

@@ -2878,3 +2878,108 @@ async fn modal_regression_image_delete_prefix_stdin_write_at_close_cache_evictio
             .is_empty()
     );
 }
+
+struct ModalConformanceFixture {
+    _tmp: TempDir,
+    _server: MockModalServer,
+    provider: ModalProvider,
+}
+
+#[async_trait::async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture for ModalConformanceFixture {
+    type Provider = ModalProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        _arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![
+            (
+                "unsupported_aarch64",
+                self.base_snapshot_spec(env_hash, TargetArch::Aarch64),
+            ),
+            (
+                "unsupported_disk_mib",
+                BaseSnapshotSpec {
+                    arch: TargetArch::X86_64,
+                    env_hash: env_hash.to_string(),
+                    build: BaseSnapshotBuild::CuratedDefault {
+                        dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+                    },
+                    force_rebuild: false,
+                    no_cache: false,
+                    resources: ResourceSpec {
+                        cpu: None,
+                        memory_mib: None,
+                        disk_mib: Some(1024),
+                    },
+                },
+            ),
+        ]
+    }
+
+    fn invalid_saved_snapshot_names(&self) -> &'static [&'static str] {
+        &[
+            "-leading-hyphen",
+            "bad..dots",
+            "bad/slash",
+            "this-modal-saved-snapshot-name-is-way-too-long-for-the-sixty-four-char-cap",
+        ]
+    }
+}
+
+#[tokio::test]
+async fn modal_provider_conformance_suite() {
+    let tmp = TempDir::new("conformance");
+    let fake_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&fake_elf);
+    let token_id = "ak-conformance-id";
+    let token_secret = "as-conformance-secret";
+    let server = MockModalServer::start(&tmp.path, token_id, token_secret).await;
+    let provider = ModalProvider::new(ModalProviderConfig {
+        rig_name: "modal-cf".to_string(),
+        app: "offrig-cf".to_string(),
+        modal_environment: Some("main".to_string()),
+        server_url: server.base_url.clone(),
+        token_id: SecretValue::new(token_id.to_string()),
+        token_secret: SecretValue::new(token_secret.to_string()),
+        token_id_descriptor: "env:MODAL_TOKEN_ID".to_string(),
+        token_secret_descriptor: "env:MODAL_TOKEN_SECRET".to_string(),
+        runtime: ModalRuntime::default(),
+        gpu: Vec::new(),
+        regions: Vec::new(),
+        arch: TargetArch::X86_64,
+        snapshot_ttl_days: None,
+        idle_minutes: Some(DEFAULT_MODAL_IDLE_MINUTES),
+        hold_cap_minutes: Some(60),
+        worker_bin: Some(fake_elf),
+    })
+    .unwrap();
+    let fixture = ModalConformanceFixture {
+        _tmp: tmp,
+        _server: server,
+        provider,
+    };
+    crate::common::provider_conformance::run_provider_conformance_suite::<ModalProvider, _>(
+        &fixture,
+    )
+    .await;
+}

@@ -15,6 +15,8 @@
 //! 7. Relative links in root Markdown documents, `docs/adr/`, and `docs/agents/` resolve to existing paths.
 //! 8. OpenSSH `--` separator, `Command::new(` allowlist, and SSH config/known_hosts validator
 //!    invariants across all SSH-backed **Providers**.
+//! 9. Every concrete `pub struct *Provider` under `crates/offrig/src/provider/` is wired into
+//!    `run_provider_conformance_suite::<XxxProvider, _>` in `crates/offrig/tests/**/*.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -403,6 +405,12 @@ fn lex_strip_comments(src: &str) -> (String, String) {
     }
 
     (blanked, with_strings)
+}
+
+/// Strip Rust line comments, nested block comments, and string/char literal bodies while
+/// preserving `#[cfg(test)]` code for test-file structural scans.
+fn strip_comments_and_literals(src: &str) -> String {
+    lex_strip_comments(src).0
 }
 
 /// Filter out `#[cfg(test)]` items/modules by tracking brace depth strictly on
@@ -1486,4 +1494,76 @@ mod tests {
         )
         .is_err()
     );
+}
+
+/// Dynamically discover every concrete `pub struct *Provider` under `crates/offrig/src/provider/`
+/// (including `fake.rs`, excluding `*DockerTransport`) so future Providers are automatically
+/// required to wire into the shared conformance suite.
+fn discover_concrete_providers_for_conformance(provider_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rs_files(provider_dir, &mut files);
+    let mut found = BTreeSet::new();
+    for file in files {
+        let raw = fs::read_to_string(&file).unwrap();
+        let prod = strip_comments_and_cfg_test(&raw);
+        for line in prod.lines() {
+            let trimmed = line.trim();
+            if let Some((_, rest)) = trimmed.split_once("struct ")
+                && (trimmed.starts_with("pub struct ") || trimmed.starts_with("pub("))
+            {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if ident.ends_with("Provider") && ident != "Provider" {
+                    found.insert(ident);
+                }
+            }
+        }
+    }
+    assert!(
+        found.len() >= 9,
+        "expected >= 9 concrete `*Provider` structs under provider/, found {found:?}"
+    );
+    found.into_iter().collect()
+}
+
+#[test]
+fn every_concrete_provider_is_wired_into_conformance_suite() {
+    let root = repo_root();
+    let providers =
+        discover_concrete_providers_for_conformance(&root.join("crates/offrig/src/provider"));
+
+    let tests_root = root.join("crates/offrig/tests");
+    let mut test_files = Vec::new();
+    collect_rs_files(&tests_root, &mut test_files);
+
+    let mut combined_test_tokens = String::new();
+    for file in test_files {
+        let rel = file
+            .strip_prefix(&tests_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "architecture_invariants.rs" || rel == "common/provider_conformance.rs" {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).unwrap();
+        let stripped = strip_comments_and_literals(&raw);
+        for ch in stripped.chars() {
+            if !ch.is_ascii_whitespace() {
+                combined_test_tokens.push(ch);
+            }
+        }
+        combined_test_tokens.push('\n');
+    }
+
+    for ty in &providers {
+        let needle = format!("run_provider_conformance_suite::<{ty},");
+        assert!(
+            combined_test_tokens.contains(&needle),
+            "concrete Provider `{ty}` is not wired into the shared conformance suite: \
+             expected `{needle}` in crates/offrig/tests/**/*.rs"
+        );
+    }
 }

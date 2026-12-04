@@ -1436,6 +1436,16 @@ impl Provider for StubProvider {
         })
     }
 
+    async fn lookup_base_snapshot(
+        &self,
+        _spec: &BaseSnapshotSpec,
+    ) -> Result<Option<SnapshotRef>, ProviderError> {
+        if let Some(ref msg) = self.fail_with {
+            return Err(ProviderError::Transport(msg.clone()));
+        }
+        Ok(None)
+    }
+
     async fn ensure_base_snapshot(
         &self,
         _spec: &BaseSnapshotSpec,
