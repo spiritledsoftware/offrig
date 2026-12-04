@@ -366,6 +366,11 @@ pub fn validate_instavm_ssh_host(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("`ssh_host` must not be empty".to_string());
     }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid InstaVM `ssh_host` `{trimmed}`: must not start with `-`"
+        ));
+    }
     if trimmed.len() > 253 {
         return Err("`ssh_host` must be at most 253 characters".to_string());
     }

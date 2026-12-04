@@ -1797,7 +1797,8 @@ impl InstaVmProvider {
         if let Some(port) = target.port {
             cmd.arg("-p").arg(port.to_string());
         }
-        cmd.arg(format!("{}@{}", target.user, target.host))
+        cmd.arg("--")
+            .arg(format!("{}@{}", target.user, target.host))
             .arg(remote_cmd)
             .env("OFFRIG_SHIM", "off")
             .stdin(Stdio::piped())
@@ -4134,9 +4135,13 @@ fn parse_ssh_host_port(raw: &str) -> Result<(String, Option<u16>), ProviderError
 }
 
 fn validate_no_control_chars(label: &str, value: &str) -> Result<(), ProviderError> {
-    if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains('@')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(ProviderError::Transport(format!(
-            "InstaVM SSH {label} contains invalid characters"
+            "InstaVM SSH {label} contains invalid characters or leading `-`"
         )));
     }
     Ok(())
@@ -4372,5 +4377,15 @@ mod tests {
         assert!(cmd.contains("/var/lib/docker"));
         assert!(cmd.contains("--idle-minutes 0 --hold-cap-minutes 45 --dind"));
         assert!(cmd.contains("--require-dind"));
+    }
+
+    #[test]
+    fn ssh_target_rejects_leading_dash_option_injection() {
+        assert!(validate_no_control_chars("user", "-oProxyCommand=id").is_err());
+        assert!(validate_no_control_chars("host", "-oProxyCommand=id").is_err());
+        assert!(validate_no_control_chars("user", "vm@evil").is_err());
+        assert!(validate_no_control_chars("user", "vmid-abc-1").is_ok());
+        assert!(validate_no_control_chars("host", "instavm.dev").is_ok());
+        assert!(crate::config::validate_instavm_ssh_host("-oProxyCommand=id").is_err());
     }
 }

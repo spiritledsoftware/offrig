@@ -151,6 +151,7 @@ HAS_NO_X11=0
 HAS_NO_FWD_AGENT=0
 HAS_ACCEPT_NEW=0
 HAS_GLOBAL_DEVNULL=0
+HAS_END_OF_OPTS=0
 USER_KH=""
 ID_FILE=""
 
@@ -179,7 +180,7 @@ while [ $# -gt 0 ]; do
       esac
       shift 2
       ;;
-    --) shift; break ;;
+    --) HAS_END_OF_OPTS=1; shift; break ;;
     -*) shift ;;
     *) break ;;
   esac
@@ -194,6 +195,7 @@ done
 [ "$HAS_NO_FWD_AGENT" = 1 ] || {{ echo "missing ForwardAgent=no" >&2; exit 255; }}
 [ "$HAS_ACCEPT_NEW" = 1 ] || {{ echo "missing StrictHostKeyChecking=accept-new" >&2; exit 255; }}
 [ "$HAS_GLOBAL_DEVNULL" = 1 ] || {{ echo "missing GlobalKnownHostsFile=/dev/null" >&2; exit 255; }}
+[ "$HAS_END_OF_OPTS" = 1 ] || {{ echo "missing -- separator before destination" >&2; exit 255; }}
 [ -f "$ID_FILE" ] || {{ echo "missing identity file $ID_FILE" >&2; exit 255; }}
 [ -f "$USER_KH" ] || {{ echo "missing known_hosts file $USER_KH" >&2; exit 255; }}
 
