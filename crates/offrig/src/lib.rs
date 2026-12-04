@@ -4,6 +4,7 @@ pub mod config;
 pub mod daemon;
 pub mod deploy;
 pub mod error;
+pub(crate) mod flock;
 pub mod git_cred;
 pub mod loopback;
 pub mod mcp;

@@ -217,9 +217,32 @@ impl GitCredentialProvider for MockGitCredentialProvider {
     }
 }
 
-async fn find_free_tcp_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+/// Bind `N` loopback listeners simultaneously so all returned ports are distinct, returning the
+/// listeners so the caller can keep the ports reserved until right before use.
+async fn reserve_distinct_free_ports<const N: usize>() -> ([u16; N], Vec<TcpListener>) {
+    let mut listeners = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        *slot = listener.local_addr().unwrap().port();
+        listeners.push(listener);
+    }
+    (ports, listeners)
+}
+
+async fn wait_for_active_tunnels(dcfg: &DaemonConfig, expected: usize, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let count = query_daemon_status(dcfg).await.unwrap().active_tunnels;
+        if count == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for active_tunnels == {expected} (last observed {count})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,11 +1290,15 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     let repo = tmp.path.join("repo");
     fs::create_dir_all(&repo).unwrap();
 
-    // Pick free ephemeral ports for our forward (`-p`) and reverse (`-R`) echo tests.
-    let remote_srv_port = find_free_tcp_port().await;
-    let local_fwd_port = find_free_tcp_port().await;
-    let local_echo_port = find_free_tcp_port().await;
-    let remote_rev_port = find_free_tcp_port().await;
+    // Bind the real "remote" TCP server (simulating a server inside the Sandbox) and "local" TCP
+    // server (simulating a laptop DB) directly on port 0 to avoid bind-drop-rebind TOCTOU races,
+    // then reserve distinct unbound ephemeral ports for forward (`-p`) and reverse (`-R`) binds.
+    let remote_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let remote_srv_port = remote_listener.local_addr().unwrap().port();
+    let local_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let local_echo_port = local_listener.local_addr().unwrap().port();
+    let ([local_fwd_port, remote_rev_port], tunnel_port_guards) =
+        reserve_distinct_free_ports::<2>().await;
 
     fs::write(
         repo.join("offrig.toml"),
@@ -1299,11 +1326,6 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     .expect("bind daemon");
     let srv_task = tokio::spawn(async move { server.serve().await });
 
-    // Start a real "remote" TCP server (simulating a server inside the Sandbox on `remote_srv_port`)
-    // and a real "local" TCP server (simulating a laptop DB on `local_echo_port`).
-    let remote_listener = TcpListener::bind(("127.0.0.1", remote_srv_port))
-        .await
-        .unwrap();
     let remote_srv_task = tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = remote_listener.accept().await else {
@@ -1320,9 +1342,6 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
         }
     });
 
-    let local_listener = TcpListener::bind(("127.0.0.1", local_echo_port))
-        .await
-        .unwrap();
     let local_hits = Arc::new(AtomicUsize::new(0));
     let local_hits_srv = Arc::clone(&local_hits);
     let local_srv_task = tokio::spawn(async move {
@@ -1394,6 +1413,8 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     )
     .unwrap();
 
+    // Release the reserved tunnel port listeners right before dispatching the daemon Runs.
+    drop(tunnel_port_guards);
     let t1 =
         tokio::spawn(
             async move { run_via_daemon_stream(s1, &args1, req1, non_interactive_io()).await },
@@ -1446,16 +1467,12 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     assert_eq!(res2.report.stdout.as_deref(), Some("run2-ok\n"));
 
     // After both Runs finish, `active_tunnels` drops back to 0 and port is unbound.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let status_after = query_daemon_status(&dcfg).await.unwrap();
-    assert_eq!(status_after.active_tunnels, 0);
+    wait_for_active_tunnels(&dcfg, 0, Duration::from_secs(2)).await;
 
     // 2. External `EADDRINUSE` conflict fails fast with actionable error & rolls back cleanly.
-    let occupied_port = find_free_tcp_port().await;
-    let _blocker = TcpListener::bind(("127.0.0.1", occupied_port))
-        .await
-        .unwrap();
-    let free_port2 = find_free_tcp_port().await;
+    let _blocker = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let occupied_port = _blocker.local_addr().unwrap().port();
+    let ([free_port2], free_port2_guard) = reserve_distinct_free_ports::<1>().await;
     let DaemonConnectOutcome::Connected { stream: s_err, .. } =
         connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
             .await
@@ -1478,6 +1495,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
         false,
     )
     .unwrap();
+    drop(free_port2_guard);
     let conflict_res =
         run_via_daemon_stream(s_err, &conflict_args, conflict_req, non_interactive_io())
             .await
@@ -1563,8 +1581,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
         .clone()
         .expect("forward_closed");
     assert_eq!(closed.1, "interrupted");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(query_daemon_status(&dcfg).await.unwrap().active_tunnels, 0);
+    wait_for_active_tunnels(&dcfg, 0, Duration::from_secs(2)).await;
 
     // 5. `offrig sandbox forward` in `--no-daemon` direct mode works cleanly too!
     let direct_fwd_req =

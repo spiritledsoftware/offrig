@@ -2852,16 +2852,37 @@ async fn boat_daemon_active_run_refreshes_lease_then_stops_when_idle() {
         let _ = server.serve().await;
     });
 
+    // Keep the active Run alive until at least one daemon maintenance_tick lease-refresh PATCH
+    // is observed (instead of racing a hardcoded `sleep 1.25` against the 1s daemon tick).
+    let stop_marker = tmp.path.join("release-active-run");
     let args = default_run_args("boat-lease", false);
     let req = build_daemon_run_request(
         &cfg,
         &layout,
         &args,
-        &["sh".to_string(), "-c".to_string(), "sleep 1.25".to_string()],
+        &[
+            "sh".to_string(),
+            "-c".to_string(),
+            "i=0; while [ ! -f \"$1\" ] && [ \"$i\" -lt 300 ]; do sleep 0.02; i=$((i + 1)); done"
+                .to_string(),
+            "_".to_string(),
+            stop_marker.display().to_string(),
+        ],
         non_interactive_io(),
         false,
     )
     .unwrap();
+    let state_for_wait = Arc::clone(&state);
+    let marker_for_wait = stop_marker.clone();
+    let release_run_task = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while state_for_wait.lock().unwrap().lease_patches.is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::write(&marker_for_wait, b"done");
+    });
     let DaemonConnectOutcome::Connected { stream, .. } =
         connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
             .await
@@ -2872,7 +2893,11 @@ async fn boat_daemon_active_run_refreshes_lease_then_stops_when_idle() {
     let res = run_via_daemon_stream(stream, &args, req, non_interactive_io())
         .await
         .unwrap();
+    release_run_task.await.unwrap();
     assert_eq!(res.exit_code, 0);
+
+    // Allow any in-flight PATCH spawned just before Run completion to settle before snapshotting.
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Active daemon Run MUST have refreshed the lease via maintenance_tick!
     let count_after_active = state.lock().unwrap().lease_patches.len();

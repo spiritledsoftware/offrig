@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{RigConfig, RigProviderConfig, SecretSource};
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 use crate::progress::ProgressSink;
 use crate::secrets::SecretValue;
 
@@ -395,7 +396,7 @@ pub fn pending_credential_path(state_dir: &Path, rig_name: &str) -> PathBuf {
 
 /// Exclusive `flock` guard for per-Rig gateway lifecycle mutations (`unsafe_code = "forbid"`).
 pub struct GatewayLockGuard {
-    _file: File,
+    _file: FlockGuard,
 }
 
 impl GatewayLockGuard {
@@ -410,7 +411,9 @@ impl GatewayLockGuard {
                 lock_path.display()
             ))
         })?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: FlockGuard::from_locked_file(file),
+        })
     }
 }
 

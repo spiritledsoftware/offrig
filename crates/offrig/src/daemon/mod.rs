@@ -18,6 +18,7 @@ use rustix::io::Errno;
 
 use crate::daemon::ipc::DAEMON_IPC_VERSION;
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 use crate::sync::index::ensure_private_dir;
 
 pub const ENV_DAEMON_SOCK: &str = "OFFRIG_DAEMON_SOCK";
@@ -247,7 +248,7 @@ fn is_would_block(err: Errno) -> bool {
 
 /// Exclusive blocking lock on `daemon.lock` serializing cold startup and stale-socket cleanup.
 pub(crate) struct StartupLockGuard {
-    _file: File,
+    _file: FlockGuard,
 }
 
 impl StartupLockGuard {
@@ -260,13 +261,15 @@ impl StartupLockGuard {
                 paths.lock_path.display()
             ))
         })?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: FlockGuard::from_locked_file(file),
+        })
     }
 }
 
 /// Long-lived non-blocking exclusive lock on `daemon.pid` representing daemon liveness.
 pub(crate) struct PidLockGuard {
-    file: File,
+    file: FlockGuard,
 }
 
 impl PidLockGuard {
@@ -276,7 +279,9 @@ impl PidLockGuard {
         paths.ensure_parent_dir()?;
         let file = open_private_lock_file(&paths.pid_path)?;
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self { file })),
+            Ok(()) => Ok(Some(Self {
+                file: FlockGuard::from_locked_file(file),
+            })),
             Err(err) if is_would_block(err) => Ok(None),
             Err(err) => Err(OffrigError::Sync(format!(
                 "failed acquiring daemon pid lock `{}`: {err}",
@@ -286,10 +291,11 @@ impl PidLockGuard {
     }
 
     pub(crate) fn write_pid(&mut self, pid: u32) -> Result<(), OffrigError> {
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        writeln!(self.file, "{pid}")?;
-        self.file.flush()?;
+        let file = self.file.file_mut();
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        writeln!(file, "{pid}")?;
+        file.flush()?;
         Ok(())
     }
 }

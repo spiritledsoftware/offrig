@@ -1199,9 +1199,16 @@ fn compiled_binary_smoke_test_mcp_and_skill_show() {
     assert_eq!(skill_val["files"].as_array().unwrap().len(), 2);
 }
 
-async fn find_free_tcp_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+async fn reserve_distinct_free_ports<const N: usize>() -> [u16; N] {
+    let mut listeners = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        *slot = listener.local_addr().unwrap().port();
+        listeners.push(listener);
+    }
+    drop(listeners);
+    ports
 }
 
 #[tokio::test]
@@ -1277,7 +1284,7 @@ async fn ports_reverse_ports_and_no_ports_forwarding() {
     // 3. Explicit `reverse_ports` (`remote_port:local_port`): local echo server reachable from inside Run.
     let local_srv = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let local_srv_port = local_srv.local_addr().unwrap().port();
-    let remote_rev_port = find_free_tcp_port().await;
+    let [remote_rev_port] = reserve_distinct_free_ports::<1>().await;
     let srv_task = tokio::spawn(async move {
         if let Ok((mut sock, _)) = local_srv.accept().await {
             let _ = sock.write_all(b"reverse-tunnel-ok\n").await;
@@ -1326,8 +1333,7 @@ async fn ports_reverse_ports_and_no_ports_forwarding() {
     );
 
     // 4. Explicit `ports` (`local_port:remote_port`): forward tunnel reaches listener inside Run.
-    let fwd_local_port = find_free_tcp_port().await;
-    let fwd_remote_port = find_free_tcp_port().await;
+    let [fwd_local_port, fwd_remote_port] = reserve_distinct_free_ports::<2>().await;
     client
         .send(&json!({
             "jsonrpc": "2.0",

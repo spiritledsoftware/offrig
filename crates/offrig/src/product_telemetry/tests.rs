@@ -633,17 +633,22 @@ async fn loopback_http_sink_verifies_framing_429_4xx_and_redirect_refusal() {
                 cap.lock().unwrap().push((req_line, head, body));
 
                 let response = match m {
-                    "ok" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+                    "ok" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
                     "429" => {
-                        "HTTP/1.1 429 Too Many Requests\r\nX-Sentry-Rate-Limits: 180:error:key\r\nRetry-After: 90\r\nContent-Length: 0\r\n\r\n"
+                        "HTTP/1.1 429 Too Many Requests\r\nX-Sentry-Rate-Limits: 180:error:key\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     }
-                    "400" => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+                    "400" => {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
                     "302" => {
-                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\n\r\n"
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     }
-                    _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                    _ => {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
                 };
                 let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
             });
         }
     });

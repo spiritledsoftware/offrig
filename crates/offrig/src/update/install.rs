@@ -21,6 +21,7 @@ use tar::{Archive, EntryType};
 use crate::daemon::client::{DaemonUpdateOutcome, stop_idle_daemon_for_update};
 use crate::daemon::{DaemonPaths, compute_binary_build_digest};
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 use crate::provider::TargetArch;
 use crate::provider::sidecar::{
     SIDECAR_MANIFEST_FILENAME, parse_sha256_manifest, resolve_cache_root, sha256_hex,
@@ -31,23 +32,6 @@ use crate::update::source::ENV_UPDATE_MAX_EXTRACTED_BYTES;
 static NONCE: AtomicU64 = AtomicU64::new(1);
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SKILL_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// RAII guard for an advisory `flock` lockfile that explicitly issues `LOCK_UN` on drop so
-/// parallel `fork()`/`exec()` child processes holding a transiently duplicated open file
-/// description cannot keep the lock pinned past guard drop.
-pub(crate) struct FlockGuard(File);
-
-impl FlockGuard {
-    pub(crate) fn from_locked_file(file: File) -> Self {
-        Self(file)
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
 
 /// Non-blocking exclusive per-prefix update lock guard (`<lock_dir>/update-<blake3_16>.lock`).
 pub struct UpdateLockGuard {
@@ -703,28 +687,46 @@ pub async fn smoke_test_offrig_binary(
     bin_path: &Path,
     target_version: &str,
 ) -> Result<(), OffrigError> {
-    let mut cmd = tokio::process::Command::new(bin_path);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(SMOKE_TEST_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            OffrigError::Sync(format!(
-                "smoke test `{} --version` timed out after {}s",
-                bin_path.display(),
-                SMOKE_TEST_TIMEOUT.as_secs()
-            ))
-        })?
-        .map_err(|err| {
-            OffrigError::Sync(format!(
-                "failed executing smoke test `{} --version`: {err}",
-                bin_path.display()
-            ))
-        })?;
+    let output = tokio::time::timeout(SMOKE_TEST_TIMEOUT, async {
+        // On Linux, a sibling thread calling `fork()` while `stage_file_fresh` held a writable
+        // descriptor to `bin_path` can transiently hold that descriptor until `execve()`, causing
+        // `ETXTBSY` (`ExecutableFileBusy`). Retry briefly within `SMOKE_TEST_TIMEOUT`.
+        const MAX_ETXTBSY_ATTEMPTS: usize = 20;
+        let mut attempt = 0;
+        loop {
+            let mut cmd = tokio::process::Command::new(bin_path);
+            cmd.arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            match cmd.output().await {
+                Ok(out) => return Ok(out),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt + 1 < MAX_ETXTBSY_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        OffrigError::Sync(format!(
+            "smoke test `{} --version` timed out after {}s",
+            bin_path.display(),
+            SMOKE_TEST_TIMEOUT.as_secs()
+        ))
+    })?
+    .map_err(|err| {
+        OffrigError::Sync(format!(
+            "failed executing smoke test `{} --version`: {err}",
+            bin_path.display()
+        ))
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
