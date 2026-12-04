@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use offrig::cli::{
-    JsonMode, RigCommand, RigProviderArg, RunArgs, SandboxCommand, SnapBuildTarget, SnapCommand,
+    JsonMode, RigAddArgs, RigCommand, RigProviderArg, RunArgs, SandboxCommand, SnapBuildTarget,
+    SnapCommand,
 };
 use offrig::commands::rig::run_rig_with_paths;
 use offrig::commands::{run_sandbox_with_config, run_snap_with_config};
@@ -1234,51 +1235,12 @@ echo "OK:{local_sock}"
 
     let cfg_path = tmp.path().join("config.toml");
     let add = run_rig_with_paths(
-        &RigCommand::Add {
+        &RigCommand::Add(Box::new(RigAddArgs {
             name: "stubbox".to_string(),
             provider: RigProviderArg::Ssh,
             host: Some("dev@stubbox".to_string()),
-            socket: None,
-            allow_host_docker: false,
-            idle_minutes: None,
-            api_key_env: None,
-            api_key_file: None,
-            api_url: None,
-            ssh_host: None,
-            domain: None,
-            sandbox_url: None,
-            paused_retention_days: None,
-            target: None,
-            auto_stop_minutes: None,
-            auto_archive_days: None,
-            org: None,
-            machine_type: None,
-            no_env: None,
-            url: None,
-            token_env: None,
-            token_file: None,
-            cf_access_client_id_env: None,
-            cf_access_client_id_file: None,
-            cf_access_client_secret_env: None,
-            cf_access_client_secret_file: None,
-            default_disk_mib: None,
-            app: None,
-            modal_environment: None,
-            profile: None,
-            server_url: None,
-            token_id_env: None,
-            token_id_file: None,
-            token_secret_env: None,
-            token_secret_file: None,
-            runtime: None,
-            gpu: Vec::new(),
-            region: Vec::new(),
-            arch: None,
-            snapshot_ttl_days: None,
-            default: false,
-            no_probe: false,
-            force: false,
-        },
+            ..RigAddArgs::default()
+        })),
         &cfg_path,
         None,
         stub_ssh.to_str().unwrap(),

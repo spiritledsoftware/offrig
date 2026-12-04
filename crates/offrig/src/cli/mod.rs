@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::config::SyncConflictPolicy;
 use crate::error::OffrigError;
@@ -542,8 +542,9 @@ pub enum SyncCommand {
 }
 
 /// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal|e2b|sprites|instavm>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
+    #[default]
     Local,
     Ssh,
     Daytona,
@@ -583,6 +584,151 @@ pub struct RigCli {
     pub command: RigCommand,
 }
 
+/// Arguments for `offrig rig add`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
+pub struct RigAddArgs {
+    /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
+    pub name: String,
+    /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, or `instavm`).
+    #[arg(long, value_enum)]
+    pub provider: RigProviderArg,
+    /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Explicit Docker/Podman Unix socket path (for `local` or `ssh`).
+    #[arg(long)]
+    pub socket: Option<String>,
+    /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
+    #[arg(long = "allow-host-docker")]
+    pub allow_host_docker: bool,
+    /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat/Modal; max `43200` on Boat, `1440` on Modal, `1..=1440` on E2B, `>= 1` on InstaVM).
+    #[arg(long = "idle-minutes")]
+    pub idle_minutes: Option<u64>,
+    /// Environment variable holding API key (`--provider daytona`, `boat`, `e2b`, or `instavm`).
+    #[arg(long = "api-key-env", conflicts_with = "api_key_file")]
+    pub api_key_env: Option<String>,
+    /// File path holding API key (`--provider daytona`, `boat`, `e2b`, or `instavm`).
+    #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
+    pub api_key_file: Option<String>,
+    /// REST API base URL (`--provider daytona`, `boat`, `e2b`, `sprites`, or `instavm`).
+    #[arg(long = "api-url")]
+    pub api_url: Option<String>,
+    /// InstaVM SSH gateway host override (`--provider instavm`, default `instavm.dev`).
+    #[arg(long = "ssh-host")]
+    pub ssh_host: Option<String>,
+    /// E2B deployment domain (`--provider e2b`, default `e2b.app`).
+    #[arg(long)]
+    pub domain: Option<String>,
+    /// Explicit E2B sandbox data-plane base URL override (`--provider e2b`).
+    #[arg(long = "sandbox-url")]
+    pub sandbox_url: Option<String>,
+    /// Retention window in days for paused E2B Sandboxes (`1..=36500`, `--provider e2b`; omit for indefinite).
+    #[arg(long = "paused-retention-days")]
+    pub paused_retention_days: Option<u64>,
+    /// Daytona region/target identifier (`--provider daytona`, e.g. `us`).
+    #[arg(long)]
+    pub target: Option<String>,
+    /// Daytona auto-stop interval in minutes (`--provider daytona`).
+    #[arg(long = "auto-stop-minutes")]
+    pub auto_stop_minutes: Option<u64>,
+    /// Daytona auto-archive interval in days (`--provider daytona`).
+    #[arg(long = "auto-archive-days")]
+    pub auto_archive_days: Option<u64>,
+    /// Boat organization wallet selector (`--provider boat`, sent via `X-Boat-Org`).
+    #[arg(long)]
+    pub org: Option<String>,
+    /// Default Boat VM machine class (`--provider boat`: `small`, `default`, `large`, `xlarge`).
+    #[arg(long = "machine-type")]
+    pub machine_type: Option<String>,
+    /// Withhold Boat account secrets/credentials from VMs (`--provider boat`, default `true`).
+    #[arg(long = "no-env", num_args = 0..=1, default_missing_value = "true")]
+    pub no_env: Option<bool>,
+    /// Cloudflare Gateway base URL (`--provider cloudflare`, e.g. `https://offrig-gw.workers.dev`).
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Environment variable holding bearer token (`--provider cloudflare` or `--provider sprites`).
+    #[arg(long = "token-env", conflicts_with = "token_file")]
+    pub token_env: Option<String>,
+    /// File path holding bearer token (`--provider cloudflare` or `--provider sprites`).
+    #[arg(long = "token-file", conflicts_with = "token_env")]
+    pub token_file: Option<String>,
+    /// Environment variable holding Cloudflare Access client ID (`--provider cloudflare`).
+    #[arg(
+        long = "cf-access-client-id-env",
+        conflicts_with = "cf_access_client_id_file"
+    )]
+    pub cf_access_client_id_env: Option<String>,
+    /// File path holding Cloudflare Access client ID (`--provider cloudflare`).
+    #[arg(
+        long = "cf-access-client-id-file",
+        conflicts_with = "cf_access_client_id_env"
+    )]
+    pub cf_access_client_id_file: Option<String>,
+    /// Environment variable holding Cloudflare Access client secret (`--provider cloudflare`).
+    #[arg(
+        long = "cf-access-client-secret-env",
+        conflicts_with = "cf_access_client_secret_file"
+    )]
+    pub cf_access_client_secret_env: Option<String>,
+    /// File path holding Cloudflare Access client secret (`--provider cloudflare`).
+    #[arg(
+        long = "cf-access-client-secret-file",
+        conflicts_with = "cf_access_client_secret_env"
+    )]
+    pub cf_access_client_secret_file: Option<String>,
+    /// Default Sandbox disk size in MiB (`2048..=20480`, `--provider cloudflare`).
+    #[arg(long = "default-disk-mib")]
+    pub default_disk_mib: Option<u64>,
+    /// Modal App name (`<= 51` chars, default `offrig`, `--provider modal`).
+    #[arg(long)]
+    pub app: Option<String>,
+    /// Modal workspace environment name (`--provider modal`).
+    #[arg(long = "modal-environment")]
+    pub modal_environment: Option<String>,
+    /// Modal `~/.modal.toml` profile name (`--provider modal`).
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Modal gRPC control-plane URL (`--provider modal`, default `https://api.modal.com:443`).
+    #[arg(long = "server-url")]
+    pub server_url: Option<String>,
+    /// Environment variable holding Modal token ID (`--provider modal`).
+    #[arg(long = "token-id-env", conflicts_with = "token_id_file")]
+    pub token_id_env: Option<String>,
+    /// File path holding Modal token ID (`--provider modal`).
+    #[arg(long = "token-id-file", conflicts_with = "token_id_env")]
+    pub token_id_file: Option<String>,
+    /// Environment variable holding Modal token secret (`--provider modal`).
+    #[arg(long = "token-secret-env", conflicts_with = "token_secret_file")]
+    pub token_secret_env: Option<String>,
+    /// File path holding Modal token secret (`--provider modal`).
+    #[arg(long = "token-secret-file", conflicts_with = "token_secret_env")]
+    pub token_secret_file: Option<String>,
+    /// Modal Sandbox isolation runtime (`gvisor` or `vm`, `--provider modal`).
+    #[arg(long)]
+    pub runtime: Option<String>,
+    /// Modal GPU spec (repeatable for ordered fallback, e.g. `--gpu L4` or `--gpu H100 --gpu A100-80GB`, `--provider modal`).
+    #[arg(long = "gpu", value_name = "SPEC")]
+    pub gpu: Vec<String>,
+    /// Modal cloud region preference (repeatable, e.g. `--region us-east`, `--provider modal`).
+    #[arg(long = "region", value_name = "REGION")]
+    pub region: Vec<String>,
+    /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal`).
+    #[arg(long)]
+    pub arch: Option<String>,
+    /// Named Image / Snapshot retention TTL in days (`0` = no expiry, `--provider modal`).
+    #[arg(long = "snapshot-ttl-days")]
+    pub snapshot_ttl_days: Option<u64>,
+    /// Also set `default_rig` to this Rig.
+    #[arg(long)]
+    pub default: bool,
+    /// Skip probing the Rig before persisting to config.toml.
+    #[arg(long = "no-probe")]
+    pub no_probe: bool,
+    /// Overwrite an existing `[rigs.<NAME>]` entry.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum RigCommand {
@@ -593,148 +739,7 @@ pub enum RigCommand {
         json: bool,
     },
     /// Add or update a Rig in user-global config.toml.
-    Add {
-        /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
-        name: String,
-        /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, or `instavm`).
-        #[arg(long, value_enum)]
-        provider: RigProviderArg,
-        /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
-        #[arg(long)]
-        host: Option<String>,
-        /// Explicit Docker/Podman Unix socket path (for `local` or `ssh`).
-        #[arg(long)]
-        socket: Option<String>,
-        /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
-        #[arg(long = "allow-host-docker")]
-        allow_host_docker: bool,
-        /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat/Modal; max `43200` on Boat, `1440` on Modal, `1..=1440` on E2B, `>= 1` on InstaVM).
-        #[arg(long = "idle-minutes")]
-        idle_minutes: Option<u64>,
-        /// Environment variable holding API key (`--provider daytona`, `boat`, `e2b`, or `instavm`).
-        #[arg(long = "api-key-env", conflicts_with = "api_key_file")]
-        api_key_env: Option<String>,
-        /// File path holding API key (`--provider daytona`, `boat`, `e2b`, or `instavm`).
-        #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
-        api_key_file: Option<String>,
-        /// REST API base URL (`--provider daytona`, `boat`, `e2b`, `sprites`, or `instavm`).
-        #[arg(long = "api-url")]
-        api_url: Option<String>,
-        /// InstaVM SSH gateway host override (`--provider instavm`, default `instavm.dev`).
-        #[arg(long = "ssh-host")]
-        ssh_host: Option<String>,
-        /// E2B deployment domain (`--provider e2b`, default `e2b.app`).
-        #[arg(long)]
-        domain: Option<String>,
-        /// Explicit E2B sandbox data-plane base URL override (`--provider e2b`).
-        #[arg(long = "sandbox-url")]
-        sandbox_url: Option<String>,
-        /// Retention window in days for paused E2B Sandboxes (`1..=36500`, `--provider e2b`; omit for indefinite).
-        #[arg(long = "paused-retention-days")]
-        paused_retention_days: Option<u64>,
-        /// Daytona region/target identifier (`--provider daytona`, e.g. `us`).
-        #[arg(long)]
-        target: Option<String>,
-        /// Daytona auto-stop interval in minutes (`--provider daytona`).
-        #[arg(long = "auto-stop-minutes")]
-        auto_stop_minutes: Option<u64>,
-        /// Daytona auto-archive interval in days (`--provider daytona`).
-        #[arg(long = "auto-archive-days")]
-        auto_archive_days: Option<u64>,
-        /// Boat organization wallet selector (`--provider boat`, sent via `X-Boat-Org`).
-        #[arg(long)]
-        org: Option<String>,
-        /// Default Boat VM machine class (`--provider boat`: `small`, `default`, `large`, `xlarge`).
-        #[arg(long = "machine-type")]
-        machine_type: Option<String>,
-        /// Withhold Boat account secrets/credentials from VMs (`--provider boat`, default `true`).
-        #[arg(long = "no-env", num_args = 0..=1, default_missing_value = "true")]
-        no_env: Option<bool>,
-        /// Cloudflare Gateway base URL (`--provider cloudflare`, e.g. `https://offrig-gw.workers.dev`).
-        #[arg(long)]
-        url: Option<String>,
-        /// Environment variable holding bearer token (`--provider cloudflare` or `--provider sprites`).
-        #[arg(long = "token-env", conflicts_with = "token_file")]
-        token_env: Option<String>,
-        /// File path holding bearer token (`--provider cloudflare` or `--provider sprites`).
-        #[arg(long = "token-file", conflicts_with = "token_env")]
-        token_file: Option<String>,
-        /// Environment variable holding Cloudflare Access client ID (`--provider cloudflare`).
-        #[arg(
-            long = "cf-access-client-id-env",
-            conflicts_with = "cf_access_client_id_file"
-        )]
-        cf_access_client_id_env: Option<String>,
-        /// File path holding Cloudflare Access client ID (`--provider cloudflare`).
-        #[arg(
-            long = "cf-access-client-id-file",
-            conflicts_with = "cf_access_client_id_env"
-        )]
-        cf_access_client_id_file: Option<String>,
-        /// Environment variable holding Cloudflare Access client secret (`--provider cloudflare`).
-        #[arg(
-            long = "cf-access-client-secret-env",
-            conflicts_with = "cf_access_client_secret_file"
-        )]
-        cf_access_client_secret_env: Option<String>,
-        /// File path holding Cloudflare Access client secret (`--provider cloudflare`).
-        #[arg(
-            long = "cf-access-client-secret-file",
-            conflicts_with = "cf_access_client_secret_env"
-        )]
-        cf_access_client_secret_file: Option<String>,
-        /// Default Sandbox disk size in MiB (`2048..=20480`, `--provider cloudflare`).
-        #[arg(long = "default-disk-mib")]
-        default_disk_mib: Option<u64>,
-        /// Modal App name (`<= 51` chars, default `offrig`, `--provider modal`).
-        #[arg(long)]
-        app: Option<String>,
-        /// Modal workspace environment name (`--provider modal`).
-        #[arg(long = "modal-environment")]
-        modal_environment: Option<String>,
-        /// Modal `~/.modal.toml` profile name (`--provider modal`).
-        #[arg(long)]
-        profile: Option<String>,
-        /// Modal gRPC control-plane URL (`--provider modal`, default `https://api.modal.com:443`).
-        #[arg(long = "server-url")]
-        server_url: Option<String>,
-        /// Environment variable holding Modal token ID (`--provider modal`).
-        #[arg(long = "token-id-env", conflicts_with = "token_id_file")]
-        token_id_env: Option<String>,
-        /// File path holding Modal token ID (`--provider modal`).
-        #[arg(long = "token-id-file", conflicts_with = "token_id_env")]
-        token_id_file: Option<String>,
-        /// Environment variable holding Modal token secret (`--provider modal`).
-        #[arg(long = "token-secret-env", conflicts_with = "token_secret_file")]
-        token_secret_env: Option<String>,
-        /// File path holding Modal token secret (`--provider modal`).
-        #[arg(long = "token-secret-file", conflicts_with = "token_secret_env")]
-        token_secret_file: Option<String>,
-        /// Modal Sandbox isolation runtime (`gvisor` or `vm`, `--provider modal`).
-        #[arg(long)]
-        runtime: Option<String>,
-        /// Modal GPU spec (repeatable for ordered fallback, e.g. `--gpu L4` or `--gpu H100 --gpu A100-80GB`, `--provider modal`).
-        #[arg(long = "gpu", value_name = "SPEC")]
-        gpu: Vec<String>,
-        /// Modal cloud region preference (repeatable, e.g. `--region us-east`, `--provider modal`).
-        #[arg(long = "region", value_name = "REGION")]
-        region: Vec<String>,
-        /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal`).
-        #[arg(long)]
-        arch: Option<String>,
-        /// Named Image / Snapshot retention TTL in days (`0` = no expiry, `--provider modal`).
-        #[arg(long = "snapshot-ttl-days")]
-        snapshot_ttl_days: Option<u64>,
-        /// Also set `default_rig` to this Rig.
-        #[arg(long)]
-        default: bool,
-        /// Skip probing the Rig before persisting to config.toml.
-        #[arg(long = "no-probe")]
-        no_probe: bool,
-        /// Overwrite an existing `[rigs.<NAME>]` entry.
-        #[arg(long)]
-        force: bool,
-    },
+    Add(Box<RigAddArgs>),
     /// Remove `[rigs.<NAME>]` from user-global config.toml.
     Rm {
         /// Rig name to remove.
@@ -2651,5 +2656,190 @@ mod tests {
             parse_argv(["offrig", "analytics", "run"]).unwrap(),
             ParsedCommand::Run { cmd, .. } if cmd == vec!["analytics", "run"]
         ));
+    }
+
+    #[test]
+    fn parses_rig_add_args_defaults_conflicts_and_help() {
+        // Omitting `<NAME>` or `--provider` must still fail clap parsing with exit code 125
+        // despite `RigAddArgs` and `RigProviderArg` deriving `Default`.
+        let missing_name = parse_argv(["offrig", "rig", "add", "--provider", "local"]).unwrap_err();
+        assert_eq!(missing_name.error.exit_code(), 125);
+        let missing_provider = parse_argv(["offrig", "rig", "add", "dev"]).unwrap_err();
+        assert_eq!(missing_provider.error.exit_code(), 125);
+
+        // Minimal `offrig rig add <NAME> --provider local` populates only `name` and `provider`.
+        assert_eq!(
+            parse_argv(["offrig", "rig", "add", "dev", "--provider", "local"]).unwrap(),
+            ParsedCommand::Rig(RigCommand::Add(Box::new(RigAddArgs {
+                name: "dev".to_string(),
+                provider: RigProviderArg::Local,
+                ..RigAddArgs::default()
+            })))
+        );
+
+        // `--no-env` tri-state: omitted => None, bare => Some(true), `--no-env=false` => Some(false).
+        assert_eq!(
+            parse_argv(["offrig", "rig", "add", "b1", "--provider", "boat"]).unwrap(),
+            ParsedCommand::Rig(RigCommand::Add(Box::new(RigAddArgs {
+                name: "b1".to_string(),
+                provider: RigProviderArg::Boat,
+                no_env: None,
+                ..RigAddArgs::default()
+            })))
+        );
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "rig",
+                "add",
+                "b2",
+                "--provider",
+                "boat",
+                "--no-env"
+            ])
+            .unwrap(),
+            ParsedCommand::Rig(RigCommand::Add(Box::new(RigAddArgs {
+                name: "b2".to_string(),
+                provider: RigProviderArg::Boat,
+                no_env: Some(true),
+                ..RigAddArgs::default()
+            })))
+        );
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "rig",
+                "add",
+                "b3",
+                "--provider",
+                "boat",
+                "--no-env=false"
+            ])
+            .unwrap(),
+            ParsedCommand::Rig(RigCommand::Add(Box::new(RigAddArgs {
+                name: "b3".to_string(),
+                provider: RigProviderArg::Boat,
+                no_env: Some(false),
+                ..RigAddArgs::default()
+            })))
+        );
+
+        // Repeatable `--gpu` and `--region` preserve CLI order.
+        assert_eq!(
+            parse_argv([
+                "offrig",
+                "rig",
+                "add",
+                "m1",
+                "--provider",
+                "modal",
+                "--gpu",
+                "H100",
+                "--gpu",
+                "A100-80GB",
+                "--region",
+                "us-east",
+                "--region",
+                "eu-west",
+            ])
+            .unwrap(),
+            ParsedCommand::Rig(RigCommand::Add(Box::new(RigAddArgs {
+                name: "m1".to_string(),
+                provider: RigProviderArg::Modal,
+                gpu: vec!["H100".to_string(), "A100-80GB".to_string()],
+                region: vec!["us-east".to_string(), "eu-west".to_string()],
+                ..RigAddArgs::default()
+            })))
+        );
+
+        // All 6 mutually exclusive `conflicts_with` flag pairs reject simultaneous usage.
+        let conflict_pairs = [
+            ("--api-key-env", "API_KEY", "--api-key-file", "/tmp/api.key"),
+            ("--token-env", "TOK", "--token-file", "/tmp/tok"),
+            (
+                "--cf-access-client-id-env",
+                "CF_ID",
+                "--cf-access-client-id-file",
+                "/tmp/cf.id",
+            ),
+            (
+                "--cf-access-client-secret-env",
+                "CF_SEC",
+                "--cf-access-client-secret-file",
+                "/tmp/cf.sec",
+            ),
+            (
+                "--token-id-env",
+                "MODAL_ID",
+                "--token-id-file",
+                "/tmp/modal.id",
+            ),
+            (
+                "--token-secret-env",
+                "MODAL_SEC",
+                "--token-secret-file",
+                "/tmp/modal.sec",
+            ),
+        ];
+        for (env_flag, env_val, file_flag, file_val) in conflict_pairs {
+            let err = parse_argv([
+                "offrig",
+                "rig",
+                "add",
+                "r",
+                "--provider",
+                "local",
+                env_flag,
+                env_val,
+                file_flag,
+                file_val,
+            ])
+            .unwrap_err();
+            assert_eq!(
+                err.error.exit_code(),
+                125,
+                "expected conflict between {env_flag} and {file_flag}"
+            );
+        }
+
+        // `offrig rig --help` and `offrig rig add --help` preserve the variant doc comment and
+        // flags without leaking `RigAddArgs`'s struct doc comment.
+        let ParsedCommand::Help(rig_help) = parse_argv(["offrig", "rig", "--help"]).unwrap() else {
+            panic!("expected Help for `offrig rig --help`");
+        };
+        assert!(
+            rig_help.contains("Add or update a Rig in user-global config.toml"),
+            "rig --help missing add summary:\n{rig_help}"
+        );
+        assert!(
+            !rig_help.contains("Arguments for `offrig rig add`"),
+            "rig --help leaked RigAddArgs doc comment:\n{rig_help}"
+        );
+
+        let ParsedCommand::Help(add_help) = parse_argv(["offrig", "rig", "add", "--help"]).unwrap()
+        else {
+            panic!("expected Help for `offrig rig add --help`");
+        };
+        assert!(
+            add_help.contains("Add or update a Rig in user-global config.toml"),
+            "rig add --help missing add summary:\n{add_help}"
+        );
+        assert!(
+            !add_help.contains("Arguments for `offrig rig add`"),
+            "rig add --help leaked RigAddArgs doc comment:\n{add_help}"
+        );
+        for expected_flag in [
+            "--provider",
+            "--no-env",
+            "--gpu",
+            "--region",
+            "--no-probe",
+            "--force",
+        ] {
+            assert!(
+                add_help.contains(expected_flag),
+                "rig add --help missing {expected_flag}:\n{add_help}"
+            );
+        }
     }
 }

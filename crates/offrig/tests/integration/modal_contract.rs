@@ -18,7 +18,7 @@ use crate::common::offrigd_bin;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
-use offrig::cli::{RigCommand, RigProviderArg, RunArgs};
+use offrig::cli::{RigAddArgs, RigCommand, RigProviderArg, RunArgs};
 use offrig::commands::rig::run_rig_with_runtime_env;
 use offrig::config::{
     DEFAULT_MODAL_IDLE_MINUTES, DockerMode, ModalRuntime, ResolvedConfig, RigConfig,
@@ -2592,51 +2592,22 @@ async fn modal_v1_gpu_routing_ephemeral_filter_unattended_stop_and_rig_cli_daemo
         ..ProviderRuntimeEnv::default()
     };
     let add_out = run_rig_with_runtime_env(
-        &RigCommand::Add {
+        &RigCommand::Add(Box::new(RigAddArgs {
             name: "modal1".into(),
             provider: RigProviderArg::Modal,
-            host: None,
-            socket: None,
-            allow_host_docker: false,
             idle_minutes: Some(5),
-            api_key_env: None,
-            api_key_file: None,
-            api_url: None,
-            ssh_host: None,
-            domain: None,
-            sandbox_url: None,
-            paused_retention_days: None,
-            target: None,
-            auto_stop_minutes: None,
-            auto_archive_days: None,
-            org: None,
-            machine_type: None,
-            no_env: None,
-            url: None,
-            token_env: None,
-            token_file: None,
-            cf_access_client_id_env: None,
-            cf_access_client_id_file: None,
-            cf_access_client_secret_env: None,
-            cf_access_client_secret_file: None,
-            default_disk_mib: None,
             app: Some("offrig-test".into()),
             modal_environment: Some("main".into()),
             profile: Some("work".into()),
             server_url: Some(server.base_url.clone()),
-            token_id_env: None,
-            token_id_file: None,
-            token_secret_env: None,
-            token_secret_file: None,
             runtime: Some("gvisor".into()),
             gpu: vec!["L4".into()],
             region: vec!["us-east".into()],
             arch: Some("x86_64".into()),
             snapshot_ttl_days: Some(30),
             default: true,
-            no_probe: false,
-            force: false,
-        },
+            ..RigAddArgs::default()
+        })),
         &cfg_path,
         &toml_runtime,
         "nonexistent-ssh-bin",

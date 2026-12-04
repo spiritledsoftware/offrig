@@ -20,7 +20,7 @@ use crate::common::offrigd_bin;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use offrig::cli::{RigCommand, RigProviderArg, RunArgs, SandboxCommand};
+use offrig::cli::{RigAddArgs, RigCommand, RigProviderArg, RunArgs, SandboxCommand};
 use offrig::commands::rig::run_rig_with_runtime_env;
 use offrig::commands::run_sandbox_with_config;
 use offrig::config::{
@@ -1493,51 +1493,17 @@ async fn cloudflare_rig_cli_doctor_idle_default_docker_host_rejection_and_daemon
 
     // 1. `offrig rig add cf --provider cloudflare --url ...` probes Gateway and persists config.toml.
     let add = run_rig_with_runtime_env(
-        &RigCommand::Add {
+        &RigCommand::Add(Box::new(RigAddArgs {
             name: "cf".into(),
             provider: RigProviderArg::Cloudflare,
-            host: None,
-            socket: None,
-            allow_host_docker: false,
-            idle_minutes: None,
-            api_key_env: None,
-            api_key_file: None,
-            api_url: None,
-            ssh_host: None,
-            domain: None,
-            sandbox_url: None,
-            paused_retention_days: None,
-            target: None,
-            auto_stop_minutes: None,
-            auto_archive_days: None,
-            org: None,
-            machine_type: None,
-            no_env: None,
             url: Some(base_url.clone()),
             token_env: Some("OFFRIG_CLOUDFLARE_TOKEN".into()),
-            token_file: None,
             cf_access_client_id_env: Some("CF_ID".into()),
-            cf_access_client_id_file: None,
             cf_access_client_secret_env: Some("CF_SEC".into()),
-            cf_access_client_secret_file: None,
             default_disk_mib: Some(12_288),
-            app: None,
-            modal_environment: None,
-            profile: None,
-            server_url: None,
-            token_id_env: None,
-            token_id_file: None,
-            token_secret_env: None,
-            token_secret_file: None,
-            runtime: None,
-            gpu: Vec::new(),
-            region: Vec::new(),
-            arch: None,
-            snapshot_ttl_days: None,
             default: true,
-            no_probe: false,
-            force: false,
-        },
+            ..RigAddArgs::default()
+        })),
         &cfg_path,
         &runtime_v1,
         "nonexistent-ssh-bin", // proves Cloudflare never needs `ssh`!

@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use offrig::cli::{RigCommand, RigProviderArg, SandboxCommand, SnapBuildTarget, SnapCommand};
+use offrig::cli::{
+    RigAddArgs, RigCommand, RigProviderArg, SandboxCommand, SnapBuildTarget, SnapCommand,
+};
 use offrig::commands::rig::run_rig_with_runtime_env;
 use offrig::commands::{run_sandbox_with_config, run_snap_with_config};
 use offrig::config::{DockerMode, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource};
@@ -1858,51 +1860,13 @@ async fn cli_rig_add_doctor_config_and_snap_build_wiring() {
     };
 
     // Mismatched flag (--url instead of --api-url) fails cleanly.
-    let bad_add = RigCommand::Add {
+    let bad_add = RigCommand::Add(Box::new(RigAddArgs {
         name: "my-sprites".into(),
         provider: RigProviderArg::Sprites,
-        host: None,
-        socket: None,
-        allow_host_docker: false,
-        idle_minutes: None,
-        api_key_env: None,
-        api_key_file: None,
-        api_url: None,
-        ssh_host: None,
-        domain: None,
-        sandbox_url: None,
-        paused_retention_days: None,
-        target: None,
-        auto_stop_minutes: None,
-        auto_archive_days: None,
-        org: None,
-        machine_type: None,
-        no_env: None,
         url: Some(srv.base_url.clone()),
-        token_env: None,
-        token_file: None,
-        cf_access_client_id_env: None,
-        cf_access_client_id_file: None,
-        cf_access_client_secret_env: None,
-        cf_access_client_secret_file: None,
-        default_disk_mib: None,
-        app: None,
-        modal_environment: None,
-        profile: None,
-        server_url: None,
-        token_id_env: None,
-        token_id_file: None,
-        token_secret_env: None,
-        token_secret_file: None,
-        runtime: None,
-        gpu: vec![],
-        region: vec![],
-        arch: None,
-        snapshot_ttl_days: None,
-        default: false,
         no_probe: true,
-        force: false,
-    };
+        ..RigAddArgs::default()
+    }));
     assert!(
         run_rig_with_runtime_env(
             &bad_add,
@@ -1916,51 +1880,15 @@ async fn cli_rig_add_doctor_config_and_snap_build_wiring() {
     );
 
     // Valid `offrig rig add --provider sprites` persists and probes cleanly.
-    let ok_add = RigCommand::Add {
+    let ok_add = RigCommand::Add(Box::new(RigAddArgs {
         name: "my-sprites".into(),
         provider: RigProviderArg::Sprites,
-        host: None,
-        socket: None,
-        allow_host_docker: false,
         idle_minutes: Some(10),
-        api_key_env: None,
-        api_key_file: None,
         api_url: Some(srv.base_url.clone()),
-        ssh_host: None,
-        domain: None,
-        sandbox_url: None,
-        paused_retention_days: None,
-        target: None,
-        auto_stop_minutes: None,
-        auto_archive_days: None,
-        org: None,
-        machine_type: None,
-        no_env: None,
-        url: None,
         token_env: Some("MY_SPRITES_TOKEN".into()),
-        token_file: None,
-        cf_access_client_id_env: None,
-        cf_access_client_id_file: None,
-        cf_access_client_secret_env: None,
-        cf_access_client_secret_file: None,
-        default_disk_mib: None,
-        app: None,
-        modal_environment: None,
-        profile: None,
-        server_url: None,
-        token_id_env: None,
-        token_id_file: None,
-        token_secret_env: None,
-        token_secret_file: None,
-        runtime: None,
-        gpu: vec![],
-        region: vec![],
-        arch: None,
-        snapshot_ttl_days: None,
         default: true,
-        no_probe: false,
-        force: false,
-    };
+        ..RigAddArgs::default()
+    }));
     let add_out = run_rig_with_runtime_env(
         &ok_add,
         &cfg_path,

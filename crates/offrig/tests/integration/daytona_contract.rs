@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use crate::common::{SocketTempDir, offrigd_bin};
 
 use async_trait::async_trait;
-use offrig::cli::{JsonMode, RigCommand, RigProviderArg, RunArgs};
+use offrig::cli::{JsonMode, RigAddArgs, RigCommand, RigProviderArg, RunArgs};
 use offrig::commands::rig::run_rig_with_runtime_env;
 use offrig::config::{DockerMode, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource};
 use offrig::daemon::client::{DaemonConnectOutcome, connect_or_start_with_spawner};
@@ -1030,51 +1030,18 @@ async fn daytona_probe_regions_auth_redaction_and_rig_cli_doctor() {
         ..ProviderRuntimeEnv::default()
     };
     let add = run_rig_with_runtime_env(
-        &RigCommand::Add {
+        &RigCommand::Add(Box::new(RigAddArgs {
             name: "cloud".to_string(),
             provider: RigProviderArg::Daytona,
-            host: None,
-            socket: None,
-            allow_host_docker: false,
             idle_minutes: Some(20),
             api_key_env: Some("DAYTONA_API_KEY".to_string()),
-            api_key_file: None,
             api_url: Some(base_url.clone()),
-            ssh_host: None,
-            domain: None,
-            sandbox_url: None,
-            paused_retention_days: None,
             target: Some("us".to_string()),
             auto_stop_minutes: Some(15),
             auto_archive_days: Some(7),
-            org: None,
-            machine_type: None,
-            no_env: None,
-            url: None,
-            token_env: None,
-            token_file: None,
-            cf_access_client_id_env: None,
-            cf_access_client_id_file: None,
-            cf_access_client_secret_env: None,
-            cf_access_client_secret_file: None,
-            default_disk_mib: None,
-            app: None,
-            modal_environment: None,
-            profile: None,
-            server_url: None,
-            token_id_env: None,
-            token_id_file: None,
-            token_secret_env: None,
-            token_secret_file: None,
-            runtime: None,
-            gpu: Vec::new(),
-            region: Vec::new(),
-            arch: None,
-            snapshot_ttl_days: None,
             default: true,
-            no_probe: false,
-            force: false,
-        },
+            ..RigAddArgs::default()
+        })),
         &cfg_path,
         &runtime_env,
         "ssh",

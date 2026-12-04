@@ -431,7 +431,7 @@ pub fn static_command_name(cmd: &ParsedCommand) -> &'static str {
         },
         ParsedCommand::Rig(sub) => match sub {
             RigCommand::Ls { .. } => "rig.ls",
-            RigCommand::Add { .. } => "rig.add",
+            RigCommand::Add(_) => "rig.add",
             RigCommand::Rm { .. } => "rig.rm",
             RigCommand::Default { .. } => "rig.default",
             RigCommand::Status { .. } => "rig.status",
