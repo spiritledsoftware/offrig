@@ -2788,3 +2788,137 @@ async fn boat_daemon_active_run_refreshes_lease_then_stops_when_idle() {
     server_task.abort();
     srv.abort();
 }
+
+#[tokio::test]
+async fn boat_open_worker_stream_rejects_malicious_ssh_fields_without_spawning_sentinel_ssh() {
+    let tmp = TempDir::new("ssh-sentinel");
+    let worker_elf = tmp.path.join("offrigd-linux-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let keygen_bin = tmp.path.join("stub-ssh-keygen.sh");
+    write_stub_ssh_keygen(&keygen_bin);
+    let sentinel_marker = tmp.path.join("ssh-invoked.marker");
+    let sentinel_ssh = tmp.path.join("sentinel-ssh.sh");
+    fs::write(
+        &sentinel_ssh,
+        format!(
+            "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+            sentinel_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&sentinel_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state = Arc::new(Mutex::new(MockBoatState::standard("boat_sentinel_key")));
+    let (base_url, srv) = start_mock_boat_server(Arc::clone(&state)).await;
+    let provider = make_provider(
+        &base_url,
+        "boat_sentinel_key",
+        None,
+        BoatMachineType::Default,
+        Some(15),
+        Some(sentinel_ssh.to_string_lossy().into_owned()),
+        Some(keygen_bin.to_string_lossy().into_owned()),
+        Some(worker_elf),
+        Some(tmp.path.join("cache")),
+        None,
+    );
+
+    let base = provider
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04\n".to_string(),
+            },
+            resources: ResourceSpec::default(),
+            force_rebuild: false,
+            no_cache: false,
+        })
+        .await
+        .unwrap();
+
+    let sb = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "wt-boat-sentinel".to_string(),
+            worktree_path: "/tmp/wt-boat-sentinel".to_string(),
+            repo_id: "repo-boat-sentinel".to_string(),
+            repo_slug: "repo-boat-sentinel".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // Malicious sshEndpoint (must fail closed without falling back to machineIp or spawning ssh).
+    for bad_ep in [
+        "-oProxyCommand=id",
+        "ssh.boat.dev:0",
+        "[::1]trailing",
+        "ssh.boat.dev\nProxyCommand id",
+        "a,b",
+        "ssh.boat.dev%n",
+    ] {
+        {
+            let mut st = state.lock().unwrap();
+            st.ssh_endpoint = bad_ep.to_string();
+            st.machine_ip = "203.0.113.10".to_string();
+            st.ssh_user = "ubuntu".to_string();
+            st.host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBoatHostKey".to_string();
+        }
+        assert!(
+            provider.open_worker_stream(&sb.id).await.is_err(),
+            "BoatProvider::open_worker_stream must reject sshEndpoint `{bad_ep:?}`"
+        );
+    }
+
+    // Malicious sshUser.
+    for bad_user in [
+        "-oProxyCommand=id",
+        "ubuntu\nProxyCommand id",
+        "ubuntu@evil",
+        "ubuntu%n",
+    ] {
+        {
+            let mut st = state.lock().unwrap();
+            st.ssh_endpoint = "ssh-fwd.boat.test:22022".to_string();
+            st.ssh_user = bad_user.to_string();
+            st.host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBoatHostKey".to_string();
+        }
+        assert!(
+            provider.open_worker_stream(&sb.id).await.is_err(),
+            "BoatProvider::open_worker_stream must reject sshUser `{bad_user:?}`"
+        );
+    }
+
+    // Malicious hostKey.
+    for bad_key in [
+        "ssh-ed25519 AAAA\n* ssh-rsa BBBB",
+        "not-a-valid-key",
+        "-ssh-ed25519 AAAA",
+    ] {
+        {
+            let mut st = state.lock().unwrap();
+            st.ssh_endpoint = "ssh-fwd.boat.test:22022".to_string();
+            st.ssh_user = "ubuntu".to_string();
+            st.host_key = bad_key.to_string();
+        }
+        assert!(
+            provider.open_worker_stream(&sb.id).await.is_err(),
+            "BoatProvider::open_worker_stream must reject hostKey `{bad_key:?}`"
+        );
+    }
+
+    assert!(
+        !sentinel_marker.exists(),
+        "Boat sentinel ssh binary must NEVER be executed for rejected inputs"
+    );
+
+    srv.abort();
+}

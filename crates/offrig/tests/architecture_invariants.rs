@@ -13,6 +13,8 @@
 //! 5. Limit diagnostics name both the limit and where to configure it.
 //! 6. `RunArgs`, `ShellArgs`, and `RigAddArgs` implement `Default` (avoiding brittle multi-file test churn).
 //! 7. Relative links in root Markdown documents, `docs/adr/`, and `docs/agents/` resolve to existing paths.
+//! 8. OpenSSH `--` separator, `Command::new(` allowlist, and SSH config/known_hosts validator
+//!    invariants across all SSH-backed **Providers**.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -216,13 +218,14 @@ fn crate_dependency_firewall_and_workspace_lints_enforced() {
     }
 }
 
-/// Strip Rust line comments, nested block comments, string/char literal bodies, and `#[cfg(test)]`
-/// items/modules on proper UTF-8 boundaries. Blanking literal contents ensures unbalanced `{`/`}`
-/// inside strings never desynchronize `#[cfg(test)]` brace counting, while supporting Rust 2024
-/// raw/byte/C-strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`, `c"..."`) and multi-byte char
-/// literals (`'…'`, `'\''`, `b'"'`).
-fn strip_comments_and_cfg_test(src: &str) -> String {
-    let mut cleaned = String::with_capacity(src.len());
+/// Single-pass Rust comment/literal lexer returning two line-aligned buffers:
+/// - `blanked_structural`: comments removed and string/char literal bodies blanked to `""`/`' '`
+///   (preserving `\n` counts 1:1) — safe for structural brace counting and identifier matching.
+/// - `code_with_strings`: comments removed (preserving `\n` counts 1:1) while retaining string
+///   and char literals intact.
+fn lex_strip_comments(src: &str) -> (String, String) {
+    let mut blanked = String::with_capacity(src.len());
+    let mut with_strings = String::with_capacity(src.len());
     let bytes = src.as_bytes();
     let mut i = 0;
 
@@ -247,7 +250,8 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                     i += 2;
                 } else {
                     if bytes[i] == b'\n' {
-                        cleaned.push('\n');
+                        blanked.push('\n');
+                        with_strings.push('\n');
                     }
                     i += 1;
                 }
@@ -274,11 +278,12 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'"' {
-                cleaned.push_str("\"\"");
+                let start = i;
+                blanked.push('"');
                 j += 1;
                 while j < bytes.len() {
                     if bytes[j] == b'\n' {
-                        cleaned.push('\n');
+                        blanked.push('\n');
                     }
                     if bytes[j] == b'"' {
                         let mut h = 0usize;
@@ -292,6 +297,8 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                     }
                     j += 1;
                 }
+                blanked.push('"');
+                with_strings.push_str(&src[start..j]);
                 i = j;
                 continue;
             }
@@ -302,15 +309,16 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
             && matches!(bytes[i], b'b' | b'c')
             && bytes[i + 1] == b'"'
         {
-            cleaned.push_str("\"\"");
+            let start = i;
+            blanked.push('"');
             i += 2;
             while i < bytes.len() {
                 if bytes[i] == b'\n' {
-                    cleaned.push('\n');
+                    blanked.push('\n');
                 }
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     if bytes[i + 1] == b'\n' {
-                        cleaned.push('\n');
+                        blanked.push('\n');
                     }
                     i += 2;
                     continue;
@@ -321,6 +329,8 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                 }
                 i += 1;
             }
+            blanked.push('"');
+            with_strings.push_str(&src[start..i]);
             continue;
         }
         // Char or byte literal: `'x'`, `'…'`, `'\''`, `'"'`, `b'"'`, `'\u{...}'`
@@ -338,8 +348,10 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b'\'' {
-                    cleaned.push_str("' '");
-                    i = j + 1;
+                    let end = j + 1;
+                    blanked.push_str("' '");
+                    with_strings.push_str(&src[i..end]);
+                    i = end;
                     continue;
                 }
             } else if q + 1 < bytes.len()
@@ -349,23 +361,26 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
             {
                 let close = q + 1 + ch.len_utf8();
                 if close < bytes.len() && bytes[close] == b'\'' {
-                    cleaned.push_str("' '");
-                    i = close + 1;
+                    let end = close + 1;
+                    blanked.push_str("' '");
+                    with_strings.push_str(&src[i..end]);
+                    i = end;
                     continue;
                 }
             }
         }
         // Standard string literal
         if bytes[i] == b'"' {
-            cleaned.push_str("\"\"");
+            let start = i;
+            blanked.push('"');
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\n' {
-                    cleaned.push('\n');
+                    blanked.push('\n');
                 }
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     if bytes[i + 1] == b'\n' {
-                        cleaned.push('\n');
+                        blanked.push('\n');
                     }
                     i += 2;
                     continue;
@@ -376,39 +391,55 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                 }
                 i += 1;
             }
+            blanked.push('"');
+            with_strings.push_str(&src[start..i]);
             continue;
         }
         // Copy next full UTF-8 character safely.
         let ch = src[i..].chars().next().unwrap();
-        cleaned.push(ch);
+        blanked.push(ch);
+        with_strings.push(ch);
         i += ch.len_utf8();
     }
 
-    // Strip `#[cfg(test)]` items/modules, handling stacked attributes and next-line `{`.
-    let mut out = String::with_capacity(cleaned.len());
+    (blanked, with_strings)
+}
+
+/// Filter out `#[cfg(test)]` items/modules by tracking brace depth strictly on
+/// `blanked_structural` while emitting the corresponding lines from `emit_source`.
+fn filter_cfg_test_lines(blanked_structural: &str, emit_source: &str) -> String {
+    let blanked_lines: Vec<&str> = blanked_structural.lines().collect();
+    let emit_lines: Vec<&str> = emit_source.lines().collect();
+    assert_eq!(
+        blanked_lines.len(),
+        emit_lines.len(),
+        "lexer buffers must stay line-aligned"
+    );
+
+    let mut out = String::with_capacity(emit_source.len());
     enum TestSkip {
         None,
         WaitingForBody,
         InBlock(usize),
     }
     let mut state = TestSkip::None;
-    for line in cleaned.lines() {
-        let trimmed = line.trim();
+    for (blanked_line, emit_line) in blanked_lines.into_iter().zip(emit_lines) {
+        let trimmed = blanked_line.trim();
         match state {
             TestSkip::None => {
                 if trimmed == "#[cfg(test)]" {
                     state = TestSkip::WaitingForBody;
                     continue;
                 }
-                out.push_str(line);
+                out.push_str(emit_line);
                 out.push('\n');
             }
             TestSkip::WaitingForBody => {
                 if trimmed.is_empty() || trimmed.starts_with("#[") {
                     continue;
                 }
-                let opens = line.bytes().filter(|&b| b == b'{').count();
-                let closes = line.bytes().filter(|&b| b == b'}').count();
+                let opens = blanked_line.bytes().filter(|&b| b == b'{').count();
+                let closes = blanked_line.bytes().filter(|&b| b == b'}').count();
                 if opens > 0 {
                     if opens > closes {
                         state = TestSkip::InBlock(opens - closes);
@@ -420,8 +451,8 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
                 }
             }
             TestSkip::InBlock(depth) => {
-                let opens = line.bytes().filter(|&b| b == b'{').count();
-                let closes = line.bytes().filter(|&b| b == b'}').count();
+                let opens = blanked_line.bytes().filter(|&b| b == b'{').count();
+                let closes = blanked_line.bytes().filter(|&b| b == b'}').count();
                 let next = depth + opens;
                 if next <= closes {
                     state = TestSkip::None;
@@ -432,6 +463,24 @@ fn strip_comments_and_cfg_test(src: &str) -> String {
         }
     }
     out
+}
+
+/// Strip Rust line comments, nested block comments, string/char literal bodies, and `#[cfg(test)]`
+/// items/modules on proper UTF-8 boundaries. Blanking literal contents ensures unbalanced `{`/`}`
+/// inside strings never desynchronize `#[cfg(test)]` brace counting, while supporting Rust 2024
+/// raw/byte/C-strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`, `c"..."`) and multi-byte char
+/// literals (`'…'`, `'\''`, `b'"'`).
+fn strip_comments_and_cfg_test(src: &str) -> String {
+    let (blanked, _) = lex_strip_comments(src);
+    filter_cfg_test_lines(&blanked, &blanked)
+}
+
+/// Strip Rust comments and `#[cfg(test)]` items/modules while preserving string and char literals
+/// in the emitted production code (tracking `#[cfg(test)]` brace depth on the blanked structural
+/// buffer so unbalanced `{`/`}` inside strings never desynchronize skipping).
+fn strip_comments_and_cfg_test_preserving_strings(src: &str) -> String {
+    let (blanked, with_strings) = lex_strip_comments(src);
+    filter_cfg_test_lines(&blanked, &with_strings)
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -877,4 +926,564 @@ fn root_markdown_relative_links_resolve() {
             );
         }
     }
+}
+
+fn is_fn_signature_start(trimmed: &str) -> bool {
+    trimmed.starts_with("fn ")
+        || trimmed.starts_with("async fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("pub async fn ")
+        || trimmed.starts_with("pub(crate) fn ")
+        || trimmed.starts_with("pub(crate) async fn ")
+        || trimmed.starts_with("pub(super) fn ")
+        || trimmed.starts_with("pub(super) async fn ")
+}
+
+/// Given a line index inside `struct_lines` (comments and string bodies blanked),
+/// return `(fn_start, fn_end)` inclusive for the innermost enclosing Rust function
+/// whose closing brace is at or after `target_idx`.
+fn enclosing_fn_range(struct_lines: &[&str], target_idx: usize) -> Option<(usize, usize)> {
+    for start in (0..=target_idx).rev() {
+        if !is_fn_signature_start(struct_lines[start].trim()) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut opened = false;
+        let mut end = struct_lines.len().saturating_sub(1);
+        for (i, line) in struct_lines.iter().enumerate().skip(start) {
+            let opens = line.bytes().filter(|&b| b == b'{').count();
+            let closes = line.bytes().filter(|&b| b == b'}').count();
+            if opens > 0 {
+                opened = true;
+            }
+            depth = depth.saturating_add(opens);
+            if opened {
+                if depth <= closes {
+                    end = i;
+                    break;
+                }
+                depth -= closes;
+            }
+        }
+        if end >= target_idx {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Locate byte offsets of every `Command::new(` occurrence on `line` outside string literals.
+fn find_command_new_positions_outside_strings(line: &str) -> Vec<usize> {
+    let bytes = line.as_bytes();
+    let needle = b"Command::new(";
+    let mut positions = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let raw_start = if !prev_ident && bytes[i] == b'r' {
+            Some(i + 1)
+        } else if !prev_ident
+            && i + 1 < bytes.len()
+            && matches!(bytes[i], b'b' | b'c')
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && j + 1 + h < bytes.len() && bytes[j + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            positions.push(i);
+            i += needle.len();
+            continue;
+        }
+        i += 1;
+    }
+    positions
+}
+
+fn extract_command_new_arg_at(str_lines: &[&str], idx: usize, pos: usize) -> String {
+    let line = str_lines[idx];
+    let after_start = pos + "Command::new(".len();
+    let mut combined = String::from(&line[after_start..]);
+    for extra in str_lines.iter().skip(idx + 1).take(2) {
+        combined.push(' ');
+        combined.push_str(extra);
+    }
+    let mut depth = 1usize;
+    let mut out = String::new();
+    for ch in combined.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                out.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn count_file_write_calls(fn_struct_body: &str) -> usize {
+    fn_struct_body.matches("write_private_file(").count()
+        + fn_struct_body.matches("fs::write(").count()
+        + fn_struct_body.matches("write_all(").count()
+        + fn_struct_body.matches("writeln!(").count()
+        + fn_struct_body.matches("write!(").count()
+}
+
+fn snippet_passes_ssh_double_dash(snippet: &str) -> bool {
+    snippet.contains(".arg(\"--\")")
+        || snippet.contains(", \"--\",")
+        || snippet.contains("[\"--\",")
+        || snippet.contains(", \"--\"]")
+        || snippet.contains("[\"--\"]")
+}
+
+/// Audit a single provider source file for SSH `Command::new(` separator guards, forbidden
+/// `Command` import aliases, and function-scoped SSH config/known_hosts validator invariants.
+/// Returns `Ok(true)` if the file spawns remote `ssh`, `Ok(false)` otherwise, or `Err(reason)`.
+fn audit_provider_ssh_source(file_name: &str, raw_src: &str) -> Result<bool, String> {
+    let prod_structural = strip_comments_and_cfg_test(raw_src);
+    let prod_with_strings = strip_comments_and_cfg_test_preserving_strings(raw_src);
+
+    if prod_structural.contains("::process::Command as ") || prod_structural.contains("Command as ")
+    {
+        return Err(format!(
+            "`{file_name}` aliases `Command` (forbidden so static SSH audits cannot be bypassed)"
+        ));
+    }
+
+    let struct_lines: Vec<&str> = prod_structural.lines().collect();
+    let str_lines: Vec<&str> = prod_with_strings.lines().collect();
+    assert_eq!(struct_lines.len(), str_lines.len());
+
+    let mut spawns_remote_ssh = false;
+
+    for (idx, line) in struct_lines.iter().enumerate() {
+        let struct_positions: Vec<usize> = line
+            .match_indices("Command::new(")
+            .map(|(p, _)| p)
+            .collect();
+        if struct_positions.is_empty() {
+            continue;
+        }
+        let str_positions = find_command_new_positions_outside_strings(str_lines[idx]);
+        assert_eq!(
+            struct_positions.len(),
+            str_positions.len(),
+            "mismatched Command::new( occurrences on `{file_name}` line {}",
+            idx + 1
+        );
+        let cmd_count = struct_positions.len();
+
+        let (fn_start, fn_end) = enclosing_fn_range(&struct_lines, idx).ok_or_else(|| {
+            format!(
+                "`{file_name}` has `Command::new(...)` outside any function body (line {})",
+                idx + 1
+            )
+        })?;
+        let fn_header = struct_lines[fn_start].trim();
+        let fn_struct_body = struct_lines[fn_start..=fn_end].join("\n");
+        let fn_str_body = str_lines[fn_start..=fn_end].join("\n");
+
+        let before_slice_start = struct_lines[fn_start..idx]
+            .iter()
+            .rposition(|l| l.contains("Command::new("))
+            .map(|rel| fn_start + rel + 1)
+            .unwrap_or(fn_start);
+        let next_cmd_offset = struct_lines[idx + 1..fn_end + 1]
+            .iter()
+            .position(|l| l.contains("Command::new("))
+            .map(|rel| idx + 1 + rel)
+            .unwrap_or(fn_end + 1);
+
+        for occ in 0..cmd_count {
+            let s_pos = struct_positions[occ];
+            let p_pos = str_positions[occ];
+            let arg = extract_command_new_arg_at(&str_lines, idx, p_pos);
+
+            // Slice each Command::new occurrence individually so two calls on one line never share spans.
+            let before_call_struct = if occ == 0 {
+                let mut buf = struct_lines[before_slice_start..idx].join("\n");
+                buf.push('\n');
+                buf.push_str(&struct_lines[idx][..s_pos]);
+                buf
+            } else {
+                let prev_end = struct_positions[occ - 1] + "Command::new(".len();
+                struct_lines[idx][prev_end..s_pos].to_string()
+            };
+
+            let (call_block, call_block_struct) = if occ + 1 < cmd_count {
+                (
+                    str_lines[idx][p_pos..str_positions[occ + 1]].to_string(),
+                    struct_lines[idx][s_pos..struct_positions[occ + 1]].to_string(),
+                )
+            } else {
+                let mut p_buf = str_lines[idx][p_pos..].to_string();
+                let mut s_buf = struct_lines[idx][s_pos..].to_string();
+                if idx + 1 < next_cmd_offset {
+                    p_buf.push('\n');
+                    p_buf.push_str(&str_lines[idx + 1..next_cmd_offset].join("\n"));
+                    s_buf.push('\n');
+                    s_buf.push_str(&struct_lines[idx + 1..next_cmd_offset].join("\n"));
+                }
+                (p_buf, s_buf)
+            };
+
+            // Allow ssh-keygen binary invocations.
+            if arg.contains("keygen") {
+                continue;
+            }
+
+            // Allow explicit `ssh -V` version check in `check_ssh_binary` (scoped to this call).
+            if arg.contains("ssh") {
+                if fn_header.contains("fn check_ssh_binary(") && call_block.contains(".arg(\"-V\")")
+                {
+                    continue;
+                }
+
+                spawns_remote_ssh = true;
+
+                // Remote `ssh` invocation must either pass `"--"` directly in its command chain
+                // or construct its argv via `build_ssh_exec_args` / `build_ssh_tunnel_args` in the
+                // same function and pass it via `.args(`.
+                let uses_guarded_builder = (before_call_struct.contains("build_ssh_exec_args(")
+                    || before_call_struct.contains("build_ssh_tunnel_args("))
+                    && call_block_struct.contains(".args(");
+                let passes_separator = snippet_passes_ssh_double_dash(&call_block);
+
+                if !uses_guarded_builder && !passes_separator {
+                    return Err(format!(
+                        "`{file_name}` `{fn_header}` spawns `Command::new({arg})` without passing `--` or calling `build_ssh_exec_args`/`build_ssh_tunnel_args`"
+                    ));
+                }
+
+                // CLI-arg SSH spawns formatting `user@host` (positional `{}@{}` or inline `{user}@{host}`,
+                // whether inline or pre-bound) must validate both halves in the same function.
+                if fn_str_body.contains("}@{")
+                    && (!fn_struct_body.contains("validate_ssh_user(")
+                        || !fn_struct_body.contains("validate_ssh_hostname("))
+                {
+                    return Err(format!(
+                        "`{file_name}` `{fn_header}` passes formatted `user@host` to `ssh` without calling `validate_ssh_user` and `validate_ssh_hostname`"
+                    ));
+                }
+                continue;
+            }
+
+            return Err(format!(
+                "`{file_name}` `{fn_header}` has unexpected production `Command::new({arg})`"
+            ));
+        }
+    }
+
+    // Function-scoped verification: every function writing SSH config directives or known_hosts
+    // content must call the corresponding shared redaction-safe validators in that same function.
+    let mut checked_fns = BTreeSet::new();
+    for (idx, line) in str_lines.iter().enumerate() {
+        let relevant = line.contains("HostName ")
+            || line.contains("HostName=")
+            || line.contains("User ")
+            || line.contains("User=")
+            || line.contains("IdentityFile ")
+            || line.contains("IdentityFile=")
+            || line.contains("UserKnownHostsFile ")
+            || line.contains("UserKnownHostsFile=")
+            || line.contains("known_hosts");
+        if !relevant {
+            continue;
+        }
+        let Some((fn_start, fn_end)) = enclosing_fn_range(&struct_lines, idx) else {
+            continue;
+        };
+        if !checked_fns.insert((fn_start, fn_end)) {
+            continue;
+        }
+        let fn_header = struct_lines[fn_start].trim();
+        let fn_struct_body = struct_lines[fn_start..=fn_end].join("\n");
+        let fn_str_body = str_lines[fn_start..=fn_end].join("\n");
+
+        let fn_writes_hostname =
+            fn_str_body.contains("HostName ") || fn_str_body.contains("HostName=");
+        let fn_writes_user = fn_str_body.contains("User ") || fn_str_body.contains("User=");
+        let fn_writes_user_known_hosts_opt = fn_str_body.contains("UserKnownHostsFile ")
+            || fn_str_body.contains("UserKnownHostsFile=");
+        let fn_writes_cfg_path = fn_str_body.contains("IdentityFile ")
+            || fn_str_body.contains("IdentityFile=")
+            || fn_writes_user_known_hosts_opt;
+
+        if fn_writes_hostname && !fn_struct_body.contains("validate_ssh_hostname(") {
+            return Err(format!(
+                "`{file_name}` `{fn_header}` writes `HostName` without calling `validate_ssh_hostname` in that function"
+            ));
+        }
+        if fn_writes_user && !fn_struct_body.contains("validate_ssh_user(") {
+            return Err(format!(
+                "`{file_name}` `{fn_header}` writes `User` without calling `validate_ssh_user` in that function"
+            ));
+        }
+        if fn_writes_cfg_path && !fn_struct_body.contains("validate_ssh_config_path(") {
+            return Err(format!(
+                "`{file_name}` `{fn_header}` writes `IdentityFile`/`UserKnownHostsFile` without calling `validate_ssh_config_path` in that function"
+            ));
+        }
+        if fn_str_body.contains("known_hosts") {
+            let write_calls = count_file_write_calls(&fn_struct_body);
+            // A function referencing `known_hosts` that writes file content must validate host keys,
+            // except a single-write function that only emits an `ssh_config` `UserKnownHostsFile`
+            // option (which does not write entries into `known_hosts`).
+            let writes_known_hosts_entries =
+                write_calls >= 1 && (!fn_writes_user_known_hosts_opt || write_calls >= 2);
+            if writes_known_hosts_entries
+                && !fn_struct_body.contains("validate_ssh_known_hosts_key(")
+            {
+                return Err(format!(
+                    "`{file_name}` `{fn_header}` writes `known_hosts` content without calling `validate_ssh_known_hosts_key` in that function"
+                ));
+            }
+        }
+    }
+
+    Ok(spawns_remote_ssh)
+}
+
+#[test]
+fn ssh_providers_enforce_double_dash_separator_and_config_validators() {
+    const COVERED_SSH_PROVIDER_FILES: &[&str] = &["boat.rs", "daytona.rs", "instavm.rs", "ssh.rs"];
+
+    let provider_dir = repo_root().join("crates/offrig/src/provider");
+    let mut files = Vec::new();
+    collect_rs_files(&provider_dir, &mut files);
+    files.sort();
+
+    let mut discovered_ssh_files = BTreeSet::new();
+
+    for file in files {
+        let rel = file
+            .strip_prefix(&provider_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "fake.rs" {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).unwrap();
+        let spawns_ssh = audit_provider_ssh_source(&rel, &raw)
+            .unwrap_or_else(|err| panic!("SSH invariant violation: {err}"));
+        if spawns_ssh {
+            discovered_ssh_files.insert(rel.clone());
+        }
+
+        // Verify the shared arg builders in `ssh.rs` themselves enforce `--` and validators.
+        if rel == "ssh.rs" {
+            let prod_structural = strip_comments_and_cfg_test(&raw);
+            let prod_with_strings = strip_comments_and_cfg_test_preserving_strings(&raw);
+            let s_lines: Vec<&str> = prod_structural.lines().collect();
+            let p_lines: Vec<&str> = prod_with_strings.lines().collect();
+            for builder in ["fn build_ssh_tunnel_args", "fn build_ssh_exec_args"] {
+                let idx = s_lines
+                    .iter()
+                    .position(|l| l.contains(builder))
+                    .unwrap_or_else(|| panic!("missing `{builder}` in ssh.rs"));
+                let (start, end) = enclosing_fn_range(&s_lines, idx).unwrap();
+                let body_with_strings = p_lines[start..=end].join("\n");
+                let body_structural = s_lines[start..=end].join("\n");
+                assert!(
+                    body_with_strings.contains("\"--\""),
+                    "`{builder}` in ssh.rs must emit `--` separator"
+                );
+                assert!(
+                    body_structural.contains("validate_ssh_host("),
+                    "`{builder}` in ssh.rs must call `validate_ssh_host`"
+                );
+                if builder == "fn build_ssh_tunnel_args" {
+                    assert!(
+                        body_structural.contains("validate_socket_path("),
+                        "`{builder}` in ssh.rs must call `validate_socket_path`"
+                    );
+                }
+            }
+        }
+    }
+
+    let expected: BTreeSet<String> = COVERED_SSH_PROVIDER_FILES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    assert_eq!(
+        discovered_ssh_files, expected,
+        "discovered SSH-spawning provider files must exactly match COVERED_SSH_PROVIDER_FILES"
+    );
+
+    // Self-tests proving the lexer and static auditor catch regressions rather than silently passing.
+    let cfg_test_with_unbalanced_braces = r#"
+fn prod_fn() {
+    let s = "HostName foo";
+    validate_ssh_hostname("h", s);
+    validate_ssh_user("u", "alice");
+}
+#[cfg(test)]
+mod tests {
+    fn test_fn() {
+        let unbalanced = "{{{{";
+        let _ = Command::new("ssh").arg(unbalanced);
+    }
+}
+"#;
+    let preserved = strip_comments_and_cfg_test_preserving_strings(cfg_test_with_unbalanced_braces);
+    assert!(preserved.contains("\"HostName foo\""), "{preserved}");
+    assert!(!preserved.contains("Command::new"), "{preserved}");
+    assert_eq!(
+        audit_provider_ssh_source("synthetic_ok.rs", cfg_test_with_unbalanced_braces),
+        Ok(false)
+    );
+
+    assert!(
+        audit_provider_ssh_source(
+            "alias.rs",
+            "use tokio::process::Command as Cmd;\nfn f() {}\n"
+        )
+        .is_err()
+    );
+    assert!(
+        audit_provider_ssh_source(
+            "unguarded.rs",
+            "fn f(ssh_bin: &str, host: &str) {\n    Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Single-line function must not panic and must catch missing `--`.
+    assert!(
+        audit_provider_ssh_source(
+            "single_line.rs",
+            "fn f(ssh_bin: &str, host: &str) { Command::new(ssh_bin).arg(host); }\n"
+        )
+        .is_err()
+    );
+    // String literal mentioning `build_ssh_exec_args(` must not spoof guarded builder detection.
+    assert!(
+        audit_provider_ssh_source(
+            "spoof_builder.rs",
+            "fn f(ssh_bin: &str, host: &str) {\n    let _ = \"build_ssh_exec_args(\";\n    Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Second Command::new on the same line after keygen must still be audited.
+    assert!(
+        audit_provider_ssh_source(
+            "two_cmds_same_line.rs",
+            "fn f(keygen_bin: &str, ssh_bin: &str, host: &str) {\n    let _ = Command::new(keygen_bin); Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Nested helper fn before Command::new must not confuse enclosing_fn_range.
+    assert!(
+        audit_provider_ssh_source(
+            "nested_fn.rs",
+            "fn outer(ssh_bin: &str, host: &str) {\n    fn inner() {}\n    inner();\n    Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Another function calling validate_ssh_hostname must not satisfy a different config-writer function.
+    assert!(
+        audit_provider_ssh_source(
+            "split_fn_cfg.rs",
+            "fn other(h: &str) { validate_ssh_hostname(\"h\", h); }\nfn writer(h: &str, u: &str) {\n    validate_ssh_user(\"u\", u);\n    let _ = format!(\"HostName {h}\\nUser {u}\\n\");\n}\n"
+        )
+        .is_err()
+    );
+    // Guarded ssh followed by unguarded ssh on the SAME line must still fail.
+    assert!(
+        audit_provider_ssh_source(
+            "guarded_then_unguarded_same_line.rs",
+            "fn f(ssh_bin: &str, h1: &str, h2: &str) {\n    Command::new(ssh_bin).arg(\"--\").arg(h1); Command::new(ssh_bin).arg(h2);\n}\n"
+        )
+        .is_err()
+    );
+    // Variable-name-independent known_hosts writer (string-only "known_hosts" + short var `p`)
+    // and UFCS `Write::write_all` must both require validate_ssh_known_hosts_key.
+    assert!(
+        audit_provider_ssh_source(
+            "unvalidated_kh_string_only.rs",
+            "fn write_kh(dir: &Path, host: &str, pub_key: &str) {\n    let p = dir.join(\"known_hosts\");\n    let _ = fs::write(&p, format!(\"{host} {pub_key}\\n\"));\n}\n"
+        )
+        .is_err()
+    );
+    assert!(
+        audit_provider_ssh_source(
+            "unvalidated_kh_ufcs.rs",
+            "fn write_kh(dir: &Path, mut file: std::fs::File, host: &str, k: &str) {\n    let _ = dir.join(\"known_hosts\");\n    let _ = std::io::Write::write_all(&mut file, format!(\"{host} {k}\\n\").as_bytes());\n}\n"
+        )
+        .is_err()
+    );
+    // CLI-arg `user@host` ssh spawn (positional, inline `{user}@{host}`, and pre-bound) must
+    // call both user and hostname validators in that function.
+    assert!(
+        audit_provider_ssh_source(
+            "unvalidated_cli_dest_pos.rs",
+            "fn f(ssh_bin: &str, user: &str, host: &str) {\n    Command::new(ssh_bin).arg(\"--\").arg(format!(\"{}@{}\", user, host));\n}\n"
+        )
+        .is_err()
+    );
+    assert!(
+        audit_provider_ssh_source(
+            "unvalidated_cli_dest_inline.rs",
+            "fn f(ssh_bin: &str, user: &str, host: &str) {\n    Command::new(ssh_bin).arg(\"--\").arg(format!(\"{user}@{host}\"));\n}\n"
+        )
+        .is_err()
+    );
+    assert!(
+        audit_provider_ssh_source(
+            "unvalidated_cli_dest_prebound.rs",
+            "fn f(ssh_bin: &str, user: &str, host: &str) {\n    let dest = format!(\"{user}@{host}\");\n    Command::new(ssh_bin).arg(\"--\").arg(&dest);\n}\n"
+        )
+        .is_err()
+    );
 }

@@ -2092,3 +2092,108 @@ env = "OFFRIG_INSTAVM_API_KEY"
     assert_ne!(norm_unset.disk_mib, norm_5000.disk_mib);
     assert_eq!(norm_5000, norm_5120);
 }
+
+#[tokio::test]
+async fn instavm_open_worker_stream_rejects_malicious_ssh_targets_without_spawning_sentinel_ssh() {
+    let tmp = TempDir::new("ssh-sentinel");
+    let fs_root = tmp.path.join("fs");
+    fs::create_dir_all(&fs_root).unwrap();
+    let worker_elf = tmp.path.join("offrigd-linux-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let keygen_bin = tmp.path.join("stub-ssh-keygen.sh");
+    write_stub_ssh_keygen(&keygen_bin);
+    let sentinel_marker = tmp.path.join("ssh-invoked.marker");
+    let sentinel_ssh = tmp.path.join("sentinel-ssh.sh");
+    fs::write(
+        &sentinel_ssh,
+        format!(
+            "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+            sentinel_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&sentinel_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let api_key = "instavm_sk_sentinel_key_1234";
+    let server = MockInstaVmServer::start(api_key, "instavm.dev", fs_root).await;
+    let provider = InstaVmProvider::new(InstaVmProviderConfig {
+        rig_name: "instavm".to_string(),
+        api_url: server.base_url.clone(),
+        ssh_host: "instavm.dev".to_string(),
+        api_key: SecretValue::new(api_key.to_string()),
+        api_key_descriptor: "env:INSTAVM_API_KEY".to_string(),
+        idle_minutes: Some(15),
+        hold_cap_minutes: Some(45),
+        ssh_bin: Some(sentinel_ssh.to_string_lossy().into_owned()),
+        ssh_keygen_bin: Some(keygen_bin.to_string_lossy().into_owned()),
+        worker_bin: Some(worker_elf),
+        cache_dir: Some(tmp.path.join("cache")),
+    })
+    .unwrap();
+
+    let base = provider
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "e1e2e3e4e5e60000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04\n".to_string(),
+            },
+            resources: ResourceSpec::default(),
+            force_rebuild: false,
+            no_cache: false,
+        })
+        .await
+        .unwrap();
+
+    let sb = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "wt-ivm-sentinel".to_string(),
+            worktree_path: "/tmp/wt-ivm-sentinel".to_string(),
+            repo_id: "repo-ivm-sentinel".to_string(),
+            repo_slug: "repo-ivm-sentinel".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    for bad_target in [
+        "-oProxyCommand=id@instavm.dev",
+        "vm-1@-oProxyCommand=id",
+        "vm-1@instavm.dev:0",
+        "vm-1@[::1]trailing",
+        "vm-1@a@b",
+        "vm-1@instavm.dev\nProxyCommand id",
+        "vm-1%n@instavm.dev",
+        "vm-1@instavm.dev$HOME",
+    ] {
+        {
+            let mut st = server.state.lock().unwrap();
+            let vm = st
+                .vms
+                .values_mut()
+                .find(|v| {
+                    v.metadata.get("dev.offrig.sandbox_id").map(String::as_str)
+                        == Some(sb.id.0.as_str())
+                })
+                .expect("mock vm exists");
+            vm.ssh_host = bad_target.to_string();
+        }
+        assert!(
+            provider.open_worker_stream(&sb.id).await.is_err(),
+            "InstaVmProvider::open_worker_stream must reject ssh_host `{bad_target:?}`"
+        );
+    }
+
+    assert!(
+        !sentinel_marker.exists(),
+        "InstaVM sentinel ssh binary must NEVER be executed for rejected inputs"
+    );
+}

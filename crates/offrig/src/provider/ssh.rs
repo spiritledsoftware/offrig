@@ -18,7 +18,7 @@ use tokio::process::Command;
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::DEFAULT_SSH_DOCKER_SOCKET;
+use crate::config::{DEFAULT_SSH_DOCKER_SOCKET, validate_socket_path, validate_ssh_host};
 use crate::provider::{DockerTransport, ProviderError};
 
 /// Environment variable overriding the `ssh` binary path (useful for tests or custom OpenSSH).
@@ -204,6 +204,177 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+/// Validate an SSH username / auth-token field without ever echoing the raw value.
+///
+/// Rejects empty strings, Unicode whitespace or control characters, leading `-` or `=`,
+/// and OpenSSH config/token metacharacters (`@`, `"`, `'`, `\`, `#`, `%`, `$`), while
+/// permitting non-leading `=` (for base64-padded tokens).
+pub(crate) fn validate_ssh_user(label: &str, value: &str) -> Result<(), ProviderError> {
+    if value.is_empty() {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not be empty"
+        )));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not contain whitespace or control characters"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not start with `-`"
+        )));
+    }
+    if value.starts_with('=') {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not start with `=`"
+        )));
+    }
+    if value
+        .chars()
+        .any(|c| matches!(c, '@' | '"' | '\'' | '\\' | '#' | '%' | '$'))
+    {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: contains forbidden OpenSSH metacharacter"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an SSH hostname or bare IP literal without ever echoing the raw value.
+///
+/// Rejects empty strings, Unicode whitespace or control characters, leading `-` or `=`,
+/// URI schemes (`://`), single-colon `host:port` strings, and OpenSSH/glob/config
+/// metacharacters (`/`, `\`, `@`, `,`, `*`, `?`, `!`, `[`, `]`, `"`, `'`, `#`, `%`, `$`),
+/// while permitting bare IPv6 literals (`>= 2` colons).
+pub(crate) fn validate_ssh_hostname(label: &str, value: &str) -> Result<(), ProviderError> {
+    if value.is_empty() {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not be empty"
+        )));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not contain whitespace or control characters"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not start with `-`"
+        )));
+    }
+    if value.starts_with('=') {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not start with `=`"
+        )));
+    }
+    if value.contains("://") {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must be a bare hostname, not a URI"
+        )));
+    }
+    if value.chars().any(|c| {
+        matches!(
+            c,
+            '/' | '\\' | '@' | ',' | '*' | '?' | '!' | '[' | ']' | '"' | '\'' | '#' | '%' | '$'
+        )
+    }) {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: contains forbidden OpenSSH hostname character"
+        )));
+    }
+    if value.matches(':').count() == 1 {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not contain `host:port` (pass port separately)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a single-line OpenSSH `known_hosts` public key (`<key-type> <base64>[ <comment>]`)
+/// without ever echoing the raw value.
+pub(crate) fn validate_ssh_known_hosts_key(label: &str, value: &str) -> Result<(), ProviderError> {
+    if value.is_empty() {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not be empty"
+        )));
+    }
+    if value.starts_with(|c: char| c.is_whitespace()) {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must not start with whitespace"
+        )));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: must be single-line without control characters or non-space whitespace"
+        )));
+    }
+    let Some((key_type, rest)) = value.split_once(' ') else {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: expected `<key-type> <key-data>` format"
+        )));
+    };
+    if key_type.is_empty()
+        || !key_type.as_bytes()[0].is_ascii_alphabetic()
+        || !key_type
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+    {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: invalid key type token"
+        )));
+    }
+    let key_blob = rest.split_once(' ').map_or(rest, |(blob, _)| blob);
+    if key_blob.is_empty()
+        || !key_blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: invalid base64 key payload"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a filesystem path interpolated into an OpenSSH config directive or `-o` option
+/// without ever echoing the raw path.
+///
+/// Permits ASCII spaces (safe when quoted) while rejecting non-UTF-8 paths, empty paths,
+/// control characters, non-space whitespace, and OpenSSH config/token metacharacters
+/// (`"`, `\`, `%`, `$`).
+pub(crate) fn validate_ssh_config_path<'a>(
+    label: &str,
+    path: &'a Path,
+) -> Result<&'a str, ProviderError> {
+    let Some(s) = path.to_str() else {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: path is not valid UTF-8"
+        )));
+    };
+    if s.is_empty() {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: path must not be empty"
+        )));
+    }
+    if s.chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: path must not contain control characters or non-space whitespace"
+        )));
+    }
+    if s.chars().any(|c| matches!(c, '"' | '\\' | '%' | '$')) {
+        return Err(ProviderError::Transport(format!(
+            "invalid SSH {label}: path contains forbidden OpenSSH config character"
+        )));
+    }
+    Ok(s)
+}
+
 /// Build the OpenSSH `ControlPath` (`<dir>/cm-%C`), keeping total length well under
 /// macOS's 104-byte `sun_path` limit (including OpenSSH's 16-byte atomic bind suffix).
 pub fn ssh_control_path(socket_dir: &Path) -> PathBuf {
@@ -246,7 +417,9 @@ pub fn build_ssh_tunnel_args(
     remote_socket: &str,
     control_path: &Path,
     connect_timeout_secs: u64,
-) -> Vec<String> {
+) -> Result<Vec<String>, ProviderError> {
+    validate_ssh_host(host).map_err(ProviderError::Transport)?;
+    validate_socket_path(remote_socket).map_err(ProviderError::Transport)?;
     let mut args = build_ssh_base_args(control_path, connect_timeout_secs);
     args.extend([
         "-W".to_string(),
@@ -254,7 +427,7 @@ pub fn build_ssh_tunnel_args(
         "--".to_string(),
         host.to_string(),
     ]);
-    args
+    Ok(args)
 }
 
 /// Build OpenSSH arguments for a one-shot remote command sharing the same `ControlMaster`.
@@ -263,10 +436,11 @@ pub fn build_ssh_exec_args(
     control_path: &Path,
     connect_timeout_secs: u64,
     remote_cmd: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, ProviderError> {
+    validate_ssh_host(host).map_err(ProviderError::Transport)?;
     let mut args = build_ssh_base_args(control_path, connect_timeout_secs);
     args.extend(["--".to_string(), host.to_string(), remote_cmd.to_string()]);
-    args
+    Ok(args)
 }
 
 struct BridgeState {
@@ -329,6 +503,9 @@ impl SshDockerTransport {
     async fn ensure_bridge(&self) -> Result<&BridgeState, ProviderError> {
         self.bridge
             .get_or_try_init(|| async {
+                validate_ssh_host(&self.host).map_err(ProviderError::Transport)?;
+                validate_socket_path(&self.remote_socket).map_err(ProviderError::Transport)?;
+
                 let socket_dir = match &self.socket_dir_override {
                     Some(dir) => {
                         let uid = rustix::process::getuid().as_raw();
@@ -389,19 +566,19 @@ impl SshDockerTransport {
                                     break;
                                 };
                                 let conn_ssh_bin = ssh_bin.clone();
-                                let conn_args = build_ssh_tunnel_args(
-                                    &host,
-                                    &remote_socket,
-                                    &control_path,
-                                    connect_timeout_secs,
-                                );
+                                let conn_host = host.clone();
+                                let conn_remote_socket = remote_socket.clone();
+                                let conn_control_path = control_path.clone();
                                 let conn_ring = Arc::clone(&stderr_ring);
                                 let conn_shutdown = shutdown_rx.clone();
                                 tokio::spawn(async move {
                                     proxy_ssh_connection(
                                         stream,
                                         &conn_ssh_bin,
-                                        &conn_args,
+                                        &conn_host,
+                                        &conn_remote_socket,
+                                        &conn_control_path,
+                                        connect_timeout_secs,
                                         conn_ring,
                                         conn_shutdown,
                                     )
@@ -438,15 +615,27 @@ impl Drop for SshDockerTransport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_ssh_connection(
     mut stream: tokio::net::UnixStream,
     ssh_bin: &str,
-    args: &[String],
+    host: &str,
+    remote_socket: &str,
+    control_path: &Path,
+    connect_timeout_secs: u64,
     stderr_ring: Arc<Mutex<VecDeque<u8>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let args = match build_ssh_tunnel_args(host, remote_socket, control_path, connect_timeout_secs)
+    {
+        Ok(args) => args,
+        Err(err) => {
+            push_stderr_ring(&stderr_ring, format!("{err}\n").as_bytes());
+            return;
+        }
+    };
     let mut cmd = Command::new(ssh_bin);
-    cmd.args(args)
+    cmd.args(&args)
         .env("OFFRIG_SHIM", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -621,6 +810,7 @@ pub async fn probe_remote_ssh_socket_candidates(
     host: &str,
     timeout: Duration,
 ) -> Result<RemoteSocketProbeResult, ProviderError> {
+    validate_ssh_host(host).map_err(ProviderError::Transport)?;
     let socket_dir = ensure_ssh_socket_dir()?;
     let control_path = ssh_control_path(&socket_dir);
     let script = concat!(
@@ -632,7 +822,7 @@ pub async fn probe_remote_ssh_socket_candidates(
         "fi; ",
         "done"
     );
-    let args = build_ssh_exec_args(host, &control_path, timeout.as_secs().max(1), script);
+    let args = build_ssh_exec_args(host, &control_path, timeout.as_secs().max(1), script)?;
     let out = tokio::time::timeout(
         timeout,
         Command::new(ssh_bin)
@@ -756,9 +946,11 @@ pub async fn check_ssh_connectivity(
     host: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    validate_ssh_host(host)?;
     let socket_dir = ensure_ssh_socket_dir().map_err(|e| e.to_string())?;
     let control_path = ssh_control_path(&socket_dir);
-    let args = build_ssh_exec_args(host, &control_path, timeout.as_secs().max(1), "true");
+    let args = build_ssh_exec_args(host, &control_path, timeout.as_secs().max(1), "true")
+        .map_err(|e| e.to_string())?;
     let out = tokio::time::timeout(
         timeout,
         Command::new(ssh_bin)
@@ -797,9 +989,12 @@ pub async fn probe_ssh_socket_tunnel(
     remote_socket: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    validate_ssh_host(host)?;
+    validate_socket_path(remote_socket)?;
     let socket_dir = ensure_ssh_socket_dir().map_err(|e| e.to_string())?;
     let control_path = ssh_control_path(&socket_dir);
-    let args = build_ssh_tunnel_args(host, remote_socket, &control_path, timeout.as_secs().max(1));
+    let args = build_ssh_tunnel_args(host, remote_socket, &control_path, timeout.as_secs().max(1))
+        .map_err(|e| e.to_string())?;
 
     let probe_fut = async {
         let mut child = Command::new(ssh_bin)
@@ -860,8 +1055,108 @@ pub async fn probe_ssh_socket_tunnel(
 }
 
 #[cfg(test)]
+pub(crate) mod test_corpus {
+    pub(crate) const MALICIOUS_SSH_USERS: &[&str] = &[
+        "",
+        "-oProxyCommand=id",
+        "-V",
+        "=ProxyCommand=id",
+        "alice\nProxyCommand id",
+        "alice\rProxyCommand id",
+        "alice\0bob",
+        "alice\x1b[31mbob",
+        "alice bob",
+        "alice\tbob",
+        "alice\u{00A0}bob",
+        "alice\u{2028}bob",
+        "alice@evil",
+        "alice\"bob",
+        "alice'bob",
+        "alice\\bob",
+        "alice#comment",
+        "alice%n",
+        "alice$HOME",
+    ];
+
+    pub(crate) const MALICIOUS_SSH_HOSTNAMES: &[&str] = &[
+        "",
+        "-oProxyCommand=id",
+        "=evil.test",
+        "ssh://evil.test",
+        "evil.test/path",
+        "evil.test\\path",
+        "alice@evil.test",
+        "a,b",
+        "*.evil.test",
+        "a?.evil.test",
+        "!evil.test",
+        "[::1]",
+        "evil.test:22",
+        "evil.test\"foo",
+        "evil.test'foo",
+        "evil.test#comment",
+        "fe80::1%en0",
+        "evil.test$HOME",
+        "evil.test\nProxyCommand id",
+        "evil.test\rProxyCommand id",
+        "evil.test\0foo",
+        "evil.test\u{00A0}foo",
+        "evil.test foo",
+    ];
+
+    pub(crate) const MALICIOUS_SSH_HOSTS_CONFIG: &[&str] = &[
+        "",
+        "   ",
+        "-oProxyCommand=id",
+        "alice@-oProxyCommand=id",
+        "@box",
+        "alice@",
+        "a@b@c",
+        "ssh://alice@box",
+        "alice@box\nProxyCommand id",
+        "alice@box\rfoo",
+        "alice@box\0foo",
+        "alice@box\x1b[31m",
+        "alice@box\u{00A0}foo",
+        "alice@box foo",
+    ];
+
+    pub(crate) const MALICIOUS_SSH_KNOWN_HOSTS_KEYS: &[&str] = &[
+        "",
+        " ssh-ed25519 AAAA",
+        "ssh-ed25519",
+        "ssh-ed25519 ",
+        "ssh-ed25519  AAAA",
+        "-ssh-ed25519 AAAA",
+        "1ssh-ed25519 AAAA",
+        "ssh-ed25519 AAAA\n* ssh-rsa BBBB",
+        "ssh-ed25519 AAAA\rfoo",
+        "ssh-ed25519 AAAA\tcomment",
+        "ssh-ed25519 AAAA\u{00A0}comment",
+        "ssh-ed25519 AAAA\0",
+        "ssh-ed25519 AAAA$BAD",
+        "ssh-ed25519 AAAA!BAD",
+    ];
+
+    pub(crate) const MALICIOUS_SSH_CONFIG_PATHS: &[&str] = &[
+        "",
+        "/tmp/bad\nProxyCommand id",
+        "/tmp/bad\rpath",
+        "/tmp/bad\0path",
+        "/tmp/bad\tpath",
+        "/tmp/bad\u{00A0}path",
+        "/tmp/bad\"path",
+        "/tmp/bad\\path",
+        "/tmp/bad%n/path",
+        "/tmp/bad$HOME/path",
+    ];
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::AtomicUsize;
 
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -920,7 +1215,7 @@ mod tests {
         );
         assert_eq!(linux_long, PathBuf::from("/tmp/offrig-ssh-1000"));
 
-        let args = build_ssh_tunnel_args("dev@box", "/run/podman/podman.sock", &cp, 15);
+        let args = build_ssh_tunnel_args("dev@box", "/run/podman/podman.sock", &cp, 15).unwrap();
         assert!(args.contains(&"-T".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert!(args.contains(&"ClearAllForwardings=yes".to_string()));
@@ -1146,5 +1441,230 @@ echo "NOPERM:/var/run/docker.sock"
         assert_eq!(probe.noperm, vec!["/var/run/docker.sock"]);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn shared_ssh_validators_enforce_rules_and_never_echo_raw_inputs() {
+        // Valid users (including non-leading `=` for base64-padded tokens).
+        for valid in ["ubuntu", "vmid-abc-1", "tok123==", "a=b=c"] {
+            assert!(
+                validate_ssh_user("user", valid).is_ok(),
+                "expected valid user `{valid}`"
+            );
+        }
+        for &bad in test_corpus::MALICIOUS_SSH_USERS {
+            let err = validate_ssh_user("user", bad)
+                .expect_err(&format!("expected user `{bad:?}` to fail"));
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(disp.contains("user"), "missing label: {disp}");
+            if !bad.is_empty() && bad.len() >= 3 {
+                assert!(
+                    !disp.contains(bad) && !dbg.contains(bad),
+                    "validate_ssh_user echoed raw input `{bad:?}`: disp={disp} dbg={dbg}"
+                );
+            }
+        }
+
+        // Valid hostnames (including bare IPv6 literals).
+        for valid in ["ssh.app.daytona.io", "203.0.113.10", "::1", "2001:db8::1"] {
+            assert!(
+                validate_ssh_hostname("host", valid).is_ok(),
+                "expected valid hostname `{valid}`"
+            );
+        }
+        for &bad in test_corpus::MALICIOUS_SSH_HOSTNAMES {
+            let err = validate_ssh_hostname("host", bad)
+                .expect_err(&format!("expected hostname `{bad:?}` to fail"));
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(disp.contains("host"), "missing label: {disp}");
+            if !bad.is_empty() && bad.len() >= 3 {
+                assert!(
+                    !disp.contains(bad) && !dbg.contains(bad),
+                    "validate_ssh_hostname echoed raw input `{bad:?}`: disp={disp} dbg={dbg}"
+                );
+            }
+        }
+
+        // Valid known_hosts keys (including synthetic short and 42-char mock fixtures).
+        for valid in [
+            "ssh-ed25519 AAAA",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBoatHostKey",
+            "sk-ssh-ed25519@openssh.com AAAAB3== host-comment",
+            "ecdsa-sha2-nistp256 AAAA/BBB+CCC= comment with spaces",
+        ] {
+            assert!(
+                validate_ssh_known_hosts_key("hostKey", valid).is_ok(),
+                "expected valid known_hosts key `{valid}`"
+            );
+        }
+        for &bad in test_corpus::MALICIOUS_SSH_KNOWN_HOSTS_KEYS {
+            let err = validate_ssh_known_hosts_key("hostKey", bad)
+                .expect_err(&format!("expected known_hosts key `{bad:?}` to fail"));
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(disp.contains("hostKey"), "missing label: {disp}");
+            if !bad.is_empty() && bad.len() >= 3 {
+                assert!(
+                    !disp.contains(bad) && !dbg.contains(bad),
+                    "validate_ssh_known_hosts_key echoed raw input `{bad:?}`: disp={disp} dbg={dbg}"
+                );
+            }
+        }
+
+        // Valid config paths (ASCII spaces permitted).
+        for valid in ["/tmp/offrig/known_hosts", "/tmp/my dir/known_hosts"] {
+            let out = validate_ssh_config_path("known_hosts path", Path::new(valid))
+                .expect("expected valid config path");
+            assert_eq!(out, valid);
+        }
+        for &bad in test_corpus::MALICIOUS_SSH_CONFIG_PATHS {
+            let err = validate_ssh_config_path("known_hosts path", Path::new(bad))
+                .expect_err(&format!("expected config path `{bad:?}` to fail"));
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(disp.contains("known_hosts path"), "missing label: {disp}");
+            if !bad.is_empty() && bad.len() >= 3 {
+                assert!(
+                    !disp.contains(bad) && !dbg.contains(bad),
+                    "validate_ssh_config_path echoed raw input `{bad:?}`: disp={disp} dbg={dbg}"
+                );
+            }
+        }
+        // Non-UTF-8 path must be rejected without echoing raw bytes.
+        let non_utf8 = Path::new(OsStr::from_bytes(b"/tmp/bad\xffpath"));
+        let err = validate_ssh_config_path("known_hosts path", non_utf8).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn ssh_arg_builders_enforce_separator_and_reject_malicious_corpus() {
+        let cp = Path::new("/tmp/offrig-ssh-1000/cm-%C");
+        let tunnel = build_ssh_tunnel_args("dev@box", "/var/run/docker.sock", cp, 15).unwrap();
+        let sep_idx = tunnel
+            .iter()
+            .position(|a| a == "--")
+            .expect("missing `--` separator in tunnel args");
+        assert_eq!(tunnel.get(sep_idx + 1).map(String::as_str), Some("dev@box"));
+
+        let exec = build_ssh_exec_args("dev@box", cp, 15, "true").unwrap();
+        let sep_idx = exec
+            .iter()
+            .position(|a| a == "--")
+            .expect("missing `--` separator in exec args");
+        assert_eq!(exec.get(sep_idx + 1).map(String::as_str), Some("dev@box"));
+        assert_eq!(exec.get(sep_idx + 2).map(String::as_str), Some("true"));
+
+        for &bad_host in test_corpus::MALICIOUS_SSH_HOSTS_CONFIG {
+            assert!(
+                build_ssh_tunnel_args(bad_host, "/var/run/docker.sock", cp, 15).is_err(),
+                "build_ssh_tunnel_args must reject host `{bad_host:?}`"
+            );
+            assert!(
+                build_ssh_exec_args(bad_host, cp, 15, "true").is_err(),
+                "build_ssh_exec_args must reject host `{bad_host:?}`"
+            );
+        }
+        for bad_sock in [
+            "",
+            "relative/docker.sock",
+            "/var/run/docker\n.sock",
+            "/var/run/docker\u{00A0}.sock",
+            "/var/run/../docker.sock",
+        ] {
+            assert!(
+                build_ssh_tunnel_args("dev@box", bad_sock, cp, 15).is_err(),
+                "build_ssh_tunnel_args must reject socket `{bad_sock:?}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_transport_and_probes_reject_malicious_hosts_without_spawning_sentinel_ssh() {
+        let tmp = ShortTempDir::new("sentinel");
+        let sentinel_marker = tmp.path.join("ssh-invoked.marker");
+        let sentinel_ssh = tmp.path.join("sentinel-ssh.sh");
+        let script = format!(
+            "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+            sentinel_marker.display()
+        );
+        fs::write(&sentinel_ssh, script).unwrap();
+        fs::set_permissions(&sentinel_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        for &bad_host in test_corpus::MALICIOUS_SSH_HOSTS_CONFIG {
+            let sock_dir = tmp.path.join("never-created");
+            let transport = SshDockerTransport::with_ssh_bin(
+                bad_host,
+                Some("/var/run/docker.sock".to_string()),
+                sentinel_ssh.to_string_lossy().into_owned(),
+                Some(sock_dir.clone()),
+            );
+            assert!(
+                transport.connect(Duration::from_secs(2)).await.is_err(),
+                "SshDockerTransport::connect must reject `{bad_host:?}`"
+            );
+            assert!(
+                !sock_dir.exists(),
+                "ensure_bridge must validate eagerly before creating socket_dir for `{bad_host:?}`"
+            );
+            assert!(
+                probe_remote_ssh_socket_candidates(
+                    sentinel_ssh.to_str().unwrap(),
+                    bad_host,
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err(),
+                "probe_remote_ssh_socket_candidates must reject `{bad_host:?}`"
+            );
+            assert!(
+                check_ssh_connectivity(
+                    sentinel_ssh.to_str().unwrap(),
+                    bad_host,
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err(),
+                "check_ssh_connectivity must reject `{bad_host:?}`"
+            );
+            assert!(
+                probe_ssh_socket_tunnel(
+                    sentinel_ssh.to_str().unwrap(),
+                    bad_host,
+                    "/var/run/docker.sock",
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err(),
+                "probe_ssh_socket_tunnel must reject `{bad_host:?}`"
+            );
+        }
+
+        // Also reject bad remote_socket on SshDockerTransport and probe_ssh_socket_tunnel.
+        let sock_dir = tmp.path.join("never-created-sock");
+        let transport = SshDockerTransport::with_ssh_bin(
+            "dev@box",
+            Some("/var/run/docker\u{00A0}.sock".to_string()),
+            sentinel_ssh.to_string_lossy().into_owned(),
+            Some(sock_dir.clone()),
+        );
+        assert!(transport.connect(Duration::from_secs(2)).await.is_err());
+        assert!(!sock_dir.exists());
+        assert!(
+            probe_ssh_socket_tunnel(
+                sentinel_ssh.to_str().unwrap(),
+                "dev@box",
+                "/var/run/docker\n.sock",
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err()
+        );
+
+        assert!(
+            !sentinel_marker.exists(),
+            "sentinel ssh binary must NEVER be executed for rejected inputs"
+        );
     }
 }

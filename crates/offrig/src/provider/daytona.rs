@@ -23,14 +23,17 @@ use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::config::{DockerMode, validate_ssh_host};
+use crate::config::DockerMode;
 use crate::provider::base_image::{
     DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile, render_runtime_user_drop_snippet,
     shell_single_quote,
 };
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
-use crate::provider::ssh::{ensure_ssh_socket_dir, resolve_ssh_bin};
+use crate::provider::ssh::{
+    ensure_ssh_socket_dir, resolve_ssh_bin, validate_ssh_config_path, validate_ssh_hostname,
+    validate_ssh_user,
+};
 use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
     Provider, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter, SandboxId, SandboxInfo,
@@ -1353,29 +1356,41 @@ impl DaytonaProvider {
     }
 
     fn resolve_ssh_gateway(&self, ssh_dto: &SshAccessDto) -> Result<(String, u16), ProviderError> {
-        if let Some(ref cmd) = ssh_dto.ssh_command
-            && let Some((host, port)) = parse_ssh_command_host_port(cmd)
-        {
-            validate_ssh_host(&host).map_err(|msg| {
-                ProviderError::Transport(format!("invalid Daytona SSH gateway host: {msg}"))
+        if let Some(cmd) = ssh_dto.ssh_command.as_deref().filter(|s| !s.is_empty()) {
+            let (host, port) = parse_ssh_command_host_port(cmd).ok_or_else(|| {
+                ProviderError::Transport(
+                    "invalid Daytona `sshCommand`: malformed gateway host or port".to_string(),
+                )
             })?;
+            validate_ssh_hostname("gateway host", &host)?;
+            if port == 0 {
+                return Err(ProviderError::Transport(
+                    "invalid Daytona SSH gateway port: port must be in 1..=65535".to_string(),
+                ));
+            }
             return Ok((host, port));
         }
         if let Ok(guard) = self.cached_region_ssh_gateway.lock()
-            && let Some(ref gw) = *guard
-            && let Some((host, port)) = parse_host_port_from_url_or_host(gw)
+            && let Some(gw) = guard.as_deref().filter(|s| !s.is_empty())
         {
-            validate_ssh_host(&host).map_err(|msg| {
-                ProviderError::Transport(format!("invalid Daytona region sshGatewayUrl: {msg}"))
+            let (host, port) = parse_host_port_from_url_or_host(gw).ok_or_else(|| {
+                ProviderError::Transport(
+                    "invalid Daytona region `sshGatewayUrl`: malformed host or port".to_string(),
+                )
             })?;
+            validate_ssh_hostname("region sshGatewayUrl host", &host)?;
+            if port == 0 {
+                return Err(ProviderError::Transport(
+                    "invalid Daytona region `sshGatewayUrl` port: port must be in 1..=65535"
+                        .to_string(),
+                ));
+            }
             return Ok((host, port));
         }
         let default_host = extract_url_host(&self.cfg.api_url)
             .map(|h| format!("ssh.{h}"))
             .unwrap_or_else(|| "ssh.app.daytona.io".to_string());
-        validate_ssh_host(&default_host).map_err(|msg| {
-            ProviderError::Transport(format!("invalid fallback Daytona SSH gateway host: {msg}"))
-        })?;
+        validate_ssh_hostname("fallback gateway host", &default_host)?;
         Ok((default_host, 22))
     }
 
@@ -2612,6 +2627,33 @@ impl TempSshConfigGuard {
         token: &str,
         connect_timeout_secs: u64,
     ) -> Result<Self, ProviderError> {
+        validate_ssh_hostname("gateway host", host)?;
+        validate_ssh_user("access token", token)?;
+        if port == 0 {
+            return Err(ProviderError::Transport(
+                "invalid Daytona SSH gateway port: port must be in 1..=65535".to_string(),
+            ));
+        }
+        let known_hosts = ensure_daytona_known_hosts_path()?;
+        Self::create_with_known_hosts(host, port, token, connect_timeout_secs, &known_hosts)
+    }
+
+    fn create_with_known_hosts(
+        host: &str,
+        port: u16,
+        token: &str,
+        connect_timeout_secs: u64,
+        known_hosts: &Path,
+    ) -> Result<Self, ProviderError> {
+        validate_ssh_hostname("gateway host", host)?;
+        validate_ssh_user("access token", token)?;
+        if port == 0 {
+            return Err(ProviderError::Transport(
+                "invalid Daytona SSH gateway port: port must be in 1..=65535".to_string(),
+            ));
+        }
+        let known_hosts_str = validate_ssh_config_path("known_hosts path", known_hosts)?;
+
         let parent = ensure_ssh_socket_dir()?;
         let uid = rustix::process::getuid().as_raw();
         let nonce = UNIQUE_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -2641,7 +2683,6 @@ impl TempSshConfigGuard {
             )));
         }
 
-        let known_hosts = ensure_daytona_known_hosts_path()?;
         let config_path = dir_path.join("ssh_config");
         let cfg_body = format!(
             "Host daytona-gw\n\
@@ -2656,12 +2697,11 @@ impl TempSshConfigGuard {
              \x20\x20ControlMaster no\n\
              \x20\x20ControlPath none\n\
              \x20\x20StrictHostKeyChecking accept-new\n\
-             \x20\x20UserKnownHostsFile \"{}\"\n\
+             \x20\x20UserKnownHostsFile \"{known_hosts_str}\"\n\
              \x20\x20GlobalKnownHostsFile /dev/null\n\
              \x20\x20ConnectTimeout {connect_timeout_secs}\n\
              \x20\x20ServerAliveInterval 15\n\
-             \x20\x20ServerAliveCountMax 3\n",
-            known_hosts.display()
+             \x20\x20ServerAliveCountMax 3\n"
         );
         let mut file = OpenOptions::new()
             .write(true)
@@ -2812,49 +2852,96 @@ fn extract_url_host(url: &str) -> Option<&str> {
 }
 
 fn parse_host_port_from_url_or_host(raw: &str) -> Option<(String, u16)> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("ssh://")
-        .or_else(|| raw.trim().strip_prefix("https://"))
-        .or_else(|| raw.trim().strip_prefix("http://"))
-        .unwrap_or(raw.trim());
-    let authority = trimmed.split('/').next()?;
-    if let Some((host, port_s)) = authority.rsplit_once(':')
-        && let Ok(port) = port_s.parse::<u16>()
-        && !host.is_empty()
+    if raw
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
     {
+        return None;
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        return None;
+    }
+    let authority = if let Some(stripped) = trimmed
+        .strip_prefix("ssh://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        stripped.split('/').next()?
+    } else {
+        if trimmed.contains('/') {
+            return None;
+        }
+        trimmed
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host.to_string(), 22));
+        }
+        let port_s = after.strip_prefix(':')?;
+        let port = port_s.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
         return Some((host.to_string(), port));
     }
-    if authority.is_empty() {
-        None
-    } else {
-        Some((authority.to_string(), 22))
+    if authority.matches(':').count() == 1 {
+        let (host, port_s) = authority.rsplit_once(':')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_s.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host.to_string(), port));
     }
+    Some((authority.to_string(), 22))
 }
 
 /// Parse `(host, port)` from Daytona's `sshCommand` (for example `"ssh <token>@ssh.app.daytona.io"`
 /// or `"ssh -p 2222 <token>@proxy.app.daytona.io"`).
 pub(crate) fn parse_ssh_command_host_port(ssh_cmd: &str) -> Option<(String, u16)> {
+    if ssh_cmd
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return None;
+    }
     let tokens: Vec<&str> = ssh_cmd.split_whitespace().collect();
     let mut port = 22u16;
     let mut host: Option<String> = None;
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].trim_matches('\'').trim_matches('"');
-        if tok == "-p" && i + 1 < tokens.len() {
-            if let Ok(p) = tokens[i + 1]
+        if tok == "-p" {
+            let next = tokens.get(i + 1)?;
+            let parsed = next
                 .trim_matches('\'')
                 .trim_matches('"')
                 .parse::<u16>()
-            {
-                port = p;
+                .ok()?;
+            if parsed == 0 {
+                return None;
             }
+            port = parsed;
             i += 2;
             continue;
         }
-        if let Some((_, h)) = tok.split_once('@')
-            && !h.is_empty()
-        {
+        if tok.starts_with('-') && tok.contains('@') {
+            return None;
+        }
+        if let Some((u, h)) = tok.split_once('@') {
+            if u.is_empty() || h.is_empty() {
+                return None;
+            }
             host = Some(h.to_string());
         }
         i += 1;
@@ -3072,5 +3159,220 @@ mod tests {
             "wait-ready must live inside the locked start_and_wait_supervisor helper: {dind_cmd}"
         );
         assert!(dind_cmd.contains("trap "), "dind_cmd={dind_cmd}");
+    }
+
+    #[test]
+    fn daytona_ssh_guard_and_gateway_reject_malicious_corpus_and_port_zero() {
+        use crate::provider::ssh::test_corpus;
+
+        let provider = DaytonaProvider::new(DaytonaProviderConfig {
+            rig_name: "daytona".to_string(),
+            api_url: "https://app.daytona.io/api".to_string(),
+            api_key: SecretValue::new("dtn_api_key_test".to_string()),
+            api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+            target: None,
+            auto_stop_minutes: None,
+            auto_archive_days: None,
+            ssh_bin: None,
+            worker_bin: None,
+        })
+        .unwrap();
+
+        // Valid sshCommand & TempSshConfigGuard succeed.
+        let valid_dto = SshAccessDto {
+            token: "tok123==".to_string(),
+            ssh_command: Some("ssh -p 2222 tok123==@ssh.app.daytona.io".to_string()),
+        };
+        assert_eq!(
+            provider.resolve_ssh_gateway(&valid_dto).unwrap(),
+            ("ssh.app.daytona.io".to_string(), 2222)
+        );
+        let guard = TempSshConfigGuard::create_with_known_hosts(
+            "ssh.app.daytona.io",
+            2222,
+            "tok123==",
+            15,
+            Path::new("/tmp/offrig/daytona known_hosts"),
+        )
+        .unwrap();
+        let cfg_text = fs::read_to_string(&guard.config_path).unwrap();
+        assert!(cfg_text.contains("Host daytona-gw\n"));
+        assert!(cfg_text.contains("HostName ssh.app.daytona.io\n"));
+        assert!(cfg_text.contains("Port 2222\n"));
+        assert!(cfg_text.contains("User tok123==\n"));
+        assert!(cfg_text.contains("UserKnownHostsFile \"/tmp/offrig/daytona known_hosts\"\n"));
+        drop(guard);
+
+        // TempSshConfigGuard rejects port 0 and all malicious hosts, users/tokens, and config paths.
+        assert!(
+            TempSshConfigGuard::create_with_known_hosts(
+                "ssh.app.daytona.io",
+                0,
+                "tok123",
+                15,
+                Path::new("/tmp/kh"),
+            )
+            .is_err()
+        );
+        for &bad_host in test_corpus::MALICIOUS_SSH_HOSTNAMES {
+            assert!(
+                TempSshConfigGuard::create_with_known_hosts(
+                    bad_host,
+                    22,
+                    "tok123",
+                    15,
+                    Path::new("/tmp/kh"),
+                )
+                .is_err(),
+                "TempSshConfigGuard must reject host `{bad_host:?}`"
+            );
+        }
+        for &bad_user in test_corpus::MALICIOUS_SSH_USERS {
+            assert!(
+                TempSshConfigGuard::create_with_known_hosts(
+                    "ssh.app.daytona.io",
+                    22,
+                    bad_user,
+                    15,
+                    Path::new("/tmp/kh"),
+                )
+                .is_err(),
+                "TempSshConfigGuard must reject token/user `{bad_user:?}`"
+            );
+        }
+        for &bad_path in test_corpus::MALICIOUS_SSH_CONFIG_PATHS {
+            assert!(
+                TempSshConfigGuard::create_with_known_hosts(
+                    "ssh.app.daytona.io",
+                    22,
+                    "tok123",
+                    15,
+                    Path::new(bad_path),
+                )
+                .is_err(),
+                "TempSshConfigGuard must reject known_hosts path `{bad_path:?}`"
+            );
+        }
+
+        // parse_ssh_command_host_port rejects control chars, port 0, non-numeric -p, dangling -p.
+        for bad_cmd in [
+            "ssh -p 0 tok123@ssh.app.daytona.io",
+            "ssh -p notaport tok123@ssh.app.daytona.io",
+            "ssh -p",
+            "ssh tok123@ssh.app.daytona.io\nProxyCommand id",
+            "ssh tok123@ssh.app.daytona.io\r",
+            "ssh -oProxyCommand=a@b ssh.app.daytona.io",
+            "ssh @ssh.app.daytona.io",
+            "ssh tok123@",
+            "completely-malformed",
+        ] {
+            assert!(
+                parse_ssh_command_host_port(bad_cmd).is_none(),
+                "parse_ssh_command_host_port must reject `{bad_cmd:?}`"
+            );
+        }
+
+        // parse_host_port_from_url_or_host rejects control chars, port 0, bad bracketed IPv6.
+        for bad_gw in [
+            "ssh.daytona.io:0",
+            "ssh.daytona.io:abc",
+            "[::1]:0",
+            "[::1]trailing",
+            "evil.test/path",
+            "ssh.daytona.io\nProxyCommand id",
+            "ssh.daytona.io\u{00A0}",
+        ] {
+            assert!(
+                parse_host_port_from_url_or_host(bad_gw).is_none(),
+                "parse_host_port_from_url_or_host must reject `{bad_gw:?}`"
+            );
+        }
+
+        // resolve_ssh_gateway must fail closed when a present non-empty sshCommand is malformed
+        // instead of silently falling back to cached_region_ssh_gateway or api_url.
+        *provider.cached_region_ssh_gateway.lock().unwrap() =
+            Some("ssh.eu.daytona.local:2222".to_string());
+        for bad_cmd in [
+            "malformed-no-at-sign",
+            "ssh -p 0 tok123@ssh.app.daytona.io",
+            "ssh -p abc tok123@ssh.app.daytona.io",
+            "ssh tok123@-oProxyCommand=id",
+            "ssh tok123@host1@host2",
+            "ssh tok123@ssh.app.daytona.io\nProxyCommand id",
+            "\n",
+        ] {
+            let dto = SshAccessDto {
+                token: "tok123".to_string(),
+                ssh_command: Some(bad_cmd.to_string()),
+            };
+            assert!(
+                provider.resolve_ssh_gateway(&dto).is_err(),
+                "resolve_ssh_gateway must fail closed on malformed sshCommand `{bad_cmd:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn daytona_rejected_ssh_token_never_leaks_in_display_or_debug() {
+        let secret_marker = "dtn_secret_tok_9f8e7d6c";
+        let provider = DaytonaProvider::new(DaytonaProviderConfig {
+            rig_name: "daytona".to_string(),
+            api_url: "https://app.daytona.io/api".to_string(),
+            api_key: SecretValue::new("dtn_api_key_test".to_string()),
+            api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+            target: None,
+            auto_stop_minutes: None,
+            auto_archive_days: None,
+            ssh_bin: None,
+            worker_bin: None,
+        })
+        .unwrap();
+
+        for bad_token in [
+            format!("{secret_marker}\nProxyCommand id"),
+            format!("-o{secret_marker}"),
+            format!("={secret_marker}"),
+            format!("{secret_marker}@evil"),
+            format!("{secret_marker}%n"),
+            format!("{secret_marker} extra"),
+        ] {
+            let err = TempSshConfigGuard::create_with_known_hosts(
+                "ssh.app.daytona.io",
+                22,
+                &bad_token,
+                15,
+                Path::new("/tmp/kh"),
+            )
+            .err()
+            .expect("malicious token must be rejected");
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(
+                !disp.contains(secret_marker) && !dbg.contains(secret_marker),
+                "Daytona token leaked in ProviderError: disp={disp} dbg={dbg}"
+            );
+        }
+
+        // Malformed sshCommand embedding the token must also never leak it.
+        for bad_cmd in [
+            format!("ssh -p 0 {secret_marker}@ssh.app.daytona.io"),
+            format!("ssh {secret_marker}@host\nProxyCommand id"),
+            format!("ssh {secret_marker}@a@b"),
+            format!("not-an-ssh-cmd-{secret_marker}"),
+        ] {
+            let dto = SshAccessDto {
+                token: secret_marker.to_string(),
+                ssh_command: Some(bad_cmd),
+            };
+            let err = provider
+                .resolve_ssh_gateway(&dto)
+                .expect_err("malformed sshCommand must be rejected");
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(
+                !disp.contains(secret_marker) && !dbg.contains(secret_marker),
+                "Daytona token from sshCommand leaked in ProviderError: disp={disp} dbg={dbg}"
+            );
+        }
     }
 }

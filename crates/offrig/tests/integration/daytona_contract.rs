@@ -274,6 +274,7 @@ struct MockDaytonaState {
     next_capture_error: Option<String>,
     resize_enabled: bool,
     ssh_token: String,
+    ssh_command_override: Option<String>,
     snapshot_page_size: usize,
     sandbox_page_size: usize,
     hydrated_sandbox_ids: Vec<String>,
@@ -327,6 +328,7 @@ impl MockDaytonaState {
             next_capture_error: None,
             resize_enabled: false,
             ssh_token: ssh_token.to_string(),
+            ssh_command_override: None,
             snapshot_page_size: 2, // Force multi-page pagination in tests!
             sandbox_page_size: 2,  // Force cursor pagination in tests!
             hydrated_sandbox_ids: Vec::new(),
@@ -903,13 +905,17 @@ fn handle_mock_request(
         ("POST", p) if p.starts_with("/sandbox/") && p.ends_with("/ssh-access") => {
             let id = pct_decode(&p["/sandbox/".len()..p.len() - "/ssh-access".len()]);
             let tok = guard.ssh_token.clone();
+            let ssh_cmd = guard
+                .ssh_command_override
+                .clone()
+                .unwrap_or_else(|| format!("ssh -p 2222 {tok}@ssh.mock.daytona.local"));
             (
                 "200 OK",
                 json!({
                     "id": "ssh-acc-1",
                     "sandboxId": id,
                     "token": tok,
-                    "sshCommand": format!("ssh -p 2222 {tok}@ssh.mock.daytona.local"),
+                    "sshCommand": ssh_cmd,
                 })
                 .to_string(),
             )
@@ -2734,6 +2740,142 @@ async fn daytona_create_sandbox_visibility_poll_persistent_only_and_best_effort(
             state.lock().unwrap().sandbox_list_queries
         );
     }
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn daytona_open_worker_stream_rejects_malicious_ssh_without_spawning_ssh_or_leaking_token() {
+    let tmp = TempDir::new("ssh-sentinel");
+    let worker_elf = tmp.path.join("offrigd-linux-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let sentinel_marker = tmp.path.join("ssh-invoked.marker");
+    let sentinel_ssh = tmp.path.join("sentinel-ssh.sh");
+    fs::write(
+        &sentinel_ssh,
+        format!(
+            "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+            sentinel_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&sentinel_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let api_key = "dtn_sentinel_api_key_9999";
+    let secret_tok_marker = "dtn_public_seam_secret_tok_7788";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(
+        api_key,
+        secret_tok_marker,
+    )));
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+
+    let prov = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "cloud".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(api_key.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: Some(sentinel_ssh.to_string_lossy().into_owned()),
+        worker_bin: Some(worker_elf),
+    })
+    .unwrap();
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "d1d2d3d4d5d60000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            },
+            resources: ResourceSpec::default(),
+            force_rebuild: false,
+            no_cache: false,
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "wt-dtn-sentinel".to_string(),
+            worktree_path: "/tmp/wt-dtn-sentinel".to_string(),
+            repo_id: "repo-dtn-sentinel".to_string(),
+            repo_slug: "repo-dtn-sentinel".to_string(),
+            lock_hash: String::new(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Malicious tokens returned by `/ssh-access` must be rejected WITHOUT echoing the token
+    //    in Display or Debug and WITHOUT executing the sentinel `ssh` binary.
+    for bad_token in [
+        format!("{secret_tok_marker}\nProxyCommand id"),
+        format!("-o{secret_tok_marker}"),
+        format!("={secret_tok_marker}"),
+        format!("{secret_tok_marker}@evil"),
+        format!("{secret_tok_marker}%n"),
+        format!("{secret_tok_marker} extra"),
+    ] {
+        {
+            let mut st = state.lock().unwrap();
+            st.ssh_token = bad_token;
+            st.ssh_command_override =
+                Some("ssh -p 2222 cleanuser@ssh.mock.daytona.local".to_string());
+        }
+        let err = prov
+            .open_worker_stream(&sb.id)
+            .await
+            .err()
+            .expect("DaytonaProvider::open_worker_stream must reject malicious SSH token");
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        assert!(
+            !disp.contains(secret_tok_marker) && !dbg.contains(secret_tok_marker),
+            "rejected Daytona SSH token leaked via public seam: disp={disp} dbg={dbg}"
+        );
+    }
+
+    // 2. Malformed or hostile `sshCommand` values embedding the token must fail closed without
+    //    falling back, without leaking the token, and without executing sentinel `ssh`.
+    for bad_cmd in [
+        format!("ssh -p 0 {secret_tok_marker}@ssh.mock.daytona.local"),
+        format!("ssh -p abc {secret_tok_marker}@ssh.mock.daytona.local"),
+        format!("ssh {secret_tok_marker}@-oProxyCommand=id"),
+        format!("ssh {secret_tok_marker}@host1@host2"),
+        format!("ssh {secret_tok_marker}@ssh.mock.daytona.local\nProxyCommand id"),
+        format!("malformed-cmd-{secret_tok_marker}"),
+    ] {
+        {
+            let mut st = state.lock().unwrap();
+            st.ssh_token = secret_tok_marker.to_string();
+            st.ssh_command_override = Some(bad_cmd);
+        }
+        let err = prov
+            .open_worker_stream(&sb.id)
+            .await
+            .err()
+            .expect("DaytonaProvider::open_worker_stream must reject malicious sshCommand");
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        assert!(
+            !disp.contains(secret_tok_marker) && !dbg.contains(secret_tok_marker),
+            "Daytona sshCommand token leaked via public seam: disp={disp} dbg={dbg}"
+        );
+    }
+
+    assert!(
+        !sentinel_marker.exists(),
+        "Daytona sentinel ssh binary must NEVER be executed for rejected inputs"
+    );
 
     srv.abort();
 }
