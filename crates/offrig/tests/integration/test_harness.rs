@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::common::{
     MACOS_MAX_SUN_PATH_BYTES, SocketTempDir, assert_unix_socket_path_fits, offrigd_bin,
-    resolve_offrigd_build_layout,
+    resolve_offrigd_build_layout_for_host,
 };
 
 #[test]
@@ -67,10 +67,15 @@ fn socket_temp_dir_is_compact_and_cleans_up_on_drop() {
 }
 
 #[test]
-fn offrigd_layout_handles_profiles_and_target_triples() {
+fn offrigd_layout_handles_profiles_preexisting_target_dirs_and_target_triples() {
     let tmp = SocketTempDir::new();
-    let target_root = tmp.path().join("custom-target");
-    fs::create_dir_all(&target_root).unwrap();
+    let workspace = tmp.path().join("ws");
+    let target_root = workspace.join("target");
+    let nested_preexisting = target_root.join("sub");
+    let mktemp_target = tmp.path().join("preexisting-mktemp");
+    fs::create_dir_all(&nested_preexisting).unwrap();
+    fs::create_dir_all(&mktemp_target).unwrap();
+    // Parent `target/` has CACHEDIR.TAG, while pre-existing `target/sub` and `mktemp_target` do not.
     fs::write(
         target_root.join("CACHEDIR.TAG"),
         "Signature: 8a477f597d28d172789f06886806bc55\n",
@@ -80,7 +85,14 @@ fn offrigd_layout_handles_profiles_and_target_triples() {
     let exe_name = format!("offrig{}", std::env::consts::EXE_SUFFIX);
     let worker_name = format!("offrigd{}", std::env::consts::EXE_SUFFIX);
 
-    let debug_layout = resolve_offrigd_build_layout(&target_root.join("debug").join(&exe_name));
+    let debug_layout = resolve_offrigd_build_layout_for_host(
+        &target_root.join("debug").join(&exe_name),
+        None,
+        &workspace,
+        Some(&workspace),
+        "aarch64",
+        "macos",
+    );
     assert_eq!(debug_layout.target_dir, target_root);
     assert_eq!(debug_layout.profile, "debug");
     assert_eq!(debug_layout.target_triple, None);
@@ -89,29 +101,88 @@ fn offrigd_layout_handles_profiles_and_target_triples() {
         target_root.join("debug").join(&worker_name)
     );
 
-    let release_layout = resolve_offrigd_build_layout(&target_root.join("release").join(&exe_name));
+    let release_layout = resolve_offrigd_build_layout_for_host(
+        &target_root.join("release").join(&exe_name),
+        None,
+        &workspace,
+        Some(&workspace),
+        "aarch64",
+        "macos",
+    );
     assert_eq!(release_layout.target_dir, target_root);
     assert_eq!(release_layout.profile, "release");
     assert_eq!(release_layout.target_triple, None);
 
-    let triple_layout = resolve_offrigd_build_layout(
-        &target_root
+    // Pre-existing nested `CARGO_TARGET_DIR=target/sub` must NOT be misclassified as `--target sub`.
+    let nested_layout = resolve_offrigd_build_layout_for_host(
+        &nested_preexisting.join("debug").join(&exe_name),
+        Some(Path::new("target/sub")),
+        &workspace,
+        Some(&workspace),
+        "aarch64",
+        "macos",
+    );
+    assert_eq!(nested_layout.target_dir, nested_preexisting);
+    assert_eq!(nested_layout.profile, "debug");
+    assert_eq!(nested_layout.target_triple, None);
+
+    // Pre-existing nested dir even without CARGO_TARGET_DIR env (e.g. `.cargo/config.toml`)
+    // must still not be misclassified as a target triple.
+    let nested_config_layout = resolve_offrigd_build_layout_for_host(
+        &nested_preexisting.join("debug").join(&exe_name),
+        None,
+        &workspace,
+        Some(&workspace),
+        "aarch64",
+        "macos",
+    );
+    assert_eq!(nested_config_layout.target_dir, nested_preexisting);
+    assert_eq!(nested_config_layout.target_triple, None);
+
+    // Pre-existing `CARGO_TARGET_DIR=$(mktemp -d)` with `--target <triple>` (no CACHEDIR.TAG)
+    // must extract `target_dir` and `target_triple` accurately.
+    let mktemp_triple_layout = resolve_offrigd_build_layout_for_host(
+        &mktemp_target
             .join("aarch64-apple-darwin")
             .join("custom-prof")
             .join(&exe_name),
+        Some(&mktemp_target),
+        &workspace,
+        Some(&workspace),
+        "aarch64",
+        "macos",
     );
-    assert_eq!(triple_layout.target_dir, target_root);
-    assert_eq!(triple_layout.profile, "custom-prof");
+    assert_eq!(mktemp_triple_layout.target_dir, mktemp_target);
+    assert_eq!(mktemp_triple_layout.profile, "custom-prof");
     assert_eq!(
-        triple_layout.target_triple.as_deref(),
+        mktemp_triple_layout.target_triple.as_deref(),
         Some("aarch64-apple-darwin")
     );
     assert_eq!(
-        triple_layout.expected_bin,
-        target_root
+        mktemp_triple_layout.expected_bin,
+        mktemp_target
             .join("aarch64-apple-darwin")
             .join("custom-prof")
             .join(&worker_name)
+    );
+
+    // Unset CARGO_TARGET_DIR (e.g. `.cargo/config.toml` `build.target-dir` + `build.target`)
+    // without CACHEDIR.TAG still recognizes a host target triple.
+    let config_triple_layout = resolve_offrigd_build_layout_for_host(
+        &mktemp_target
+            .join("x86_64-unknown-linux-gnu")
+            .join("debug")
+            .join(&exe_name),
+        None,
+        &workspace,
+        Some(&workspace),
+        "x86_64",
+        "linux",
+    );
+    assert_eq!(config_triple_layout.target_dir, mktemp_target);
+    assert_eq!(
+        config_triple_layout.target_triple.as_deref(),
+        Some("x86_64-unknown-linux-gnu")
     );
 }
 

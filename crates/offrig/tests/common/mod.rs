@@ -20,7 +20,59 @@ pub(crate) struct OffrigdBuildLayout {
     pub(crate) target_triple: Option<String>,
 }
 
-pub(crate) fn resolve_offrigd_build_layout(offrig_exe: &Path) -> OffrigdBuildLayout {
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn looks_like_target_triple(name: &str, host_arch: &str, host_os: &str) -> bool {
+    let mut parts = name.split('-');
+    let Some(arch) = parts.next() else {
+        return false;
+    };
+    if arch != host_arch {
+        return false;
+    }
+    let rest: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+    if rest.len() < 2 {
+        return false;
+    }
+    let expected_os_token = match host_os {
+        "macos" => "darwin",
+        other => other,
+    };
+    rest.contains(&expected_os_token)
+}
+
+pub(crate) fn resolve_offrigd_build_layout(
+    offrig_exe: &Path,
+    env_target_dir: Option<&Path>,
+    workspace_root: &Path,
+    current_dir: Option<&Path>,
+) -> OffrigdBuildLayout {
+    resolve_offrigd_build_layout_for_host(
+        offrig_exe,
+        env_target_dir,
+        workspace_root,
+        current_dir,
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    )
+}
+
+pub(crate) fn resolve_offrigd_build_layout_for_host(
+    offrig_exe: &Path,
+    env_target_dir: Option<&Path>,
+    workspace_root: &Path,
+    current_dir: Option<&Path>,
+    host_arch: &str,
+    host_os: &str,
+) -> OffrigdBuildLayout {
     let profile_dir = offrig_exe
         .parent()
         .expect("CARGO_BIN_EXE_offrig must have a parent profile directory");
@@ -35,17 +87,38 @@ pub(crate) fn resolve_offrigd_build_layout(offrig_exe: &Path) -> OffrigdBuildLay
         .parent()
         .expect("profile directory must have a parent target directory");
 
-    let looks_like_target_root =
-        |dir: &Path| dir.join("CACHEDIR.TAG").is_file() || dir.join(".rustc_info.json").is_file();
+    let mut env_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(raw_td) = env_target_dir {
+        if raw_td.is_absolute() {
+            env_candidates.push(raw_td.to_path_buf());
+        } else {
+            if let Some(cwd) = current_dir {
+                env_candidates.push(cwd.join(raw_td));
+            }
+            env_candidates.push(workspace_root.join(raw_td));
+        }
+    }
 
-    let (target_dir, target_triple) = if looks_like_target_root(parent1) {
+    let (target_dir, target_triple) = if env_candidates
+        .iter()
+        .any(|c| paths_refer_to_same_dir(parent1, c))
+    {
         (parent1.to_path_buf(), None)
-    } else if let Some(parent2) = parent1.parent().filter(|p| looks_like_target_root(p)) {
+    } else if let Some(parent2) = parent1.parent().filter(|p2| {
+        env_candidates
+            .iter()
+            .any(|c| paths_refer_to_same_dir(p2, c))
+    }) {
         let triple = parent1
             .file_name()
             .and_then(|s| s.to_str())
             .map(str::to_owned);
         (parent2.to_path_buf(), triple)
+    } else if let Some((parent2, triple)) = parent1.parent().and_then(|p2| {
+        let name = parent1.file_name().and_then(|s| s.to_str())?;
+        looks_like_target_triple(name, host_arch, host_os).then(|| (p2, name.to_string()))
+    }) {
+        (parent2.to_path_buf(), Some(triple))
     } else {
         (parent1.to_path_buf(), None)
     };
@@ -71,12 +144,19 @@ pub fn offrigd_bin() -> PathBuf {
     BUILT
         .get_or_init(|| {
             let offrig_exe = PathBuf::from(env!("CARGO_BIN_EXE_offrig"));
-            let layout = resolve_offrigd_build_layout(&offrig_exe);
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let workspace_root = manifest_dir
                 .parent()
                 .and_then(Path::parent)
                 .expect("crates/offrig must live two levels under workspace root");
+            let env_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+            let current_dir = std::env::current_dir().ok();
+            let layout = resolve_offrigd_build_layout(
+                &offrig_exe,
+                env_target_dir.as_deref(),
+                workspace_root,
+                current_dir.as_deref(),
+            );
 
             let mut cmd = Command::new(env!("CARGO"));
             cmd.args([
