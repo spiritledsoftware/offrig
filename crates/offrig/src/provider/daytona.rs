@@ -2862,12 +2862,18 @@ fn parse_host_port_from_url_or_host(raw: &str) -> Option<(String, u16)> {
     if trimmed.is_empty() || trimmed.contains(' ') {
         return None;
     }
-    let stripped = trimmed
+    let authority = if let Some(stripped) = trimmed
         .strip_prefix("ssh://")
         .or_else(|| trimmed.strip_prefix("https://"))
         .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let authority = stripped.split('/').next()?;
+    {
+        stripped.split('/').next()?
+    } else {
+        if trimmed.contains('/') {
+            return None;
+        }
+        trimmed
+    };
     if authority.is_empty() {
         return None;
     }

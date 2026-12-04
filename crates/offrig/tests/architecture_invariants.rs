@@ -940,63 +940,70 @@ fn is_fn_signature_start(trimmed: &str) -> bool {
 }
 
 /// Given a line index inside `struct_lines` (comments and string bodies blanked),
-/// return `(fn_start, fn_end)` inclusive for the enclosing Rust function.
+/// return `(fn_start, fn_end)` inclusive for the innermost enclosing Rust function
+/// whose closing brace is at or after `target_idx`.
 fn enclosing_fn_range(struct_lines: &[&str], target_idx: usize) -> Option<(usize, usize)> {
-    let mut fn_start = None;
-    for i in (0..=target_idx).rev() {
-        if is_fn_signature_start(struct_lines[i].trim()) {
-            fn_start = Some(i);
-            break;
+    for start in (0..=target_idx).rev() {
+        if !is_fn_signature_start(struct_lines[start].trim()) {
+            continue;
         }
-    }
-    let start = fn_start?;
-    let mut depth = 0usize;
-    let mut opened = false;
-    for (i, line) in struct_lines.iter().enumerate().skip(start) {
-        let opens = line.bytes().filter(|&b| b == b'{').count();
-        let closes = line.bytes().filter(|&b| b == b'}').count();
-        if opens > 0 {
-            opened = true;
-        }
-        depth = depth.saturating_add(opens);
-        if opened {
-            if depth <= closes {
-                return Some((start, i));
+        let mut depth = 0usize;
+        let mut opened = false;
+        let mut end = struct_lines.len().saturating_sub(1);
+        for (i, line) in struct_lines.iter().enumerate().skip(start) {
+            let opens = line.bytes().filter(|&b| b == b'{').count();
+            let closes = line.bytes().filter(|&b| b == b'}').count();
+            if opens > 0 {
+                opened = true;
             }
-            depth -= closes;
-        }
-    }
-    Some((start, struct_lines.len().saturating_sub(1)))
-}
-
-fn extract_command_new_arg(str_lines: &[&str], idx: usize) -> String {
-    let mut joined = String::new();
-    for line in str_lines.iter().skip(idx).take(3) {
-        joined.push_str(line);
-        joined.push(' ');
-    }
-    let Some((_, after)) = joined.split_once("Command::new(") else {
-        return String::new();
-    };
-    let mut depth = 1usize;
-    let mut out = String::new();
-    for ch in after.chars() {
-        match ch {
-            '(' => {
-                depth += 1;
-                out.push(ch);
-            }
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
+            depth = depth.saturating_add(opens);
+            if opened {
+                if depth <= closes {
+                    end = i;
                     break;
                 }
-                out.push(ch);
+                depth -= closes;
             }
-            _ => out.push(ch),
+        }
+        if end >= target_idx {
+            return Some((start, end));
         }
     }
-    out.trim().to_string()
+    None
+}
+
+fn extract_command_new_args_on_line(str_lines: &[&str], idx: usize) -> Vec<String> {
+    let line = str_lines[idx];
+    let mut tail = String::new();
+    for extra in str_lines.iter().skip(idx + 1).take(2) {
+        tail.push(' ');
+        tail.push_str(extra);
+    }
+    let mut results = Vec::new();
+    for (pos, _) in line.match_indices("Command::new(") {
+        let after_start = pos + "Command::new(".len();
+        let combined = format!("{}{}", &line[after_start..], tail);
+        let mut depth = 1usize;
+        let mut out = String::new();
+        for ch in combined.chars() {
+            match ch {
+                '(' => {
+                    depth += 1;
+                    out.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        results.push(out.trim().to_string());
+    }
+    results
 }
 
 fn snippet_passes_ssh_double_dash(snippet: &str) -> bool {
@@ -1008,7 +1015,7 @@ fn snippet_passes_ssh_double_dash(snippet: &str) -> bool {
 }
 
 /// Audit a single provider source file for SSH `Command::new(` separator guards, forbidden
-/// `Command` import aliases, and SSH config/known_hosts validator invariants.
+/// `Command` import aliases, and function-scoped SSH config/known_hosts validator invariants.
 /// Returns `Ok(true)` if the file spawns remote `ssh`, `Ok(false)` otherwise, or `Err(reason)`.
 fn audit_provider_ssh_source(file_name: &str, raw_src: &str) -> Result<bool, String> {
     let prod_structural = strip_comments_and_cfg_test(raw_src);
@@ -1028,96 +1035,148 @@ fn audit_provider_ssh_source(file_name: &str, raw_src: &str) -> Result<bool, Str
     let mut spawns_remote_ssh = false;
 
     for (idx, line) in struct_lines.iter().enumerate() {
-        if !line.contains("Command::new(") {
+        let cmd_count = line.matches("Command::new(").count();
+        if cmd_count == 0 {
             continue;
         }
-        let arg = extract_command_new_arg(&str_lines, idx);
+        let args_on_line = extract_command_new_args_on_line(&str_lines, idx);
         let (fn_start, fn_end) = enclosing_fn_range(&struct_lines, idx).ok_or_else(|| {
             format!(
-                "`{file_name}` has `Command::new({arg})` outside any function body (line {})",
+                "`{file_name}` has `Command::new(...)` outside any function body (line {})",
                 idx + 1
             )
         })?;
         let fn_header = struct_lines[fn_start].trim();
+        let fn_struct_body = struct_lines[fn_start..=fn_end].join("\n");
 
-        // Allow ssh-keygen binary invocations.
-        if arg.contains("keygen") {
-            continue;
-        }
+        let before_slice_start = struct_lines[fn_start..idx]
+            .iter()
+            .rposition(|l| l.contains("Command::new("))
+            .map(|rel| fn_start + rel + 1)
+            .unwrap_or(fn_start);
+        // Inspect structural lines (string bodies blanked) so literals cannot spoof builder calls.
+        let before_call_struct = struct_lines[before_slice_start..=idx].join("\n");
+        let next_cmd_offset = struct_lines[idx + 1..fn_end + 1]
+            .iter()
+            .position(|l| l.contains("Command::new("))
+            .map(|rel| idx + 1 + rel)
+            .unwrap_or(fn_end + 1);
+        let call_block = str_lines[idx..next_cmd_offset].join("\n");
+        let call_block_struct = struct_lines[idx..next_cmd_offset].join("\n");
 
-        // Allow explicit `ssh -V` version check in `check_ssh_binary`.
-        if arg.contains("ssh") {
-            let after_call = str_lines[idx..=fn_end].join("\n");
-            if fn_header.contains("fn check_ssh_binary") && after_call.contains(".arg(\"-V\")") {
+        for arg in args_on_line {
+            // Allow ssh-keygen binary invocations.
+            if arg.contains("keygen") {
                 continue;
             }
 
-            spawns_remote_ssh = true;
+            // Allow explicit `ssh -V` version check in `check_ssh_binary` (scoped to this call).
+            if arg.contains("ssh") {
+                if fn_header.contains("fn check_ssh_binary(")
+                    && cmd_count == 1
+                    && call_block.contains(".arg(\"-V\")")
+                {
+                    continue;
+                }
 
-            // Remote `ssh` invocation must either pass `"--"` directly in the command chain
-            // or construct its argv via `build_ssh_exec_args` / `build_ssh_tunnel_args` in the
-            // same function (without another `Command::new(` in between).
-            let before_slice_start = struct_lines[fn_start..idx]
-                .iter()
-                .rposition(|l| l.contains("Command::new("))
-                .map(|rel| fn_start + rel + 1)
-                .unwrap_or(fn_start);
-            let before_call = str_lines[before_slice_start..=idx].join("\n");
-            let next_cmd_offset = struct_lines[idx + 1..=fn_end]
-                .iter()
-                .position(|l| l.contains("Command::new("))
-                .map(|rel| idx + 1 + rel)
-                .unwrap_or(fn_end + 1);
-            let call_block = str_lines[idx..next_cmd_offset].join("\n");
+                spawns_remote_ssh = true;
 
-            let uses_guarded_builder = before_call.contains("build_ssh_exec_args(")
-                || before_call.contains("build_ssh_tunnel_args(");
-            let passes_separator = snippet_passes_ssh_double_dash(&call_block);
+                // Remote `ssh` invocation must either pass `"--"` directly in the command chain
+                // or construct its argv via `build_ssh_exec_args` / `build_ssh_tunnel_args` in the
+                // same function and pass it via `.args(`.
+                let uses_guarded_builder = (before_call_struct.contains("build_ssh_exec_args(")
+                    || before_call_struct.contains("build_ssh_tunnel_args("))
+                    && call_block_struct.contains(".args(");
+                let passes_separator = snippet_passes_ssh_double_dash(&call_block);
 
-            if !uses_guarded_builder && !passes_separator {
-                return Err(format!(
-                    "`{file_name}` `{fn_header}` spawns `Command::new({arg})` without passing `--` or calling `build_ssh_exec_args`/`build_ssh_tunnel_args`"
-                ));
+                if !uses_guarded_builder && !passes_separator {
+                    return Err(format!(
+                        "`{file_name}` `{fn_header}` spawns `Command::new({arg})` without passing `--` or calling `build_ssh_exec_args`/`build_ssh_tunnel_args`"
+                    ));
+                }
+
+                // CLI-arg SSH spawns formatting `user@host` must validate both halves in the same function.
+                if call_block.contains("{}@{}")
+                    && (!fn_struct_body.contains("validate_ssh_user(")
+                        || !fn_struct_body.contains("validate_ssh_hostname("))
+                {
+                    return Err(format!(
+                        "`{file_name}` `{fn_header}` passes formatted `user@host` to `ssh` without calling `validate_ssh_user` and `validate_ssh_hostname`"
+                    ));
+                }
+                continue;
             }
+
+            return Err(format!(
+                "`{file_name}` `{fn_header}` has unexpected production `Command::new({arg})`"
+            ));
+        }
+    }
+
+    // Function-scoped verification: every function writing SSH config directives or known_hosts
+    // content must call the corresponding shared redaction-safe validators in that same function.
+    for (idx, line) in str_lines.iter().enumerate() {
+        let writes_hostname = line.contains("HostName ") || line.contains("HostName=");
+        let writes_user = line.contains("User ") || line.contains("User=");
+        let writes_cfg_path = line.contains("IdentityFile ")
+            || line.contains("IdentityFile=")
+            || line.contains("UserKnownHostsFile ")
+            || line.contains("UserKnownHostsFile=");
+        let mentions_known_hosts = line.contains("known_hosts");
+
+        if !writes_hostname && !writes_user && !writes_cfg_path && !mentions_known_hosts {
             continue;
         }
+        let Some((fn_start, fn_end)) = enclosing_fn_range(&struct_lines, idx) else {
+            continue;
+        };
+        let fn_header = struct_lines[fn_start].trim();
+        let fn_struct_body = struct_lines[fn_start..=fn_end].join("\n");
 
-        return Err(format!(
-            "`{file_name}` `{fn_header}` has unexpected production `Command::new({arg})`"
-        ));
-    }
-
-    // Verify SSH config & known_hosts writers call the shared redaction-safe validators.
-    let writes_ssh_config =
-        prod_with_strings.contains("HostName ") || prod_with_strings.contains("User ");
-    if writes_ssh_config {
-        if !prod_structural.contains("validate_ssh_hostname(") {
+        if writes_hostname && !fn_struct_body.contains("validate_ssh_hostname(") {
             return Err(format!(
-                "`{file_name}` writes SSH config (`HostName `/`User `) without calling `validate_ssh_hostname`"
+                "`{file_name}` `{fn_header}` writes `HostName` without calling `validate_ssh_hostname` in that function"
             ));
         }
-        if !prod_structural.contains("validate_ssh_user(") {
+        if writes_user && !fn_struct_body.contains("validate_ssh_user(") {
             return Err(format!(
-                "`{file_name}` writes SSH config (`HostName `/`User `) without calling `validate_ssh_user`"
+                "`{file_name}` `{fn_header}` writes `User` without calling `validate_ssh_user` in that function"
             ));
         }
-    }
-    if (prod_with_strings.contains("IdentityFile ")
-        || prod_with_strings.contains("UserKnownHostsFile ")
-        || prod_with_strings.contains("UserKnownHostsFile="))
-        && !prod_structural.contains("validate_ssh_config_path(")
-    {
-        return Err(format!(
-            "`{file_name}` writes `IdentityFile`/`UserKnownHostsFile` without calling `validate_ssh_config_path`"
-        ));
-    }
-    if prod_with_strings.contains("known_hosts")
-        && (prod_with_strings.contains("{host_key}") || prod_with_strings.contains("kh_entry"))
-        && !prod_structural.contains("validate_ssh_known_hosts_key(")
-    {
-        return Err(format!(
-            "`{file_name}` formats `known_hosts` entries without calling `validate_ssh_known_hosts_key`"
-        ));
+        if writes_cfg_path && !fn_struct_body.contains("validate_ssh_config_path(") {
+            return Err(format!(
+                "`{file_name}` `{fn_header}` writes `IdentityFile`/`UserKnownHostsFile` without calling `validate_ssh_config_path` in that function"
+            ));
+        }
+        if mentions_known_hosts {
+            let writes_file_content = fn_struct_body.contains("write_private_file(")
+                || fn_struct_body.contains("fs::write(")
+                || fn_struct_body.contains(".write_all(")
+                || fn_struct_body.contains("writeln!(")
+                || fn_struct_body.contains("write!(");
+            // Exclude functions that only write an ssh_config referencing known_hosts without
+            // formatting/writing known_hosts content (checked by `UserKnownHostsFile` above),
+            // while catching any function writing formatted content to a known_hosts file.
+            let writes_known_hosts_file = writes_file_content
+                && (fn_struct_body.contains("known_hosts")
+                    && (fn_struct_body.contains("write_private_file(&known_hosts")
+                        || fn_struct_body.contains("fs::write(&known_hosts")
+                        || fn_struct_body.contains("fs::write(known_hosts")
+                        || fn_struct_body.contains("write_private_file(known_hosts")
+                        || (fn_struct_body.contains(".write_all(")
+                            && !writes_hostname
+                            && !writes_user)
+                        || ((fn_struct_body.contains("writeln!(")
+                            || fn_struct_body.contains("write!("))
+                            && !writes_hostname
+                            && !writes_user)));
+            if writes_known_hosts_file && !fn_struct_body.contains("validate_ssh_known_hosts_key(")
+            {
+                return Err(format!(
+                    "`{file_name}` `{fn_header}` writes `known_hosts` content without calling `validate_ssh_known_hosts_key` in that function"
+                ));
+            }
+        }
     }
 
     Ok(spawns_remote_ssh)
@@ -1150,7 +1209,7 @@ fn ssh_providers_enforce_double_dash_separator_and_config_validators() {
             discovered_ssh_files.insert(rel.clone());
         }
 
-        // Verify the shared arg builders in `ssh.rs` themselves enforce `--` and `validate_ssh_host`.
+        // Verify the shared arg builders in `ssh.rs` themselves enforce `--` and validators.
         if rel == "ssh.rs" {
             let prod_structural = strip_comments_and_cfg_test(&raw);
             let prod_with_strings = strip_comments_and_cfg_test_preserving_strings(&raw);
@@ -1162,15 +1221,22 @@ fn ssh_providers_enforce_double_dash_separator_and_config_validators() {
                     .position(|l| l.contains(builder))
                     .unwrap_or_else(|| panic!("missing `{builder}` in ssh.rs"));
                 let (start, end) = enclosing_fn_range(&s_lines, idx).unwrap();
-                let body = p_lines[start..=end].join("\n");
+                let body_with_strings = p_lines[start..=end].join("\n");
+                let body_structural = s_lines[start..=end].join("\n");
                 assert!(
-                    body.contains("\"--\""),
+                    body_with_strings.contains("\"--\""),
                     "`{builder}` in ssh.rs must emit `--` separator"
                 );
                 assert!(
-                    body.contains("validate_ssh_host("),
+                    body_structural.contains("validate_ssh_host("),
                     "`{builder}` in ssh.rs must call `validate_ssh_host`"
                 );
+                if builder == "fn build_ssh_tunnel_args" {
+                    assert!(
+                        body_structural.contains("validate_socket_path("),
+                        "`{builder}` in ssh.rs must call `validate_socket_path`"
+                    );
+                }
             }
         }
     }
@@ -1221,17 +1287,59 @@ mod tests {
         )
         .is_err()
     );
+    // Single-line function must not panic and must catch missing `--`.
     assert!(
         audit_provider_ssh_source(
-            "unvalidated_cfg.rs",
-            "fn f(h: &str) { let _ = format!(\"HostName {h}\\n\"); }\n"
+            "single_line.rs",
+            "fn f(ssh_bin: &str, host: &str) { Command::new(ssh_bin).arg(host); }\n"
         )
         .is_err()
     );
+    // String literal mentioning `build_ssh_exec_args(` must not spoof guarded builder detection.
+    assert!(
+        audit_provider_ssh_source(
+            "spoof_builder.rs",
+            "fn f(ssh_bin: &str, host: &str) {\n    let _ = \"build_ssh_exec_args(\";\n    Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Second Command::new on the same line after keygen must still be audited.
+    assert!(
+        audit_provider_ssh_source(
+            "two_cmds_same_line.rs",
+            "fn f(keygen_bin: &str, ssh_bin: &str, host: &str) {\n    let _ = Command::new(keygen_bin); Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Nested helper fn before Command::new must not confuse enclosing_fn_range.
+    assert!(
+        audit_provider_ssh_source(
+            "nested_fn.rs",
+            "fn outer(ssh_bin: &str, host: &str) {\n    fn inner() {}\n    inner();\n    Command::new(ssh_bin).arg(host);\n}\n"
+        )
+        .is_err()
+    );
+    // Another function calling validate_ssh_hostname must not satisfy a different config-writer function.
+    assert!(
+        audit_provider_ssh_source(
+            "split_fn_cfg.rs",
+            "fn other(h: &str) { validate_ssh_hostname(\"h\", h); }\nfn writer(h: &str, u: &str) {\n    validate_ssh_user(\"u\", u);\n    let _ = format!(\"HostName {h}\\nUser {u}\\n\");\n}\n"
+        )
+        .is_err()
+    );
+    // Variable-name-independent known_hosts writer must still require validate_ssh_known_hosts_key.
     assert!(
         audit_provider_ssh_source(
             "unvalidated_kh.rs",
-            "fn f(host: &str, host_key: &str) { let kh_entry = format!(\"{host} {host_key}\\n\"); let _ = \"known_hosts\"; let _ = kh_entry; }\n"
+            "fn f(host: &str, pub_key: &str) {\n    let known_hosts_path = std::path::Path::new(\"/tmp/known_hosts\");\n    let _ = fs::write(&known_hosts_path, format!(\"{host} {pub_key}\\n\"));\n}\n"
+        )
+        .is_err()
+    );
+    // CLI-arg `user@host` ssh spawn must call both user and hostname validators in that function.
+    assert!(
+        audit_provider_ssh_source(
+            "unvalidated_cli_dest.rs",
+            "fn f(ssh_bin: &str, user: &str, host: &str) {\n    Command::new(ssh_bin).arg(\"--\").arg(format!(\"{}@{}\", user, host));\n}\n"
         )
         .is_err()
     );

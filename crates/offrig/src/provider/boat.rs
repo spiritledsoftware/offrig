@@ -3454,8 +3454,14 @@ fn parse_host_port(raw: &str) -> Option<(String, u16)> {
     if trimmed.is_empty() || trimmed.contains(' ') {
         return None;
     }
-    let stripped = trimmed.strip_prefix("ssh://").unwrap_or(trimmed);
-    let authority = stripped.split('/').next()?;
+    let authority = if let Some(stripped) = trimmed.strip_prefix("ssh://") {
+        stripped.split('/').next()?
+    } else {
+        if trimmed.contains('/') {
+            return None;
+        }
+        trimmed
+    };
     if authority.is_empty() {
         return None;
     }

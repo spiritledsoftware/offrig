@@ -1748,9 +1748,10 @@ impl InstaVmProvider {
                     ));
                 }
                 let trimmed = s.trim_matches(' ');
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || trimmed.contains(' ') {
                     return Err(ProviderError::Transport(
-                        "invalid InstaVM SSH target: must not be empty".to_string(),
+                        "invalid InstaVM SSH target: must be non-empty without whitespace"
+                            .to_string(),
                     ));
                 }
                 match trimmed.split_once('@') {
@@ -1788,7 +1789,7 @@ impl InstaVmProvider {
             ));
         }
         let known_hosts_str = validate_ssh_config_path("known_hosts path", &auth.known_hosts)?;
-        let known_hosts_opt = if known_hosts_str.contains(' ') {
+        let known_hosts_opt = if known_hosts_str.contains([' ', '\'']) {
             format!("UserKnownHostsFile=\"{known_hosts_str}\"")
         } else {
             format!("UserKnownHostsFile={known_hosts_str}")
