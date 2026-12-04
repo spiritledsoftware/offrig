@@ -347,6 +347,14 @@ export class RegistryDO {
           const inUse = this.countSandboxesReferencingSnapshot(dup.id);
           if (inUse === 0) {
             this.ctx.storage.sql.exec(`DELETE FROM snapshots WHERE id = ?`, dup.id);
+          } else {
+            // Preserve the row while active Sandboxes still reference it, but release the
+            // logical Saved Snapshot name and tag so `listSnapshots(kind: "saved")` and tag
+            // resolution have one unambiguous named entry.
+            this.ctx.storage.sql.exec(
+              `UPDATE snapshots SET name = NULL, tag = id WHERE id = ?`,
+              dup.id,
+            );
           }
         }
       }
@@ -653,7 +661,7 @@ export class RegistryDO {
     const out: SandboxRecord[] = [];
     for (const row of rows) {
       const sb = rowToSandbox(row);
-      if (!filter.include_ephemeral && sb.kind !== "sandbox") {
+      if (!filter.include_ephemeral && !filter.kind && sb.kind !== "sandbox") {
         continue;
       }
       if (filter.kind && sb.kind !== filter.kind) {
