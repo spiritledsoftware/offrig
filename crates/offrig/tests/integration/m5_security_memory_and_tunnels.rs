@@ -12,11 +12,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::common::{SocketTempDir, assert_unix_socket_path_fits, offrigd_bin};
 
 use async_trait::async_trait;
 use offrig::cli::{
@@ -57,61 +59,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-static TEST_NONCE: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let n = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!(
-            "/tmp/offrig-m5-{prefix}-{}-{ts}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn offrigd_bin() -> PathBuf {
-    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| workspace_root.join("target"));
-            let bin = target_dir
-                .join("debug")
-                .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-            if bin.is_file() {
-                return bin;
-            }
-            let status = std::process::Command::new("cargo")
-                .args(["build", "--quiet", "-p", "offrigd", "--bin", "offrigd"])
-                .current_dir(workspace_root)
-                .status()
-                .expect("build offrigd");
-            assert!(status.success(), "cargo build -p offrigd failed");
-            assert!(bin.exists(), "expected offrigd at {}", bin.display());
-            bin
-        })
-        .clone()
-}
-
 fn base_run_args() -> RunArgs {
     RunArgs {
         rig: Some("local".to_string()),
@@ -142,8 +89,10 @@ fn non_interactive_io() -> RunIoConfig {
 }
 
 fn make_daemon_config(dir: &Path, digest: &str) -> DaemonConfig {
+    let sock = dir.join("daemon.sock");
+    assert_unix_socket_path_fits(&sock);
     DaemonConfig {
-        paths: DaemonPaths::from_socket_path(dir.join("daemon.sock")),
+        paths: DaemonPaths::from_socket_path(sock),
         idle_timeout: Duration::from_secs(60),
         start_timeout: Duration::from_secs(5),
         max_watches: 32,
@@ -251,9 +200,9 @@ async fn wait_for_active_tunnels(dcfg: &DaemonConfig, expected: usize, timeout: 
 
 #[tokio::test]
 async fn m5_config_layering_secrets_git_memory_guard_hold_cap_and_cli_validation() {
-    let tmp = TempDir::new("config");
-    let user_cfg = tmp.path.join("user-config.toml");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let user_cfg = tmp.path().join("user-config.toml");
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
 
     fs::write(
@@ -359,7 +308,7 @@ memory_guard_soft_pct = 88
     assert_eq!(cfg_zero_cap.effective_hold_cap_minutes(&local_rig), 12);
 
     // Checked-in `offrig.toml` cannot define `[secrets.*]` or `[git]`.
-    let bad_repo = tmp.path.join("bad-repo");
+    let bad_repo = tmp.path().join("bad-repo");
     fs::create_dir_all(&bad_repo).unwrap();
     fs::write(
         bad_repo.join("offrig.toml"),
@@ -370,7 +319,7 @@ memory_guard_soft_pct = 88
     assert!(err.to_string().contains("offrig.local.toml") || err.to_string().contains("secrets"));
 
     // Invalid memory-guard thresholds fail fast (`soft_pct >= hard_pct` and `hard_min > soft_min`).
-    let bad_mg = tmp.path.join("bad-mg");
+    let bad_mg = tmp.path().join("bad-mg");
     fs::create_dir_all(&bad_mg).unwrap();
     fs::write(
         bad_mg.join("offrig.toml"),
@@ -578,11 +527,11 @@ memory_guard_soft_pct = 88
 #[tokio::test]
 async fn m5_secrets_injection_and_pre_snapshot_secret_scan_save_and_deps() {
     let worker = offrigd_bin();
-    let tmp = TempDir::new("secrets-scan");
-    let fake_root = tmp.path.join("fake");
-    let repo = tmp.path.join("repo");
-    let secret_file = tmp.path.join("token.txt");
-    let user_cfg = tmp.path.join("config.toml");
+    let tmp = SocketTempDir::new();
+    let fake_root = tmp.path().join("fake");
+    let repo = tmp.path().join("repo");
+    let secret_file = tmp.path().join("token.txt");
+    let user_cfg = tmp.path().join("config.toml");
     fs::create_dir_all(&repo).unwrap();
 
     let secret_val = "sk_m5_topsecret_value_abcdef123456";
@@ -762,7 +711,7 @@ async fn m5_secrets_injection_and_pre_snapshot_secret_scan_save_and_deps() {
     );
 
     // 6. Layer-1 Deps Snapshot build leaking `[run].secrets` blocks with NO bypass!
-    let deps_repo = tmp.path.join("deps-repo");
+    let deps_repo = tmp.path().join("deps-repo");
     fs::create_dir_all(&deps_repo).unwrap();
     fs::write(deps_repo.join("Cargo.lock"), "# lock v1\n").unwrap();
     fs::write(
@@ -803,10 +752,10 @@ async fn m5_secrets_injection_and_pre_snapshot_secret_scan_save_and_deps() {
 #[tokio::test]
 async fn m5_ephemeral_git_credentials_callback_daemon_and_direct_plus_secret_scan() {
     let worker = offrigd_bin();
-    let tmp = TempDir::new("git-cred");
-    let fake_root = tmp.path.join("fake");
-    let repo = tmp.path.join("repo");
-    let user_cfg = tmp.path.join("config.toml");
+    let tmp = SocketTempDir::new();
+    let fake_root = tmp.path().join("fake");
+    let repo = tmp.path().join("repo");
+    let user_cfg = tmp.path().join("config.toml");
     fs::create_dir_all(&repo).unwrap();
 
     fs::write(&user_cfg, "[git]\ncredential_hosts = [\"github.com\"]\n").unwrap();
@@ -817,7 +766,7 @@ async fn m5_ephemeral_git_credentials_callback_daemon_and_direct_plus_secret_sca
     let layout = WorktreeLayout::discover(&repo).unwrap();
     let provider = Arc::new(FakeProvider::new(worker.clone(), fake_root));
 
-    let dcfg = make_daemon_config(&tmp.path.join("daemon"), "m5-git-cred");
+    let dcfg = make_daemon_config(&tmp.path().join("daemon"), "m5-git-cred");
     let factory = Arc::new(SharedFakeFactory {
         provider: Arc::clone(&provider),
     });
@@ -1135,8 +1084,8 @@ impl ProviderFactory for OomProviderFactory {
 
 #[tokio::test]
 async fn m5_oom_event_streaming_diagnostics_and_writeback_skipped_oom_killed() {
-    let tmp = TempDir::new("oom-wb");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();
     let cfg = ResolvedConfig::load_with_env(&repo, |k| {
@@ -1172,7 +1121,7 @@ async fn m5_oom_event_streaming_diagnostics_and_writeback_skipped_oom_killed() {
     };
     let provider = Arc::new(OomMockProvider { sandbox, snap });
 
-    let dcfg = make_daemon_config(&tmp.path.join("daemon"), "m5-oom");
+    let dcfg = make_daemon_config(&tmp.path().join("daemon"), "m5-oom");
     let server = BoundDaemonServer::bind(
         dcfg.clone(),
         Arc::new(OomProviderFactory {
@@ -1285,9 +1234,9 @@ impl ForwardSink for RecordingForwardSink {
 #[tokio::test]
 async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     let worker = offrigd_bin();
-    let tmp = TempDir::new("tunnels");
-    let fake_root = tmp.path.join("fake");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let fake_root = tmp.path().join("fake");
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
 
     // Bind the real "remote" TCP server (simulating a server inside the Sandbox) and "local" TCP
@@ -1315,7 +1264,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     let layout = WorktreeLayout::discover(&repo).unwrap();
     let provider = Arc::new(FakeProvider::new(worker.clone(), fake_root));
 
-    let dcfg = make_daemon_config(&tmp.path.join("daemon"), "m5-tunnels");
+    let dcfg = make_daemon_config(&tmp.path().join("daemon"), "m5-tunnels");
     let server = BoundDaemonServer::bind(
         dcfg.clone(),
         Arc::new(SharedFakeFactory {
@@ -1630,17 +1579,17 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
 
 #[tokio::test]
 async fn m5_sandbox_reset_forwards_deps_secrets_for_build_and_incremental_update() {
-    let tmp = TempDir::new("reset-deps-sec");
-    let repo = tmp.path.join("repo");
-    let state_root = tmp.path.join("fake-state");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
+    let state_root = tmp.path().join("fake-state");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("Cargo.lock"), "v1\n").unwrap();
 
     // Configure `[deps]` using `[run].secrets` (`PKG_TOKEN` from a local file secret).
-    let secret_file = tmp.path.join("pkg.secret");
+    let secret_file = tmp.path().join("pkg.secret");
     fs::write(&secret_file, "reset_deps_secret_value_777\n").unwrap();
 
-    let user_cfg = tmp.path.join("user-offrig.toml");
+    let user_cfg = tmp.path().join("user-offrig.toml");
     fs::write(
         &user_cfg,
         format!(

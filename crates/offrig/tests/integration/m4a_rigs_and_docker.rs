@@ -9,10 +9,10 @@
 //! - `SandboxKind::Builder` forced to `DockerMode::Off`
 //! - `COMPOSE_PROJECT_NAME=offrig-<wt12>` injection + override precedence (`[run.env]` and `-e`)
 
+use crate::common::{SocketTempDir, assert_unix_socket_path_fits, offrigd_bin};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -39,45 +39,6 @@ use offrig::runner::{
     shell_args_to_run_args, shell_trampoline_argv, sync_pull_with_provider,
 };
 use offrig::sync::WorktreeLayout;
-
-static TMP_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let p =
-            std::env::temp_dir().join(format!("offrig-m4a-{label}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn offrigd_bin() -> PathBuf {
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_offrig"));
-    let sibling = exe
-        .parent()
-        .unwrap()
-        .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
-        return sibling;
-    }
-    let target_debug = exe.parent().unwrap().parent().unwrap();
-    let direct = target_debug.join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if direct.is_file() {
-        return direct;
-    }
-    panic!("offrigd binary not found (run `cargo build -p offrigd` first)");
-}
 
 fn non_interactive_io() -> RunIoConfig {
     RunIoConfig {
@@ -109,8 +70,10 @@ fn base_run_args(rig: &str) -> RunArgs {
 }
 
 fn make_daemon_config(dir: &Path) -> DaemonConfig {
+    let sock = dir.join("daemon.sock");
+    assert_unix_socket_path_fits(&sock);
     DaemonConfig {
-        paths: DaemonPaths::from_socket_path(dir.join("daemon.sock")),
+        paths: DaemonPaths::from_socket_path(sock),
         idle_timeout: Duration::from_secs(60),
         start_timeout: Duration::from_secs(5),
         max_watches: 32,
@@ -188,7 +151,7 @@ impl ProviderFactory for RecordingProviderFactory {
 
 #[tokio::test]
 async fn daemon_routes_multi_rig_reconciles_endpoint_changes_and_invalidates_rig_cache() {
-    let tmp = TempDir::new("daemon-rigs");
+    let tmp = SocketTempDir::new();
     let sock_dir = tmp.path().join("run");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -370,7 +333,7 @@ socket = "/run/user/1000/podman/podman.sock"
 
 #[tokio::test]
 async fn host_docker_adr0005_all_entrypoints_docker_drift_recovery_builder_off_and_compose_env() {
-    let tmp = TempDir::new("nested-docker-policy");
+    let tmp = SocketTempDir::new();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::write(repo.join("Cargo.lock"), "version = 3\n").unwrap();

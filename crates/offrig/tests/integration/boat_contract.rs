@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use crate::common::{SocketTempDir, offrigd_bin};
 
 use offrig::cli::{JsonMode, RigCommand, RigProviderArg, RunArgs, SnapCommand};
 use offrig::commands::rig::run_rig_with_runtime_env;
@@ -65,22 +66,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn build_host_offrigd() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let candidate = workspace_root.join("target/debug/offrigd");
-    if candidate.is_file() {
-        return candidate;
-    }
-    let status = StdCommand::new("cargo")
-        .args(["build", "-p", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("cargo build -p offrigd");
-    assert!(status.success(), "building host offrigd failed");
-    candidate
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -2110,7 +2095,7 @@ async fn boat_idempotency_key_org_header_and_redaction() {
 #[tokio::test]
 async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refusal() {
     let tmp = TempDir::new("ssh-run");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     let expected_fp = write_fake_x86_64_elf(&fake_elf);
     let remote_root = tmp.path.join("remote-vm");
@@ -2291,7 +2276,7 @@ async fn boat_isolated_ssh_real_offrigd_run_writeback_dind_and_host_docker_refus
 #[tokio::test]
 async fn boat_daemon_idle_emits_zero_patches_and_rotates_key_without_restart() {
     let tmp = TempDir::new("daemon-boat");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     let expected_fp = write_fake_x86_64_elf(&fake_elf);
     let remote_root = tmp.path.join("remote-vm");
@@ -2346,14 +2331,9 @@ async fn boat_daemon_idle_emits_zero_patches_and_rotates_key_without_restart() {
         },
     );
 
-    let daemon_dir = tmp.path.join("d");
-    fs::create_dir_all(&daemon_dir).unwrap();
+    let daemon_dir = SocketTempDir::new();
     let dcfg = DaemonConfig {
-        paths: DaemonPaths {
-            socket_path: daemon_dir.join("daemon.sock"),
-            pid_path: daemon_dir.join("daemon.pid"),
-            lock_path: daemon_dir.join("daemon.lock"),
-        },
+        paths: DaemonPaths::from_socket_path(daemon_dir.socket_path("daemon.sock")),
         build_digest: "test-boat-spi1495".to_string(),
         idle_timeout: Duration::from_secs(60),
         start_timeout: Duration::from_secs(10),
@@ -2767,7 +2747,7 @@ async fn boat_rig_cli_add_ls_doctor_and_config_trust_boundary() {
 #[tokio::test]
 async fn boat_daemon_active_run_refreshes_lease_then_stops_when_idle() {
     let tmp = TempDir::new("daemon-lease");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     let expected_fp = write_fake_x86_64_elf(&fake_elf);
     let remote_root = tmp.path.join("remote-vm");
@@ -2832,14 +2812,9 @@ async fn boat_daemon_active_run_refreshes_lease_then_stops_when_idle() {
         },
     );
 
-    let daemon_dir = tmp.path.join("d");
-    fs::create_dir_all(&daemon_dir).unwrap();
+    let daemon_dir = SocketTempDir::new();
     let dcfg = DaemonConfig {
-        paths: DaemonPaths {
-            socket_path: daemon_dir.join("daemon.sock"),
-            pid_path: daemon_dir.join("daemon.pid"),
-            lock_path: daemon_dir.join("daemon.lock"),
-        },
+        paths: DaemonPaths::from_socket_path(daemon_dir.socket_path("daemon.sock")),
         build_digest: "test-boat-lease".to_string(),
         idle_timeout: Duration::from_secs(60),
         start_timeout: Duration::from_secs(10),

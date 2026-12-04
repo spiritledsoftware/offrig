@@ -6,10 +6,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use crate::common::offrigd_bin;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
@@ -62,23 +64,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn build_host_offrigd() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let candidate = workspace_root.join("target/debug/offrigd");
-    if candidate.is_file() {
-        return candidate;
-    }
-    let status = StdCommand::new("cargo")
-        .args(["build", "-p", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("cargo build -p offrigd");
-    assert!(status.success(), "building host offrigd failed");
-    assert!(candidate.is_file(), "expected {}", candidate.display());
-    candidate
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -1413,7 +1398,7 @@ fn make_provider(
 #[tokio::test]
 async fn e2b_end_to_end_run_writeback_cold_to_warm_bootstrap_and_401_refresh() {
     let tmp = TempDir::new("e2e");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     write_fake_x86_64_elf(&fake_elf);
     let remote_root = tmp.path.join("remote");
@@ -1654,7 +1639,7 @@ async fn e2b_end_to_end_run_writeback_cold_to_warm_bootstrap_and_401_refresh() {
 #[tokio::test]
 async fn e2b_snapshots_memory_false_hydration_in_use_delete_and_saved_overwrite() {
     let tmp = TempDir::new("snaps");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     write_fake_x86_64_elf(&fake_elf);
     let server = start_mock_e2b("e2b_snap_key_9999", host_offrigd, tmp.path.join("remote")).await;
@@ -1889,7 +1874,7 @@ async fn e2b_snapshots_memory_false_hydration_in_use_delete_and_saved_overwrite(
 #[tokio::test]
 async fn e2b_pause_connect_409_recovery_lease_refresh_and_should_retry_false() {
     let tmp = TempDir::new("lifecycle");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     write_fake_x86_64_elf(&fake_elf);
     let server = start_mock_e2b("e2b_life_key_7777", host_offrigd, tmp.path.join("remote")).await;
@@ -2007,7 +1992,7 @@ async fn e2b_pause_connect_409_recovery_lease_refresh_and_should_retry_false() {
 #[tokio::test]
 async fn e2b_issue_39_conformance_disk_drift_redaction_and_credential_tag_rotation() {
     let tmp = TempDir::new("conformance");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     write_fake_x86_64_elf(&fake_elf);
     let server = start_mock_e2b("e2b_conf_key_1111", host_offrigd, tmp.path.join("remote")).await;
@@ -2281,7 +2266,7 @@ async fn e2b_issue_39_conformance_disk_drift_redaction_and_credential_tag_rotati
 #[tokio::test]
 async fn e2b_cli_rig_lifecycle_and_idle_minutes_zero_validation() {
     let tmp = TempDir::new("cli-rig");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let server = start_mock_e2b("e2b_cli_secret_5555", host_offrigd, tmp.path.join("remote")).await;
     let cfg_path = tmp.path.join("config.toml");
     let runtime_env = ProviderRuntimeEnv {
@@ -2518,7 +2503,7 @@ async fn e2b_cli_rig_lifecycle_and_idle_minutes_zero_validation() {
 #[tokio::test]
 async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_teardown() {
     let tmp = TempDir::new("regressions");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     write_fake_x86_64_elf(&fake_elf);
     let server = start_mock_e2b("e2b_reg_key_4444", host_offrigd, tmp.path.join("remote")).await;

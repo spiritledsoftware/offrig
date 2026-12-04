@@ -1,6 +1,8 @@
 //! End-to-end loopback HTTP, Local daemon handshake, skill drift, and passive cache
 //! integration tests for `offrig update` (`ADR-0022`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -271,7 +273,8 @@ async fn end_to_end_update_check_apply_fallback_daemon_stop_and_skill_hint() {
     .await;
 
     // Start a real idle Local daemon on a test Unix socket with the OLD digest.
-    let sock_path = tmp.0.join("daemon.sock");
+    let sock_dir = common::SocketTempDir::new();
+    let sock_path = sock_dir.socket_path("daemon.sock");
     let daemon_cfg = DaemonConfig {
         paths: DaemonPaths::from_socket_path(sock_path.clone()),
         idle_timeout: Duration::from_secs(60),
@@ -746,6 +749,7 @@ async fn busy_and_protocol_mismatch_daemons_never_fail_completed_update() {
     })
     .await;
 
+    let sock_dir = common::SocketTempDir::new();
     for (label, welcome, expected_action) in [
         (
             "busy",
@@ -761,7 +765,7 @@ async fn busy_and_protocol_mismatch_daemons_never_fail_completed_update() {
             "restart_required",
         ),
     ] {
-        let sock = tmp.0.join(format!("{label}.sock"));
+        let sock = sock_dir.socket_path(format!("{label}.sock"));
         let listener = UnixListener::bind(&sock).unwrap();
         let welcome_clone = welcome.clone();
         let fake_daemon = tokio::spawn(async move {

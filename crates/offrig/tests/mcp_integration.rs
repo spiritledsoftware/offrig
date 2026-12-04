@@ -2,6 +2,8 @@
 //! redaction/truncation/cancellation/exit-code-matrix, and compiled-binary subprocess smoke
 //! tests for `offrig mcp` and `offrig skill` (`ADR-0021`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -9,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use common::{SocketTempDir, assert_unix_socket_path_fits, offrigd_bin};
 
 use async_trait::async_trait;
 use offrig::config::RigConfig;
@@ -40,58 +43,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "offrig-mcp-int-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn offrig_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
 }
 
-fn offrigd_bin() -> PathBuf {
-    let exe = offrig_bin();
-    let sibling = exe
-        .parent()
-        .unwrap()
-        .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
-        return sibling;
-    }
-    let target_debug = exe.parent().unwrap().parent().unwrap();
-    let direct = target_debug.join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if direct.is_file() {
-        return direct;
-    }
-    panic!(
-        "offrigd binary not found (run `cargo build -p offrigd` first); checked {} and {}",
-        sibling.display(),
-        direct.display()
-    );
-}
-
 fn make_daemon_config(dir: &Path, digest: &str) -> DaemonConfig {
+    let sock = dir.join("daemon.sock");
+    assert_unix_socket_path_fits(&sock);
     DaemonConfig {
-        paths: DaemonPaths::from_socket_path(dir.join("daemon.sock")),
+        paths: DaemonPaths::from_socket_path(sock),
         idle_timeout: Duration::from_secs(60),
         start_timeout: Duration::from_secs(5),
         max_watches: 32,
@@ -213,7 +173,7 @@ fn base_mcp_config(
 
 #[tokio::test]
 async fn protocol_errors_frame_overflow_resync_read_only_and_roots_precedence() {
-    let tmp = TempDir::new("proto");
+    let tmp = SocketTempDir::new();
     let wt_a = tmp.path().join("wt-a");
     let wt_b = tmp.path().join("wt-b");
     fs::create_dir_all(&wt_a).unwrap();
@@ -522,7 +482,7 @@ async fn protocol_errors_frame_overflow_resync_read_only_and_roots_precedence() 
 
 #[tokio::test]
 async fn daemon_and_no_daemon_run_exit_matrix_writeback_redaction_truncation_and_invalidation() {
-    let tmp = TempDir::new("e2e");
+    let tmp = SocketTempDir::new();
     let wt = tmp.path().join("worktree");
     fs::create_dir_all(&wt).unwrap();
     fs::write(wt.join("hello.txt"), "initial\n").unwrap();
@@ -1067,7 +1027,7 @@ async fn daemon_and_no_daemon_run_exit_matrix_writeback_redaction_truncation_and
 
 #[test]
 fn compiled_binary_smoke_test_mcp_and_skill_show() {
-    let tmp = TempDir::new("smoke");
+    let tmp = SocketTempDir::new();
     let iso_home = tmp.path().join("home");
     fs::create_dir_all(&iso_home).unwrap();
 
@@ -1213,7 +1173,7 @@ async fn reserve_distinct_free_ports<const N: usize>() -> [u16; N] {
 
 #[tokio::test]
 async fn ports_reverse_ports_and_no_ports_forwarding() {
-    let tmp = TempDir::new("ports");
+    let tmp = SocketTempDir::new();
     let wt = tmp.path().join("worktree");
     fs::create_dir_all(&wt).unwrap();
     let cfg_path = tmp.path().join("config.toml");
@@ -1626,7 +1586,7 @@ fn make_stub_sandbox(
 
 #[tokio::test]
 async fn oom_intervention_reports_is_error_false_oom_events_and_writeback_skipped() {
-    let tmp = TempDir::new("oom");
+    let tmp = SocketTempDir::new();
     let wt = tmp.path().join("repo");
     fs::create_dir_all(&wt).unwrap();
     fs::write(wt.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();
@@ -1700,7 +1660,7 @@ async fn oom_intervention_reports_is_error_false_oom_events_and_writeback_skippe
 
 #[tokio::test]
 async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_credentials() {
-    let tmp = TempDir::new("redact-deep");
+    let tmp = SocketTempDir::new();
     let wt = tmp.path().join("repo");
     fs::create_dir_all(&wt).unwrap();
     fs::write(wt.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();

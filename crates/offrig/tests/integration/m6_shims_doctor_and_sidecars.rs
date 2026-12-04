@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::common::SocketTempDir;
 use offrig::provider::sidecar::{SIDECAR_MANIFEST_FILENAME, sha256_hex};
 use offrig::shim::{ShimSlotGuard, SlotAcquireOutcome};
 
@@ -253,7 +254,8 @@ min_free_memory_percent = 0
         SlotAcquireOutcome::Acquired(g) => g,
         other => panic!("expected to hold slot 0, got {other:?}"),
     };
-    let daemon_sock = tmp.0.join("daemon.sock");
+    let sock_dir = SocketTempDir::new();
+    let daemon_sock = sock_dir.socket_path("daemon.sock");
 
     let fallback_out = Command::new(&shim_mytool)
         .args(["fallback-ok"])

@@ -1,34 +1,12 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::common::offrigd_bin;
 use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunStart, WorkerSession};
 
 fn offrig_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
-}
-
-fn offrigd_bin() -> PathBuf {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let bin = offrig_bin()
-                .parent()
-                .expect("offrig bin should have parent dir")
-                .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-            if bin.is_file() {
-                return bin;
-            }
-            let status = Command::new(env!("CARGO"))
-                .args(["build", "--quiet", "-p", "offrigd"])
-                .status()
-                .expect("failed to invoke cargo build -p offrigd");
-            assert!(status.success(), "cargo build -p offrigd failed");
-            assert!(bin.exists(), "offrigd binary missing at {}", bin.display());
-            bin
-        })
-        .clone()
 }
 
 #[test]

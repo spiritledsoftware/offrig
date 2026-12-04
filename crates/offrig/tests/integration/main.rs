@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 mod boat_contract;
 mod cloudflare_contract;
 mod daemon_writeback_m3;
@@ -13,3 +16,4 @@ mod m6_shims_doctor_and_sidecars;
 mod modal_contract;
 mod progress_spi_1491;
 mod sync_m3;
+mod test_harness;

@@ -10,9 +10,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::common::offrigd_bin;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
@@ -87,23 +89,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn build_host_offrigd() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let candidate = workspace_root.join("target/debug/offrigd");
-    if candidate.is_file() {
-        return candidate;
-    }
-    let status = StdCommand::new("cargo")
-        .args(["build", "-p", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("cargo build -p offrigd");
-    assert!(status.success(), "building host offrigd failed");
-    assert!(candidate.is_file(), "expected {}", candidate.display());
-    candidate
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -396,7 +381,7 @@ struct MockModalServer {
 
 impl MockModalServer {
     async fn start(root_dir: &Path, token_id: &str, token_secret: &str) -> Self {
-        let host_offrigd = build_host_offrigd();
+        let host_offrigd = offrigd_bin();
         let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let grpc_addr = grpc_listener.local_addr().unwrap();
         let base_url = format!("http://127.0.0.1:{}", grpc_addr.port());
