@@ -106,6 +106,12 @@ struct SyncLockGuard {
     _file: File,
 }
 
+impl Drop for SyncLockGuard {
+    fn drop(&mut self) {
+        let _ = flock(&self._file, FlockOperation::Unlock);
+    }
+}
+
 pub(crate) struct SyncManager {
     workspace_root: PathBuf,
     state_dir: PathBuf,

@@ -692,6 +692,8 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
 
     // 4. Atomic exit-124 conflict refusal: remote edits `a.txt` & `b.txt` and exits 5 while
     //    local edits `a.txt` mid-Run -> exit 124 (precedence over 5), ZERO local mutations!
+    //    Synchronize via two marker files outside the Worktree so the local edit strictly occurs
+    //    after initial delta sync completes and before the remote command exits.
     let DaemonConnectOutcome::Connected { stream, .. } =
         connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
             .await
@@ -699,6 +701,8 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
     else {
         panic!("expected connected");
     };
+    let conflict_started = tmp.path().join("conflict-started");
+    let conflict_proceed = tmp.path().join("conflict-proceed");
     let req_conflict = build_daemon_run_request(
         &rcfg,
         &layout,
@@ -706,16 +710,29 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
         &[
             "sh".to_string(),
             "-c".to_string(),
-            "sleep 0.35; printf 'remote-a' > a.txt; printf 'remote-b' > b.txt; exit 5".to_string(),
+            "printf started > \"$1\"; i=0; while [ ! -f \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; printf 'remote-a' > a.txt; printf 'remote-b' > b.txt; exit 5".to_string(),
+            "_".to_string(),
+            conflict_started.display().to_string(),
+            conflict_proceed.display().to_string(),
         ],
         non_interactive_io(),
         false,
     )
     .unwrap();
     let repo_for_edit = repo.clone();
+    let started_for_edit = conflict_started.clone();
+    let proceed_for_edit = conflict_proceed.clone();
     let local_edit = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_for_edit.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for remote command to start before local conflict edit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         fs::write(repo_for_edit.join("a.txt"), b"local-edit-a").unwrap();
+        fs::write(&proceed_for_edit, b"go").unwrap();
     });
     let res_conflict = run_via_daemon_stream(stream, &args, req_conflict, non_interactive_io())
         .await
@@ -869,6 +886,8 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
     else {
         panic!("expected connected");
     };
+    let ow_started = tmp.path().join("overwrite-started");
+    let ow_proceed = tmp.path().join("overwrite-proceed");
     let req_ow = build_daemon_run_request(
         &rcfg,
         &layout,
@@ -876,16 +895,29 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
         &[
             "sh".to_string(),
             "-c".to_string(),
-            "sleep 0.25; printf 'remote-win' > a.txt".to_string(),
+            "printf started > \"$1\"; i=0; while [ ! -f \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; printf 'remote-win' > a.txt".to_string(),
+            "_".to_string(),
+            ow_started.display().to_string(),
+            ow_proceed.display().to_string(),
         ],
         non_interactive_io(),
         false,
     )
     .unwrap();
     let repo_ow = repo.clone();
+    let started_ow = ow_started.clone();
+    let proceed_ow = ow_proceed.clone();
     let edit_ow = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_ow.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for remote command to start before local overwrite edit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         fs::write(repo_ow.join("a.txt"), b"local-lose").unwrap();
+        fs::write(&proceed_ow, b"go").unwrap();
     });
     let res_ow = run_via_daemon_stream(stream, &ow_args, req_ow, non_interactive_io())
         .await
@@ -1067,14 +1099,15 @@ async fn daemon_client_idle_stop_drains_before_self_exit_and_pushes_supervisor_h
     )
         as Arc<dyn Provider>));
     let mut dcfg = make_daemon_config(&daemon_dir, "idle-stop-digest", 1);
-    dcfg.idle_timeout = Duration::from_millis(120);
+    dcfg.idle_timeout = Duration::from_millis(150);
     let server = BoundDaemonServer::bind(dcfg.clone(), factory)
         .unwrap()
         .expect("bind daemon");
-    // Scale 1 "minute" = 50ms -> idle_minutes=5 => 250ms (> daemon idle_timeout 120ms).
+    // Scale 1 "minute" = 140ms -> idle_minutes=5 => 700ms (> daemon idle_timeout 150ms,
+    // leaving generous headroom around the 250ms mid-window assertion under CI load).
     server
         .pool()
-        .set_client_idle_test_timings(Duration::from_millis(50), Duration::from_millis(20));
+        .set_client_idle_test_timings(Duration::from_millis(140), Duration::from_millis(20));
     let serve_task = tokio::spawn(async move { server.serve().await });
 
     let mut run_args = base_run_args();
@@ -1105,8 +1138,8 @@ async fn daemon_client_idle_stop_drains_before_self_exit_and_pushes_supervisor_h
         "daemon-proxied Run must push idle_minutes + 1 head start"
     );
 
-    // After 160ms (> daemon idle_timeout 120ms, < client idle stop 250ms), daemon must STILL be alive!
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    // After 250ms (> daemon idle_timeout 150ms, << client idle stop 700ms), daemon must STILL be alive!
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
         !serve_task.is_finished(),
         "daemon must stay alive while client-idle-stop slot is armed"

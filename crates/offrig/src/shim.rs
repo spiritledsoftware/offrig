@@ -516,10 +516,11 @@ fn is_would_block(err: Errno) -> bool {
     err == Errno::WOULDBLOCK || err == Errno::AGAIN
 }
 
-/// Kernel-released `flock` slot guard (`O_CLOEXEC` preserved by Rust's `OpenOptions`).
+/// Kernel-released `flock` slot guard (`O_CLOEXEC` preserved by Rust's `OpenOptions`) that
+/// explicitly calls `LOCK_UN` on drop via [`FlockGuard`].
 #[derive(Debug)]
 pub struct ShimSlotGuard {
-    _file: File,
+    _file: crate::update::install::FlockGuard,
     pub slot_index: usize,
 }
 
@@ -568,7 +569,7 @@ impl ShimSlotGuard {
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => {
                     return SlotAcquireOutcome::Acquired(Self {
-                        _file: file,
+                        _file: crate::update::install::FlockGuard::from_locked_file(file),
                         slot_index: idx,
                     });
                 }
@@ -2085,5 +2086,26 @@ mod tests {
             build_shim_daemon_run_request(&cfg, &layout, &run_args, &cmd, io_cfg, false).unwrap();
         assert!(!verbose_req.suppress_progress);
         assert!(!verbose_req.quiet);
+    }
+
+    #[test]
+    fn dropping_slot_guard_unlocks_even_with_duplicated_fd() {
+        let tmp = TempDir::new("flock-dup-fd");
+        let slots = tmp.0.join("slots");
+
+        let g0 = match ShimSlotGuard::try_acquire(&slots, 1) {
+            SlotAcquireOutcome::Acquired(g) => g,
+            other => panic!("expected slot 0, got {other:?}"),
+        };
+        // Simulate a sibling thread's `fork()` transiently duplicating the open file description
+        // before `execve()` closes `O_CLOEXEC` descriptors.
+        let inherited_dup = g0._file.file().try_clone().expect("duplicate slot lock fd");
+        drop(g0);
+
+        match ShimSlotGuard::try_acquire(&slots, 1) {
+            SlotAcquireOutcome::Acquired(reacquired) => assert_eq!(reacquired.slot_index, 0),
+            other => panic!("expected slot 0 reuse after Drop with duplicated fd, got {other:?}"),
+        }
+        drop(inherited_dup);
     }
 }

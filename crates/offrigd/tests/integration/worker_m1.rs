@@ -124,6 +124,26 @@ async fn supervisor_exits_cleanly_on_sigterm() {
     assert!(status.success(), "expected exit 0, got {status:?}");
 }
 
+/// Retry briefly on Linux `ETXTBSY` (`ExecutableFileBusy`), which can occur when a parallel test
+/// thread calls `fork()` while `fs::copy` held a writable descriptor on the target binary.
+fn output_retrying_etxtbsy(cmd: &mut std::process::Command) -> std::process::Output {
+    const MAX_ATTEMPTS: usize = 20;
+    let mut attempt = 0;
+    loop {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed running {cmd:?}: {err}"),
+        }
+    }
+}
+
 #[test]
 fn fingerprint_and_atomic_replace_work() {
     let tmp = TempDir::new("replace");
@@ -132,20 +152,18 @@ fn fingerprint_and_atomic_replace_work() {
     fs::copy(offrigd_bin(), &copy_path).unwrap();
     fs::write(&dest_path, b"old-binary").unwrap();
 
-    let fp_out = std::process::Command::new(&copy_path)
-        .arg("--fingerprint")
-        .output()
-        .unwrap();
+    let mut fp_cmd = std::process::Command::new(&copy_path);
+    fp_cmd.arg("--fingerprint");
+    let fp_out = output_retrying_etxtbsy(&mut fp_cmd);
     assert!(fp_out.status.success());
     let fp = String::from_utf8(fp_out.stdout).unwrap();
     let fp = fp.trim();
     assert!(fp.starts_with(&format!("{PROTOCOL_VERSION}:")));
     assert_eq!(fp.split(':').nth(1).unwrap().len(), 64);
 
-    let rep_out = std::process::Command::new(&copy_path)
-        .args(["--replace", dest_path.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let mut rep_cmd = std::process::Command::new(&copy_path);
+    rep_cmd.args(["--replace", dest_path.to_str().unwrap()]);
+    let rep_out = output_retrying_etxtbsy(&mut rep_cmd);
     assert!(rep_out.status.success(), "{:?}", rep_out);
     assert!(!copy_path.exists());
     assert!(dest_path.exists());

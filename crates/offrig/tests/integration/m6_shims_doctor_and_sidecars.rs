@@ -360,7 +360,8 @@ fn packaged_libexec_layout_passes_doctor_offline_and_fails_closed_on_tamper() {
     )
     .unwrap();
 
-    let ok_out = Command::new(&brew_link)
+    let mut ok_cmd = Command::new(&brew_link);
+    ok_cmd
         .args(["doctor", "--offline", "--json"])
         .current_dir(&isolated_home)
         .env("HOME", &isolated_home)
@@ -372,9 +373,26 @@ fn packaged_libexec_layout_passes_doctor_offline_and_fails_closed_on_tamper() {
         .env_remove("OFFRIG_SHIM")
         .env_remove("OFFRIG_SHIM_DIR")
         .env_remove("OFFRIG_SHIM_QUIET")
-        .env_remove("OFFRIG_DAEMON_SOCK")
-        .output()
-        .unwrap();
+        .env_remove("OFFRIG_DAEMON_SOCK");
+    // Retry briefly on Linux `ETXTBSY` if a parallel test's `fork()` transiently inherited the
+    // writable FD opened by `fs::copy` above.
+    let ok_out = {
+        const MAX_ATTEMPTS: usize = 20;
+        let mut attempt = 0;
+        loop {
+            match ok_cmd.output() {
+                Ok(out) => break out,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed running staged offrig doctor: {err}"),
+            }
+        }
+    };
     assert!(
         ok_out.status.success(),
         "stdout={} stderr={}",

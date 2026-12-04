@@ -3333,6 +3333,7 @@ fn ensure_managed_boat_ssh_keypair_blocking(
     flock(&lock_file, FlockOperation::LockExclusive).map_err(|err| {
         ProviderError::Transport(format!("failed locking `{}`: {err}", lock_path.display()))
     })?;
+    let lock_guard = crate::update::install::FlockGuard::from_locked_file(lock_file);
 
     let priv_path = dir.join("boat_id_ed25519");
     let pub_path = dir.join("boat_id_ed25519.pub");
@@ -3406,7 +3407,7 @@ fn ensure_managed_boat_ssh_keypair_blocking(
             pub_path.display()
         )));
     }
-    drop(lock_file);
+    drop(lock_guard);
     Ok((priv_path, pub_key))
 }
 

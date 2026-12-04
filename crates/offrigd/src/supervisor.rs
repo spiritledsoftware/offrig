@@ -522,7 +522,15 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     exit_code
 }
 
-fn acquire_supervisor_lock(runtime_dir: &Path) -> Result<Option<File>, String> {
+struct SupervisorLockGuard(File);
+
+impl Drop for SupervisorLockGuard {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn acquire_supervisor_lock(runtime_dir: &Path) -> Result<Option<SupervisorLockGuard>, String> {
     let lock_path = runtime_dir.join(SUPERVISOR_LOCK_NAME);
     let file = OpenOptions::new()
         .create(true)
@@ -532,7 +540,7 @@ fn acquire_supervisor_lock(runtime_dir: &Path) -> Result<Option<File>, String> {
         .open(&lock_path)
         .map_err(|err| format!("failed opening `{}`: {err}", lock_path.display()))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(SupervisorLockGuard(file))),
         Err(Errno::WOULDBLOCK) => Ok(None),
         Err(err) => Err(format!("failed locking `{}`: {err}", lock_path.display())),
     }

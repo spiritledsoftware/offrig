@@ -84,8 +84,11 @@ async fn cli_subprocesses_spool_flush_disable_and_respect_offline_doctor() {
                 let req_line = head.lines().next().unwrap_or("").to_string();
                 cap.lock().unwrap().push((req_line, body));
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
                     .await;
+                let _ = stream.shutdown().await;
             });
         }
     });
