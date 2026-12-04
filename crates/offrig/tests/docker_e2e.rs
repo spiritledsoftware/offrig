@@ -1242,6 +1242,7 @@ echo "OK:{local_sock}"
             api_key_env: None,
             api_key_file: None,
             api_url: None,
+            ssh_host: None,
             domain: None,
             sandbox_url: None,
             paused_retention_days: None,

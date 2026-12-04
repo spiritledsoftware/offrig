@@ -1,6 +1,6 @@
 ---
 title: Provider Comparison
-description: Compare local, ssh, daytona, boat, cloudflare, modal, e2b, and sprites Providers behind offrig's single Provider seam.
+description: Compare local, ssh, daytona, boat, cloudflare, modal, e2b, sprites, and instavm Providers behind offrig's single Provider seam.
 ---
 
 Every **Rig** in `offrig` is backed by a **Provider**. Because there is no hosted `offrig` control plane, you can mix local Docker, your own SSH servers, and cloud sandboxes side by side—and switch between them with `--rig <name>`.
@@ -15,6 +15,7 @@ Every **Rig** in `offrig` is backed by a **Provider**. Because there is no hoste
 | [`modal`](/docs/providers/modal/) | Modal serverless Sandboxes (CPU, GPU, KVM) | `offrig rig add modal --provider modal` | `5m` (up to `24h` / `0`) | Self-contained / multi-stage | Yes (`runtime = "vm"`) |
 | [`e2b`](/docs/providers/e2b/) | Hosted or BYOC E2B Firecracker microVMs | `offrig rig add e2b --provider e2b` | `15m` (`1..=1440m`) | Single-stage (no `COPY`/`ADD` context) | Yes (`dind`) |
 | [`sprites`](/docs/providers/sprites/) | Fly Sprites Firecracker microVMs | `offrig rig add sprites --provider sprites` | Auto-sleep (`15s` pool TTL) | No (use `packages` / `mise` / `setup`) | Yes (`dind`) |
+| [`instavm`](/docs/providers/instavm/) | InstaVM Firecracker microVMs | `offrig rig add instavm --provider instavm` | `15m` (`>= 1m`, client idle stop) | No (pinned Debian/Ubuntu `image` + `setup`) | Yes (`dind`) |
 
 ## Managing Rigs
 

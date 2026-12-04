@@ -9,7 +9,7 @@ One configured remote or local compute target (`daytona`, `homelab`, `local`), c
 _Avoid_: target, backend, host, cluster
 
 **Provider**:
-The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
+The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
 _Avoid_: driver, adapter, platform
 
 **Sandbox**:
@@ -31,7 +31,7 @@ The resolved declarative runtime specification (base image or `Dockerfile`, syst
 _Avoid_: profile, template, config
 
 **Snapshot**:
-An immutable, captured filesystem state on a **Rig** of one of three kinds: **Base Snapshot**, **Deps Snapshot**, or **Saved Snapshot**.
+An immutable, captured filesystem state (plus memory state on `instavm`) on a **Rig** of one of three kinds: **Base Snapshot**, **Deps Snapshot**, or **Saved Snapshot**.
 _Avoid_: checkpoint, golden image, template
 
 **Base Snapshot**:

@@ -17,6 +17,7 @@ for (const rel of [
   "docs/providers/modal/index.html",
   "docs/providers/e2b/index.html",
   "docs/providers/sprites/index.html",
+  "docs/providers/instavm/index.html",
   "docs/reference/cli/index.html",
   "docs/reference/configuration/index.html",
   "docs/reference/telemetry/index.html",
@@ -60,6 +61,7 @@ assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/cloudflare/"), "ll
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/modal/"), "llms.txt missing modal");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/e2b/"), "llms.txt missing e2b");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/sprites/"), "llms.txt missing sprites");
+assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/instavm/"), "llms.txt missing instavm");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/reference/cli/"), "llms.txt missing cli reference");
 assert.ok(
   llmsTxt.includes("https://offrig.dev/docs/reference/telemetry/"),

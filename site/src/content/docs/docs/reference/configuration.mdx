@@ -80,6 +80,14 @@ provider = "sprites"
 [rigs.sprites.token]
 env = "SPRITES_TOKEN"
 
+[rigs.instavm]
+provider = "instavm"
+# api_url = "https://api.instavm.io"
+# ssh_host = "instavm.dev"
+idle_minutes = 15 # >= 1 (0 unsupported)
+[rigs.instavm.api_key]
+env = "INSTAVM_API_KEY"
+
 [secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
 

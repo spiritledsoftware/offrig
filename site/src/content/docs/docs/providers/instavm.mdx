@@ -1,0 +1,51 @@
+---
+title: InstaVM
+description: Offload builds onto hosted InstaVM Firecracker microVMs over InstaVM REST API and isolated OpenSSH exec Worker streams.
+---
+
+The `instavm` **Provider** runs **Sandboxes** inside `x86_64` Firecracker microVMs on [InstaVM](https://instavm.io) (`https://api.instavm.io`), streaming the **Worker** over non-PTY OpenSSH `exec` (`instavm.dev`) with an isolated `0600` ed25519 keypair managed automatically by `offrig`.
+
+## Add an InstaVM Rig
+
+```bash
+export INSTAVM_API_KEY="instavm_sk_..."
+
+offrig rig add instavm --provider instavm \
+  --api-key-env INSTAVM_API_KEY \
+  --idle-minutes 15 \
+  --default
+```
+
+### Additional options
+
+- **`--api-url <url>`:** Override the InstaVM REST API base URL (default `https://api.instavm.io`, env `INSTAVM_API_URL`; `https://` required for non-loopback hosts).
+- **`--ssh-host <host>`:** Override the InstaVM SSH gateway hostname (default `instavm.dev`, env `INSTAVM_SSH_HOST`).
+- **`--idle-minutes <N>`:** Client-orchestrated idle suspend timeout in minutes (`>= 1`, default `15`; `0` is rejected because InstaVM enforces a finite server-side `vm_lifetime_seconds = "max"` wall-clock auto-suspend ceiling — 1 h on Free tier).
+
+Equivalent `~/.config/offrig/config.toml`:
+
+```toml
+[rigs.instavm]
+provider = "instavm"
+# api_url = "https://api.instavm.io"
+# ssh_host = "instavm.dev"
+idle_minutes = 15
+
+[rigs.instavm.api_key]
+env = "INSTAVM_API_KEY"
+```
+
+## Capabilities & notes
+
+- **Three-layer Snapshots & memory+disk trust boundary:** **Base Snapshots** build from the curated digest-pinned Ubuntu 24.04 image or a pinned Debian/Ubuntu `[env].image` (explicit non-`latest` tag or `@sha256:` digest; `[env].dockerfile` is unsupported in v1, and non-Debian images fail InstaVM's `apt-get` builder). Because InstaVM's `POST /v1/vms/{id}/snapshot` always captures **full VM memory + disk**:
+  - Shared Layer-1 **Deps Snapshots** must be built secret-free (`offrig` refuses upfront if `[run].secrets` or `[git].credential_hosts` is configured during a **Deps Snapshot** build).
+  - Imperative **Saved Snapshots** (`offrig snap save` and MCP `offrig_snap_save`) unconditionally require `--allow-secrets` (`allow_secrets: true`) to acknowledge memory+disk capture before waking or snapshotting.
+- **Resources & Free-tier limits:** Unspecified `[resources]` defaults to `2 vCPU / 4096 MiB`. InstaVM accepts `cpu` in `{1, 2, 4, 6, 8}` (Free tier locks `POST /v1/vms` to `2` vCPU), `memory_mib` in `256..=8192`, and `disk_mib` up to `16384` MiB (ceil-GiB `disk_size_gb`). Resources are fixed at creation (`offrig sandbox reset` or `--recreate` to resize). Free tier also enforces 5 concurrent active VMs and a shared 2/min snapshot rate limit.
+- **Nested Docker (`dind`):** `[run].docker = "dind"` runs native `docker.io` (`overlay2` + `cgroupfs` v2 + `iptables-legacy`) backed by InstaVM's native ext4 `/rom/overlay/docker` volume bind-mounted onto `/var/lib/docker`, surviving `suspend`/`resume` intact. Note that InstaVM Free-tier DNS blocks Docker Hub (`registry-1.docker.io` / `auth.docker.io`), while `ghcr.io`, local `docker build`, and Pro tier's unrestricted egress work. `[run].docker = "host"` is always refused.
+- **SSH isolation:** `offrig` generates and registers its own `0600` ed25519 keypair under `~/.cache/offrig/instavm/` and passes `-F /dev/null`, never reading `~/.ssh` or `ssh-agent`.
+
+## Verify
+
+```bash
+offrig rig doctor instavm
+```

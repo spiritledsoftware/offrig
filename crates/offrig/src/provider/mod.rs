@@ -6,6 +6,7 @@ pub mod docker;
 pub mod e2b;
 pub mod e2b_connect;
 pub mod fake;
+pub mod instavm;
 pub mod modal;
 pub mod sidecar;
 pub mod sprites;
@@ -26,8 +27,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::config::{
     DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_MODAL_APP, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG,
     ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ENV_E2B_API_URL, ENV_E2B_DOMAIN, ENV_E2B_SANDBOX_URL,
-    ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT, ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL,
-    ENV_SPRITES_API_URL, RigConfig, RigProviderConfig,
+    ENV_INSTAVM_API_URL, ENV_INSTAVM_SSH_HOST, ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT,
+    ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL, ENV_SPRITES_API_URL, RigConfig, RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::boat::{BoatProvider, BoatProviderConfig};
@@ -35,6 +36,7 @@ use crate::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use crate::provider::daytona::{DaytonaProvider, DaytonaProviderConfig};
 use crate::provider::docker::{DockerProvider, LocalDockerTransport};
 use crate::provider::e2b::{E2bProvider, E2bProviderConfig};
+use crate::provider::instavm::{InstaVmProvider, InstaVmProviderConfig};
 use crate::provider::modal::auth::{
     ModalAuthInput, resolve_modal_auth, resolve_modal_auth_with_env,
 };
@@ -49,7 +51,7 @@ pub use crate::provider::ssh::{
 use crate::secrets::{
     LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
     effective_cloudflare_token_source, effective_daytona_api_key_source,
-    effective_e2b_api_key_source, effective_sprites_token_source,
+    effective_e2b_api_key_source, effective_instavm_api_key_source, effective_sprites_token_source,
 };
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
@@ -194,6 +196,8 @@ pub enum ContainerRuntimeKind {
     Modal,
     E2b,
     Sprites,
+    #[serde(rename = "instavm")]
+    InstaVm,
     #[default]
     Unknown,
 }
@@ -209,6 +213,7 @@ impl ContainerRuntimeKind {
             Self::Modal => "modal",
             Self::E2b => "e2b",
             Self::Sprites => "sprites",
+            Self::InstaVm => "instavm",
             Self::Unknown => "unknown",
         }
     }
@@ -557,6 +562,16 @@ pub trait Provider: Send + Sync {
     /// across **Sandboxes** (`ADR-0020`). Must match [`RigCapabilities::supports_shared_snapshots`].
     fn supports_shared_snapshots(&self) -> bool {
         true
+    }
+
+    /// Return `true` when this **Provider**'s `capture_snapshot` persists full VM memory + disk
+    /// with no filesystem-only option (`InstaVmProvider`, `ADR-0024`).
+    ///
+    /// Callers hard-refuse shared Layer-1 **Deps Snapshot** builds when secrets or git credentials
+    /// are configured, and unconditionally require explicit `--allow-secrets` on `offrig snap save`
+    /// upfront before waking a stopped **Sandbox** or running `SecretScan` (`ADR-0005`, `ADR-0014`).
+    fn snapshots_capture_memory(&self) -> bool {
+        false
     }
 
     /// Optional provider-specific warning emitted before deleting a **Sandbox**
@@ -929,6 +944,12 @@ pub struct ProviderRuntimeEnv {
     pub sprites_api_url_env: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub sprites_token: Option<SecretValue>,
+    #[serde(default)]
+    pub instavm_api_url_env: Option<String>,
+    #[serde(default)]
+    pub instavm_ssh_host_env: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub instavm_api_key: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -965,6 +986,9 @@ impl ProviderRuntimeEnv {
             e2b_api_key: None,
             sprites_api_url_env: lookup(ENV_SPRITES_API_URL),
             sprites_token: None,
+            instavm_api_url_env: lookup(ENV_INSTAVM_API_URL),
+            instavm_ssh_host_env: lookup(ENV_INSTAVM_SSH_HOST),
+            instavm_api_key: None,
         }
     }
 
@@ -988,6 +1012,7 @@ impl ProviderRuntimeEnv {
             self.modal_token_secret.as_ref(),
             self.e2b_api_key.as_ref(),
             self.sprites_token.as_ref(),
+            self.instavm_api_key.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1020,6 +1045,7 @@ impl ProviderRuntimeEnv {
             crate::secrets::DEFAULT_MODAL_TOKEN_SECRET_ENV,
             crate::secrets::DEFAULT_E2B_API_KEY_ENV,
             crate::secrets::DEFAULT_SPRITES_TOKEN_ENV,
+            crate::secrets::DEFAULT_INSTAVM_API_KEY_ENV,
         ] {
             if let Some(v) = lookup(env_key).filter(|s| !s.trim().is_empty()) {
                 vals.push(v);
@@ -1067,7 +1093,8 @@ impl ProviderRuntimeEnv {
                 match &rig.provider {
                     RigProviderConfig::Daytona { api_key, .. }
                     | RigProviderConfig::Boat { api_key, .. }
-                    | RigProviderConfig::E2b { api_key, .. } => {
+                    | RigProviderConfig::E2b { api_key, .. }
+                    | RigProviderConfig::InstaVm { api_key, .. } => {
                         if let Some(src) = api_key {
                             collect_source(src);
                         }
@@ -1214,6 +1241,13 @@ impl ProviderRuntimeEnv {
                     .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
                     .await?;
                 env.sprites_token = Some(resolved_tok);
+            }
+            RigProviderConfig::InstaVm { api_key, .. } => {
+                let source = effective_instavm_api_key_source(api_key.as_ref());
+                let resolved = resolver
+                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
+                    .await?;
+                env.instavm_api_key = Some(resolved);
             }
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
@@ -1601,6 +1635,41 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 lease_initial_delay_override: None,
                 lease_refresh_override: None,
                 idle_session_ttl_override: None,
+            })?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::InstaVm {
+            api_key,
+            api_url,
+            ssh_host,
+        } => {
+            let (eff_url, eff_ssh_host) = crate::config::resolve_instavm_endpoint(
+                api_url.as_deref(),
+                ssh_host.as_deref(),
+                runtime_env,
+            )?;
+            let key_source = effective_instavm_api_key_source(api_key.as_ref());
+            let resolved_key = match &runtime_env.instavm_api_key {
+                Some(k) => k.clone(),
+                None => {
+                    let resolver = LocalSecretResolver::new();
+                    resolver
+                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
+                        .await?
+                }
+            };
+            let provider = InstaVmProvider::new(InstaVmProviderConfig {
+                rig_name: rig.name.clone(),
+                api_url: eff_url,
+                ssh_host: eff_ssh_host,
+                api_key: resolved_key,
+                api_key_descriptor: key_source.descriptor(),
+                idle_minutes: rig.idle_minutes,
+                hold_cap_minutes: rig.hold_cap_minutes,
+                ssh_bin: ssh_bin.map(str::to_string),
+                ssh_keygen_bin: ssh_keygen_bin.map(str::to_string),
+                worker_bin: worker_bin.map(PathBuf::from),
+                cache_dir: cache_dir.map(PathBuf::from),
             })?;
             Ok(Arc::new(provider))
         }

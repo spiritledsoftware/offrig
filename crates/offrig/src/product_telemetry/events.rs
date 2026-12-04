@@ -493,6 +493,7 @@ pub fn provider_kind_str(cfg: &RigProviderConfig) -> &'static str {
         RigProviderConfig::Modal { .. } => "modal",
         RigProviderConfig::E2b { .. } => "e2b",
         RigProviderConfig::Sprites { .. } => "sprites",
+        RigProviderConfig::InstaVm { .. } => "instavm",
     }
 }
 

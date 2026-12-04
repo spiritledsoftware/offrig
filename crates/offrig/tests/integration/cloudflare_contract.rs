@@ -1518,6 +1518,7 @@ async fn cloudflare_rig_cli_doctor_idle_default_docker_host_rejection_and_daemon
             api_key_env: None,
             api_key_file: None,
             api_url: None,
+            ssh_host: None,
             domain: None,
             sandbox_url: None,
             paused_retention_days: None,
