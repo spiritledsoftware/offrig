@@ -3,8 +3,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::common::{SocketTempDir, assert_unix_socket_path_fits, offrigd_bin};
 
 use offrig::cli::{ConflictPolicyArg, JsonMode, RunArgs};
 use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig, SyncConflictPolicy};
@@ -24,50 +26,8 @@ use offrig::runner::{
 };
 use offrig::sync::WorktreeLayout;
 
-static TMP_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("offrig-m3-{label}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn offrig_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
-}
-
-fn offrigd_bin() -> PathBuf {
-    let exe = offrig_bin();
-    let sibling = exe
-        .parent()
-        .unwrap()
-        .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
-        return sibling;
-    }
-    let target_debug = exe.parent().unwrap().parent().unwrap();
-    let direct = target_debug.join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if direct.is_file() {
-        return direct;
-    }
-    panic!(
-        "offrigd binary not found (run `cargo build -p offrigd` first); checked {} and {}",
-        sibling.display(),
-        direct.display()
-    );
 }
 
 fn non_interactive_io() -> RunIoConfig {
@@ -107,8 +67,10 @@ fn load_isolated_config(worktree_root: &Path) -> ResolvedConfig {
 }
 
 fn make_daemon_config(dir: &Path, digest: &str, idle_secs: u64) -> DaemonConfig {
+    let sock = dir.join("daemon.sock");
+    assert_unix_socket_path_fits(&sock);
     DaemonConfig {
-        paths: DaemonPaths::from_socket_path(dir.join("daemon.sock")),
+        paths: DaemonPaths::from_socket_path(sock),
         idle_timeout: Duration::from_secs(idle_secs),
         start_timeout: Duration::from_secs(5),
         max_watches: 32,
@@ -136,7 +98,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[tokio::test]
 async fn daemon_concurrent_cold_start_status_stop_and_two_tier_idle_exit() {
-    let tmp = TempDir::new("cold-start");
+    let tmp = SocketTempDir::new();
     let sock_dir = tmp.path().join("run");
     fs::create_dir_all(&sock_dir).unwrap();
     let provider = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("sb")));
@@ -196,7 +158,7 @@ async fn daemon_concurrent_cold_start_status_stop_and_two_tier_idle_exit() {
     );
 
     // 3. Real CLI subprocess `offrig daemon start`, `status --json`, and idempotent `stop`.
-    let cli_sock = tmp.path().join("cli-daemon.sock");
+    let cli_sock = tmp.socket_path("cli-daemon.sock");
     let start_out = Command::new(offrig_bin())
         .args(["daemon", "start"])
         .env(ENV_DAEMON_SOCK, &cli_sock)
@@ -245,7 +207,7 @@ async fn daemon_concurrent_cold_start_status_stop_and_two_tier_idle_exit() {
 
 #[tokio::test]
 async fn daemon_version_self_heal_busy_fallback_and_recreate_refusal() {
-    let tmp = TempDir::new("self-heal");
+    let tmp = SocketTempDir::new();
     let sock_dir = tmp.path().join("run");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -382,7 +344,7 @@ async fn daemon_version_self_heal_busy_fallback_and_recreate_refusal() {
 
 #[tokio::test]
 async fn daemon_warm_pool_reuse_invalidate_reconnect_and_fast_watched_index() {
-    let tmp = TempDir::new("warm-pool");
+    let tmp = SocketTempDir::new();
     let sock_dir = tmp.path().join("run");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -570,7 +532,7 @@ fn spawn_mid_run_local_edit(
 #[tokio::test]
 async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e1_concurrent_runs()
 {
-    let tmp = TempDir::new("wb-e2e");
+    let tmp = SocketTempDir::new();
     let sock_dir = tmp.path().join("run");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -941,7 +903,7 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
 
 #[tokio::test]
 async fn linked_worktree_git_commands_and_credential_stripping_work_end_to_end() {
-    let tmp = TempDir::new("linked-git-e2e");
+    let tmp = SocketTempDir::new();
     let main_repo = tmp.path().join("main");
     let linked_wt = tmp.path().join("linked");
     fs::create_dir_all(&main_repo).unwrap();
@@ -1011,7 +973,7 @@ async fn daemon_pool_watch_lru_never_evicts_active_worktrees_and_digest_hook_wor
         compute_current_exe_build_digest_with_override(Some("test-digest-override")).unwrap(),
         "test-digest-override"
     );
-    let tmp = TempDir::new("lru-active");
+    let tmp = SocketTempDir::new();
     let wt1 = tmp.path().join("wt1");
     let wt2 = tmp.path().join("wt2");
     let wt3 = tmp.path().join("wt3");
@@ -1062,7 +1024,7 @@ async fn daemon_pool_watch_lru_never_evicts_active_worktrees_and_digest_hook_wor
 
 #[tokio::test]
 async fn daemon_client_idle_stop_drains_before_self_exit_and_pushes_supervisor_headstart() {
-    let tmp = TempDir::new("client-idle-stop");
+    let tmp = SocketTempDir::new();
     let wt = tmp.path().join("wt");
     let fake_root = tmp.path().join("fake");
     let daemon_dir = tmp.path().join("daemon");
@@ -1177,11 +1139,12 @@ async fn daemon_client_idle_stop_drains_before_self_exit_and_pushes_supervisor_h
 
 #[tokio::test]
 async fn daemon_client_idle_stop_backoff_disarms_and_explicit_stop_exits_immediately() {
-    let tmp = TempDir::new("cib");
-    let wt = tmp.path().join("wt");
-    let fake_root = tmp.path().join("f");
-    let daemon_dir1 = tmp.path().join("d1");
-    let daemon_dir2 = tmp.path().join("d2");
+    let tmp = SocketTempDir::new();
+    let case_dir = tmp.path().join("client-idle-backoff");
+    let wt = case_dir.join("wt");
+    let fake_root = case_dir.join("fake");
+    let daemon_dir1 = case_dir.join("daemon1");
+    let daemon_dir2 = case_dir.join("daemon2");
     fs::create_dir_all(&wt).unwrap();
     fs::create_dir_all(&fake_root).unwrap();
     fs::create_dir_all(&daemon_dir1).unwrap();
@@ -1193,7 +1156,7 @@ async fn daemon_client_idle_stop_backoff_disarms_and_explicit_stop_exits_immedia
 
     // 1. 5 consecutive failures disarm the timer so the daemon self-exits instead of pinning forever.
     let provider1 = Arc::new(
-        FakeProvider::new(offrigd_bin(), fake_root.join("d1")).with_client_idle_stop(true),
+        FakeProvider::new(offrigd_bin(), fake_root.join("daemon1")).with_client_idle_stop(true),
     );
     provider1.set_idle_stop_failures(10);
     let factory1: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
@@ -1245,7 +1208,7 @@ async fn daemon_client_idle_stop_backoff_disarms_and_explicit_stop_exits_immedia
 
     // 2. Explicit `offrig daemon stop` exits immediately even with a long armed client-idle-stop slot.
     let provider2 = Arc::new(
-        FakeProvider::new(offrigd_bin(), fake_root.join("d2")).with_client_idle_stop(true),
+        FakeProvider::new(offrigd_bin(), fake_root.join("daemon2")).with_client_idle_stop(true),
     );
     let factory2: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
         &provider2,
@@ -1293,10 +1256,11 @@ async fn daemon_client_idle_stop_backoff_disarms_and_explicit_stop_exits_immedia
 async fn daemon_client_idle_stop_serializes_concurrent_run_and_reconcile_retains_active_provider() {
     use offrig::daemon::pool::DaemonPool;
 
-    let tmp = TempDir::new("cis");
-    let wt = tmp.path().join("wt");
-    let fake_root = tmp.path().join("f");
-    let daemon_dir = tmp.path().join("d");
+    let tmp = SocketTempDir::new();
+    let case_dir = tmp.path().join("client-idle-serialize");
+    let wt = case_dir.join("wt");
+    let fake_root = case_dir.join("fake");
+    let daemon_dir = case_dir.join("daemon");
     fs::create_dir_all(&wt).unwrap();
     fs::create_dir_all(&fake_root).unwrap();
     fs::create_dir_all(&daemon_dir).unwrap();
@@ -1307,7 +1271,7 @@ async fn daemon_client_idle_stop_serializes_concurrent_run_and_reconcile_retains
     let pool = DaemonPool::new(4);
     pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(10));
     let old_prov = Arc::new(
-        FakeProvider::new(offrigd_bin(), fake_root.join("rec")).with_client_idle_stop(true),
+        FakeProvider::new(offrigd_bin(), fake_root.join("reconcile")).with_client_idle_stop(true),
     );
     pool.register_rig_provider("m", "fp-old", Arc::clone(&old_prov) as Arc<dyn Provider>)
         .await;
@@ -1335,7 +1299,7 @@ async fn daemon_client_idle_stop_serializes_concurrent_run_and_reconcile_retains
     // 2. Concurrent incoming Run for the same Worktree while `stop_sandbox_on_idle` is in flight
     //    serializes behind the in-flight idle stop, restarts the Sandbox, and succeeds!
     let provider = Arc::new(
-        FakeProvider::new(offrigd_bin(), fake_root.join("ser")).with_client_idle_stop(true),
+        FakeProvider::new(offrigd_bin(), fake_root.join("serialize")).with_client_idle_stop(true),
     );
     provider.set_idle_stop_delay(Some(Duration::from_millis(300)));
     let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(

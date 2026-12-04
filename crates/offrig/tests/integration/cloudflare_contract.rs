@@ -10,10 +10,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use crate::common::offrigd_bin;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -69,23 +71,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn build_host_offrigd() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let candidate = workspace_root.join("target/debug/offrigd");
-    if candidate.is_file() {
-        return candidate;
-    }
-    let status = StdCommand::new("cargo")
-        .args(["build", "-p", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("cargo build -p offrigd");
-    assert!(status.success(), "building host offrigd failed");
-    assert!(candidate.is_file(), "expected {}", candidate.display());
-    candidate
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -895,7 +880,7 @@ impl ExecutionSink for RecordingSink {
 #[tokio::test]
 async fn cloudflare_auth_cf_access_redaction_snapshots_428_warm_1rtt_chunking_and_keepalive() {
     let tmp = TempDir::new("contract");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let fake_elf = tmp.path.join("offrigd-x86_64");
     write_fake_x86_64_elf(&fake_elf);
 
@@ -1481,7 +1466,7 @@ async fn cloudflare_auth_cf_access_redaction_snapshots_428_warm_1rtt_chunking_an
 async fn cloudflare_rig_cli_doctor_idle_default_docker_host_rejection_and_daemon_3_secret_rotation()
 {
     let tmp = TempDir::new("cli-daemon");
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let token_v1 = "cf_secret_token_v1_1234567890abcd";
     let token_v2 = "cf_secret_token_v2_1234567890abcd";
     let cf_id_v1 = "cf_id_v1_123456.access";

@@ -5,6 +5,7 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::common::offrigd_bin;
 use offrig::cli::{
     InitArgs, JsonMode, RunArgs, SandboxCommand, ShellArgs, SnapBuildTarget, SnapCommand,
     SnapKindArg, StatusArgs,
@@ -51,27 +52,6 @@ impl Drop for TempDir {
 
 fn offrig_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
-}
-
-fn offrigd_bin() -> PathBuf {
-    let exe = offrig_bin();
-    let target_debug = exe.parent().unwrap().parent().unwrap();
-    let direct = target_debug.join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if direct.is_file() {
-        return direct;
-    }
-    let sibling = exe
-        .parent()
-        .unwrap()
-        .join(format!("offrigd{}", std::env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
-        return sibling;
-    }
-    panic!(
-        "offrigd binary not found beside test binary (run `cargo build -p offrigd` first); checked {} and {}",
-        direct.display(),
-        sibling.display()
-    );
 }
 
 fn base_run_args() -> RunArgs {

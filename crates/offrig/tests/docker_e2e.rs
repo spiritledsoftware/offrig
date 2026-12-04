@@ -5,6 +5,8 @@
 //! `OFFRIG_WORKER_BIN=target/<arch>-unknown-linux-musl/release/offrigd \
 //!  cargo test --locked -p offrig --test docker_e2e -- --ignored --test-threads=1`
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -707,9 +709,9 @@ async fn docker_local_rig_end_to_end_m3() {
     let tmp = TempDir::new("m3");
     let main_repo = tmp.path().join("m3-main");
     let linked_wt = tmp.path().join("m3-linked");
-    let sock_path = tmp.path().join("sock").join("daemon.sock");
+    let sock_dir = common::SocketTempDir::new();
+    let sock_path = sock_dir.socket_path("daemon.sock");
     fs::create_dir_all(&main_repo).unwrap();
-    fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
 
     let run_git = |dir: &Path, args: &[&str]| {
         let out = std::process::Command::new("git")

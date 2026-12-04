@@ -12,11 +12,12 @@
 //!   output suppression with redacted 8-line failure tail
 
 use std::fs;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::common::{SocketTempDir, offrigd_bin};
 
 use async_trait::async_trait;
 use offrig::cli::{JsonMode, RunArgs, SandboxCommand, SnapBuildTarget, SnapCommand};
@@ -62,54 +63,6 @@ use offrig_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-
-static TEST_NONCE: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let n = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!(
-            "/tmp/offrig-p1491-{prefix}-{}-{ts}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn offrigd_bin() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("target"));
-    let bin = target_dir.join("debug").join("offrigd");
-    if bin.is_file() {
-        return bin;
-    }
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--quiet", "-p", "offrigd", "--bin", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("build offrigd");
-    assert!(status.success(), "cargo build -p offrigd failed");
-    assert!(bin.exists(), "expected offrigd at {}", bin.display());
-    bin
-}
 
 fn default_run_args() -> RunArgs {
     RunArgs {
@@ -242,8 +195,8 @@ fn phase_sequence(events: &[ProgressEvent]) -> Vec<(ProgressPhase, &'static str)
 
 #[tokio::test]
 async fn cold_run_phases_warm_quietness_wakeup_and_incremental_deps() {
-    let tmp = TempDir::new("cold-warm");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("Cargo.lock"), b"version = 3\n# v1\n").unwrap();
     fs::write(
@@ -255,7 +208,7 @@ command = "echo NOISY_DEPS_STDOUT && echo NOISY_DEPS_STDERR >&2 && mkdir -p .dep
     )
     .unwrap();
 
-    let prov = FakeProvider::new(offrigd_bin(), tmp.path.join("fake"));
+    let prov = FakeProvider::new(offrigd_bin(), tmp.path().join("fake"));
     let layout = WorktreeLayout::discover(&repo).unwrap();
     let cfg = ResolvedConfig::load(&layout.root).unwrap();
 
@@ -641,13 +594,13 @@ impl Provider for DelayingProvider {
 
 #[tokio::test]
 async fn grace_gated_worker_bootstrap_and_base_build_heartbeats_fire_deterministically() {
-    let tmp = TempDir::new("heartbeats");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("hello.txt"), b"hi").unwrap();
 
     let prov = DelayingProvider {
-        inner: FakeProvider::new(offrigd_bin(), tmp.path.join("fake")),
+        inner: FakeProvider::new(offrigd_bin(), tmp.path().join("fake")),
         base_build_delay: Duration::from_millis(95),
         open_worker_delay: Duration::from_millis(95),
     };
@@ -802,8 +755,8 @@ async fn daemon_ipc_roundtrips_progress_events_and_decouples_suppress_progress()
 
     // 2. Verify `suppress_progress` decoupling across `--json`, `--json=stream`,
     //    `--report-file`, and `[shim].quiet`.
-    let tmp = TempDir::new("daemon-ipc");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("Cargo.lock"), b"version = 3\n").unwrap();
     fs::write(
@@ -815,7 +768,7 @@ async fn daemon_ipc_roundtrips_progress_events_and_decouples_suppress_progress()
     let cfg = ResolvedConfig::load(&layout.root).unwrap();
 
     let mut report_args = default_run_args();
-    report_args.report_file = Some(tmp.path.join("report.json"));
+    report_args.report_file = Some(tmp.path().join("report.json"));
     let report_req = build_daemon_run_request(
         &cfg,
         &layout,
@@ -878,13 +831,9 @@ async fn daemon_ipc_roundtrips_progress_events_and_decouples_suppress_progress()
 
     // 3. Real Unix-socket `BoundDaemonServer` round-trip for cold Run, warm Run,
     //    `sync pull` wakeup, and `sandbox forward` unarchive!
-    let prov = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path.join("fake")));
+    let prov = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("fake")));
     let dcfg = DaemonConfig {
-        paths: DaemonPaths {
-            socket_path: tmp.path.join("daemon.sock"),
-            pid_path: tmp.path.join("daemon.pid"),
-            lock_path: tmp.path.join("daemon.lock"),
-        },
+        paths: DaemonPaths::from_socket_path(tmp.socket_path("daemon.sock")),
         build_digest: "test-progress-1491".to_string(),
         idle_timeout: Duration::from_secs(60),
         start_timeout: Duration::from_secs(5),
@@ -1513,8 +1462,8 @@ async fn snapshot_store_routes_oom_warnings_and_redacts_failed_deps_tail() {
 
     // 2. Failing `[deps].command` omits `PhaseCompleted` + `CaptureDepsSnapshot`,
     //    and preserves the redacted 8-line failure tail.
-    let tmp = TempDir::new("deps-fail");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("Cargo.lock"), b"version = 3\n").unwrap();
     fs::write(
@@ -1526,7 +1475,7 @@ command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line-$i-$MY_SECRET; done; exit
     )
     .unwrap();
 
-    let prov = FakeProvider::new(offrigd_bin(), tmp.path.join("fake"));
+    let prov = FakeProvider::new(offrigd_bin(), tmp.path().join("fake"));
     let layout = WorktreeLayout::discover(&repo).unwrap();
     let cfg = ResolvedConfig::load(&layout.root).unwrap();
     let caps = prov.probe().await.unwrap();
@@ -1585,7 +1534,7 @@ command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line-$i-$MY_SECRET; done; exit
     // 3. `scan_sandbox_before_save_with_progress` routes `--allow-secrets` and
     //    `files_skipped_large` warnings + `StartSandbox` wakeup through `ProgressSink`.
     let mock_scan_prov = MockScanProvider {
-        inner: FakeProvider::new(offrigd_bin(), tmp.path.join("fake-scan")),
+        inner: FakeProvider::new(offrigd_bin(), tmp.path().join("fake-scan")),
         files_skipped_large: 3,
     };
     let base2 = mock_scan_prov
@@ -1673,7 +1622,7 @@ command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line-$i-$MY_SECRET; done; exit
 
     // 4. Direct management commands (`snap build`, `snap save`, `snap rollback`, `sandbox reset`)
     //    route their lifecycle phases through `ProgressSink`.
-    let repo2 = tmp.path.join("repo-mgmt");
+    let repo2 = tmp.path().join("repo-mgmt");
     fs::create_dir_all(&repo2).unwrap();
     fs::write(repo2.join("Cargo.lock"), b"version = 3\n").unwrap();
     fs::write(
@@ -1683,7 +1632,7 @@ command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line-$i-$MY_SECRET; done; exit
     .unwrap();
     let layout2 = WorktreeLayout::discover(&repo2).unwrap();
     let cfg2 = ResolvedConfig::load(&layout2.root).unwrap();
-    let mgmt_prov = FakeProvider::new(offrigd_bin(), tmp.path.join("fake-mgmt"));
+    let mgmt_prov = FakeProvider::new(offrigd_bin(), tmp.path().join("fake-mgmt"));
 
     let mut build_sink = RecordingProgressSink::default();
     run_snap_with_progress(
@@ -1784,10 +1733,10 @@ command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line-$i-$MY_SECRET; done; exit
 #[tokio::test]
 async fn fake_provider_lookup_base_snapshot_validates_resources_before_cache_hit_and_force_rebuild()
 {
-    let tmp = TempDir::new("fake-lookup-validate");
-    let repo = tmp.path.join("repo");
+    let tmp = SocketTempDir::new();
+    let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
-    let prov = FakeProvider::new(offrigd_bin(), tmp.path.join("fake"));
+    let prov = FakeProvider::new(offrigd_bin(), tmp.path().join("fake"));
     let caps = prov.probe().await.unwrap();
 
     // Build and cache a valid Base Snapshot first.

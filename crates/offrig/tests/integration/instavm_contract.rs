@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::common::offrigd_bin;
 
 use offrig::cli::{JsonMode, RigCommand, RigProviderArg, RunArgs, SnapCommand};
 use offrig::commands::rig::run_rig_with_runtime_env;
@@ -59,29 +60,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn build_host_offrigd() -> PathBuf {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| workspace_root.join("target"));
-        let candidate = target_dir.join("debug/offrigd");
-        if candidate.is_file() {
-            return candidate;
-        }
-        let status = StdCommand::new("cargo")
-            .args(["build", "-p", "offrigd"])
-            .current_dir(workspace_root)
-            .status()
-            .expect("cargo build -p offrigd");
-        assert!(status.success(), "building host offrigd failed");
-        candidate
-    })
-    .clone()
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -926,7 +904,7 @@ struct TestHarness {
 impl TestHarness {
     async fn new(tag: &str) -> Self {
         let tmp = TempDir::new(tag);
-        let host_offrigd = build_host_offrigd();
+        let host_offrigd = offrigd_bin();
         let fs_root = tmp.path.join("fs");
         fs::create_dir_all(&fs_root).unwrap();
         let worker_elf = tmp.path.join("offrigd-linux-x86_64");

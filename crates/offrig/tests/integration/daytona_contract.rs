@@ -12,9 +12,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::common::{SocketTempDir, offrigd_bin};
 
 use async_trait::async_trait;
 use offrig::cli::{JsonMode, RigCommand, RigProviderArg, RunArgs};
@@ -71,24 +72,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn build_host_offrigd() -> PathBuf {
-    // Reuse already-built host `offrigd` if present next to target/debug, otherwise build it once.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let candidate = workspace_root.join("target/debug/offrigd");
-    if candidate.is_file() {
-        return candidate;
-    }
-    let status = StdCommand::new("cargo")
-        .args(["build", "-p", "offrigd"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("cargo build -p offrigd");
-    assert!(status.success(), "building host offrigd failed");
-    assert!(candidate.is_file(), "expected {}", candidate.display());
-    candidate
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -1399,7 +1382,7 @@ async fn daytona_snapshots_pagination_async_enospc_force_delete_and_prefix_prune
 
 #[tokio::test]
 async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_rotation() {
-    let host_offrigd = build_host_offrigd();
+    let host_offrigd = offrigd_bin();
     let tmp = TempDir::new("e2e");
     let repo = tmp.path.join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -1646,13 +1629,9 @@ async fn daytona_e2e_run_writeback_warm_archived_drift_resize_dind_and_daemon_ro
 
     // 5. Real Unix-socket Local daemon IPC with caller-resolved `ProviderRuntimeEnv`
     //    and live API key rotation (E3)!
-    let daemon_dir = TempDir::new("daemon");
+    let daemon_dir = SocketTempDir::new();
     let dcfg = DaemonConfig {
-        paths: DaemonPaths {
-            socket_path: daemon_dir.path.join("daemon.sock"),
-            pid_path: daemon_dir.path.join("daemon.pid"),
-            lock_path: daemon_dir.path.join("daemon.lock"),
-        },
+        paths: DaemonPaths::from_socket_path(daemon_dir.socket_path("daemon.sock")),
         build_digest: "test-daytona-m4b".to_string(),
         idle_timeout: std::time::Duration::from_secs(60),
         start_timeout: std::time::Duration::from_secs(10),
