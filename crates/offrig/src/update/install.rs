@@ -21,6 +21,7 @@ use tar::{Archive, EntryType};
 use crate::daemon::client::{DaemonUpdateOutcome, stop_idle_daemon_for_update};
 use crate::daemon::{DaemonPaths, compute_binary_build_digest};
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 use crate::provider::TargetArch;
 use crate::provider::sidecar::{
     SIDECAR_MANIFEST_FILENAME, parse_sha256_manifest, resolve_cache_root, sha256_hex,
@@ -31,33 +32,6 @@ use crate::update::source::ENV_UPDATE_MAX_EXTRACTED_BYTES;
 static NONCE: AtomicU64 = AtomicU64::new(1);
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SKILL_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// RAII guard for an advisory `flock` lockfile that explicitly issues `LOCK_UN` on drop so
-/// parallel `fork()`/`exec()` child processes holding a transiently duplicated open file
-/// description cannot keep the lock pinned past guard drop.
-#[derive(Debug)]
-pub(crate) struct FlockGuard(File);
-
-impl FlockGuard {
-    pub(crate) fn from_locked_file(file: File) -> Self {
-        Self(file)
-    }
-
-    pub(crate) fn file_mut(&mut self) -> &mut File {
-        &mut self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn file(&self) -> &File {
-        &self.0
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
 
 /// Non-blocking exclusive per-prefix update lock guard (`<lock_dir>/update-<blake3_16>.lock`).
 pub struct UpdateLockGuard {

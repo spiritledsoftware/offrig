@@ -217,9 +217,9 @@ impl GitCredentialProvider for MockGitCredentialProvider {
     }
 }
 
-/// Bind `N` loopback listeners simultaneously so all returned ports are distinct, then release
-/// them together right before the caller hands them to a subprocess or daemon tunnel.
-async fn reserve_distinct_free_ports<const N: usize>() -> [u16; N] {
+/// Bind `N` loopback listeners simultaneously so all returned ports are distinct, returning the
+/// listeners so the caller can keep the ports reserved until right before use.
+async fn reserve_distinct_free_ports<const N: usize>() -> ([u16; N], Vec<TcpListener>) {
     let mut listeners = Vec::with_capacity(N);
     let mut ports = [0u16; N];
     for slot in &mut ports {
@@ -227,8 +227,7 @@ async fn reserve_distinct_free_ports<const N: usize>() -> [u16; N] {
         *slot = listener.local_addr().unwrap().port();
         listeners.push(listener);
     }
-    drop(listeners);
-    ports
+    (ports, listeners)
 }
 
 async fn wait_for_active_tunnels(dcfg: &DaemonConfig, expected: usize, timeout: Duration) {
@@ -1298,7 +1297,8 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     let remote_srv_port = remote_listener.local_addr().unwrap().port();
     let local_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let local_echo_port = local_listener.local_addr().unwrap().port();
-    let [local_fwd_port, remote_rev_port] = reserve_distinct_free_ports::<2>().await;
+    let ([local_fwd_port, remote_rev_port], tunnel_port_guards) =
+        reserve_distinct_free_ports::<2>().await;
 
     fs::write(
         repo.join("offrig.toml"),
@@ -1413,6 +1413,8 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     )
     .unwrap();
 
+    // Release the reserved tunnel port listeners right before dispatching the daemon Runs.
+    drop(tunnel_port_guards);
     let t1 =
         tokio::spawn(
             async move { run_via_daemon_stream(s1, &args1, req1, non_interactive_io()).await },
@@ -1470,7 +1472,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     // 2. External `EADDRINUSE` conflict fails fast with actionable error & rolls back cleanly.
     let _blocker = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let occupied_port = _blocker.local_addr().unwrap().port();
-    let [free_port2] = reserve_distinct_free_ports::<1>().await;
+    let ([free_port2], free_port2_guard) = reserve_distinct_free_ports::<1>().await;
     let DaemonConnectOutcome::Connected { stream: s_err, .. } =
         connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
             .await
@@ -1493,6 +1495,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
         false,
     )
     .unwrap();
+    drop(free_port2_guard);
     let conflict_res =
         run_via_daemon_stream(s_err, &conflict_args, conflict_req, non_interactive_io())
             .await

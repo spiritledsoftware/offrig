@@ -46,6 +46,26 @@ fn write_exec(path: &Path, content: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Retry briefly on Linux `ETXTBSY` (`ExecutableFileBusy`) when a parallel test's `fork()`
+/// transiently duplicates the writable descriptor opened while copying a staged binary.
+fn output_retrying_etxtbsy(cmd: &mut Command) -> std::process::Output {
+    const MAX_ATTEMPTS: usize = 20;
+    let mut attempt = 0;
+    loop {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed running {cmd:?}: {err}"),
+        }
+    }
+}
+
 #[test]
 fn shim_wrapper_end_to_end_passthrough_bypass_adr0005_and_pre_start_fallback() {
     let tmp = TempDir::new("shim-e2e");
@@ -374,25 +394,7 @@ fn packaged_libexec_layout_passes_doctor_offline_and_fails_closed_on_tamper() {
         .env_remove("OFFRIG_SHIM_DIR")
         .env_remove("OFFRIG_SHIM_QUIET")
         .env_remove("OFFRIG_DAEMON_SOCK");
-    // Retry briefly on Linux `ETXTBSY` if a parallel test's `fork()` transiently inherited the
-    // writable FD opened by `fs::copy` above.
-    let ok_out = {
-        const MAX_ATTEMPTS: usize = 20;
-        let mut attempt = 0;
-        loop {
-            match ok_cmd.output() {
-                Ok(out) => break out,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && attempt + 1 < MAX_ATTEMPTS =>
-                {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(err) => panic!("failed running staged offrig doctor: {err}"),
-            }
-        }
-    };
+    let ok_out = output_retrying_etxtbsy(&mut ok_cmd);
     assert!(
         ok_out.status.success(),
         "stdout={} stderr={}",

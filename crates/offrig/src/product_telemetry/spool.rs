@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::flock::FlockGuard;
 use crate::product_telemetry::state::write_private_file_atomic;
-use crate::update::install::{FlockGuard, ensure_private_dir_euid, try_acquire_nonblocking_lock};
+use crate::update::install::{ensure_private_dir_euid, try_acquire_nonblocking_lock};
 
 pub const TELEMETRY_QUEUE_FILENAME: &str = "telemetry-queue.jsonl";
 pub const TELEMETRY_FLUSH_LOCK_FILENAME: &str = "telemetry-flush.lock";

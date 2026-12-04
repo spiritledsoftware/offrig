@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{RigConfig, RigProviderConfig, SecretSource};
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 use crate::progress::ProgressSink;
 use crate::secrets::SecretValue;
-use crate::update::install::FlockGuard;
 
 pub const ENV_OFFRIG_STATE_DIR: &str = "OFFRIG_STATE_DIR";
 pub const MANAGED_GATEWAY_STATE_SCHEMA_VERSION: u32 = 1;

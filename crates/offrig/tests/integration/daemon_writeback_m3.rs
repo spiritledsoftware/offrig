@@ -530,6 +530,43 @@ async fn daemon_warm_pool_reuse_invalidate_reconnect_and_fast_watched_index() {
     let _ = stop_daemon(&dcfg).await;
 }
 
+/// Build a shell command that touches `started` once remote execution begins (strictly after
+/// initial delta sync completes), waits for `proceed`, then runs `tail_cmd`.
+fn mid_run_barrier_argv(started: &Path, proceed: &Path, tail_cmd: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "printf started > \"$1\"; i=0; while [ ! -f \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; {tail_cmd}"
+        ),
+        "_".to_string(),
+        started.display().to_string(),
+        proceed.display().to_string(),
+    ]
+}
+
+/// Wait for `started` to appear, perform a local Worktree file edit, then touch `proceed`.
+fn spawn_mid_run_local_edit(
+    started: PathBuf,
+    proceed: PathBuf,
+    target_file: PathBuf,
+    content: &'static [u8],
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for remote command barrier `{}`",
+                started.display()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fs::write(&target_file, content).unwrap();
+        fs::write(&proceed, b"go").unwrap();
+    })
+}
+
 #[tokio::test]
 async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e1_concurrent_runs()
 {
@@ -703,37 +740,26 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
     };
     let conflict_started = tmp.path().join("conflict-started");
     let conflict_proceed = tmp.path().join("conflict-proceed");
+    let conflict_argv = mid_run_barrier_argv(
+        &conflict_started,
+        &conflict_proceed,
+        "printf 'remote-a' > a.txt; printf 'remote-b' > b.txt; exit 5",
+    );
     let req_conflict = build_daemon_run_request(
         &rcfg,
         &layout,
         &args,
-        &[
-            "sh".to_string(),
-            "-c".to_string(),
-            "printf started > \"$1\"; i=0; while [ ! -f \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; printf 'remote-a' > a.txt; printf 'remote-b' > b.txt; exit 5".to_string(),
-            "_".to_string(),
-            conflict_started.display().to_string(),
-            conflict_proceed.display().to_string(),
-        ],
+        &conflict_argv,
         non_interactive_io(),
         false,
     )
     .unwrap();
-    let repo_for_edit = repo.clone();
-    let started_for_edit = conflict_started.clone();
-    let proceed_for_edit = conflict_proceed.clone();
-    let local_edit = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !started_for_edit.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for remote command to start before local conflict edit"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        fs::write(repo_for_edit.join("a.txt"), b"local-edit-a").unwrap();
-        fs::write(&proceed_for_edit, b"go").unwrap();
-    });
+    let local_edit = spawn_mid_run_local_edit(
+        conflict_started,
+        conflict_proceed,
+        repo.join("a.txt"),
+        b"local-edit-a",
+    );
     let res_conflict = run_via_daemon_stream(stream, &args, req_conflict, non_interactive_io())
         .await
         .unwrap();
@@ -888,37 +914,18 @@ async fn writeback_mutations_nonzero_exit_signal_skip_ro_pull_conflict_124_and_e
     };
     let ow_started = tmp.path().join("overwrite-started");
     let ow_proceed = tmp.path().join("overwrite-proceed");
+    let ow_argv = mid_run_barrier_argv(&ow_started, &ow_proceed, "printf 'remote-win' > a.txt");
     let req_ow = build_daemon_run_request(
         &rcfg,
         &layout,
         &ow_args,
-        &[
-            "sh".to_string(),
-            "-c".to_string(),
-            "printf started > \"$1\"; i=0; while [ ! -f \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; printf 'remote-win' > a.txt".to_string(),
-            "_".to_string(),
-            ow_started.display().to_string(),
-            ow_proceed.display().to_string(),
-        ],
+        &ow_argv,
         non_interactive_io(),
         false,
     )
     .unwrap();
-    let repo_ow = repo.clone();
-    let started_ow = ow_started.clone();
-    let proceed_ow = ow_proceed.clone();
-    let edit_ow = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !started_ow.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for remote command to start before local overwrite edit"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        fs::write(repo_ow.join("a.txt"), b"local-lose").unwrap();
-        fs::write(&proceed_ow, b"go").unwrap();
-    });
+    let edit_ow =
+        spawn_mid_run_local_edit(ow_started, ow_proceed, repo.join("a.txt"), b"local-lose");
     let res_ow = run_via_daemon_stream(stream, &ow_args, req_ow, non_interactive_io())
         .await
         .unwrap();

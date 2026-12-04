@@ -18,8 +18,8 @@ use rustix::io::Errno;
 
 use crate::daemon::ipc::DAEMON_IPC_VERSION;
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 use crate::sync::index::ensure_private_dir;
-use crate::update::install::FlockGuard;
 
 pub const ENV_DAEMON_SOCK: &str = "OFFRIG_DAEMON_SOCK";
 pub const ENV_DAEMON_IDLE_SECS: &str = "OFFRIG_DAEMON_IDLE_SECS";

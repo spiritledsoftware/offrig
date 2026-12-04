@@ -520,7 +520,7 @@ fn is_would_block(err: Errno) -> bool {
 /// explicitly calls `LOCK_UN` on drop via [`FlockGuard`].
 #[derive(Debug)]
 pub struct ShimSlotGuard {
-    _file: crate::update::install::FlockGuard,
+    _file: crate::flock::FlockGuard,
     pub slot_index: usize,
 }
 
@@ -569,7 +569,7 @@ impl ShimSlotGuard {
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => {
                     return SlotAcquireOutcome::Acquired(Self {
-                        _file: crate::update::install::FlockGuard::from_locked_file(file),
+                        _file: crate::flock::FlockGuard::from_locked_file(file),
                         slot_index: idx,
                     });
                 }
