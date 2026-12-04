@@ -1,0 +1,9 @@
+node_modules
+dist
+.DS_Store
+.env
+
+# Rendered outputs and generated/duplicate binary assets
+out
+public/audio/*.wav
+public/plates/
