@@ -4676,6 +4676,7 @@ mod tests {
             "[::1]:0",
             "[::1]trailing",
             "[::1]:abc",
+            "evil.test/path",
             "ssh.boat.dev\nProxyCommand id",
             "ssh.boat.dev\u{00A0}",
         ] {

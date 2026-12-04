@@ -4518,6 +4518,23 @@ mod tests {
             args_sp.contains(&"UserKnownHostsFile=\"/tmp/my dir/instavm_known_hosts\"".to_string())
         );
 
+        let auth_with_quote = SshAuthFiles {
+            priv_key: PathBuf::from("/tmp/offrig/id_ed25519"),
+            known_hosts: PathBuf::from("/tmp/O'Brien/instavm_known_hosts"),
+        };
+        let cmd_qt = provider
+            .build_ssh_command(&valid_target, &auth_with_quote, "true")
+            .unwrap();
+        let args_qt: Vec<String> = cmd_qt
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args_qt
+                .contains(&"UserKnownHostsFile=\"/tmp/O'Brien/instavm_known_hosts\"".to_string())
+        );
+
         // Reject port 0 and bracketed-IPv6 trailing garbage in parse_ssh_host_port and build_ssh_command.
         assert_eq!(
             parse_ssh_host_port("[::1]:2222").unwrap(),
@@ -4554,6 +4571,16 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // Reject interior spaces around `@` in ssh_host.
+        for bad_target in ["vm-1@ instavm.dev", "vm-1 @instavm.dev"] {
+            assert!(
+                provider
+                    .resolve_ssh_target(&make_dto("vmid-abc-1", Some(bad_target)))
+                    .is_err(),
+                "resolve_ssh_target must reject interior space `{bad_target:?}`"
+            );
+        }
 
         // Reject every malicious user, hostname, and known_hosts path from the shared corpus.
         for &bad_user in test_corpus::MALICIOUS_SSH_USERS {

@@ -3278,6 +3278,7 @@ mod tests {
             "ssh.daytona.io:abc",
             "[::1]:0",
             "[::1]trailing",
+            "evil.test/path",
             "ssh.daytona.io\nProxyCommand id",
             "ssh.daytona.io\u{00A0}",
         ] {
