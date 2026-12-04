@@ -11,14 +11,16 @@
 //!    escape the Worktree root via `sync.include`, or enable host Docker without user-local opt-in;
 //!    `SecretValue` never leaks via `Debug`/`Display`).
 //! 5. Limit diagnostics name both the limit and where to configure it.
-//! 6. `RunArgs` and `ShellArgs` implement `Default` (avoiding brittle multi-file test churn).
+//! 6. `RunArgs`, `ShellArgs`, and `RigAddArgs` implement `Default` (avoiding brittle multi-file test churn).
 //! 7. Relative links in root Markdown documents, `docs/adr/`, and `docs/agents/` resolve to existing paths.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use offrig::cli::{ParsedCommand, RESERVED_SUBCOMMANDS, RunArgs, ShellArgs, parse_argv};
+use offrig::cli::{
+    ParsedCommand, RESERVED_SUBCOMMANDS, RigAddArgs, RigProviderArg, RunArgs, ShellArgs, parse_argv,
+};
 use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig, validate_cli_secret_name};
 use offrig::provider::ProviderError;
 use offrig::secrets::{ENV_MAX_SECRET_BYTES, LocalSecretResolver, SecretResolver, SecretValue};
@@ -776,9 +778,9 @@ async fn limit_errors_name_the_limit_and_configuration_key() {
 }
 
 #[test]
-fn run_args_and_shell_args_implement_default() {
+fn cli_args_structs_implement_default() {
     // Structural guard against recurring multi-file test churn when adding CLI flags:
-    // callers and tests can use `..RunArgs::default()` / `..ShellArgs::default()`.
+    // callers and tests can use `..RunArgs::default()` / `..ShellArgs::default()` / `..RigAddArgs::default()`.
     let run = RunArgs::default();
     assert!(run.rig.is_none());
     assert!(!run.ro);
@@ -788,6 +790,14 @@ fn run_args_and_shell_args_implement_default() {
     assert!(shell.rig.is_none());
     assert!(!shell.ro);
     assert!(!shell.no_sync);
+
+    let rig_add = RigAddArgs::default();
+    assert!(rig_add.name.is_empty());
+    assert_eq!(rig_add.provider, RigProviderArg::Local);
+    assert!(rig_add.host.is_none());
+    assert!(!rig_add.default);
+    assert!(!rig_add.no_probe);
+    assert!(!rig_add.force);
 }
 
 fn strip_markdown_code(input: &str) -> String {

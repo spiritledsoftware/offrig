@@ -15,7 +15,7 @@ use crate::common::offrigd_bin;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
-use offrig::cli::{RigCommand, RigProviderArg, RunArgs};
+use offrig::cli::{RigAddArgs, RigCommand, RigProviderArg, RunArgs};
 use offrig::commands::rig::run_rig_with_runtime_env;
 use offrig::config::{DockerMode, ResolvedConfig, RigConfig, RigProviderConfig};
 use offrig::daemon::pool::{DefaultProviderFactory, ProviderFactory};
@@ -2274,50 +2274,20 @@ async fn e2b_cli_rig_lifecycle_and_idle_minutes_zero_validation() {
         ..Default::default()
     };
 
-    let base_add = |idle: Option<u64>, ret: Option<u64>, allow_hd: bool| RigCommand::Add {
-        name: "e2b1".to_string(),
-        provider: RigProviderArg::E2b,
-        host: None,
-        socket: None,
-        allow_host_docker: allow_hd,
-        idle_minutes: idle,
-        api_key_env: Some("E2B_API_KEY".to_string()),
-        api_key_file: None,
-        api_url: Some(server.base_url.clone()),
-        ssh_host: None,
-        domain: Some("e2b.app".to_string()),
-        sandbox_url: Some(server.base_url.clone()),
-        paused_retention_days: ret,
-        target: None,
-        auto_stop_minutes: None,
-        auto_archive_days: None,
-        org: None,
-        machine_type: None,
-        no_env: None,
-        url: None,
-        token_env: None,
-        token_file: None,
-        cf_access_client_id_env: None,
-        cf_access_client_id_file: None,
-        cf_access_client_secret_env: None,
-        cf_access_client_secret_file: None,
-        default_disk_mib: None,
-        app: None,
-        modal_environment: None,
-        profile: None,
-        server_url: None,
-        token_id_env: None,
-        token_id_file: None,
-        token_secret_env: None,
-        token_secret_file: None,
-        runtime: None,
-        gpu: Vec::new(),
-        region: Vec::new(),
-        arch: None,
-        snapshot_ttl_days: None,
-        default: true,
-        no_probe: false,
-        force: false,
+    let base_add = |idle: Option<u64>, ret: Option<u64>, allow_hd: bool| {
+        RigCommand::Add(Box::new(RigAddArgs {
+            name: "e2b1".to_string(),
+            provider: RigProviderArg::E2b,
+            allow_host_docker: allow_hd,
+            idle_minutes: idle,
+            api_key_env: Some("E2B_API_KEY".to_string()),
+            api_url: Some(server.base_url.clone()),
+            domain: Some("e2b.app".to_string()),
+            sandbox_url: Some(server.base_url.clone()),
+            paused_retention_days: ret,
+            default: true,
+            ..RigAddArgs::default()
+        }))
     };
 
     // Reject `idle_minutes = 0`, `idle_minutes = 1441`, `paused_retention_days = 0`, and `--allow-host-docker`.

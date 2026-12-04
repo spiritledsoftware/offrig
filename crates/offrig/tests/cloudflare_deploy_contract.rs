@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use offrig::cli::{ParsedCommand, RigCommand, RigProviderArg, parse_argv};
+use offrig::cli::{ParsedCommand, RigAddArgs, RigCommand, RigProviderArg, parse_argv};
 use offrig::commands::rig::{
     DoctorCheckStatus, diagnose_rig_with_state_dir, run_rig_lifecycle_with_deployer,
     run_rig_with_paths, run_rig_with_state_dir,
@@ -209,51 +209,12 @@ async fn cli_parses_rig_lifecycle_verbs_and_hints_deploy_on_rig_add_missing_url(
 
     // `rig add --provider cloudflare` without `--url` hints `offrig rig deploy`.
     let dirs = TestSandboxDirs::new("add-hint");
-    let add_cmd = RigCommand::Add {
+    let add_cmd = RigCommand::Add(Box::new(RigAddArgs {
         name: "cf-new".to_string(),
         provider: RigProviderArg::Cloudflare,
-        host: None,
-        socket: None,
-        allow_host_docker: false,
-        idle_minutes: None,
-        api_key_env: None,
-        api_key_file: None,
-        api_url: None,
-        ssh_host: None,
-        domain: None,
-        sandbox_url: None,
-        paused_retention_days: None,
-        target: None,
-        auto_stop_minutes: None,
-        auto_archive_days: None,
-        org: None,
-        machine_type: None,
-        no_env: None,
-        url: None,
-        token_env: None,
-        token_file: None,
-        cf_access_client_id_env: None,
-        cf_access_client_id_file: None,
-        cf_access_client_secret_env: None,
-        cf_access_client_secret_file: None,
-        default_disk_mib: None,
-        app: None,
-        modal_environment: None,
-        profile: None,
-        server_url: None,
-        token_id_env: None,
-        token_id_file: None,
-        token_secret_env: None,
-        token_secret_file: None,
-        runtime: None,
-        gpu: Vec::new(),
-        region: Vec::new(),
-        arch: None,
-        snapshot_ttl_days: None,
-        default: false,
         no_probe: true,
-        force: false,
-    };
+        ..RigAddArgs::default()
+    }));
     let err = run_rig_with_paths(&add_cmd, &dirs.config_path, None, "ssh", false)
         .await
         .unwrap_err();

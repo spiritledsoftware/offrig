@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::cli::{RigCommand, RigProviderArg};
+use crate::cli::{RigAddArgs, RigCommand, RigProviderArg};
 use crate::config::rig_store::{remove_rig, set_default_rig, upsert_rig};
 use crate::config::{
     BoatMachineType, DEFAULT_SSH_DOCKER_SOCKET, MAX_BOAT_IDLE_MINUTES, MAX_MODAL_IDLE_MINUTES,
@@ -346,103 +346,8 @@ pub async fn run_rig_with_state_dir(
             let cfg = load_user_config_allowing_missing(config_path)?;
             run_rig_ls(&cfg, config_path, *json)
         }
-        RigCommand::Add {
-            name,
-            provider,
-            host,
-            socket,
-            allow_host_docker,
-            idle_minutes,
-            api_key_env,
-            api_key_file,
-            api_url,
-            ssh_host,
-            domain,
-            sandbox_url,
-            paused_retention_days,
-            target,
-            auto_stop_minutes,
-            auto_archive_days,
-            org,
-            machine_type,
-            no_env,
-            url,
-            token_env,
-            token_file,
-            cf_access_client_id_env,
-            cf_access_client_id_file,
-            cf_access_client_secret_env,
-            cf_access_client_secret_file,
-            default_disk_mib,
-            app,
-            modal_environment,
-            profile,
-            server_url,
-            token_id_env,
-            token_id_file,
-            token_secret_env,
-            token_secret_file,
-            runtime,
-            gpu,
-            region,
-            arch,
-            snapshot_ttl_days,
-            default,
-            no_probe,
-            force,
-        } => {
-            run_rig_add(
-                config_path,
-                runtime_env,
-                ssh_bin,
-                notify_daemon,
-                RigAddParams {
-                    name,
-                    provider: *provider,
-                    host: host.as_deref(),
-                    socket: socket.as_deref(),
-                    allow_host_docker: *allow_host_docker,
-                    idle_minutes: *idle_minutes,
-                    api_key_env: api_key_env.as_deref(),
-                    api_key_file: api_key_file.as_deref(),
-                    api_url: api_url.as_deref(),
-                    ssh_host: ssh_host.as_deref(),
-                    domain: domain.as_deref(),
-                    sandbox_url: sandbox_url.as_deref(),
-                    paused_retention_days: *paused_retention_days,
-                    target: target.as_deref(),
-                    auto_stop_minutes: *auto_stop_minutes,
-                    auto_archive_days: *auto_archive_days,
-                    org: org.as_deref(),
-                    machine_type: machine_type.as_deref(),
-                    no_env: *no_env,
-                    url: url.as_deref(),
-                    token_env: token_env.as_deref(),
-                    token_file: token_file.as_deref(),
-                    cf_access_client_id_env: cf_access_client_id_env.as_deref(),
-                    cf_access_client_id_file: cf_access_client_id_file.as_deref(),
-                    cf_access_client_secret_env: cf_access_client_secret_env.as_deref(),
-                    cf_access_client_secret_file: cf_access_client_secret_file.as_deref(),
-                    default_disk_mib: *default_disk_mib,
-                    app: app.as_deref(),
-                    modal_environment: modal_environment.as_deref(),
-                    profile: profile.as_deref(),
-                    server_url: server_url.as_deref(),
-                    token_id_env: token_id_env.as_deref(),
-                    token_id_file: token_id_file.as_deref(),
-                    token_secret_env: token_secret_env.as_deref(),
-                    token_secret_file: token_secret_file.as_deref(),
-                    runtime: runtime.as_deref(),
-                    gpu: gpu.as_slice(),
-                    regions: region.as_slice(),
-                    arch: arch.as_deref(),
-                    snapshot_ttl_days: *snapshot_ttl_days,
-                    set_default: *default,
-                    no_probe: *no_probe,
-                    force: *force,
-                },
-            )
-            .await
+        RigCommand::Add(args) => {
+            run_rig_add(config_path, runtime_env, ssh_bin, notify_daemon, args).await
         }
         RigCommand::Rm { name, force } => {
             let outcome = remove_rig(config_path, name, *force)?;
@@ -1046,97 +951,51 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
     entry
 }
 
-struct RigAddParams<'a> {
-    name: &'a str,
-    provider: RigProviderArg,
-    host: Option<&'a str>,
-    socket: Option<&'a str>,
-    allow_host_docker: bool,
-    idle_minutes: Option<u64>,
-    api_key_env: Option<&'a str>,
-    api_key_file: Option<&'a str>,
-    api_url: Option<&'a str>,
-    ssh_host: Option<&'a str>,
-    domain: Option<&'a str>,
-    sandbox_url: Option<&'a str>,
-    paused_retention_days: Option<u64>,
-    target: Option<&'a str>,
-    auto_stop_minutes: Option<u64>,
-    auto_archive_days: Option<u64>,
-    org: Option<&'a str>,
-    machine_type: Option<&'a str>,
-    no_env: Option<bool>,
-    url: Option<&'a str>,
-    token_env: Option<&'a str>,
-    token_file: Option<&'a str>,
-    cf_access_client_id_env: Option<&'a str>,
-    cf_access_client_id_file: Option<&'a str>,
-    cf_access_client_secret_env: Option<&'a str>,
-    cf_access_client_secret_file: Option<&'a str>,
-    default_disk_mib: Option<u64>,
-    app: Option<&'a str>,
-    modal_environment: Option<&'a str>,
-    profile: Option<&'a str>,
-    server_url: Option<&'a str>,
-    token_id_env: Option<&'a str>,
-    token_id_file: Option<&'a str>,
-    token_secret_env: Option<&'a str>,
-    token_secret_file: Option<&'a str>,
-    runtime: Option<&'a str>,
-    gpu: &'a [String],
-    regions: &'a [String],
-    arch: Option<&'a str>,
-    snapshot_ttl_days: Option<u64>,
-    set_default: bool,
-    no_probe: bool,
-    force: bool,
-}
-
 async fn run_rig_add(
     config_path: &Path,
     runtime_env: &ProviderRuntimeEnv,
     ssh_bin: &str,
     notify_daemon: bool,
-    p: RigAddParams<'_>,
+    args: &RigAddArgs,
 ) -> Result<RigCommandOutcome, OffrigError> {
-    validate_rig_name(p.name).map_err(OffrigError::Config)?;
+    validate_rig_name(&args.name).map_err(OffrigError::Config)?;
 
     // Fail fast on duplicate Rig before running any network/SSH probe unless `--force` was passed.
-    if !p.force {
+    if !args.force {
         let existing_cfg = load_user_config_allowing_missing(config_path)?;
-        if existing_cfg.rigs.contains_key(p.name) {
+        if existing_cfg.rigs.contains_key(&args.name) {
             return Err(OffrigError::Config(format!(
                 "Rig `{}` already exists in `{}` (pass `--force` to overwrite)",
-                p.name,
+                args.name,
                 config_path.display()
             )));
         }
     }
 
     let mut note: Option<String> = None;
-    let rig = match p.provider {
+    let rig = match args.provider {
         RigProviderArg::Local => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            reject_hosted_only_flags(&p, "local")?;
-            reject_cloudflare_only_flags(&p, "local")?;
-            reject_modal_only_flags(&p, "local")?;
-            if let Some(sock) = p.socket {
+            reject_hosted_only_flags(args, "local")?;
+            reject_cloudflare_only_flags(args, "local")?;
+            reject_modal_only_flags(args, "local")?;
+            if let Some(sock) = args.socket.as_deref() {
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Local {
-                    socket: p.socket.map(str::to_owned),
+                    socket: args.socket.clone(),
                 },
-                allow_host_docker: p.allow_host_docker,
-                idle_minutes: p.idle_minutes,
+                allow_host_docker: args.allow_host_docker,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1150,29 +1009,29 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::Ssh => {
-            reject_hosted_only_flags(&p, "ssh")?;
-            reject_cloudflare_only_flags(&p, "ssh")?;
-            reject_modal_only_flags(&p, "ssh")?;
-            let host = p.host.ok_or_else(|| {
+            reject_hosted_only_flags(args, "ssh")?;
+            reject_cloudflare_only_flags(args, "ssh")?;
+            reject_modal_only_flags(args, "ssh")?;
+            let host = args.host.as_deref().ok_or_else(|| {
                 OffrigError::Cli("`--host <HOST>` is required with `--provider ssh`".to_string())
             })?;
             validate_ssh_host(host).map_err(OffrigError::Config)?;
-            if let Some(sock) = p.socket {
+            if let Some(sock) = args.socket.as_deref() {
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
 
             let probe_timeout = ssh_probe_timeout()?;
-            let mut final_socket = p.socket.map(str::to_owned);
-            if !p.no_probe {
+            let mut final_socket = args.socket.clone();
+            if !args.no_probe {
                 if let Some(ref explicit_sock) = final_socket {
                     let probe_rig = RigConfig {
-                        name: p.name.to_string(),
+                        name: args.name.clone(),
                         provider: RigProviderConfig::Ssh {
                             host: host.to_string(),
                             socket: Some(explicit_sock.clone()),
                         },
-                        allow_host_docker: p.allow_host_docker,
-                        idle_minutes: p.idle_minutes,
+                        allow_host_docker: args.allow_host_docker,
+                        idle_minutes: args.idle_minutes,
                         hold_cap_minutes: None,
                     };
                     let prov =
@@ -1192,13 +1051,13 @@ async fn run_rig_add(
                     let mut last_err: Option<String> = None;
                     for cand in &discovered.accessible {
                         let probe_rig = RigConfig {
-                            name: p.name.to_string(),
+                            name: args.name.clone(),
                             provider: RigProviderConfig::Ssh {
                                 host: host.to_string(),
                                 socket: Some(cand.clone()),
                             },
-                            allow_host_docker: p.allow_host_docker,
-                            idle_minutes: p.idle_minutes,
+                            allow_host_docker: args.allow_host_docker,
+                            idle_minutes: args.idle_minutes,
                             hold_cap_minutes: None,
                         };
                         let prov = build_provider_for_rig_with_ssh_bin(
@@ -1256,66 +1115,66 @@ async fn run_rig_add(
             }
 
             RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Ssh {
                     host: host.to_string(),
                     socket: final_socket,
                 },
-                allow_host_docker: p.allow_host_docker,
-                idle_minutes: p.idle_minutes,
+                allow_host_docker: args.allow_host_docker,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             }
         }
         RigProviderArg::Daytona => {
-            reject_cloudflare_only_flags(&p, "daytona")?;
-            reject_modal_only_flags(&p, "daytona")?;
-            if p.host.is_some() {
+            reject_cloudflare_only_flags(args, "daytona")?;
+            reject_modal_only_flags(args, "daytona")?;
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider daytona`".to_string(),
                 ));
             }
-            reject_boat_only_flags(&p, "daytona")?;
-            reject_e2b_only_flags(&p, "daytona")?;
-            reject_instavm_only_flags(&p, "daytona")?;
+            reject_boat_only_flags(args, "daytona")?;
+            reject_e2b_only_flags(args, "daytona")?;
+            reject_instavm_only_flags(args, "daytona")?;
             let api_key = parse_optional_secret_flag(
-                p.api_key_env,
-                p.api_key_file,
+                args.api_key_env.as_deref(),
+                args.api_key_file.as_deref(),
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let api_url = match p.api_url {
+            let api_url = match args.api_url.as_deref() {
                 Some(raw) => Some(normalize_daytona_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let target = match p.target {
+            let target = match args.target.as_deref() {
                 Some(raw) => Some(validate_daytona_target(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Daytona {
                     api_key,
                     api_url,
                     target,
-                    auto_stop_minutes: p.auto_stop_minutes,
-                    auto_archive_days: p.auto_archive_days,
+                    auto_stop_minutes: args.auto_stop_minutes,
+                    auto_archive_days: args.auto_archive_days,
                 },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1329,28 +1188,28 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::Boat => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider boat`".to_string(),
                 ));
             }
-            reject_daytona_only_flags(&p, "boat")?;
-            reject_cloudflare_only_flags(&p, "boat")?;
-            reject_modal_only_flags(&p, "boat")?;
-            reject_e2b_only_flags(&p, "boat")?;
-            reject_instavm_only_flags(&p, "boat")?;
-            if let Some(idle) = p.idle_minutes
+            reject_daytona_only_flags(args, "boat")?;
+            reject_cloudflare_only_flags(args, "boat")?;
+            reject_modal_only_flags(args, "boat")?;
+            reject_e2b_only_flags(args, "boat")?;
+            reject_instavm_only_flags(args, "boat")?;
+            if let Some(idle) = args.idle_minutes
                 && idle > MAX_BOAT_IDLE_MINUTES
             {
                 return Err(OffrigError::Config(format!(
@@ -1358,39 +1217,39 @@ async fn run_rig_add(
                 )));
             }
             let api_key = parse_optional_secret_flag(
-                p.api_key_env,
-                p.api_key_file,
+                args.api_key_env.as_deref(),
+                args.api_key_file.as_deref(),
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let api_url = match p.api_url {
+            let api_url = match args.api_url.as_deref() {
                 Some(raw) => Some(normalize_boat_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let org = match p.org {
+            let org = match args.org.as_deref() {
                 Some(raw) => Some(validate_boat_org(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let machine_type = match p.machine_type {
+            let machine_type = match args.machine_type.as_deref() {
                 Some(raw) => {
                     Some(BoatMachineType::parse_config_str(raw).map_err(OffrigError::Config)?)
                 }
                 None => None,
             };
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Boat {
                     api_key,
                     api_url,
                     org,
                     machine_type,
-                    no_env: p.no_env.unwrap_or(true),
+                    no_env: args.no_env.unwrap_or(true),
                 },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1404,47 +1263,47 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::Cloudflare => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider cloudflare`".to_string(),
                 ));
             }
-            reject_hosted_only_flags(&p, "cloudflare")?;
-            reject_modal_only_flags(&p, "cloudflare")?;
-            let raw_url = p.url.ok_or_else(|| {
+            reject_hosted_only_flags(args, "cloudflare")?;
+            reject_modal_only_flags(args, "cloudflare")?;
+            let raw_url = args.url.as_deref().ok_or_else(|| {
                 OffrigError::Cli(format!(
                     "`--url <URL>` is required with `offrig rig add --provider cloudflare` \
                      (to deploy a new Cloudflare Gateway automatically, run `offrig rig deploy {} --provider cloudflare`)",
-                    p.name
+                    args.name
                 ))
             })?;
             let url = normalize_cloudflare_url(raw_url).map_err(OffrigError::Config)?;
             let token = parse_optional_secret_flag(
-                p.token_env,
-                p.token_file,
+                args.token_env.as_deref(),
+                args.token_file.as_deref(),
                 "--token-env",
                 "--token-file",
             )?;
             let cf_access_client_id = parse_optional_secret_flag(
-                p.cf_access_client_id_env,
-                p.cf_access_client_id_file,
+                args.cf_access_client_id_env.as_deref(),
+                args.cf_access_client_id_file.as_deref(),
                 "--cf-access-client-id-env",
                 "--cf-access-client-id-file",
             )?;
             let cf_access_client_secret = parse_optional_secret_flag(
-                p.cf_access_client_secret_env,
-                p.cf_access_client_secret_file,
+                args.cf_access_client_secret_env.as_deref(),
+                args.cf_access_client_secret_file.as_deref(),
                 "--cf-access-client-secret-env",
                 "--cf-access-client-secret-file",
             )?;
@@ -1453,23 +1312,23 @@ async fn run_rig_add(
                     "Cloudflare Access requires both `--cf-access-client-id-{env|file}` and `--cf-access-client-secret-{env|file}`".to_string(),
                 ));
             }
-            if let Some(disk) = p.default_disk_mib {
+            if let Some(disk) = args.default_disk_mib {
                 validate_cloudflare_default_disk_mib(disk).map_err(OffrigError::Config)?;
             }
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Cloudflare {
                     url,
                     token,
                     cf_access_client_id,
                     cf_access_client_secret,
-                    default_disk_mib: p.default_disk_mib,
+                    default_disk_mib: args.default_disk_mib,
                 },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1483,62 +1342,62 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::Modal => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider modal`".to_string(),
                 ));
             }
-            reject_hosted_only_flags(&p, "modal")?;
-            reject_cloudflare_only_flags(&p, "modal")?;
-            if let Some(idle) = p.idle_minutes
+            reject_hosted_only_flags(args, "modal")?;
+            reject_cloudflare_only_flags(args, "modal")?;
+            if let Some(idle) = args.idle_minutes
                 && idle > MAX_MODAL_IDLE_MINUTES
             {
                 return Err(OffrigError::Config(format!(
                     "`--idle-minutes {idle}` exceeds Modal maximum of {MAX_MODAL_IDLE_MINUTES} minutes (24 hours; pass `0` to disable idle stop)"
                 )));
             }
-            let app = match p.app {
+            let app = match args.app.as_deref() {
                 Some(raw) => Some(
                     crate::provider::modal::auth::validate_modal_app_name(raw)
                         .map_err(OffrigError::Config)?,
                 ),
                 None => None,
             };
-            let modal_environment = match p.modal_environment {
+            let modal_environment = match args.modal_environment.as_deref() {
                 Some(raw) => Some(validate_modal_environment(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let profile = match p.profile {
+            let profile = match args.profile.as_deref() {
                 Some(raw) => Some(
                     crate::provider::modal::auth::validate_modal_profile(raw)
                         .map_err(OffrigError::Config)?,
                 ),
                 None => None,
             };
-            let server_url = match p.server_url {
+            let server_url = match args.server_url.as_deref() {
                 Some(raw) => Some(normalize_modal_server_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
             let token_id = parse_optional_secret_flag(
-                p.token_id_env,
-                p.token_id_file,
+                args.token_id_env.as_deref(),
+                args.token_id_file.as_deref(),
                 "--token-id-env",
                 "--token-id-file",
             )?;
             let token_secret = parse_optional_secret_flag(
-                p.token_secret_env,
-                p.token_secret_file,
+                args.token_secret_env.as_deref(),
+                args.token_secret_file.as_deref(),
                 "--token-secret-env",
                 "--token-secret-file",
             )?;
@@ -1547,12 +1406,12 @@ async fn run_rig_add(
                     "Modal explicit token credentials require both `--token-id-{env|file}` and `--token-secret-{env|file}`".to_string(),
                 ));
             }
-            let runtime = match p.runtime {
+            let runtime = match args.runtime.as_deref() {
                 Some(raw) => ModalRuntime::parse_config_str(raw).map_err(OffrigError::Config)?,
                 None => ModalRuntime::Gvisor,
             };
-            let mut gpu = Vec::with_capacity(p.gpu.len());
-            for raw in p.gpu {
+            let mut gpu = Vec::with_capacity(args.gpu.len());
+            for raw in &args.gpu {
                 crate::provider::modal::auth::parse_modal_gpu_config(raw)
                     .map_err(OffrigError::Config)?;
                 gpu.push(raw.trim().to_string());
@@ -1562,13 +1421,13 @@ async fn run_rig_add(
                     "`--gpu` cannot be combined with `--runtime vm` (Modal GPUs require `--runtime gvisor`)".to_string(),
                 ));
             }
-            let mut regions = Vec::with_capacity(p.regions.len());
-            for raw in p.regions {
+            let mut regions = Vec::with_capacity(args.region.len());
+            for raw in &args.region {
                 let valid = crate::provider::modal::auth::validate_modal_region(raw)
                     .map_err(OffrigError::Config)?;
                 regions.push(valid);
             }
-            let arch = match p.arch {
+            let arch = match args.arch.as_deref() {
                 Some(raw) => Some(TargetArch::parse(raw).ok_or_else(|| {
                     OffrigError::Config(format!(
                         "invalid `--arch` `{raw}` (expected \"x86_64\" or \"aarch64\")"
@@ -1577,7 +1436,7 @@ async fn run_rig_add(
                 None => None,
             };
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Modal {
                     app,
                     modal_environment,
@@ -1589,13 +1448,13 @@ async fn run_rig_add(
                     gpu,
                     regions,
                     arch,
-                    snapshot_ttl_days: p.snapshot_ttl_days,
+                    snapshot_ttl_days: args.snapshot_ttl_days,
                 },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1609,65 +1468,65 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::E2b => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider e2b`".to_string(),
                 ));
             }
-            reject_daytona_only_flags(&p, "e2b")?;
-            reject_boat_only_flags(&p, "e2b")?;
-            reject_cloudflare_only_flags(&p, "e2b")?;
-            reject_modal_only_flags(&p, "e2b")?;
-            reject_instavm_only_flags(&p, "e2b")?;
-            if let Some(idle) = p.idle_minutes {
-                validate_e2b_idle_minutes(idle, p.name).map_err(OffrigError::Config)?;
+            reject_daytona_only_flags(args, "e2b")?;
+            reject_boat_only_flags(args, "e2b")?;
+            reject_cloudflare_only_flags(args, "e2b")?;
+            reject_modal_only_flags(args, "e2b")?;
+            reject_instavm_only_flags(args, "e2b")?;
+            if let Some(idle) = args.idle_minutes {
+                validate_e2b_idle_minutes(idle, &args.name).map_err(OffrigError::Config)?;
             }
             let api_key = parse_optional_secret_flag(
-                p.api_key_env,
-                p.api_key_file,
+                args.api_key_env.as_deref(),
+                args.api_key_file.as_deref(),
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let domain = match p.domain {
+            let domain = match args.domain.as_deref() {
                 Some(raw) => Some(validate_e2b_domain(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let api_url = match p.api_url {
+            let api_url = match args.api_url.as_deref() {
                 Some(raw) => Some(normalize_e2b_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let sandbox_url = match p.sandbox_url {
+            let sandbox_url = match args.sandbox_url.as_deref() {
                 Some(raw) => Some(normalize_e2b_sandbox_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            if let Some(days) = p.paused_retention_days {
+            if let Some(days) = args.paused_retention_days {
                 validate_e2b_paused_retention_days(days).map_err(OffrigError::Config)?;
             }
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::E2b {
                     api_key,
                     domain,
                     api_url,
                     sandbox_url,
-                    paused_retention_days: p.paused_retention_days,
+                    paused_retention_days: args.paused_retention_days,
                 },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1681,52 +1540,52 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::Sprites => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider sprites`".to_string(),
                 ));
             }
-            if p.api_key_env.is_some() || p.api_key_file.is_some() {
+            if args.api_key_env.is_some() || args.api_key_file.is_some() {
                 return Err(OffrigError::Cli(
                     "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm` (use `--token-env` or `--token-file` for `--provider sprites`)"
                         .to_string(),
                 ));
             }
-            reject_daytona_only_flags(&p, "sprites")?;
-            reject_boat_only_flags(&p, "sprites")?;
-            reject_cloudflare_exclusive_flags(&p, "sprites")?;
-            reject_modal_only_flags(&p, "sprites")?;
-            reject_e2b_only_flags(&p, "sprites")?;
-            reject_instavm_only_flags(&p, "sprites")?;
-            let api_url = match p.api_url {
+            reject_daytona_only_flags(args, "sprites")?;
+            reject_boat_only_flags(args, "sprites")?;
+            reject_cloudflare_exclusive_flags(args, "sprites")?;
+            reject_modal_only_flags(args, "sprites")?;
+            reject_e2b_only_flags(args, "sprites")?;
+            reject_instavm_only_flags(args, "sprites")?;
+            let api_url = match args.api_url.as_deref() {
                 Some(raw) => Some(normalize_sprites_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
             let token = parse_optional_secret_flag(
-                p.token_env,
-                p.token_file,
+                args.token_env.as_deref(),
+                args.token_file.as_deref(),
                 "--token-env",
                 "--token-file",
             )?;
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::Sprites { token, api_url },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1740,56 +1599,56 @@ async fn run_rig_add(
             rig
         }
         RigProviderArg::InstaVm => {
-            if p.host.is_some() {
+            if args.host.is_some() {
                 return Err(OffrigError::Cli(
                     "`--host` is only valid with `--provider ssh`".to_string(),
                 ));
             }
-            if p.socket.is_some() {
+            if args.socket.is_some() {
                 return Err(OffrigError::Cli(
                     "`--socket` is only valid with `--provider local` or `--provider ssh`"
                         .to_string(),
                 ));
             }
-            if p.allow_host_docker {
+            if args.allow_host_docker {
                 return Err(OffrigError::Cli(
                     "`--allow-host-docker` is not valid with `--provider instavm`".to_string(),
                 ));
             }
-            reject_daytona_only_flags(&p, "instavm")?;
-            reject_boat_only_flags(&p, "instavm")?;
-            reject_cloudflare_only_flags(&p, "instavm")?;
-            reject_modal_only_flags(&p, "instavm")?;
-            reject_e2b_only_flags(&p, "instavm")?;
-            if let Some(idle) = p.idle_minutes {
-                validate_instavm_idle_minutes(idle, p.name).map_err(OffrigError::Config)?;
+            reject_daytona_only_flags(args, "instavm")?;
+            reject_boat_only_flags(args, "instavm")?;
+            reject_cloudflare_only_flags(args, "instavm")?;
+            reject_modal_only_flags(args, "instavm")?;
+            reject_e2b_only_flags(args, "instavm")?;
+            if let Some(idle) = args.idle_minutes {
+                validate_instavm_idle_minutes(idle, &args.name).map_err(OffrigError::Config)?;
             }
             let api_key = parse_optional_secret_flag(
-                p.api_key_env,
-                p.api_key_file,
+                args.api_key_env.as_deref(),
+                args.api_key_file.as_deref(),
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let api_url = match p.api_url {
+            let api_url = match args.api_url.as_deref() {
                 Some(raw) => Some(normalize_instavm_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
-            let ssh_host = match p.ssh_host {
+            let ssh_host = match args.ssh_host.as_deref() {
                 Some(raw) => Some(validate_instavm_ssh_host(raw).map_err(OffrigError::Config)?),
                 None => None,
             };
             let rig = RigConfig {
-                name: p.name.to_string(),
+                name: args.name.clone(),
                 provider: RigProviderConfig::InstaVm {
                     api_key,
                     api_url,
                     ssh_host,
                 },
                 allow_host_docker: false,
-                idle_minutes: p.idle_minutes,
+                idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
             };
-            if !p.no_probe {
+            if !args.no_probe {
                 let prov =
                     build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
                 let caps = prov.probe().await?;
@@ -1804,7 +1663,7 @@ async fn run_rig_add(
         }
     };
 
-    let outcome = upsert_rig(config_path, &rig, p.set_default, p.force)?;
+    let outcome = upsert_rig(config_path, &rig, args.default, args.force)?;
     if outcome.replaced_existing && notify_daemon {
         best_effort_invalidate_sandbox(&rig.name, None, None).await;
     }
@@ -1858,25 +1717,22 @@ fn parse_optional_secret_flag(
     }
 }
 
-fn reject_cloudflare_exclusive_flags(
-    p: &RigAddParams<'_>,
-    provider: &str,
-) -> Result<(), OffrigError> {
-    if p.url.is_some() {
+fn reject_cloudflare_exclusive_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.url.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--url` is only valid with `--provider cloudflare`, not `{provider}`"
         )));
     }
-    if p.cf_access_client_id_env.is_some()
-        || p.cf_access_client_id_file.is_some()
-        || p.cf_access_client_secret_env.is_some()
-        || p.cf_access_client_secret_file.is_some()
+    if args.cf_access_client_id_env.is_some()
+        || args.cf_access_client_id_file.is_some()
+        || args.cf_access_client_secret_env.is_some()
+        || args.cf_access_client_secret_file.is_some()
     {
         return Err(OffrigError::Cli(format!(
             "`--cf-access-client-*` flags are only valid with `--provider cloudflare`, not `{provider}`"
         )));
     }
-    if p.default_disk_mib.is_some() {
+    if args.default_disk_mib.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--default-disk-mib` is only valid with `--provider cloudflare`, not `{provider}`"
         )));
@@ -1884,9 +1740,9 @@ fn reject_cloudflare_exclusive_flags(
     Ok(())
 }
 
-fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    reject_cloudflare_exclusive_flags(p, provider)?;
-    if p.token_env.is_some() || p.token_file.is_some() {
+fn reject_cloudflare_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    reject_cloudflare_exclusive_flags(args, provider)?;
+    if args.token_env.is_some() || args.token_file.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--token-env` / `--token-file` are only valid with `--provider cloudflare` or `--provider sprites`, not `{provider}`"
         )));
@@ -1894,57 +1750,57 @@ fn reject_cloudflare_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<
     Ok(())
 }
 
-fn reject_modal_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    if p.app.is_some() {
+fn reject_modal_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.app.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--app` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.modal_environment.is_some() {
+    if args.modal_environment.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--modal-environment` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.profile.is_some() {
+    if args.profile.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--profile` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.server_url.is_some() {
+    if args.server_url.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--server-url` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.token_id_env.is_some()
-        || p.token_id_file.is_some()
-        || p.token_secret_env.is_some()
-        || p.token_secret_file.is_some()
+    if args.token_id_env.is_some()
+        || args.token_id_file.is_some()
+        || args.token_secret_env.is_some()
+        || args.token_secret_file.is_some()
     {
         return Err(OffrigError::Cli(format!(
             "`--token-id-*` / `--token-secret-*` flags are only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.runtime.is_some() {
+    if args.runtime.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--runtime` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if !p.gpu.is_empty() {
+    if !args.gpu.is_empty() {
         return Err(OffrigError::Cli(format!(
             "`--gpu` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if !p.regions.is_empty() {
+    if !args.region.is_empty() {
         return Err(OffrigError::Cli(format!(
             "`--region` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.arch.is_some() {
+    if args.arch.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--arch` is only valid with `--provider modal`, not `{provider}`"
         )));
     }
-    if p.snapshot_ttl_days.is_some() {
+    if args.snapshot_ttl_days.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--snapshot-ttl-days` is only valid with `--provider modal`, not `{provider}`"
         )));
@@ -1952,26 +1808,26 @@ fn reject_modal_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), O
     Ok(())
 }
 
-fn reject_hosted_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    if p.api_key_env.is_some() || p.api_key_file.is_some() {
+fn reject_hosted_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.api_key_env.is_some() || args.api_key_file.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm`, not `{provider}`"
         )));
     }
-    if p.api_url.is_some() {
+    if args.api_url.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--api-url` is only valid with `--provider daytona`, `boat`, `e2b`, `sprites`, or `instavm`, not `{provider}`"
         )));
     }
-    reject_daytona_only_flags(p, provider)?;
-    reject_boat_only_flags(p, provider)?;
-    reject_e2b_only_flags(p, provider)?;
-    reject_instavm_only_flags(p, provider)?;
+    reject_daytona_only_flags(args, provider)?;
+    reject_boat_only_flags(args, provider)?;
+    reject_e2b_only_flags(args, provider)?;
+    reject_instavm_only_flags(args, provider)?;
     Ok(())
 }
 
-fn reject_instavm_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    if p.ssh_host.is_some() {
+fn reject_instavm_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.ssh_host.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--ssh-host` is only valid with `--provider instavm`, not `{provider}`"
         )));
@@ -1979,18 +1835,18 @@ fn reject_instavm_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(),
     Ok(())
 }
 
-fn reject_e2b_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    if p.domain.is_some() {
+fn reject_e2b_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.domain.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--domain` is only valid with `--provider e2b`, not `{provider}`"
         )));
     }
-    if p.sandbox_url.is_some() {
+    if args.sandbox_url.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--sandbox-url` is only valid with `--provider e2b`, not `{provider}`"
         )));
     }
-    if p.paused_retention_days.is_some() {
+    if args.paused_retention_days.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--paused-retention-days` is only valid with `--provider e2b`, not `{provider}`"
         )));
@@ -1998,18 +1854,18 @@ fn reject_e2b_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), Off
     Ok(())
 }
 
-fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    if p.target.is_some() {
+fn reject_daytona_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.target.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--target` is only valid with `--provider daytona`, not `{provider}`"
         )));
     }
-    if p.auto_stop_minutes.is_some() {
+    if args.auto_stop_minutes.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--auto-stop-minutes` is only valid with `--provider daytona`, not `{provider}`"
         )));
     }
-    if p.auto_archive_days.is_some() {
+    if args.auto_archive_days.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--auto-archive-days` is only valid with `--provider daytona`, not `{provider}`"
         )));
@@ -2017,18 +1873,18 @@ fn reject_daytona_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(),
     Ok(())
 }
 
-fn reject_boat_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
-    if p.org.is_some() {
+fn reject_boat_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    if args.org.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--org` is only valid with `--provider boat`, not `{provider}`"
         )));
     }
-    if p.machine_type.is_some() {
+    if args.machine_type.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--machine-type` is only valid with `--provider boat`, not `{provider}`"
         )));
     }
-    if p.no_env.is_some() {
+    if args.no_env.is_some() {
         return Err(OffrigError::Cli(format!(
             "`--no-env` is only valid with `--provider boat`, not `{provider}`"
         )));
@@ -3135,51 +2991,18 @@ mod tests {
 
         // Add daytona Rig with `--no-probe` (no secret value ever stored or printed).
         let add_daytona = run_rig_with_paths(
-            &RigCommand::Add {
+            &RigCommand::Add(Box::new(RigAddArgs {
                 name: "cloud".to_string(),
                 provider: RigProviderArg::Daytona,
-                host: None,
-                socket: None,
-                allow_host_docker: false,
                 idle_minutes: Some(20),
                 api_key_env: Some("OFFRIG_UNSET_DAYTONA_TEST_KEY".to_string()),
-                api_key_file: None,
                 api_url: Some("https://daytona.example/api/".to_string()),
-                ssh_host: None,
-                domain: None,
-                sandbox_url: None,
-                paused_retention_days: None,
                 target: Some("us".to_string()),
                 auto_stop_minutes: Some(15),
                 auto_archive_days: Some(7),
-                org: None,
-                machine_type: None,
-                no_env: None,
-                url: None,
-                token_env: None,
-                token_file: None,
-                cf_access_client_id_env: None,
-                cf_access_client_id_file: None,
-                cf_access_client_secret_env: None,
-                cf_access_client_secret_file: None,
-                default_disk_mib: None,
-                app: None,
-                modal_environment: None,
-                profile: None,
-                server_url: None,
-                token_id_env: None,
-                token_id_file: None,
-                token_secret_env: None,
-                token_secret_file: None,
-                runtime: None,
-                gpu: Vec::new(),
-                region: Vec::new(),
-                arch: None,
-                snapshot_ttl_days: None,
-                default: false,
                 no_probe: true,
-                force: false,
-            },
+                ..RigAddArgs::default()
+            })),
             &cfg_path,
             None,
             "ssh",
@@ -3421,51 +3244,12 @@ echo "OK:{mock_sock}"
         fs::set_permissions(&stub_ssh, fs::Permissions::from_mode(0o755)).unwrap();
 
         let add = run_rig_with_paths(
-            &RigCommand::Add {
+            &RigCommand::Add(Box::new(RigAddArgs {
                 name: "podbox".to_string(),
                 provider: RigProviderArg::Ssh,
                 host: Some("dev@podbox".to_string()),
-                socket: None,
-                allow_host_docker: false,
-                idle_minutes: None,
-                api_key_env: None,
-                api_key_file: None,
-                api_url: None,
-                ssh_host: None,
-                domain: None,
-                sandbox_url: None,
-                paused_retention_days: None,
-                target: None,
-                auto_stop_minutes: None,
-                auto_archive_days: None,
-                org: None,
-                machine_type: None,
-                no_env: None,
-                url: None,
-                token_env: None,
-                token_file: None,
-                cf_access_client_id_env: None,
-                cf_access_client_id_file: None,
-                cf_access_client_secret_env: None,
-                cf_access_client_secret_file: None,
-                default_disk_mib: None,
-                app: None,
-                modal_environment: None,
-                profile: None,
-                server_url: None,
-                token_id_env: None,
-                token_id_file: None,
-                token_secret_env: None,
-                token_secret_file: None,
-                runtime: None,
-                gpu: Vec::new(),
-                region: Vec::new(),
-                arch: None,
-                snapshot_ttl_days: None,
-                default: false,
-                no_probe: false,
-                force: false,
-            },
+                ..RigAddArgs::default()
+            })),
             &cfg_path,
             None,
             stub_ssh.to_str().unwrap(),
