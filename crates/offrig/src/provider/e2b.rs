@@ -3783,7 +3783,7 @@ impl Provider for E2bProvider {
         sandbox_id: &SandboxId,
         meta: &SnapshotMeta,
     ) -> Result<SnapshotRef, ProviderError> {
-        let mut superseded_saved_id: Option<SnapshotId> = None;
+        let mut superseded_saved_ids: Vec<SnapshotId> = Vec::new();
 
         let alias = match meta.kind {
             SnapshotKind::Deps => {
@@ -3821,19 +3821,21 @@ impl Provider for E2bProvider {
                     meta.repo.as_deref(),
                     saved_name,
                 )?;
-                // Track any existing Saved Snapshot with the same name but different metadata alias
-                // so we can clean it up after capturing the replacement (`ADR-0019`).
+                // Track all existing Saved Snapshots with the same name but different metadata alias
+                // so we can clean them up after capturing the replacement (`ADR-0019`).
                 if let Ok(existing) = self
                     .list_snapshots(&SnapshotFilter {
                         kind: Some(SnapshotKind::Saved),
                         ..Default::default()
                     })
                     .await
-                    && let Some(old) = existing
-                        .into_iter()
-                        .find(|s| s.name.as_deref() == Some(saved_name) && s.tag != alias)
                 {
-                    superseded_saved_id = Some(old.id);
+                    superseded_saved_ids.extend(
+                        existing
+                            .into_iter()
+                            .filter(|s| s.name.as_deref() == Some(saved_name) && s.tag != alias)
+                            .map(|s| s.id),
+                    );
                 }
                 alias
             }
@@ -3907,7 +3909,7 @@ impl Provider for E2bProvider {
             ProviderError::Transport(format!("invalid E2B snapshot capture JSON: {err}"))
         })?;
 
-        if let Some(old_id) = superseded_saved_id {
+        for old_id in superseded_saved_ids {
             let _ = self.delete_snapshot(&old_id).await;
         }
 

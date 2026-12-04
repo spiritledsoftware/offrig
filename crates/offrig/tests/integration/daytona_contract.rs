@@ -2879,3 +2879,120 @@ async fn daytona_open_worker_stream_rejects_malicious_ssh_without_spawning_ssh_o
 
     srv.abort();
 }
+
+struct DaytonaConformanceFixture {
+    provider: DaytonaProvider,
+    state: Arc<Mutex<MockDaytonaState>>,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DaytonaConformanceFixture {
+    fn drop(&mut self) {
+        self.srv.abort();
+    }
+}
+
+#[async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture for DaytonaConformanceFixture {
+    type Provider = DaytonaProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![(
+            "unsupported_host_docker",
+            BaseSnapshotSpec {
+                arch,
+                env_hash: env_hash.to_string(),
+                build: BaseSnapshotBuild::CustomImage {
+                    image: "ubuntu:24.04".to_string(),
+                    docker_mode: DockerMode::Host,
+                    packages: Vec::new(),
+                    mise_files: Vec::new(),
+                    setup: None,
+                },
+                force_rebuild: false,
+                no_cache: false,
+                resources: ResourceSpec::default(),
+            },
+        )]
+    }
+
+    async fn seed_non_ready_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<bool, ProviderError> {
+        let profile = DaytonaResourceProfile::from_spec(&spec.resources)?;
+        let name = offrig::provider::daytona::format_base_snapshot_name(
+            spec.arch,
+            &spec.env_hash,
+            profile,
+        );
+        let mut st = self.state.lock().unwrap();
+        let id = st.alloc_id("snap-nonready");
+        st.snapshots.push(MockSnapshot {
+            id,
+            name,
+            state: "building".to_string(),
+            poll_reads_until_active: 99,
+            fail_on_poll_with: None,
+            delete_polls_until_gone: 0,
+            general: false,
+            cpu: profile.cpu,
+            mem: profile.memory_gib,
+            disk: profile.disk_gib,
+            region_ids: vec!["reg-us".to_string()],
+            source_sandbox_id: None,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            dockerfile_content: None,
+        });
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn daytona_provider_conformance_suite() {
+    let secret = "dtn_conformance_secret_key_1234";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh-tok-cf")));
+    let (base_url, srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let provider = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "daytona-cf".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+    let fixture = DaytonaConformanceFixture {
+        provider,
+        state,
+        srv,
+    };
+    crate::common::provider_conformance::run_provider_conformance_suite::<DaytonaProvider, _>(
+        &fixture,
+    )
+    .await;
+}

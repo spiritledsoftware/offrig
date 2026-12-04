@@ -1070,3 +1070,48 @@ fn cli_binary_reserved_subcommands_and_json_error_envelopes() {
     assert_eq!(parsed_ev["type"], "error");
     assert_eq!(parsed_ev["exit_code"], 125);
 }
+
+struct FakeConformanceFixture {
+    _tmp: TempDir,
+    provider: FakeProvider,
+}
+
+#[async_trait::async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture for FakeConformanceFixture {
+    type Provider = FakeProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(
+        &self,
+        env_hash: &str,
+        arch: offrig::provider::TargetArch,
+    ) -> offrig::provider::BaseSnapshotSpec {
+        offrig::provider::BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: offrig::provider::BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: offrig::provider::ResourceSpec::default(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fake_provider_conformance_suite() {
+    let tmp = TempDir::new("conformance");
+    let provider = FakeProvider::new(offrigd_bin(), tmp.path().join("sandboxes"));
+    let fixture = FakeConformanceFixture {
+        _tmp: tmp,
+        provider,
+    };
+    crate::common::provider_conformance::run_provider_conformance_suite::<FakeProvider, _>(
+        &fixture,
+    )
+    .await;
+}

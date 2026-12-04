@@ -2922,3 +2922,135 @@ async fn boat_open_worker_stream_rejects_malicious_ssh_fields_without_spawning_s
 
     srv.abort();
 }
+
+struct BoatConformanceFixture {
+    _tmp: TempDir,
+    provider: BoatProvider,
+    state: Arc<Mutex<MockBoatState>>,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for BoatConformanceFixture {
+    fn drop(&mut self) {
+        self.srv.abort();
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::common::provider_conformance::ProviderConformanceFixture for BoatConformanceFixture {
+    type Provider = BoatProvider;
+
+    fn provider(&self) -> &Self::Provider {
+        &self.provider
+    }
+
+    fn base_snapshot_spec(&self, env_hash: &str, arch: TargetArch) -> BaseSnapshotSpec {
+        BaseSnapshotSpec {
+            arch,
+            env_hash: env_hash.to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        }
+    }
+
+    fn invalid_base_snapshot_specs(
+        &self,
+        env_hash: &str,
+        _arch: TargetArch,
+    ) -> Vec<(&'static str, BaseSnapshotSpec)> {
+        vec![
+            (
+                "unsupported_aarch64",
+                self.base_snapshot_spec(env_hash, TargetArch::Aarch64),
+            ),
+            (
+                "unsupported_custom_image",
+                BaseSnapshotSpec {
+                    arch: TargetArch::X86_64,
+                    env_hash: env_hash.to_string(),
+                    build: BaseSnapshotBuild::CustomImage {
+                        image: "alpine:3.20".to_string(),
+                        docker_mode: DockerMode::Off,
+                        packages: vec![],
+                        mise_files: vec![],
+                        setup: None,
+                    },
+                    force_rebuild: false,
+                    no_cache: false,
+                    resources: ResourceSpec::default(),
+                },
+            ),
+        ]
+    }
+
+    fn invalid_saved_snapshot_names(&self) -> &'static [&'static str] {
+        &[
+            "UpperCase",
+            "has_underscore",
+            "-leading-hyphen",
+            "this-saved-snapshot-name-exceeds-twenty-seven-chars",
+        ]
+    }
+
+    async fn seed_non_ready_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<bool, ProviderError> {
+        let name =
+            offrig::provider::boat::format_boat_base_snapshot_name(spec.arch, &spec.env_hash)?;
+        let mut st = self.state.lock().unwrap();
+        st.snapshots.insert(
+            name.clone(),
+            MockSnapshot {
+                name,
+                status: "saving".to_string(),
+                saving_polls_left: 99,
+                source_sandbox_id: "sb-builder-nonready".to_string(),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+            },
+        );
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn boat_provider_conformance_suite() {
+    let tmp = TempDir::new("conformance");
+    let api_key = "boat_conformance_secret_key_1234";
+    let state = Arc::new(Mutex::new(MockBoatState::standard(api_key)));
+    let (base_url, srv) = start_mock_boat_server(Arc::clone(&state)).await;
+    let fake_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&fake_elf);
+    let keygen = tmp.path.join("stub-keygen.sh");
+    write_stub_ssh_keygen(&keygen);
+    let provider = BoatProvider::new(BoatProviderConfig {
+        rig_name: "boat-cf".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(api_key.to_string()),
+        api_key_descriptor: "env:BOAT_API_KEY".to_string(),
+        org: None,
+        machine_type: BoatMachineType::Default,
+        idle_minutes: Some(15),
+        no_env: true,
+        ssh_bin: None,
+        ssh_keygen_bin: Some(keygen.to_string_lossy().into_owned()),
+        worker_bin: Some(fake_elf),
+        cache_dir: Some(tmp.path.join("cache")),
+        lease_refresh_override: None,
+    })
+    .unwrap();
+    let fixture = BoatConformanceFixture {
+        _tmp: tmp,
+        provider,
+        state,
+        srv,
+    };
+    crate::common::provider_conformance::run_provider_conformance_suite::<BoatProvider, _>(
+        &fixture,
+    )
+    .await;
+}
