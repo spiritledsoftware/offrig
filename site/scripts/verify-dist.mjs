@@ -50,10 +50,44 @@ assert.ok(
   indexHtml.includes("Offload compute."),
   "Landing page hero must include primary headline",
 );
+const indexText = indexHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 assert.ok(
-  !indexHtml.includes("5 Providers"),
-  "Landing page must not hardcode '5 Providers'",
+  !/\b\d+\s+providers?\b/i.test(indexText),
+  "Landing page must stay provider-agnostic and never hardcode a Provider count",
 );
+
+// Enforce DESIGN.md Flat-Print & theme-register rules across site/src/ stylesheets & Astro components.
+function walkStyleSources(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkStyleSources(full, out);
+    } else if (/\.(css|astro)$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+function stripCssAndHtmlComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+}
+for (const file of walkStyleSources(resolve(siteDir, "src"))) {
+  const src = stripCssAndHtmlComments(readFileSync(file, "utf8"));
+  assert.ok(
+    !/(?<![-\w])box-shadow\s*:(?!\s*none\s*(?:!important\s*)?(?:;|}))/i.test(src),
+    `Flat-Print rule violated: non-none box-shadow found in ${file}`,
+  );
+  assert.ok(
+    !/(?<![-\w])backdrop-filter\s*:(?!\s*none\s*(?:!important\s*)?(?:;|}))/i.test(src),
+    `Flat-Print rule violated: non-none backdrop-filter found in ${file}`,
+  );
+  assert.ok(
+    !/(?<![-\w])filter\s*:[^;{}]*\binvert\(/i.test(src),
+    `Dedicated dark-stock token rule violated: filter invert() found in ${file}`,
+  );
+}
 
 const llmsTxt = readFileSync(resolve(distDir, "llms.txt"), "utf8");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/quickstart/"), "llms.txt missing quickstart");

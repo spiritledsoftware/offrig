@@ -52,7 +52,7 @@ pub enum JsonMode {
 }
 
 /// Parsed **Run** flags (flags preceding `<cmd...>` or `--`).
-#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig",
     version,
@@ -106,7 +106,7 @@ pub struct RunArgs {
     #[arg(short = 'T', long = "no-tty", conflicts_with = "tty")]
     pub no_tty: bool,
 
-    /// Run inside a fresh ephemeral Sandbox forked from Layer 1/0 and delete it on exit.
+    /// Run inside a fresh ephemeral Sandbox forked from the current Deps/Base Snapshot and delete it on exit.
     #[arg(long = "isolated", conflicts_with = "recreate")]
     pub isolated: bool,
 
@@ -132,7 +132,7 @@ pub struct RunArgs {
 }
 
 /// Arguments for `offrig shell`.
-#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig shell",
     about = "Open an interactive shell inside the Worktree's Sandbox"
@@ -233,7 +233,7 @@ pub enum SnapCommand {
         #[arg(long)]
         rig: Option<String>,
     },
-    /// Build Layer-0 Base and/or Layer-1 Deps Snapshots for the current Worktree.
+    /// Build Base and/or Deps Snapshots for the current Worktree.
     Build {
         /// Target layer to build (`base`, `deps`, or `all`).
         #[arg(value_enum, default_value_t = SnapBuildTarget::All)]

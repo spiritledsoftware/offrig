@@ -4,7 +4,7 @@ status: accepted
 
 # DaytonaProvider name-encoded Snapshots, lazy Worker/DinD startup, and CLI-resolved daemon credentials
 
-`DaytonaProvider` targets Daytona's production v0/v1 REST API (`https://app.daytona.io/api`, verified live on `v0.238.0` in [`docs/research/daytona.md`](../research/daytona.md)) behind the `Provider` seam. Because Daytona **Snapshots** carry no `labels`/`metadata` field, `POST /api/sandbox` rejects `cpu`/`memory`/`disk` overrides when creating from a **Snapshot**, and Daytona owns container PID 1 (`/usr/local/bin/daytona sleep infinity`), `DaytonaProvider` makes four deliberate structural departures from `DockerProvider` while preserving full CLI and **Local daemon** parity:
+`DaytonaProvider` targets Daytona's production v0/v1 REST API (`https://app.daytona.io/api`, verified live on `v0.238.0` in `docs/research/daytona.md` (historical spike, pruned)) behind the `Provider` seam. Because Daytona **Snapshots** carry no `labels`/`metadata` field, `POST /api/sandbox` rejects `cpu`/`memory`/`disk` overrides when creating from a **Snapshot**, and Daytona owns container PID 1 (`/usr/local/bin/daytona sleep infinity`), `DaytonaProvider` makes four deliberate structural departures from `DockerProvider` while preserving full CLI and **Local daemon** parity:
 
 1. **Reversible name-encoded Snapshot inventory with resource scoping:** All `offrig` Daytona **Snapshots** encode their metadata bijectively in their `name` using fixed 12-hex hash prefixes (`amd64`/`arm64`) and a `c<cpu>m<mem_gib>d<disk_gib>` resource tuple (`2 vCPU / 4 GiB / 10 GiB` defaults, MiB rounded up to whole GiB):
    - **Base Snapshot:** `offrig-base-<arch>-<env12>-c<cpu>m<mem>d<disk>`

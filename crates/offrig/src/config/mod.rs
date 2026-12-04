@@ -876,6 +876,24 @@ pub enum RigProviderConfig {
     },
 }
 
+impl RigProviderConfig {
+    /// Canonical lowercase **Provider** slug (`local`, `ssh`, `daytona`, `boat`,
+    /// `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local",
+            Self::Ssh { .. } => "ssh",
+            Self::Daytona { .. } => "daytona",
+            Self::Boat { .. } => "boat",
+            Self::Cloudflare { .. } => "cloudflare",
+            Self::Modal { .. } => "modal",
+            Self::E2b { .. } => "e2b",
+            Self::Sprites { .. } => "sprites",
+            Self::InstaVm { .. } => "instavm",
+        }
+    }
+}
+
 /// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RigConfig {
@@ -900,17 +918,7 @@ impl RigConfig {
     }
 
     pub fn provider_kind(&self) -> &'static str {
-        match &self.provider {
-            RigProviderConfig::Local { .. } => "local",
-            RigProviderConfig::Ssh { .. } => "ssh",
-            RigProviderConfig::Daytona { .. } => "daytona",
-            RigProviderConfig::Boat { .. } => "boat",
-            RigProviderConfig::Cloudflare { .. } => "cloudflare",
-            RigProviderConfig::Modal { .. } => "modal",
-            RigProviderConfig::E2b { .. } => "e2b",
-            RigProviderConfig::Sprites { .. } => "sprites",
-            RigProviderConfig::InstaVm { .. } => "instavm",
-        }
+        self.provider.kind_name()
     }
 
     /// Return `true` when this **Rig** runs on the local machine (`local` Provider).

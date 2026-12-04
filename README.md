@@ -76,13 +76,12 @@ Official release binaries collect minimal, anonymous CLI usage and crash telemet
 ## Documentation
 
 - **[`offrig.dev/docs`](https://offrig.dev/docs/)** — user guides, **Provider** setup, CLI & configuration reference, and [`/llms.txt`](https://offrig.dev/llms.txt) for coding agents
-- [`docs/architecture/overview.md`](docs/architecture/overview.md) — topology, 3-crate Rust workspace, deep module seams, CLI contract, M0–M6 milestones, and post-v1 backlog
 - [`GLOSSARY.md`](GLOSSARY.md) — canonical domain vocabulary
 - [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0024`)
-- [`docs/research/`](docs/research/) — primary-source platform notes (Daytona, `boat.dev`, Modal, E2B, Fly Sprites, InstaVM, Docker/Podman/SSH/CoW, M2–M6 crates & release pipeline)
+- [`crates/offrig/tests/architecture_invariants.rs`](crates/offrig/tests/architecture_invariants.rs) — executable checks for crate dependency firewall, deep-module `Provider` seam, CLI vocabulary, local trust boundary, and limit diagnostics
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope
-- [`AGENTS.md`](AGENTS.md) — repository rules and agent skill configuration
+- [`AGENTS.md`](AGENTS.md) — concise repository guidance for coding agents
 
 ## License
 

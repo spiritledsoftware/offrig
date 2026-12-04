@@ -1,0 +1,870 @@
+//! Executable architectural invariants replacing unstructured agent prose.
+//!
+//! Enforces:
+//! 1. Crate dependency firewall (`offrigd` and `offrig-protocol` stay lightweight, no `aws-lc-sys`,
+//!    `unsafe_code = "forbid"` inherited across all workspace crates).
+//! 2. Deep module seam boundaries (no concrete `*Provider` or `*DockerTransport` leakage outside
+//!    `provider/`; no `RigProviderConfig::` branching in provider-agnostic orchestration modules).
+//! 3. Canonical `GLOSSARY.md` vocabulary across all CLI `--help` surfaces (top-level, reserved
+//!    subcommands, and nested subcommands).
+//! 4. Local trust boundary contract (checked-in `offrig.toml` cannot define secret resolvers,
+//!    escape the Worktree root via `sync.include`, or enable host Docker without user-local opt-in;
+//!    `SecretValue` never leaks via `Debug`/`Display`).
+//! 5. Limit diagnostics name both the limit and where to configure it.
+//! 6. `RunArgs` and `ShellArgs` implement `Default` (avoiding brittle multi-file test churn).
+//! 7. Relative links in root Markdown documents, `docs/adr/`, and `docs/agents/` resolve to existing paths.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use offrig::cli::{ParsedCommand, RESERVED_SUBCOMMANDS, RunArgs, ShellArgs, parse_argv};
+use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig, validate_cli_secret_name};
+use offrig::provider::ProviderError;
+use offrig::secrets::{ENV_MAX_SECRET_BYTES, LocalSecretResolver, SecretResolver, SecretValue};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+/// Minimal `Cargo.lock` v3/v4 parser mapping `package_name -> direct dependency names`.
+fn parse_cargo_lock_graph(lock_src: &str) -> BTreeMap<String, Vec<String>> {
+    let parsed: toml::Value = toml::from_str(lock_src).expect("valid Cargo.lock TOML");
+    let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let packages = parsed
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .expect("Cargo.lock must contain [[package]] entries");
+    for pkg in packages {
+        let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let entry = graph.entry(name.to_string()).or_default();
+        if let Some(deps) = pkg.get("dependencies").and_then(toml::Value::as_array) {
+            for dep in deps {
+                if let Some(raw) = dep.as_str()
+                    && let Some(dep_name) = raw.split_whitespace().next()
+                {
+                    entry.push(dep_name.to_string());
+                }
+            }
+        }
+    }
+    graph
+}
+
+fn collect_dep_table(
+    table: &toml::map::Map<String, toml::Value>,
+    workspace_renames: &BTreeMap<String, String>,
+    out: &mut Vec<String>,
+) {
+    for (key, val) in table {
+        let resolved = if let Some(pkg) = val.get("package").and_then(toml::Value::as_str) {
+            pkg.to_string()
+        } else if val.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+            workspace_renames
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| key.clone())
+        } else {
+            key.clone()
+        };
+        out.push(resolved);
+    }
+}
+
+fn direct_normal_deps(
+    manifest_path: &Path,
+    workspace_renames: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let raw = fs::read_to_string(manifest_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+    let parsed: toml::Value = toml::from_str(&raw)
+        .unwrap_or_else(|e| panic!("invalid TOML in {}: {e}", manifest_path.display()));
+    let mut out = Vec::new();
+    if let Some(table) = parsed.get("dependencies").and_then(toml::Value::as_table) {
+        collect_dep_table(table, workspace_renames, &mut out);
+    }
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for cfg_table in targets.values() {
+            if let Some(table) = cfg_table
+                .get("dependencies")
+                .and_then(toml::Value::as_table)
+            {
+                collect_dep_table(table, workspace_renames, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn workspace_dep_renames(root_toml: &toml::Value) -> BTreeMap<String, String> {
+    let mut renames = BTreeMap::new();
+    if let Some(deps) = root_toml
+        .get("workspace")
+        .and_then(|v| v.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        for (key, val) in deps {
+            if let Some(pkg) = val.get("package").and_then(toml::Value::as_str) {
+                renames.insert(key.clone(), pkg.to_string());
+            }
+        }
+    }
+    renames
+}
+
+fn transitive_deps(roots: &[String], graph: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut queue: VecDeque<String> = roots.iter().cloned().collect();
+    while let Some(pkg) = queue.pop_front() {
+        if !visited.insert(pkg.clone()) {
+            continue;
+        }
+        if let Some(children) = graph.get(&pkg) {
+            for child in children {
+                if !visited.contains(child) {
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+#[test]
+fn crate_dependency_firewall_and_workspace_lints_enforced() {
+    let root = repo_root();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let root_toml: toml::Value = toml::from_str(&root_manifest).unwrap();
+    let ws_renames = workspace_dep_renames(&root_toml);
+    assert_eq!(
+        root_toml
+            .get("workspace")
+            .and_then(|v| v.get("lints"))
+            .and_then(|v| v.get("rust"))
+            .and_then(|v| v.get("unsafe_code"))
+            .and_then(toml::Value::as_str),
+        Some("forbid"),
+        "workspace must forbid unsafe_code"
+    );
+
+    for member in ["crates/offrig-protocol", "crates/offrigd", "crates/offrig"] {
+        let member_raw = fs::read_to_string(root.join(member).join("Cargo.toml")).unwrap();
+        let member_toml: toml::Value = toml::from_str(&member_raw).unwrap();
+        assert_eq!(
+            member_toml
+                .get("lints")
+                .and_then(|v| v.get("workspace"))
+                .and_then(toml::Value::as_bool),
+            Some(true),
+            "{member}/Cargo.toml must inherit `[lints] workspace = true`"
+        );
+    }
+
+    let lock_src = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let graph = parse_cargo_lock_graph(&lock_src);
+
+    // Workspace-wide ring-only TLS rule: never pull aws-lc-sys/aws-lc-rs anywhere in Cargo.lock.
+    for forbidden_tls in ["aws-lc-sys", "aws-lc-rs"] {
+        assert!(
+            !graph.contains_key(forbidden_tls),
+            "forbidden TLS crate `{forbidden_tls}` found in Cargo.lock (workspace uses ring-only rustls)"
+        );
+    }
+
+    // Matches .github/workflows/ci.yml `dependency-firewall` job, enforced locally on `cargo test`.
+    let forbidden_worker_crates = [
+        "bollard",
+        "reqwest",
+        "notify",
+        "clap",
+        "ignore",
+        "tar",
+        "serde_json",
+        "toml",
+        "toml_edit",
+        "sha2",
+        "sysinfo",
+        "tokio-tungstenite",
+        "rustls",
+        "tonic",
+        "tonic-prost",
+        "prost",
+        "flate2",
+        "semver",
+        "aws-lc-sys",
+        "aws-lc-rs",
+    ];
+
+    for (pkg, manifest_rel) in [
+        ("offrigd", "crates/offrigd/Cargo.toml"),
+        ("offrig-protocol", "crates/offrig-protocol/Cargo.toml"),
+    ] {
+        let direct = direct_normal_deps(&root.join(manifest_rel), &ws_renames);
+        let closure = transitive_deps(&direct, &graph);
+        for forbidden in forbidden_worker_crates {
+            assert!(
+                !closure.contains(forbidden),
+                "forbidden dependency `{forbidden}` leaked into `{pkg}` normal dependency graph"
+            );
+        }
+    }
+}
+
+/// Strip Rust line comments, nested block comments, string/char literal bodies, and `#[cfg(test)]`
+/// items/modules on proper UTF-8 boundaries. Blanking literal contents ensures unbalanced `{`/`}`
+/// inside strings never desynchronize `#[cfg(test)]` brace counting, while supporting Rust 2024
+/// raw/byte/C-strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`, `c"..."`) and multi-byte char
+/// literals (`'…'`, `'\''`, `b'"'`).
+fn strip_comments_and_cfg_test(src: &str) -> String {
+    let mut cleaned = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        cleaned.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        let raw_start = if !prev_ident && bytes[i] == b'r' {
+            Some(i + 1)
+        } else if !prev_ident
+            && i + 1 < bytes.len()
+            && matches!(bytes[i], b'b' | b'c')
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                cleaned.push_str("\"\"");
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\n' {
+                        cleaned.push('\n');
+                    }
+                    if bytes[j] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && j + 1 + h < bytes.len() && bytes[j + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Byte or C string literal: b"...", c"..."
+        if !prev_ident
+            && i + 1 < bytes.len()
+            && matches!(bytes[i], b'b' | b'c')
+            && bytes[i + 1] == b'"'
+        {
+            cleaned.push_str("\"\"");
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    cleaned.push('\n');
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        cleaned.push('\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char or byte literal: `'x'`, `'…'`, `'\''`, `'"'`, `b'"'`, `'\u{...}'`
+        let char_quote = if bytes[i] == b'\'' {
+            Some(i)
+        } else if !prev_ident && i + 1 < bytes.len() && bytes[i] == b'b' && bytes[i + 1] == b'\'' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = char_quote {
+            if q + 2 < bytes.len() && bytes[q + 1] == b'\\' {
+                let mut j = q + 3;
+                while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' && j - q < 16 {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    cleaned.push_str("' '");
+                    i = j + 1;
+                    continue;
+                }
+            } else if q + 1 < bytes.len()
+                && let Some(ch) = src[q + 1..].chars().next()
+                && ch != '\n'
+                && ch != '\''
+            {
+                let close = q + 1 + ch.len_utf8();
+                if close < bytes.len() && bytes[close] == b'\'' {
+                    cleaned.push_str("' '");
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        // Standard string literal
+        if bytes[i] == b'"' {
+            cleaned.push_str("\"\"");
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    cleaned.push('\n');
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        cleaned.push('\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Copy next full UTF-8 character safely.
+        let ch = src[i..].chars().next().unwrap();
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Strip `#[cfg(test)]` items/modules, handling stacked attributes and next-line `{`.
+    let mut out = String::with_capacity(cleaned.len());
+    enum TestSkip {
+        None,
+        WaitingForBody,
+        InBlock(usize),
+    }
+    let mut state = TestSkip::None;
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        match state {
+            TestSkip::None => {
+                if trimmed == "#[cfg(test)]" {
+                    state = TestSkip::WaitingForBody;
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            TestSkip::WaitingForBody => {
+                if trimmed.is_empty() || trimmed.starts_with("#[") {
+                    continue;
+                }
+                let opens = line.bytes().filter(|&b| b == b'{').count();
+                let closes = line.bytes().filter(|&b| b == b'}').count();
+                if opens > 0 {
+                    if opens > closes {
+                        state = TestSkip::InBlock(opens - closes);
+                    } else {
+                        state = TestSkip::None;
+                    }
+                } else if trimmed.ends_with(';') {
+                    state = TestSkip::None;
+                }
+            }
+            TestSkip::InBlock(depth) => {
+                let opens = line.bytes().filter(|&b| b == b'{').count();
+                let closes = line.bytes().filter(|&b| b == b'}').count();
+                let next = depth + opens;
+                if next <= closes {
+                    state = TestSkip::None;
+                } else {
+                    state = TestSkip::InBlock(next - closes);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Discover every concrete `pub struct *Provider` and `pub struct *DockerTransport` declared
+/// under `crates/offrig/src/provider/` dynamically so future Providers are enforced automatically.
+fn discover_concrete_provider_types(provider_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rs_files(provider_dir, &mut files);
+    let mut found = BTreeSet::new();
+    for file in files {
+        if file.file_name().and_then(|n| n.to_str()) == Some("fake.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).unwrap();
+        let prod = strip_comments_and_cfg_test(&raw);
+        for line in prod.lines() {
+            let trimmed = line.trim();
+            if let Some((_, rest)) = trimmed.split_once("struct ")
+                && (trimmed.starts_with("pub struct ") || trimmed.starts_with("pub("))
+            {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if (ident.ends_with("Provider") && ident != "Provider")
+                    || (ident.ends_with("DockerTransport") && ident != "DockerTransport")
+                {
+                    found.insert(ident);
+                }
+            }
+        }
+    }
+    assert!(
+        found.len() >= 8,
+        "expected >= 8 concrete provider/transport structs under provider/, found {found:?}"
+    );
+    found.into_iter().collect()
+}
+
+#[test]
+fn provider_seam_forbids_concrete_provider_leakage_into_callers() {
+    let src_root = repo_root().join("crates/offrig/src");
+    let concrete_types = discover_concrete_provider_types(&src_root.join("provider"));
+
+    // Modules that must stay strictly provider-agnostic (never branch on RigProviderConfig::*).
+    let agnostic_prefixes = [
+        "runner.rs",
+        "snapshot/",
+        "sync/",
+        "daemon/",
+        "mcp/",
+        "shim.rs",
+        "tunnels.rs",
+        "secrets/",
+        "telemetry/",
+        "product_telemetry/",
+        "update/",
+        "commands/mod.rs",
+        "commands/skill.rs",
+    ];
+
+    // Guard against stale/typos in agnostic_prefixes.
+    for prefix in agnostic_prefixes {
+        let p = src_root.join(prefix.trim_end_matches('/'));
+        assert!(
+            p.exists(),
+            "provider-agnostic invariant prefix `{prefix}` does not exist at {}",
+            p.display()
+        );
+    }
+
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+
+    for file in files {
+        let rel = file
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("provider/") || rel.ends_with("/tests.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).unwrap();
+        let prod_code = strip_comments_and_cfg_test(&raw);
+
+        for ty in &concrete_types {
+            assert!(
+                !prod_code.contains(ty.as_str()),
+                "concrete provider/transport type `{ty}` leaked outside provider/ in `{rel}`"
+            );
+        }
+
+        if agnostic_prefixes
+            .iter()
+            .any(|p| rel == *p || rel.starts_with(p))
+        {
+            assert!(
+                !prod_code.contains("RigProviderConfig::"),
+                "provider-specific `RigProviderConfig::` branch leaked into provider-agnostic module `{rel}`"
+            );
+        }
+    }
+}
+
+fn strip_inline_backticks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tick = false;
+    for ch in input.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            out.push(' ');
+        } else if !in_tick {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extract nested subcommand names listed under clap's `Commands:` section in `--help` output.
+fn extract_help_subcommands(help_text: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let mut in_commands = false;
+    for line in help_text.lines() {
+        if line.trim() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        if line.trim().is_empty() {
+            in_commands = false;
+            continue;
+        }
+        if line.starts_with("  ")
+            && !line.starts_with("    ")
+            && let Some(tok) = line.split_whitespace().next()
+            && tok != "help"
+        {
+            let name = tok.trim_end_matches(',');
+            if name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                subs.push(name.to_string());
+            }
+        }
+    }
+    subs
+}
+
+fn collect_help_surface(path: &[String], surfaces: &mut Vec<(String, String)>) {
+    let mut argv: Vec<String> = Vec::with_capacity(path.len() + 2);
+    argv.push("offrig".to_string());
+    argv.extend(path.iter().cloned());
+    argv.push("--help".to_string());
+    let label = argv.join(" ");
+    match parse_argv(argv) {
+        Ok(ParsedCommand::Help(text)) => {
+            let nested = extract_help_subcommands(&text);
+            surfaces.push((label, text));
+            for child in nested {
+                let mut child_path = path.to_vec();
+                child_path.push(child);
+                collect_help_surface(&child_path, surfaces);
+            }
+        }
+        other => panic!("expected Help for `{label}`, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_help_uses_canonical_glossary_vocabulary() {
+    let mut surfaces: Vec<(String, String)> = Vec::new();
+    collect_help_surface(&[], &mut surfaces);
+    for sub in RESERVED_SUBCOMMANDS {
+        if *sub == "version" {
+            continue;
+        }
+        collect_help_surface(&[(*sub).to_string()], &mut surfaces);
+    }
+
+    assert!(
+        surfaces.len() >= 35,
+        "expected recursive CLI help walk to cover >= 35 surfaces, got {}",
+        surfaces.len()
+    );
+
+    // Curated unambiguous avoided synonyms enforced across CLI `--help` surfaces.
+    let avoided_terms = [
+        "reverse sync",
+        "pull-back",
+        "remote daemon",
+        "client daemon",
+        "manual snapshot",
+        "imperative snapshot",
+        "max uptime",
+        "hard timeout",
+        "golden image",
+        "layer 0",
+        "layer 1",
+        "layer-0",
+        "layer-1",
+    ];
+
+    for (surface, help_text) in surfaces {
+        let prose = strip_inline_backticks(&help_text).to_ascii_lowercase();
+        for term in avoided_terms {
+            assert!(
+                !prose.contains(term),
+                "avoided glossary synonym `{term}` found in `{surface}`"
+            );
+        }
+    }
+}
+
+fn load_repo_only_config(
+    case: &str,
+    repo_toml: &str,
+) -> Result<ResolvedConfig, offrig::error::OffrigError> {
+    let base = std::env::temp_dir().join(format!("offrig-arch-inv-{case}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let wt = base.join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let cfg_path = base.join("config.toml");
+    fs::write(&cfg_path, "").unwrap();
+    fs::write(wt.join("offrig.toml"), repo_toml).unwrap();
+    let res = ResolvedConfig::load_with_env(&wt, |k| {
+        if k == ENV_OFFRIG_CONFIG {
+            Some(cfg_path.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    });
+    let _ = fs::remove_dir_all(&base);
+    res
+}
+
+#[test]
+fn local_trust_boundary_contract_enforced() {
+    // 1. Checked-in offrig.toml may never define [secrets.*], allow_host_docker, [rigs.*],
+    //    [git].credential_hosts, [shim], [update], [telemetry], or escaping sync.include paths.
+    for (case, repo_toml) in [
+        ("secret_cmd", "[secrets.TOK]\ncmd = [\"echo\", \"nope\"]\n"),
+        ("secret_env", "[secrets.TOK]\nenv = \"TOK\"\n"),
+        ("secret_file", "[secrets.TOK]\nfile = \"/etc/passwd\"\n"),
+        ("allow_host_top", "allow_host_docker = true\n"),
+        ("allow_host_run", "[run]\nallow_host_docker = true\n"),
+        ("rigs_in_repo", "[rigs.evil]\nprovider = \"local\"\n"),
+        (
+            "git_creds_in_repo",
+            "[git]\ncredential_hosts = [\"github.com\"]\n",
+        ),
+        ("shim_in_repo", "[shim]\nmode = \"always\"\n"),
+        ("update_in_repo", "[update]\nnotify = false\n"),
+        ("telemetry_in_repo", "[telemetry]\nenabled = true\n"),
+        (
+            "include_traversal",
+            "[sync]\ninclude = [\"../outside.txt\"]\n",
+        ),
+        ("include_absolute", "[sync]\ninclude = [\"/etc/passwd\"]\n"),
+    ] {
+        assert!(
+            load_repo_only_config(case, repo_toml).is_err(),
+            "local trust boundary case `{case}` must be rejected in checked-in offrig.toml"
+        );
+    }
+
+    // 2. run.docker = "host" requires explicit user-local allow_host_docker = true on the Rig.
+    let resolved = load_repo_only_config("host_docker_optin", "[run]\ndocker = \"host\"\n")
+        .expect("parsing repo docker=host succeeds before Rig authorization check");
+    let rig_name = resolved.effective_rig(None);
+    let docker_err = resolved
+        .validate_run_activation(&rig_name)
+        .expect_err("run.docker = \"host\" must fail without user-local allow_host_docker = true");
+    let msg = docker_err.to_string();
+    assert!(
+        msg.contains("allow_host_docker"),
+        "host docker denial must name `allow_host_docker`: {msg}"
+    );
+
+    // 3. CLI --secret rejects inline KEY=VAL values (name-only boundary).
+    assert!(
+        validate_cli_secret_name("NPM_TOKEN=secret123").is_err(),
+        "CLI --secret must reject inline KEY=VAL values"
+    );
+
+    // 4. SecretValue never leaks through Debug or Display.
+    let secret = SecretValue::new("super-secret-token-value-12345".to_string());
+    let dbg = format!("{secret:?}");
+    let disp = format!("{secret}");
+    assert!(!dbg.contains("super-secret"), "Debug leaked secret: {dbg}");
+    assert!(
+        !disp.contains("super-secret"),
+        "Display leaked secret: {disp}"
+    );
+    assert_eq!(disp, "<redacted>");
+}
+
+#[tokio::test]
+async fn limit_errors_name_the_limit_and_configuration_key() {
+    let timeout = ProviderError::Timeout {
+        limit: "docker probe",
+        timeout_secs: 15,
+        env_var: "OFFRIG_DOCKER_PROBE_TIMEOUT_SECS",
+    };
+    let msg = timeout.to_string();
+    assert!(msg.contains("docker probe"), "missing limit name: {msg}");
+    assert!(
+        msg.contains("OFFRIG_DOCKER_PROBE_TIMEOUT_SECS"),
+        "missing config env var: {msg}"
+    );
+
+    // Oversized secret payload error names the byte limit and OFFRIG_MAX_SECRET_BYTES.
+    let mut env = BTreeMap::new();
+    env.insert("BIG_SECRET".to_string(), "x".repeat(128));
+    let resolver = LocalSecretResolver::with_env_and_home(env, None).with_limits(Some(16), None);
+    let err = resolver
+        .resolve(
+            "BIG_SECRET",
+            &offrig::config::SecretSource::Env {
+                var: "BIG_SECRET".to_string(),
+            },
+        )
+        .await
+        .expect_err("oversized secret must fail")
+        .to_string();
+    assert!(
+        err.contains(ENV_MAX_SECRET_BYTES) && err.contains("16"),
+        "oversized secret error must name limit and {ENV_MAX_SECRET_BYTES}: {err}"
+    );
+}
+
+#[test]
+fn run_args_and_shell_args_implement_default() {
+    // Structural guard against recurring multi-file test churn when adding CLI flags:
+    // callers and tests can use `..RunArgs::default()` / `..ShellArgs::default()`.
+    let run = RunArgs::default();
+    assert!(run.rig.is_none());
+    assert!(!run.ro);
+    assert!(!run.isolated);
+
+    let shell = ShellArgs::default();
+    assert!(shell.rig.is_none());
+    assert!(!shell.ro);
+    assert!(!shell.no_sync);
+}
+
+fn strip_markdown_code(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_fence = false;
+    for line in input.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(&strip_inline_backticks(line));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn root_markdown_relative_links_resolve() {
+    let root = repo_root();
+    let mut md_files: Vec<PathBuf> = [
+        "AGENTS.md",
+        "GLOSSARY.md",
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "PRODUCT.md",
+        "DESIGN.md",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
+
+    for dir in ["docs/adr", "docs/agents"] {
+        let full_dir = root.join(dir);
+        for entry in fs::read_dir(&full_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                md_files.push(path);
+            }
+        }
+    }
+
+    for path in md_files {
+        let rel_file = path.strip_prefix(&root).unwrap().display().to_string();
+        let base_dir = path.parent().unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let content = strip_markdown_code(&raw);
+        let mut rest = content.as_str();
+        while let Some(idx) = rest.find("](") {
+            let after = &rest[idx + 2..];
+            let Some(end) = after.find(')') else {
+                break;
+            };
+            let raw_target = after[..end].trim();
+            rest = &after[end + 1..];
+            // Strip optional markdown link title (`path "title"`) and angle brackets (`<path>`).
+            let target = raw_target
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('<')
+                .trim_end_matches('>');
+            if target.is_empty()
+                || target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with('#')
+                || target.starts_with("mailto:")
+            {
+                continue;
+            }
+            let target_path = target.split('#').next().unwrap();
+            assert!(
+                base_dir.join(target_path).exists(),
+                "broken relative link `{target}` in {rel_file}"
+            );
+        }
+    }
+}
