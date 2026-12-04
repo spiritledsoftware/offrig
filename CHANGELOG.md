@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0](https://github.com/spiritledsoftware/offrig/compare/v0.6.0...v0.7.0) (2026-12-04)
+
+
+### Features
+
+* **provider:** add InstaVM Provider (instavm.io) ([#72](https://github.com/spiritledsoftware/offrig/issues/72)) ([b7ccf2c](https://github.com/spiritledsoftware/offrig/commit/b7ccf2c9256bef695bafea00d648f4870317644c))
+
+
+### Bug Fixes
+
+* unlock flock guards on drop, retry ETXTBSY smoke tests, and harden flaky CI tests ([#69](https://github.com/spiritledsoftware/offrig/issues/69)) ([c9f5702](https://github.com/spiritledsoftware/offrig/commit/c9f5702aa3186298258f335e9b64ef4c2746eb92))
+
+
+### Documentation
+
+* **research:** add live-verified InstaVM Provider research ([#67](https://github.com/spiritledsoftware/offrig/issues/67)) ([d3131c6](https://github.com/spiritledsoftware/offrig/commit/d3131c63c303b9b1fb738f2bf8872dcb6f79b205))
+
 ## [0.6.0](https://github.com/spiritledsoftware/offrig/compare/v0.5.0...v0.6.0) (2026-12-03)
 
 
