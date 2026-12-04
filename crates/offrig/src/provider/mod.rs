@@ -516,15 +516,16 @@ impl SandboxInfo {
 ///   [`SandboxKind::Sandbox`] entries (hiding [`SandboxKind::Isolated`] and
 ///   [`SandboxKind::Builder`]); when `include_ephemeral` is `true` and `kind.is_none()`,
 ///   include ephemerals; when `kind` explicitly names an ephemeral kind, return matching
-///   ephemerals even if `include_ephemeral` is `false`; match `worktree_hash` and `repo_id`
-///   filters consistently via [`hash_prefix_matches`] / [`repo_id_matches`].
+///   ephemerals even if `include_ephemeral` is `false`; match full-value `worktree_hash` and
+///   `repo_id` query inputs against stored metadata via [`hash_prefix_matches`] /
+///   [`repo_id_matches`].
 /// - **`validate_saved_snapshot_name` / `capture_snapshot` / `rollback_sandbox`**: Any name
 ///   rejected by `validate_saved_snapshot_name` must also be rejected by
 ///   `capture_snapshot(Saved)`; overwriting a **Saved Snapshot** with the same name must leave
 ///   a single active `Saved` entry for that name in `list_snapshots`; `rollback_sandbox`
 ///   replaces or creates a Sandbox on shared-snapshot Providers and restores in place (or
 ///   returns [`ProviderError::Unsupported`] for cross-Sandbox / `None` targets) on
-///   per-Sandbox-checkpoint Providers (`!supports_shared_snapshots()`).
+///   per-Sandbox in-place Snapshot Providers (`!supports_shared_snapshots()`).
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError>;

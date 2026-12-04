@@ -349,8 +349,12 @@ export class RegistryDO {
             this.ctx.storage.sql.exec(`DELETE FROM snapshots WHERE id = ?`, dup.id);
           } else {
             // Preserve the row while active Sandboxes still reference it, but release the
-            // logical Saved Snapshot name so `listSnapshots(kind: "saved")` has one named entry.
-            this.ctx.storage.sql.exec(`UPDATE snapshots SET name = NULL WHERE id = ?`, dup.id);
+            // logical Saved Snapshot name and tag so `listSnapshots(kind: "saved")` and tag
+            // resolution have one unambiguous named entry.
+            this.ctx.storage.sql.exec(
+              `UPDATE snapshots SET name = NULL, tag = id WHERE id = ?`,
+              dup.id,
+            );
           }
         }
       }

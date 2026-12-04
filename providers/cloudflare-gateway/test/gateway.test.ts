@@ -612,6 +612,7 @@ describe("RegistryDO catalog & reconciliation", () => {
       status: "ready",
     });
     expect(h.registry.getSnapshot("snap-saved-2")?.name).toBeNull();
+    expect(h.registry.getSnapshot("snap-saved-2")?.tag).toBe("snap-saved-2");
     const namedSaved = h.registry
       .listSnapshots({ kind: "saved", current_image_digest: "sha256:digest-v1" })
       .filter((s) => s.name === "my-checkpoint");

@@ -137,7 +137,11 @@ where
     F: ProviderConformanceFixture<Provider = P>,
 {
     let seq = CONFORMANCE_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let run_tag = format!("pid{}-seq{seq}", std::process::id());
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let run_tag = format!("pid{}-ns{now_nanos}-seq{seq}", std::process::id());
     let run_hex = derived_hash64(&run_tag, "run");
     let env_hash = derived_hash64(&run_tag, "env");
     let alt_env_hash = derived_hash64(&run_tag, "alt-env");
@@ -343,6 +347,16 @@ where
             assert_eq!(
                 hit.id, built.id,
                 "[lookup_base_snapshot] returned SnapshotId mismatch"
+            );
+
+            // Re-check force_rebuild=true while the ready Base Snapshot is actually cached.
+            let warm_force = provider
+                .lookup_base_snapshot(&force_spec)
+                .await
+                .expect("[lookup_base_snapshot] force_rebuild=true on warm cache must succeed");
+            assert!(
+                warm_force.is_none(),
+                "[lookup_base_snapshot] force_rebuild=true must bypass warm Base Snapshot cache, got {warm_force:?}"
             );
             built
         } else {
@@ -666,13 +680,18 @@ where
                 arch: caps.arch,
                 source_sandbox: Some(sb_primary.id.0.clone()),
             };
-            assert!(
-                provider
-                    .capture_snapshot(&sb_primary.id, &bad_meta)
-                    .await
-                    .is_err(),
-                "[saved_snapshots] capture_snapshot(Saved) must reject invalid name `{bad_name}`"
-            );
+            match provider.capture_snapshot(&sb_primary.id, &bad_meta).await {
+                Err(_) => {}
+                Ok(leaked) => {
+                    tracked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .track_snapshot(&leaked.id);
+                    panic!(
+                        "[saved_snapshots] capture_snapshot(Saved) must reject invalid name `{bad_name}`"
+                    );
+                }
+            }
         }
 
         // Capture initial Saved Snapshot.
@@ -859,18 +878,42 @@ where
 
     let outcome = AssertUnwindSafe(body).catch_unwind().await;
 
-    // Unconditional reverse-order cleanup: delete Sandboxes first, then Snapshots, then fixture.
-    let (sandboxes, snapshots) = {
-        let guard = tracked.lock().unwrap();
+    // Unconditional reverse-order cleanup: sweep any remaining Sandboxes created for this run's
+    // repos (e.g. if rollback_sandbox failed mid-start), then delete tracked Sandboxes, Snapshots,
+    // and fixture resources without letting a cleanup panic mask the original assertion panic.
+    let (mut sandboxes, snapshots) = {
+        let guard = tracked.lock().unwrap_or_else(|e| e.into_inner());
         (guard.sandboxes.clone(), guard.snapshots.clone())
     };
+    let mut seen_sandboxes: BTreeSet<String> = sandboxes.iter().map(|s| s.0.clone()).collect();
+    for sweep_repo in [&repo_id, &other_repo_id] {
+        let listed = AssertUnwindSafe(provider.list_sandboxes(&SandboxFilter {
+            kind: None,
+            worktree_hash: None,
+            repo_id: Some(sweep_repo.clone()),
+            include_ephemeral: true,
+        }))
+        .catch_unwind()
+        .await;
+        if let Ok(Ok(found)) = listed {
+            for sb in found {
+                if seen_sandboxes.insert(sb.id.0.clone()) {
+                    sandboxes.push(sb.id);
+                }
+            }
+        }
+    }
     for id in sandboxes.into_iter().rev() {
-        let _ = provider.delete_sandbox(&id).await;
+        let _ = AssertUnwindSafe(provider.delete_sandbox(&id))
+            .catch_unwind()
+            .await;
     }
     for id in snapshots.into_iter().rev() {
-        let _ = provider.delete_snapshot(&id).await;
+        let _ = AssertUnwindSafe(provider.delete_snapshot(&id))
+            .catch_unwind()
+            .await;
     }
-    fixture.cleanup().await;
+    let _ = AssertUnwindSafe(fixture.cleanup()).catch_unwind().await;
 
     if let Err(payload) = outcome {
         std::panic::resume_unwind(payload);

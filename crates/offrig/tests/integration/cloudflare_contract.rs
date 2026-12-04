@@ -624,15 +624,37 @@ async fn handle_mock_conn(
         }
         ("GET", "/v1/sandboxes") => {
             let st = state.lock().unwrap();
+            let pct_decode = |raw: &str| -> String {
+                let bytes = raw.as_bytes();
+                let mut out = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%'
+                        && i + 2 < bytes.len()
+                        && let (Some(hi), Some(lo)) = (
+                            (bytes[i + 1] as char).to_digit(16),
+                            (bytes[i + 2] as char).to_digit(16),
+                        )
+                    {
+                        out.push(((hi << 4) | lo) as u8);
+                        i += 3;
+                        continue;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                String::from_utf8_lossy(&out).into_owned()
+            };
             let q_param = |key: &str| {
                 query
                     .split('&')
                     .find_map(|p| p.strip_prefix(&format!("{key}=")))
+                    .map(pct_decode)
             };
             let kind_filter = q_param("kind");
             let wt_filter = q_param("worktree_hash");
             let repo_filter = q_param("repo_id");
-            let include_ephemeral = q_param("include_ephemeral") == Some("true");
+            let include_ephemeral = q_param("include_ephemeral").as_deref() == Some("true");
             let list: Vec<Value> = st
                 .sandboxes
                 .values()
@@ -640,9 +662,9 @@ async fn handle_mock_conn(
                     if !include_ephemeral && kind_filter.is_none() && sb.kind != "sandbox" {
                         return false;
                     }
-                    kind_filter.is_none_or(|k| sb.kind == k)
-                        && wt_filter.is_none_or(|w| sb.worktree_hash == w)
-                        && repo_filter.is_none_or(|r| sb.repo_id == r)
+                    kind_filter.as_deref().is_none_or(|k| sb.kind == k)
+                        && wt_filter.as_deref().is_none_or(|w| sb.worktree_hash == w)
+                        && repo_filter.as_deref().is_none_or(|r| sb.repo_id == r)
                 })
                 .map(sandbox_to_json)
                 .collect();
@@ -773,6 +795,7 @@ async fn handle_mock_conn(
                     if in_use {
                         if let Some(dup) = st.snapshots.get_mut(&dup_id) {
                             dup.name = None;
+                            dup.tag = dup.id.clone();
                         }
                     } else {
                         st.snapshots.remove(&dup_id);

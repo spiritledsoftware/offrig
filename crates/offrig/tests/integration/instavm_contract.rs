@@ -2267,7 +2267,7 @@ impl crate::common::provider_conformance::ProviderConformanceFixture for InstaVm
                 snapshot_id: snap_id,
                 name,
                 status: "creating".to_string(),
-                snapshot_type: "base".to_string(),
+                snapshot_type: "user".to_string(),
                 created_at: "2026-12-01T00:00:00Z".to_string(),
                 size_bytes: 0,
                 in_use: false,

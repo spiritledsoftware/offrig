@@ -3833,7 +3833,7 @@ impl Provider for E2bProvider {
                     superseded_saved_ids.extend(
                         existing
                             .into_iter()
-                            .filter(|s| s.name.as_deref() == Some(saved_name) && s.tag != alias)
+                            .filter(|s| s.name.as_deref() == Some(saved_name))
                             .map(|s| s.id),
                     );
                 }
@@ -3910,7 +3910,9 @@ impl Provider for E2bProvider {
         })?;
 
         for old_id in superseded_saved_ids {
-            let _ = self.delete_snapshot(&old_id).await;
+            if old_id.0 != created.snapshot_id {
+                let _ = self.delete_snapshot(&old_id).await;
+            }
         }
 
         Ok(SnapshotRef {
