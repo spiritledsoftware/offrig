@@ -17,6 +17,7 @@ export const DOCS_ORDER = [
   "docs/providers/modal",
   "docs/providers/e2b",
   "docs/providers/sprites",
+  "docs/providers/instavm",
   "docs/guides/coding-agents",
   "docs/guides/shims",
   "docs/guides/ports-and-docker",

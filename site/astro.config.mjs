@@ -79,6 +79,7 @@ export default defineConfig({
             { label: "Modal", slug: "docs/providers/modal" },
             { label: "E2B", slug: "docs/providers/e2b" },
             { label: "Fly Sprites", slug: "docs/providers/sprites" },
+            { label: "InstaVM", slug: "docs/providers/instavm" },
           ],
         },
         {

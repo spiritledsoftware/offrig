@@ -8,7 +8,7 @@ description: Canonical domain vocabulary used across offrig's CLI, documentation
 ## Compute
 
 - **Rig:** One configured remote or local compute target (`daytona`, `homelab`, `local`), chosen by default or with `--rig`.
-- **Provider:** The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
+- **Provider:** The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`), owning **Sandbox** and **Snapshot** lifecycle and opening streams to the **Worker**.
 - **Sandbox:** One persistent, isolated copy-on-write container or machine bound to a single local **Worktree** on a **Rig**, forked from a **Deps Snapshot** or **Base Snapshot** (or bootstrapped per-**Sandbox** on **Providers** without shared cross-**Sandbox** snapshots such as `sprites`).
 - **Worker:** The static Linux process (`offrigd`) running inside every **Sandbox** that serves delta sync, **Write-back** tracking, command execution, port forwarding, memory protection, and pre-snapshot secret scans over a single multiplexed stream.
 - **Local daemon:** The lazily auto-started per-user background process (`offrig daemon`) on the developer's machine that holds warm connections to active **Rigs**, watches active **Worktrees**, and coordinates port forwards.
@@ -16,7 +16,7 @@ description: Canonical domain vocabulary used across offrig's CLI, documentation
 ## Snapshots and Environments
 
 - **Environment:** The resolved declarative runtime specification (base image or `Dockerfile`, system packages, `mise` toolchains, setup hooks, **Remote-only paths**, and env/secret rules) produced by layering a repository's `offrig.toml` over user-global configuration.
-- **Snapshot:** An immutable, captured filesystem state on a **Rig** of one of three kinds: **Base Snapshot**, **Deps Snapshot**, or **Saved Snapshot**.
+- **Snapshot:** An immutable, captured filesystem state (plus memory state on `instavm`) on a **Rig** of one of three kinds: **Base Snapshot**, **Deps Snapshot**, or **Saved Snapshot**.
 - **Base Snapshot:** A content-addressed Layer-0 **Snapshot** of an **Environment** (OS image, packages, `mise` toolchains, and environment setup), shared across repositories with the same **Environment** hash and target architecture.
 - **Deps Snapshot:** A content-addressed Layer-1 **Snapshot** forked from a **Base Snapshot**, holding lockfile-keyed **Remote-only paths** and warm package caches, shared across every **Worktree** of a repository.
 - **Saved Snapshot:** A user-named **Snapshot** captured explicitly from an existing **Sandbox** (for example after an interactive `offrig shell` session) via `offrig snap save` (scoped per-**Sandbox** and restored in place on `sprites`).

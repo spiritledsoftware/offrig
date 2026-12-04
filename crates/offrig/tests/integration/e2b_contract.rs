@@ -2299,6 +2299,7 @@ async fn e2b_cli_rig_lifecycle_and_idle_minutes_zero_validation() {
         api_key_env: Some("E2B_API_KEY".to_string()),
         api_key_file: None,
         api_url: Some(server.base_url.clone()),
+        ssh_host: None,
         domain: Some("e2b.app".to_string()),
         sandbox_url: Some(server.base_url.clone()),
         paused_retention_days: ret,

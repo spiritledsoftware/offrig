@@ -479,6 +479,54 @@ pub struct SnapshotStore<'a> {
     timing: ProgressTiming,
 }
 
+/// Enforce the `ADR-0005` / `ADR-0014` memory+disk **Snapshot** trust boundary before
+/// resolving secrets or spawning a Layer-1 **Deps Snapshot** builder VM (`ADR-0024`).
+///
+/// When `provider.snapshots_capture_memory()` is `true` (e.g. InstaVM), shared **Deps Snapshots**
+/// capture full guest RAM alongside disk with no filesystem-only mode, so any secret or git
+/// credential ever staged into builder RAM would be baked into the shared **Snapshot**.
+pub fn ensure_deps_snapshot_safe_for_provider(
+    provider: &dyn Provider,
+    cfg: &ResolvedConfig,
+    deps_secrets: Option<&[(String, SecretValue)]>,
+    has_git_provider: bool,
+) -> Result<(), OffrigError> {
+    if !provider.snapshots_capture_memory() {
+        return Ok(());
+    }
+    let mut causes = Vec::new();
+    if !cfg.run.secrets.is_empty() {
+        causes.push(format!("`[run].secrets` ({})", cfg.run.secrets.join(", ")));
+    }
+    if !cfg.git.credential_hosts.is_empty() {
+        causes.push(format!(
+            "`[git].credential_hosts` ({})",
+            cfg.git.credential_hosts.join(", ")
+        ));
+    }
+    if let Some(resolved) = deps_secrets
+        && !resolved.is_empty()
+        && cfg.run.secrets.is_empty()
+    {
+        causes.push(format!("resolved deps secrets ({})", resolved.len()));
+    }
+    if has_git_provider && cfg.git.credential_hosts.is_empty() {
+        causes.push("ephemeral git credential provider".to_string());
+    }
+    if causes.is_empty() {
+        return Ok(());
+    }
+    Err(OffrigError::Config(format!(
+        "refusing to build a shared Layer-1 Deps Snapshot on a Rig whose Provider captures full VM \
+         memory + disk snapshots (such as InstaVM; ADR-0005 / ADR-0014) while secrets or git \
+         credentials are configured: {}. Secrets staged into builder RAM would be persisted in the \
+         shared Snapshot. Build Deps Snapshots secret-free (remove `[run].secrets` / \
+         `[git].credential_hosts` for the build or pass per-Run `--secret` at Run time) or target \
+         a filesystem-only Snapshot Provider.",
+        causes.join("; ")
+    )))
+}
+
 /// Resolve CLI-local `[run].secrets` and `LocalGitCredentialProvider` for Deps Snapshot
 /// builds or Layer-2 incremental deps updates triggered directly by the CLI (e.g. `snap build`
 /// or `sandbox reset`). Never call from the **Local daemon**.
@@ -638,7 +686,9 @@ impl<'a> SnapshotStore<'a> {
         deps_plan: &DepsPlan,
         quiet: bool,
     ) -> Result<NewSandboxParent, OffrigError> {
-        let (resolved_secrets, git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
+        let (resolved_secrets, git_provider) = if matches!(deps_plan, DepsPlan::Active { .. })
+            && !self.provider.snapshots_capture_memory()
+        {
             resolve_local_deps_auth(cfg, quiet).await?
         } else {
             (Vec::new(), None)
@@ -796,6 +846,7 @@ impl<'a> SnapshotStore<'a> {
         quiet: bool,
     ) -> Result<SnapshotRef, OffrigError> {
         let mut sink = StderrProgressSink::new(quiet);
+        ensure_deps_snapshot_safe_for_provider(self.provider, cfg, None, false)?;
         let (resolved_secrets, git_provider) = resolve_local_deps_auth(cfg, quiet).await?;
         self.build_deps_snapshot_with_progress(
             layout,
@@ -836,6 +887,13 @@ impl<'a> SnapshotStore<'a> {
                     .to_string(),
             ));
         };
+
+        ensure_deps_snapshot_safe_for_provider(
+            self.provider,
+            cfg,
+            deps_secrets,
+            git_provider.is_some(),
+        )?;
 
         let builder_id_slot: Arc<StdMutex<Option<SandboxId>>> = Arc::new(StdMutex::new(None));
         let build_result = self
@@ -1129,6 +1187,25 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<bool, OffrigError> {
+    if provider.snapshots_capture_memory() {
+        if !allow_secrets {
+            return Err(OffrigError::Config(
+                "Saved Snapshots on this Rig capture full VM memory + disk (including any secrets \
+                 ever staged into guest RAM; ADR-0005 / ADR-0014). Pass `--allow-secrets` (or \
+                 `allow_secrets: true` via MCP) to acknowledge memory+disk capture and skip the \
+                 pre-snapshot secret scan."
+                    .to_string(),
+            ));
+        }
+        sink.warning(
+            "`--allow-secrets` passed on a memory+disk Snapshot Provider; skipping pre-snapshot \
+             secret scan — full VM memory (RAM) and disk will be captured in the Saved Snapshot"
+                .to_string(),
+        )
+        .await?;
+        return Ok(false);
+    }
+
     if allow_secrets {
         sink.warning("`--allow-secrets` passed; skipping pre-snapshot secret scan".to_string())
             .await?;

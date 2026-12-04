@@ -33,6 +33,7 @@ struct FakeState {
     recorded_builder_docker_modes: Vec<DockerMode>,
     recorded_create_idle_minutes: Vec<Option<u64>>,
     client_idle_stop: bool,
+    snapshots_capture_memory: bool,
     idle_stop_calls: Vec<String>,
     idle_stop_fail_remaining: usize,
     idle_stop_delay: Option<std::time::Duration>,
@@ -136,6 +137,13 @@ impl FakeProvider {
     pub fn with_client_idle_stop(self, enabled: bool) -> Self {
         if let Ok(mut guard) = self.state.lock() {
             guard.client_idle_stop = enabled;
+        }
+        self
+    }
+
+    pub fn with_snapshots_capture_memory(self, enabled: bool) -> Self {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.snapshots_capture_memory = enabled;
         }
         self
     }
@@ -899,6 +907,13 @@ impl Provider for FakeProvider {
         self.state
             .lock()
             .map(|s| s.client_idle_stop)
+            .unwrap_or(false)
+    }
+
+    fn snapshots_capture_memory(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.snapshots_capture_memory)
             .unwrap_or(false)
     }
 

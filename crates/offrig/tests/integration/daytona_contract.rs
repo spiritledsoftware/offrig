@@ -1057,6 +1057,7 @@ async fn daytona_probe_regions_auth_redaction_and_rig_cli_doctor() {
             api_key_env: Some("DAYTONA_API_KEY".to_string()),
             api_key_file: None,
             api_url: Some(base_url.clone()),
+            ssh_host: None,
             domain: None,
             sandbox_url: None,
             paused_retention_days: None,

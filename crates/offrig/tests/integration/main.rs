@@ -4,6 +4,7 @@ mod daemon_writeback_m3;
 mod daytona_contract;
 mod e2b_contract;
 mod fake_e2e;
+mod instavm_contract;
 mod loopback;
 mod m15_product_telemetry;
 mod m4a_rigs_and_docker;

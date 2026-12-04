@@ -35,6 +35,9 @@ pub const DEFAULT_SPRITES_TOKEN_ENV: &str = "SPRITES_TOKEN";
 /// Default E2B API key environment variable when `[rigs.<name>].api_key` is omitted.
 pub const DEFAULT_E2B_API_KEY_ENV: &str = "E2B_API_KEY";
 
+/// Default InstaVM API key environment variable when `[rigs.<name>].api_key` is omitted.
+pub const DEFAULT_INSTAVM_API_KEY_ENV: &str = "INSTAVM_API_KEY";
+
 /// Default maximum secret payload size in bytes (`64 KiB`).
 pub const DEFAULT_MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_SECRET_BYTES`].
@@ -379,6 +382,13 @@ pub fn effective_e2b_api_key_source(configured: Option<&SecretSource>) -> Secret
 pub fn effective_sprites_token_source(configured: Option<&SecretSource>) -> SecretSource {
     configured.cloned().unwrap_or_else(|| SecretSource::Env {
         var: DEFAULT_SPRITES_TOKEN_ENV.to_string(),
+    })
+}
+
+/// Resolve the default [`SecretSource`] for an InstaVM **Rig**'s `api_key`.
+pub fn effective_instavm_api_key_source(configured: Option<&SecretSource>) -> SecretSource {
+    configured.cloned().unwrap_or_else(|| SecretSource::Env {
+        var: DEFAULT_INSTAVM_API_KEY_ENV.to_string(),
     })
 }
 

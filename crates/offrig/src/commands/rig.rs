@@ -13,11 +13,12 @@ use crate::config::{
     BoatMachineType, DEFAULT_SSH_DOCKER_SOCKET, MAX_BOAT_IDLE_MINUTES, MAX_MODAL_IDLE_MINUTES,
     ModalRuntime, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
     normalize_boat_api_url, normalize_cloudflare_url, normalize_daytona_api_url,
-    normalize_e2b_api_url, normalize_e2b_sandbox_url, normalize_modal_server_url,
-    normalize_sprites_api_url, validate_boat_org, validate_cloudflare_default_disk_mib,
-    validate_daytona_target, validate_e2b_domain, validate_e2b_idle_minutes,
-    validate_e2b_paused_retention_days, validate_modal_environment, validate_rig_name,
-    validate_socket_path, validate_ssh_host,
+    normalize_e2b_api_url, normalize_e2b_sandbox_url, normalize_instavm_api_url,
+    normalize_modal_server_url, normalize_sprites_api_url, validate_boat_org,
+    validate_cloudflare_default_disk_mib, validate_daytona_target, validate_e2b_domain,
+    validate_e2b_idle_minutes, validate_e2b_paused_retention_days, validate_instavm_idle_minutes,
+    validate_instavm_ssh_host, validate_modal_environment, validate_rig_name, validate_socket_path,
+    validate_ssh_host,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::deploy::cloudflare::CloudflareGatewayDeployer;
@@ -109,6 +110,8 @@ pub struct RigListEntry {
     pub sandbox_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_retention_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -353,6 +356,7 @@ pub async fn run_rig_with_state_dir(
             api_key_env,
             api_key_file,
             api_url,
+            ssh_host,
             domain,
             sandbox_url,
             paused_retention_days,
@@ -402,6 +406,7 @@ pub async fn run_rig_with_state_dir(
                     api_key_env: api_key_env.as_deref(),
                     api_key_file: api_key_file.as_deref(),
                     api_url: api_url.as_deref(),
+                    ssh_host: ssh_host.as_deref(),
                     domain: domain.as_deref(),
                     sandbox_url: sandbox_url.as_deref(),
                     paused_retention_days: *paused_retention_days,
@@ -942,6 +947,7 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
         domain: None,
         sandbox_url: None,
         paused_retention_days: None,
+        ssh_host: None,
     };
     match rig.provider {
         RigProviderConfig::Daytona {
@@ -1026,6 +1032,15 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
             entry.token_source = token.as_ref().map(SecretSource::descriptor);
             entry.api_url = api_url;
         }
+        RigProviderConfig::InstaVm {
+            api_key,
+            api_url,
+            ssh_host,
+        } => {
+            entry.api_key_source = api_key.as_ref().map(SecretSource::descriptor);
+            entry.api_url = api_url;
+            entry.ssh_host = ssh_host;
+        }
         RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
     }
     entry
@@ -1041,6 +1056,7 @@ struct RigAddParams<'a> {
     api_key_env: Option<&'a str>,
     api_key_file: Option<&'a str>,
     api_url: Option<&'a str>,
+    ssh_host: Option<&'a str>,
     domain: Option<&'a str>,
     sandbox_url: Option<&'a str>,
     paused_retention_days: Option<u64>,
@@ -1271,6 +1287,7 @@ async fn run_rig_add(
             }
             reject_boat_only_flags(&p, "daytona")?;
             reject_e2b_only_flags(&p, "daytona")?;
+            reject_instavm_only_flags(&p, "daytona")?;
             let api_key = parse_optional_secret_flag(
                 p.api_key_env,
                 p.api_key_file,
@@ -1332,6 +1349,7 @@ async fn run_rig_add(
             reject_cloudflare_only_flags(&p, "boat")?;
             reject_modal_only_flags(&p, "boat")?;
             reject_e2b_only_flags(&p, "boat")?;
+            reject_instavm_only_flags(&p, "boat")?;
             if let Some(idle) = p.idle_minutes
                 && idle > MAX_BOAT_IDLE_MINUTES
             {
@@ -1611,6 +1629,7 @@ async fn run_rig_add(
             reject_boat_only_flags(&p, "e2b")?;
             reject_cloudflare_only_flags(&p, "e2b")?;
             reject_modal_only_flags(&p, "e2b")?;
+            reject_instavm_only_flags(&p, "e2b")?;
             if let Some(idle) = p.idle_minutes {
                 validate_e2b_idle_minutes(idle, p.name).map_err(OffrigError::Config)?;
             }
@@ -1680,7 +1699,7 @@ async fn run_rig_add(
             }
             if p.api_key_env.is_some() || p.api_key_file.is_some() {
                 return Err(OffrigError::Cli(
-                    "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, or `e2b` (use `--token-env` or `--token-file` for `--provider sprites`)"
+                    "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm` (use `--token-env` or `--token-file` for `--provider sprites`)"
                         .to_string(),
                 ));
             }
@@ -1689,6 +1708,7 @@ async fn run_rig_add(
             reject_cloudflare_exclusive_flags(&p, "sprites")?;
             reject_modal_only_flags(&p, "sprites")?;
             reject_e2b_only_flags(&p, "sprites")?;
+            reject_instavm_only_flags(&p, "sprites")?;
             let api_url = match p.api_url {
                 Some(raw) => Some(normalize_sprites_api_url(raw).map_err(OffrigError::Config)?),
                 None => None,
@@ -1702,6 +1722,69 @@ async fn run_rig_add(
             let rig = RigConfig {
                 name: p.name.to_string(),
                 provider: RigProviderConfig::Sprites { token, api_url },
+                allow_host_docker: false,
+                idle_minutes: p.idle_minutes,
+                hold_cap_minutes: None,
+            };
+            if !p.no_probe {
+                let prov =
+                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+                let caps = prov.probe().await?;
+                note = Some(format!(
+                    "Probed {} {} ({})",
+                    caps.runtime_kind.as_str(),
+                    caps.runtime_version.as_deref().unwrap_or("unknown"),
+                    caps.arch.as_str()
+                ));
+            }
+            rig
+        }
+        RigProviderArg::InstaVm => {
+            if p.host.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--host` is only valid with `--provider ssh`".to_string(),
+                ));
+            }
+            if p.socket.is_some() {
+                return Err(OffrigError::Cli(
+                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
+                        .to_string(),
+                ));
+            }
+            if p.allow_host_docker {
+                return Err(OffrigError::Cli(
+                    "`--allow-host-docker` is not valid with `--provider instavm`".to_string(),
+                ));
+            }
+            reject_daytona_only_flags(&p, "instavm")?;
+            reject_boat_only_flags(&p, "instavm")?;
+            reject_cloudflare_only_flags(&p, "instavm")?;
+            reject_modal_only_flags(&p, "instavm")?;
+            reject_e2b_only_flags(&p, "instavm")?;
+            if let Some(idle) = p.idle_minutes {
+                validate_instavm_idle_minutes(idle, p.name).map_err(OffrigError::Config)?;
+            }
+            let api_key = parse_optional_secret_flag(
+                p.api_key_env,
+                p.api_key_file,
+                "--api-key-env",
+                "--api-key-file",
+            )?;
+            let api_url = match p.api_url {
+                Some(raw) => Some(normalize_instavm_api_url(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let ssh_host = match p.ssh_host {
+                Some(raw) => Some(validate_instavm_ssh_host(raw).map_err(OffrigError::Config)?),
+                None => None,
+            };
+            let rig = RigConfig {
+                name: p.name.to_string(),
+                provider: RigProviderConfig::InstaVm {
+                    api_key,
+                    api_url,
+                    ssh_host,
+                },
                 allow_host_docker: false,
                 idle_minutes: p.idle_minutes,
                 hold_cap_minutes: None,
@@ -1872,17 +1955,27 @@ fn reject_modal_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), O
 fn reject_hosted_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
     if p.api_key_env.is_some() || p.api_key_file.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, or `e2b`, not `{provider}`"
+            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm`, not `{provider}`"
         )));
     }
     if p.api_url.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-url` is only valid with `--provider daytona`, `boat`, `e2b`, or `sprites`, not `{provider}`"
+            "`--api-url` is only valid with `--provider daytona`, `boat`, `e2b`, `sprites`, or `instavm`, not `{provider}`"
         )));
     }
     reject_daytona_only_flags(p, provider)?;
     reject_boat_only_flags(p, provider)?;
     reject_e2b_only_flags(p, provider)?;
+    reject_instavm_only_flags(p, provider)?;
+    Ok(())
+}
+
+fn reject_instavm_only_flags(p: &RigAddParams<'_>, provider: &str) -> Result<(), OffrigError> {
+    if p.ssh_host.is_some() {
+        return Err(OffrigError::Cli(format!(
+            "`--ssh-host` is only valid with `--provider instavm`, not `{provider}`"
+        )));
+    }
     Ok(())
 }
 
@@ -2556,6 +2649,56 @@ pub async fn diagnose_rig_with_state_dir(
                 hint: None,
             });
         }
+        RigProviderConfig::InstaVm { .. } => {
+            let keygen_bin = resolve_ssh_keygen_bin();
+            match (
+                check_ssh_binary(ssh_bin).await,
+                check_ssh_keygen_binary(&keygen_bin).await,
+            ) {
+                (Ok(ver), Ok(kg)) => checks.push(DoctorCheck {
+                    id: "ssh_binary".to_string(),
+                    status: DoctorCheckStatus::Pass,
+                    detail: format!("{ver} (ssh-keygen: {kg})"),
+                    hint: None,
+                }),
+                (Err(err), _) => {
+                    checks.push(DoctorCheck {
+                        id: "ssh_binary".to_string(),
+                        status: DoctorCheckStatus::Fail,
+                        detail: err,
+                        hint: Some(
+                            "Install OpenSSH client (`ssh`) or set `OFFRIG_SSH_BIN` (required for InstaVM Worker streams)."
+                                .to_string(),
+                        ),
+                    });
+                }
+                (Ok(_), Err(err)) => {
+                    checks.push(DoctorCheck {
+                        id: "ssh_binary".to_string(),
+                        status: DoctorCheckStatus::Fail,
+                        detail: err,
+                        hint: Some(
+                            "Install `ssh-keygen` or set `OFFRIG_SSH_KEYGEN_BIN` (required to generate InstaVM's isolated ed25519 keypair)."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+            checks.push(DoctorCheck {
+                id: "ssh_connectivity".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail: "not pre-tested for instavm (registers offrig's managed ed25519 key via POST /v1/ssh-keys and connects over instavm.dev)".to_string(),
+                hint: None,
+            });
+            checks.push(DoctorCheck {
+                id: "ssh_socket_tunnel".to_string(),
+                status: DoctorCheckStatus::Pass,
+                detail:
+                    "not required for instavm Rig (uses HTTPS REST + OpenSSH exec Worker stream)"
+                        .to_string(),
+                hint: None,
+            });
+        }
         RigProviderConfig::Local { .. } => {
             checks.push(DoctorCheck {
                 id: "ssh_binary".to_string(),
@@ -2585,6 +2728,7 @@ pub async fn diagnose_rig_with_state_dir(
     let is_modal = matches!(rig.provider, RigProviderConfig::Modal { .. });
     let is_e2b = matches!(rig.provider, RigProviderConfig::E2b { .. });
     let is_sprites = matches!(rig.provider, RigProviderConfig::Sprites { .. });
+    let is_instavm = matches!(rig.provider, RigProviderConfig::InstaVm { .. });
     let mut provider_diag = ProviderDiagnostics::default();
     let caps_res = if ssh_ready {
         match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
@@ -2646,6 +2790,8 @@ pub async fn diagnose_rig_with_state_dir(
                 "Verify your E2B API key (`E2B_API_KEY` or `[rigs.<name>].api_key`), `domain`, `api_url`, and `sandbox_url`."
             } else if is_sprites {
                 "Verify your Fly Sprites API token (`SPRITES_TOKEN` or `[rigs.<name>].token`; create one at https://sprites.dev/account) and optional `api_url`."
+            } else if is_instavm {
+                "Verify your InstaVM API key (`INSTAVM_API_KEY` or `[rigs.<name>].api_key`), optional `api_url`, and `ssh_host`."
             } else {
                 "Ensure Docker/Podman is running and accessible at the configured endpoint."
             };
@@ -2746,7 +2892,10 @@ pub async fn diagnose_rig_with_state_dir(
                     "host=unsupported (hosted cloud Sandbox)".to_string()
                 } else if c.runtime_kind == ContainerRuntimeKind::Boat {
                     "host=unsupported (hosted KVM VM; uses VM-native Docker for dind)".to_string()
-                } else if c.runtime_kind == ContainerRuntimeKind::E2b {
+                } else if matches!(
+                    c.runtime_kind,
+                    ContainerRuntimeKind::E2b | ContainerRuntimeKind::InstaVm
+                ) {
                     "host=unsupported (hosted Firecracker microVM; uses VM-native Docker for dind)"
                         .to_string()
                 } else {
@@ -2996,6 +3145,7 @@ mod tests {
                 api_key_env: Some("OFFRIG_UNSET_DAYTONA_TEST_KEY".to_string()),
                 api_key_file: None,
                 api_url: Some("https://daytona.example/api/".to_string()),
+                ssh_host: None,
                 domain: None,
                 sandbox_url: None,
                 paused_retention_days: None,
@@ -3281,6 +3431,7 @@ echo "OK:{mock_sock}"
                 api_key_env: None,
                 api_key_file: None,
                 api_url: None,
+                ssh_host: None,
                 domain: None,
                 sandbox_url: None,
                 paused_retention_days: None,

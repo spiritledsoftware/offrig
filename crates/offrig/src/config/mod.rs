@@ -17,7 +17,8 @@ use crate::error::OffrigError;
 use crate::provider::{ProviderRuntimeEnv, ResourceSpec, TargetArch};
 use crate::secrets::{
     effective_boat_api_key_source, effective_cloudflare_token_source,
-    effective_daytona_api_key_source, effective_e2b_api_key_source, effective_sprites_token_source,
+    effective_daytona_api_key_source, effective_e2b_api_key_source,
+    effective_instavm_api_key_source, effective_sprites_token_source,
 };
 
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
@@ -43,6 +44,10 @@ pub const ENV_BOAT_API_URL: &str = "BOAT_API_URL";
 pub const ENV_BOAT_ORG: &str = "BOAT_ORG";
 pub const DEFAULT_SPRITES_API_URL: &str = "https://api.sprites.dev";
 pub const ENV_SPRITES_API_URL: &str = "SPRITES_API_URL";
+pub const DEFAULT_INSTAVM_API_URL: &str = "https://api.instavm.io";
+pub const DEFAULT_INSTAVM_SSH_HOST: &str = "instavm.dev";
+pub const ENV_INSTAVM_API_URL: &str = "INSTAVM_API_URL";
+pub const ENV_INSTAVM_SSH_HOST: &str = "INSTAVM_SSH_HOST";
 /// Maximum `idle_minutes` accepted by `boat.dev` (`ttlSeconds <= 2_592_000`, 30 days).
 pub const MAX_BOAT_IDLE_MINUTES: u64 = 43_200;
 /// Default Modal App name when `[rigs.<name>].app` is omitted (`ADR-0018`).
@@ -347,6 +352,101 @@ pub fn validate_e2b_paused_retention_days(days: u64) -> Result<u64, String> {
 /// non-loopback hosts; `http://` allowed only for loopback `localhost`, `127.0.0.1`, `[::1]`).
 pub fn normalize_sprites_api_url(raw: &str) -> Result<String, String> {
     normalize_http_url(raw, "api_url", "token", true)
+}
+
+/// Validate and normalize an InstaVM REST API base URL (`https://` required for
+/// non-loopback hosts; `http://` allowed only for loopback `localhost`, `127.0.0.1`, `[::1]`).
+pub fn normalize_instavm_api_url(raw: &str) -> Result<String, String> {
+    normalize_http_url(raw, "api_url", "api_key", true)
+}
+
+/// Validate and normalize an InstaVM SSH gateway host (`instavm.dev` or `host[:port]` for tests).
+pub fn validate_instavm_ssh_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`ssh_host` must not be empty".to_string());
+    }
+    if trimmed.len() > 253 {
+        return Err("`ssh_host` must be at most 253 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`ssh_host` must not contain whitespace or control characters".to_string());
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(format!(
+            "invalid InstaVM `ssh_host` `{trimmed}`: specify a bare gateway hostname (for example `instavm.dev`), not a URL or user@host"
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err(format!(
+                "invalid InstaVM `ssh_host` `{trimmed}`: unclosed IPv6 bracket"
+            ));
+        };
+        if host.is_empty() {
+            return Err(format!(
+                "invalid InstaVM `ssh_host` `{trimmed}`: empty host"
+            ));
+        }
+        if !after.is_empty() {
+            let Some(port_s) = after.strip_prefix(':') else {
+                return Err(format!(
+                    "invalid InstaVM `ssh_host` `{trimmed}`: expected optional `:port` after `]`"
+                ));
+            };
+            let port = port_s.parse::<u16>().map_err(|_| {
+                format!("invalid InstaVM `ssh_host` `{trimmed}`: invalid port `{port_s}`")
+            })?;
+            if port == 0 {
+                return Err(format!(
+                    "invalid InstaVM `ssh_host` `{trimmed}`: port must be 1..=65535"
+                ));
+            }
+        }
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.matches(':').count() == 1 {
+        let (host, port_s) = trimmed.rsplit_once(':').expect("single colon");
+        if host.is_empty() {
+            return Err(format!(
+                "invalid InstaVM `ssh_host` `{trimmed}`: empty host"
+            ));
+        }
+        let port = port_s.parse::<u16>().map_err(|_| {
+            format!("invalid InstaVM `ssh_host` `{trimmed}`: invalid port `{port_s}`")
+        })?;
+        if port == 0 {
+            return Err(format!(
+                "invalid InstaVM `ssh_host` `{trimmed}`: port must be 1..=65535"
+            ));
+        }
+        return Ok(format!("{}:{port}", host.to_ascii_lowercase()));
+    }
+    if trimmed.contains(':') {
+        return Err(format!(
+            "invalid InstaVM `ssh_host` `{trimmed}`: bracket IPv6 hosts as `[addr]` or `[addr]:port`"
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate `idle_minutes` for an InstaVM **Rig** (`>= 1`; `0` is unsupported because InstaVM
+/// enforces a finite server-side `vm_lifetime_seconds: "max"` wall-clock auto-suspend ceiling; `ADR-0024`).
+pub fn validate_instavm_idle_minutes(idle_minutes: u64, rig_name: &str) -> Result<(), String> {
+    if idle_minutes == 0 {
+        return Err(format!(
+            "`idle_minutes = 0` is not supported on InstaVM Rig `{rig_name}`: InstaVM enforces an \
+             immutable wall-clock `vm_lifetime_seconds` ceiling (1 h on Free tier) with client-side \
+             idle auto-suspend; set `idle_minutes >= 1` under `[resources].idle_minutes` or \
+             `[rigs.{rig_name}].idle_minutes`"
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a `boat.dev` organization selector (`X-Boat-Org` header value: org id `team_...`,
@@ -761,6 +861,14 @@ pub enum RigProviderConfig {
         #[serde(default)]
         api_url: Option<String>,
     },
+    #[serde(rename = "instavm")]
+    InstaVm {
+        api_key: Option<SecretSource>,
+        #[serde(default)]
+        api_url: Option<String>,
+        #[serde(default)]
+        ssh_host: Option<String>,
+    },
 }
 
 /// Resolved configuration for one **Rig** (`[rigs.<name>]` in `~/.config/offrig/config.toml`).
@@ -796,6 +904,7 @@ impl RigConfig {
             RigProviderConfig::Modal { .. } => "modal",
             RigProviderConfig::E2b { .. } => "e2b",
             RigProviderConfig::Sprites { .. } => "sprites",
+            RigProviderConfig::InstaVm { .. } => "instavm",
         }
     }
 
@@ -814,6 +923,7 @@ impl RigConfig {
                 | RigProviderConfig::Modal { .. }
                 | RigProviderConfig::E2b { .. }
                 | RigProviderConfig::Sprites { .. }
+                | RigProviderConfig::InstaVm { .. }
         )
     }
 
@@ -824,6 +934,7 @@ impl RigConfig {
             RigProviderConfig::Ssh { .. }
                 | RigProviderConfig::Daytona { .. }
                 | RigProviderConfig::Boat { .. }
+                | RigProviderConfig::InstaVm { .. }
         )
     }
 
@@ -953,6 +1064,18 @@ impl RigConfig {
                 let url = api_url.as_deref().unwrap_or(DEFAULT_SPRITES_API_URL);
                 let token_desc = effective_sprites_token_source(token.as_ref()).descriptor();
                 format!("{url} ({token_desc})")
+            }
+            RigProviderConfig::InstaVm {
+                api_key,
+                api_url,
+                ssh_host,
+            } => {
+                let url = api_url.as_deref().unwrap_or(DEFAULT_INSTAVM_API_URL);
+                let key_desc = effective_instavm_api_key_source(api_key.as_ref()).descriptor();
+                match ssh_host {
+                    Some(host) => format!("{url} (ssh={host}, {key_desc})"),
+                    None => format!("{url} ({key_desc})"),
+                }
             }
         }
     }
@@ -1178,6 +1301,38 @@ impl RigConfig {
                 let token_desc = effective_sprites_token_source(token.as_ref()).descriptor();
                 format!("sprites:{eff_url}:{token_desc}")
             }
+            RigProviderConfig::InstaVm {
+                api_key,
+                api_url,
+                ssh_host,
+            } => {
+                let (eff_url, eff_ssh) =
+                    resolve_instavm_endpoint(api_url.as_deref(), ssh_host.as_deref(), runtime_env)
+                        .unwrap_or_else(|_| {
+                            (
+                                api_url
+                                    .as_deref()
+                                    .or(runtime_env.instavm_api_url_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(DEFAULT_INSTAVM_API_URL)
+                                    .to_string(),
+                                ssh_host
+                                    .as_deref()
+                                    .or(runtime_env.instavm_ssh_host_env.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(DEFAULT_INSTAVM_SSH_HOST)
+                                    .to_string(),
+                            )
+                        });
+                let idle = self
+                    .idle_minutes
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let key_desc = effective_instavm_api_key_source(api_key.as_ref()).descriptor();
+                format!("instavm:{eff_url}:{eff_ssh}:idle={idle}:{key_desc}")
+            }
         }
     }
 }
@@ -1254,6 +1409,44 @@ pub fn resolve_sprites_endpoint(
             None => Ok(DEFAULT_SPRITES_API_URL.to_string()),
         },
     }
+}
+
+/// Resolve and validate effective InstaVM `(api_url, ssh_host)` applying explicit Rig fields,
+/// caller environment fallbacks (`INSTAVM_API_URL` / `INSTAVM_SSH_HOST`), and defaults.
+pub fn resolve_instavm_endpoint(
+    api_url: Option<&str>,
+    ssh_host: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<(String, String), OffrigError> {
+    let eff_url = match api_url {
+        Some(u) => normalize_instavm_api_url(u).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .instavm_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_instavm_api_url(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_INSTAVM_API_URL}: {msg}"))
+            })?,
+            None => DEFAULT_INSTAVM_API_URL.to_string(),
+        },
+    };
+    let eff_ssh = match ssh_host {
+        Some(h) => validate_instavm_ssh_host(h).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .instavm_ssh_host_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => validate_instavm_ssh_host(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_INSTAVM_SSH_HOST}: {msg}"))
+            })?,
+            None => DEFAULT_INSTAVM_SSH_HOST.to_string(),
+        },
+    };
+    Ok((eff_url, eff_ssh))
 }
 
 /// Resolve and validate effective `boat.dev` `(api_url, org)` applying explicit Rig fields,
@@ -1788,6 +1981,7 @@ impl ResolvedConfig {
                     RigProviderConfig::Modal { .. } => "Modal",
                     RigProviderConfig::E2b { .. } => "E2B",
                     RigProviderConfig::Sprites { .. } => "Sprites",
+                    RigProviderConfig::InstaVm { .. } => "InstaVM",
                     _ => rig.provider_kind(),
                 };
                 return Err(OffrigError::Config(format!(
@@ -1830,6 +2024,10 @@ impl ResolvedConfig {
             let eff_idle = self.effective_idle_minutes(&rig);
             validate_e2b_idle_minutes(eff_idle, &rig.name).map_err(OffrigError::Config)?;
         }
+        if matches!(rig.provider, RigProviderConfig::InstaVm { .. }) {
+            let eff_idle = self.effective_idle_minutes(&rig);
+            validate_instavm_idle_minutes(eff_idle, &rig.name).map_err(OffrigError::Config)?;
+        }
         Ok(rig)
     }
 
@@ -1842,7 +2040,8 @@ impl ResolvedConfig {
             | RigProviderConfig::Daytona { .. }
             | RigProviderConfig::Boat { .. }
             | RigProviderConfig::E2b { .. }
-            | RigProviderConfig::Sprites { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
+            | RigProviderConfig::Sprites { .. }
+            | RigProviderConfig::InstaVm { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
             RigProviderConfig::Cloudflare { .. } => DEFAULT_CLOUDFLARE_IDLE_MINUTES,
             RigProviderConfig::Modal { .. } => DEFAULT_MODAL_IDLE_MINUTES,
         };
@@ -2074,6 +2273,7 @@ struct RigConfigFile {
     domain: Option<Spanned<String>>,
     sandbox_url: Option<Spanned<String>>,
     paused_retention_days: Option<Spanned<u64>>,
+    ssh_host: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2475,7 +2675,7 @@ fn reject_hosted_only_fields(
             src,
             api_key.span().start,
             format!(
-                "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, and `e2b`"
+                "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm`"
             ),
         ));
     }
@@ -2485,13 +2685,31 @@ fn reject_hosted_only_fields(
             src,
             api_url.span().start,
             format!(
-                "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, and `sprites`"
+                "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, `sprites`, and `instavm`"
             ),
         ));
     }
     reject_daytona_only_fields(path, src, name, inner)?;
     reject_boat_only_fields(path, src, name, inner)?;
     reject_e2b_only_fields(path, src, name, inner)?;
+    reject_instavm_only_fields(path, src, name, inner)?;
+    Ok(())
+}
+
+fn reject_instavm_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    if let Some(ssh_host) = &inner.ssh_host {
+        return Err(spanned_error(
+            path,
+            src,
+            ssh_host.span().start,
+            format!("`rigs.{name}.ssh_host` is only valid for provider `instavm`"),
+        ));
+    }
     Ok(())
 }
 
@@ -2790,6 +3008,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
                 reject_boat_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
+                reject_instavm_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -2845,6 +3064,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_cloudflare_only_fields(path, src, name, inner)?;
                 reject_modal_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
+                reject_instavm_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -3207,6 +3427,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_boat_only_fields(path, src, name, inner)?;
                 reject_cloudflare_only_fields(path, src, name, inner)?;
                 reject_modal_only_fields(path, src, name, inner)?;
+                reject_instavm_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -3296,7 +3517,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         src,
                         api_key.span().start,
                         format!(
-                            "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, and `e2b` (use `token` for `sprites`)"
+                            "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm` (use `token` for `sprites`)"
                         ),
                     ));
                 }
@@ -3305,6 +3526,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_cloudflare_exclusive_fields(path, src, name, inner)?;
                 reject_modal_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
+                reject_instavm_only_fields(path, src, name, inner)?;
                 if let Some(tok) = &inner.token {
                     validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
                 }
@@ -3319,13 +3541,81 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
             }
+            "instavm" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!(
+                            "`rigs.{name}.allow_host_docker` is not valid for provider `instavm`"
+                        ),
+                    ));
+                }
+                reject_daytona_only_fields(path, src, name, inner)?;
+                reject_boat_only_fields(path, src, name, inner)?;
+                reject_cloudflare_only_fields(path, src, name, inner)?;
+                reject_modal_only_fields(path, src, name, inner)?;
+                reject_e2b_only_fields(path, src, name, inner)?;
+                if let Some(api_key) = &inner.api_key {
+                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
+                }
+                if let Some(api_url) = &inner.api_url
+                    && let Err(msg) = normalize_instavm_api_url(api_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(ssh_host) = &inner.ssh_host
+                    && let Err(msg) = validate_instavm_ssh_host(ssh_host.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        ssh_host.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(idle) = &inner.idle_minutes
+                    && let Err(msg) = validate_instavm_idle_minutes(*idle.get_ref(), name)
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        idle.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+            }
             other => {
                 return Err(spanned_error(
                     path,
                     src,
                     inner.provider.span().start,
                     format!(
-                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", \"e2b\", or \"sprites\")"
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", \"e2b\", \"sprites\", or \"instavm\")"
                     ),
                 ));
             }
@@ -3821,6 +4111,15 @@ impl ConfigLayerMerger {
                     token: rig.token.map(|s| secret_def_to_source(s.into_inner())),
                     api_url: rig.api_url.map(|s| {
                         normalize_sprites_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                },
+                "instavm" => RigProviderConfig::InstaVm {
+                    api_key: rig.api_key.map(|s| secret_def_to_source(s.into_inner())),
+                    api_url: rig.api_url.map(|s| {
+                        normalize_instavm_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    ssh_host: rig.ssh_host.map(|s| {
+                        validate_instavm_ssh_host(s.get_ref()).unwrap_or_else(|_| s.into_inner())
                     }),
                 },
                 other => {
@@ -4936,11 +5235,15 @@ LOCAL_ONLY = true
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_key = { env = \"K\" }\n",
-            "only valid for providers `daytona`, `boat`, and `e2b`",
+            "only valid for providers `daytona`, `boat`, `e2b`, and `instavm`",
         );
         check_err(
             "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_url = \"https://daytona.example/api\"\n",
-            "only valid for providers `daytona`, `boat`, `e2b`, and `sprites`",
+            "only valid for providers `daytona`, `boat`, `e2b`, `sprites`, and `instavm`",
+        );
+        check_err(
+            "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\nssh_host = \"instavm.dev\"\n",
+            "only valid for provider `instavm`",
         );
         check_err(
             "[rigs.local]\nprovider = \"local\"\ntoken = { env = \"T\" }\n",

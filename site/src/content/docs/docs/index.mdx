@@ -7,7 +7,7 @@ description: Offload heavy local builds, tests, and parallel coding-agent runs o
 
 ## Why offrig
 
-- **Client-driven, zero hosted control plane:** `offrig` runs on your laptop and talks directly to compute you already own or choose (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`) behind one narrow `Provider` seam.
+- **Client-driven, zero hosted control plane:** `offrig` runs on your laptop and talks directly to compute you already own or choose (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`) behind one narrow `Provider` seam.
 - **Local Worktree as source of truth:** Source files live in your local **Worktree**. Every **Run** pushes a fast delta to your **Sandbox**, streams stdout/stderr/TTY with exit-code parity, and applies guarded **Write-back** back to your **Worktree** with atomic local-edit conflict protection (exit `124`).
 - **Three-layer Copy-on-Write Snapshots:** Share warm OS toolchains (**Base Snapshot**) and lockfile-keyed dependency caches (**Deps Snapshot**) across every **Worktree** of a repository, while each **Worktree** gets its own isolated writable **Sandbox**.
 - **Built for parallel coding agents:** Isolate concurrent builds per **Worktree** (or per-**Run** with `--isolated`), emit structured telemetry via `--json` / `--report-file`, or opt into load-aware **Shims** that spill work to a remote **Rig** only when your laptop is busy.
@@ -16,7 +16,7 @@ description: Offload heavy local builds, tests, and parallel coding-agent runs o
 
 1. **[Installation](/docs/installation/)** — install `offrig` with bundled Linux `offrigd` **Worker** sidecars via `install.sh`, Homebrew, or Cargo.
 2. **[Quickstart](/docs/quickstart/)** — add a **Rig**, scaffold `offrig.toml` with `offrig init`, run your first offloaded command, and capture a **Saved Snapshot**.
-3. **[Providers](/docs/providers/)** — pick and configure `local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, or `sprites`.
+3. **[Providers](/docs/providers/)** — pick and configure `local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, or `instavm`.
 4. **[Parallel Coding Agents](/docs/guides/coding-agents/)** — wire `offrig` into agent harnesses with `--json`, `--report-file`, and load-aware **Shims**.
 
 :::tip[Using a coding agent?]
