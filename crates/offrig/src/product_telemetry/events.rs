@@ -484,17 +484,7 @@ pub fn json_mode_str(cmd: &ParsedCommand) -> &'static str {
 }
 
 pub fn provider_kind_str(cfg: &RigProviderConfig) -> &'static str {
-    match cfg {
-        RigProviderConfig::Local { .. } => "local",
-        RigProviderConfig::Ssh { .. } => "ssh",
-        RigProviderConfig::Daytona { .. } => "daytona",
-        RigProviderConfig::Boat { .. } => "boat",
-        RigProviderConfig::Cloudflare { .. } => "cloudflare",
-        RigProviderConfig::Modal { .. } => "modal",
-        RigProviderConfig::E2b { .. } => "e2b",
-        RigProviderConfig::Sprites { .. } => "sprites",
-        RigProviderConfig::InstaVm { .. } => "instavm",
-    }
+    cfg.kind_name()
 }
 
 pub fn exit_category_from_code(code: u8, interrupted: bool) -> &'static str {

@@ -119,7 +119,7 @@ Body:
 >
 > Repository: https://github.com/spiritledsoftware/offrig
 > Documentation: https://offrig.dev/docs/
-> Architecture and ADRs: https://github.com/spiritledsoftware/offrig/blob/main/docs/architecture/overview.md
+> Architecture & internals: https://offrig.dev/docs/internals/
 
 ---
 
@@ -313,7 +313,7 @@ First comment:
 >
 > One trade-off to note up front. offrig is not a continuous bidirectional file sync daemon or a remote IDE. It syncs deltas per Run and writes back on normal exit so your local Worktree stays authoritative.
 >
-> Docs and architecture ADRs: https://offrig.dev/docs/ and https://github.com/spiritledsoftware/offrig/blob/main/docs/architecture/overview.md
+> Docs and architecture internals: https://offrig.dev/docs/ and https://offrig.dev/docs/internals/
 
 ---
 
