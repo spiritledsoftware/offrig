@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex};
 
 use offrig::cli::{JsonMode, RigCommand, RigProviderArg, RunArgs, SnapCommand};
 use offrig::commands::rig::run_rig_with_runtime_env;
-use offrig::commands::{execute_snap_save_envelope_with_resolver, run_snap_with_config};
+use offrig::commands::{
+    DaemonInvalidation, execute_sandbox_reset_envelope_with_options,
+    execute_snap_save_envelope_with_resolver, run_snap_with_config,
+};
 use offrig::config::{
     BaseImageSource, DockerMode, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource,
 };
@@ -509,15 +512,18 @@ fn dispatch_mock_request(
     if method == "POST" && path == "/v1/ssh-keys" {
         let req = body.unwrap_or_default();
         let pub_key = req["public_key"].as_str().unwrap_or("").to_string();
-        let name = req["name"].as_str().unwrap_or("key").to_string();
+        let comment = pub_key.split_whitespace().nth(2).unwrap_or("").to_string();
         if !st
             .ssh_keys
             .iter()
             .any(|k| k["public_key"].as_str() == Some(pub_key.as_str()))
         {
             let id = st.ssh_keys.len() + 1;
-            st.ssh_keys
-                .push(json!({ "id": id, "name": name, "public_key": pub_key }));
+            st.ssh_keys.push(json!({
+                "id": id,
+                "comment": comment,
+                "public_key": pub_key,
+            }));
         }
         return (
             201,
@@ -1444,6 +1450,38 @@ async fn instavm_memory_snapshot_trust_boundary_blocks_secret_deps_and_requires_
     assert!(err2.to_string().contains("credential_hosts"));
     assert!(h.server.state.lock().unwrap().vms.is_empty());
 
+    // 2b. `sandbox reset` (CLI & MCP) must refuse cold Deps builds on memory+disk Providers
+    //     BEFORE resolving local `[run].secrets` (never invoking secret executors).
+    {
+        fs::write(layout.root.join("Cargo.lock"), "version = 3\n").unwrap();
+        let mut cfg_reset = make_instavm_config(&h.server.base_url);
+        cfg_reset.deps.enabled = true;
+        cfg_reset.deps.lockfiles = Some(vec!["Cargo.lock".to_string()]);
+        cfg_reset.deps.command = Some("echo install".to_string());
+        cfg_reset.run.secrets = vec!["UNCONFIGURED_SECRET_SHOULD_NOT_BE_RESOLVED".to_string()];
+        let mut reset_sink = NullProgressSink;
+        let reset_resolver = LocalSecretResolver::new();
+        let reset_err = execute_sandbox_reset_envelope_with_options(
+            &h.provider,
+            &cfg_reset,
+            &layout,
+            Some("instavm"),
+            &reset_resolver,
+            true,
+            DaemonInvalidation::Skip,
+            ProgressTiming::default(),
+            &mut reset_sink,
+        )
+        .await
+        .unwrap_err();
+        let rmsg = reset_err.to_string();
+        assert!(
+            rmsg.contains("ADR-0005") && rmsg.contains("memory + disk"),
+            "expected memory+disk Deps refusal before secret resolution, got: {rmsg}"
+        );
+        assert!(h.server.state.lock().unwrap().vms.is_empty());
+    }
+
     // 3. Create a persistent Sandbox and suspend it (simulating stopped Sandbox before `snap save`).
     let cfg = make_instavm_config(&h.server.base_url);
     let sb = h
@@ -1644,14 +1682,40 @@ async fn instavm_resume_vm_id_rotation_cross_process_healing_and_volume_transiti
     // Peer process (still holding stale hint `vm-1`) self-heals via `successor_vm_id` and opens a stream cleanly!
     let _stream = peer_provider.open_worker_stream(&sb.id).await.unwrap();
 
-    // Brand-new third process (empty hint cache) self-heals via `?metadata=` and deletes cleanly!
-    let fresh_provider = h.make_second_provider();
-    fresh_provider.delete_sandbox(&sb.id).await.unwrap();
-    let final_list = fresh_provider
+    // Verify SSH key was registered with deterministic `offrig-<pubkey_sha256_12>` OpenSSH comment.
+    {
+        let st = h.server.state.lock().unwrap();
+        assert_eq!(st.ssh_keys.len(), 1);
+        let comment = st.ssh_keys[0]["comment"].as_str().unwrap_or("");
+        assert!(
+            comment.starts_with("offrig-")
+                && comment.len() == "offrig-".len() + 12
+                && comment["offrig-".len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit()),
+            "expected offrig-<12hex> SSH key comment, got `{comment}`"
+        );
+    }
+
+    // Second peer process holds a STALE pre-resume hint (`vm-1`) when calling `delete_sandbox`:
+    // MUST resolve live successor `vm-2` and terminate it (not delete already-killed `vm-1` and leak `vm-2`!).
+    let stale_deleter = h.make_second_provider();
+    // Populate `stale_deleter`'s hint cache with `vm-2`, then rotate `vm-2` -> `vm-3` via `h.provider`.
+    let _ = stale_deleter
         .list_sandboxes(&SandboxFilter::default())
         .await
         .unwrap();
-    assert!(final_list.is_empty());
+    h.provider.stop_sandbox(&sb.id).await.unwrap();
+    h.provider.start_sandbox(&sb.id).await.unwrap();
+    stale_deleter.delete_sandbox(&sb.id).await.unwrap();
+    let final_list = stale_deleter
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert!(
+        final_list.is_empty(),
+        "stale-hint peer delete_sandbox must terminate rotated successor VM, not leak it"
+    );
 }
 
 #[tokio::test]

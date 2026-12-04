@@ -527,6 +527,25 @@ pub fn ensure_deps_snapshot_safe_for_provider(
     )))
 }
 
+/// Fail-fast memory+disk **Saved Snapshot** guard (`ADR-0005` / `ADR-0014` / `ADR-0024`):
+/// refuses `offrig snap save` (CLI and MCP) unless `--allow-secrets` is explicitly passed on
+/// **Providers** where [`Provider::snapshots_capture_memory`] is `true`.
+pub fn ensure_saved_snapshot_allowed_for_provider(
+    provider: &dyn Provider,
+    allow_secrets: bool,
+) -> Result<(), OffrigError> {
+    if provider.snapshots_capture_memory() && !allow_secrets {
+        return Err(OffrigError::Config(
+            "Saved Snapshots on this Rig capture full VM memory + disk (including any secrets \
+             ever staged into guest RAM; ADR-0005 / ADR-0014). Pass `--allow-secrets` (or \
+             `allow_secrets: true` via MCP) to acknowledge memory+disk capture and skip the \
+             pre-snapshot secret scan."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve CLI-local `[run].secrets` and `LocalGitCredentialProvider` for Deps Snapshot
 /// builds or Layer-2 incremental deps updates triggered directly by the CLI (e.g. `snap build`
 /// or `sandbox reset`). Never call from the **Local daemon**.
@@ -1188,15 +1207,7 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
     sink: &mut dyn ProgressSink,
 ) -> Result<bool, OffrigError> {
     if provider.snapshots_capture_memory() {
-        if !allow_secrets {
-            return Err(OffrigError::Config(
-                "Saved Snapshots on this Rig capture full VM memory + disk (including any secrets \
-                 ever staged into guest RAM; ADR-0005 / ADR-0014). Pass `--allow-secrets` (or \
-                 `allow_secrets: true` via MCP) to acknowledge memory+disk capture and skip the \
-                 pre-snapshot secret scan."
-                    .to_string(),
-            ));
-        }
+        ensure_saved_snapshot_allowed_for_provider(provider, allow_secrets)?;
         sink.warning(
             "`--allow-secrets` passed on a memory+disk Snapshot Provider; skipping pre-snapshot \
              secret scan — full VM memory (RAM) and disk will be captured in the Saved Snapshot"

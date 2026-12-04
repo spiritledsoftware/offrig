@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -27,6 +28,7 @@ use crate::config::{
     DEFAULT_HOLD_CAP_MINUTES, DEFAULT_REMOTE_IDLE_MINUTES, DockerMode,
     validate_instavm_idle_minutes,
 };
+use crate::flock::FlockGuard;
 use crate::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, base64_encode, shell_single_quote,
 };
@@ -267,7 +269,9 @@ pub fn validate_instavm_resources(
         None => 0,
         Some(0) => {
             return Err(ProviderError::InvalidResource(
-                "`disk_mib` must be at least 1 MiB".to_string(),
+                "InstaVM `disk_mib = 0` is invalid: must be at least 1 MiB \
+                 (adjust `[resources].disk_mib`)"
+                    .to_string(),
             ));
         }
         Some(mib) => {
@@ -989,7 +993,7 @@ impl InstaVmProvider {
         path: &str,
         body: Option<&serde_json::Value>,
         policy: RetryPolicy,
-        request_timeout: Option<Duration>,
+        request_timeout: Option<TimeoutBudget>,
     ) -> Result<(StatusCode, String), ProviderError> {
         const GENERAL_BACKOFFS_MS: [u64; 3] = [250, 750, 1500];
         const SNAP_429_BACKOFFS_MS: [u64; 2] = [2_000, 5_000];
@@ -1000,13 +1004,17 @@ impl InstaVmProvider {
         };
         let idempotency_key = matches!(policy, RetryPolicy::IdempotencyKey).then(generate_uuid_v4);
         let url = self.endpoint_url(path);
-        let eff_timeout = request_timeout.unwrap_or(self.timeouts.http);
+        let eff_budget = request_timeout.unwrap_or(TimeoutBudget {
+            duration: self.timeouts.http,
+            limit_name: "instavm_http_timeout",
+            env_var: ENV_INSTAVM_HTTP_TIMEOUT_SECS,
+        });
 
         for attempt in 0..max_attempts {
             let mut req = self
                 .client
                 .request(method.clone(), &url)
-                .timeout(eff_timeout)
+                .timeout(eff_budget.duration)
                 .header(HDR_API_KEY, self.cfg.api_key.expose())
                 .header(reqwest::header::ACCEPT, "application/json");
             if let Some(ref key) = idempotency_key {
@@ -1063,11 +1071,7 @@ impl InstaVmProvider {
                         RetryPolicy::Idempotent | RetryPolicy::IdempotencyKey
                     ) && attempt + 1 < max_attempts;
                     if err.is_timeout() && !can_retry {
-                        return Err(ProviderError::Timeout {
-                            limit: "instavm_http_timeout",
-                            timeout_secs: eff_timeout.as_secs(),
-                            env_var: ENV_INSTAVM_HTTP_TIMEOUT_SECS,
-                        });
+                        return Err(eff_budget.to_error());
                     }
                     if can_retry {
                         tokio::time::sleep(Duration::from_millis(
@@ -1523,7 +1527,11 @@ impl InstaVmProvider {
                 &path,
                 None,
                 RetryPolicy::NoRetry,
-                Some(self.timeouts.sandbox.max(self.timeouts.http)),
+                Some(TimeoutBudget {
+                    duration: self.timeouts.sandbox.max(self.timeouts.http),
+                    limit_name: "instavm_sandbox_timeout",
+                    env_var: ENV_INSTAVM_SANDBOX_TIMEOUT_SECS,
+                }),
             )
             .await?;
         if !status.is_success() {
@@ -1688,8 +1696,9 @@ impl InstaVmProvider {
         });
 
         if !already_present {
+            let key_comment = format_instavm_ssh_key_name(&normalized);
             let payload = serde_json::to_value(RegisterSshKeyRequestDto {
-                public_key: pub_line,
+                public_key: format!("{normalized} {key_comment}"),
             })
             .map_err(|err| {
                 ProviderError::Other(format!("failed serializing /v1/ssh-keys request: {err}"))
@@ -2215,6 +2224,22 @@ impl InstaVmProvider {
             }
         }
     }
+    async fn find_matching_base_snapshots(
+        &self,
+        target_name: &str,
+    ) -> Result<Vec<SnapshotInfoDto>, ProviderError> {
+        let existing = self.fetch_raw_snapshots().await?;
+        let mut matches: Vec<SnapshotInfoDto> = existing
+            .into_iter()
+            .filter(|s| is_user_ready_snapshot(s) && s.name.as_deref() == Some(target_name))
+            .collect();
+        matches.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+        });
+        Ok(matches)
+    }
 }
 
 #[async_trait]
@@ -2258,18 +2283,7 @@ impl Provider for InstaVmProvider {
         }
         let target_name =
             format_instavm_base_snapshot_name(spec.arch, &spec.env_hash, plan.profile)?;
-        let existing = self.fetch_raw_snapshots().await?;
-        let mut matches: Vec<SnapshotInfoDto> = existing
-            .into_iter()
-            .filter(|s| {
-                is_user_ready_snapshot(s) && s.name.as_deref() == Some(target_name.as_str())
-            })
-            .collect();
-        matches.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
-        });
+        let matches = self.find_matching_base_snapshots(&target_name).await?;
         Ok(matches.into_iter().next().map(|hit| SnapshotRef {
             id: SnapshotId(hit.snapshot_id),
             tag: target_name,
@@ -2293,18 +2307,7 @@ impl Provider for InstaVmProvider {
         } = self.validate_base_snapshot_spec(spec)?;
         let target_name = format_instavm_base_snapshot_name(spec.arch, &spec.env_hash, profile)?;
 
-        let existing = self.fetch_raw_snapshots().await?;
-        let mut prior_matches: Vec<SnapshotInfoDto> = existing
-            .into_iter()
-            .filter(|s| {
-                is_user_ready_snapshot(s) && s.name.as_deref() == Some(target_name.as_str())
-            })
-            .collect();
-        prior_matches.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
-        });
+        let prior_matches = self.find_matching_base_snapshots(&target_name).await?;
 
         if !spec.force_rebuild
             && let Some(hit) = prior_matches.first()
@@ -2572,7 +2575,11 @@ impl Provider for InstaVmProvider {
                     &path,
                     Some(&payload),
                     RetryPolicy::SnapshotRateLimit,
-                    Some(self.timeouts.snapshot.max(self.timeouts.http)),
+                    Some(TimeoutBudget {
+                        duration: self.timeouts.snapshot.max(self.timeouts.http),
+                        limit_name: "instavm_snapshot_timeout",
+                        env_var: ENV_INSTAVM_SNAPSHOT_TIMEOUT_SECS,
+                    }),
                 )
                 .await?;
             if !status.is_success() {
@@ -2834,7 +2841,11 @@ impl Provider for InstaVmProvider {
                 "/v1/vms?wait=true",
                 Some(&payload),
                 RetryPolicy::IdempotencyKey,
-                Some(self.timeouts.sandbox.max(self.timeouts.http)),
+                Some(TimeoutBudget {
+                    duration: self.timeouts.sandbox.max(self.timeouts.http),
+                    limit_name: "instavm_sandbox_timeout",
+                    env_var: ENV_INSTAVM_SANDBOX_TIMEOUT_SECS,
+                }),
             )
             .await?;
         if !status.is_success() {
@@ -2961,7 +2972,11 @@ impl Provider for InstaVmProvider {
                 &path,
                 None,
                 RetryPolicy::Idempotent,
-                Some(self.timeouts.sandbox.max(self.timeouts.http)),
+                Some(TimeoutBudget {
+                    duration: self.timeouts.sandbox.max(self.timeouts.http),
+                    limit_name: "instavm_sandbox_timeout",
+                    env_var: ENV_INSTAVM_SANDBOX_TIMEOUT_SECS,
+                }),
             )
             .await?;
         if !status.is_success() {
@@ -2988,14 +3003,20 @@ impl Provider for InstaVmProvider {
     }
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        // Dispatch `DELETE /v1/vms/{vm_id}` immediately (using cached `vm_id` fast-path when
-        // present) BEFORE polling termination status so a short cleanup timeout (5 s on builders)
-        // never abandons server-side teardown.
-        let cached_hint = self
-            .vm_hints
-            .read()
-            .ok()
-            .and_then(|g| g.get(&id.0).cloned());
+        // Ephemeral Builders/Isolated VMs disable `auto_suspend` and never `resume`, so their
+        // `vm_id` cannot rotate; fast-pathing from `vm_hints` lets a short 5 s builder cleanup
+        // timeout dispatch `DELETE` immediately. Persistent Sandboxes (`offrig-sb-*`) can rotate
+        // `vm_id` on `resume` while ancestors remain in `status: "killed"` (where `DELETE` may
+        // still return 200), so always resolve the live leaf VM via `resolve_vm` first.
+        let is_ephemeral = id.0.starts_with("offrig-bld-") || id.0.starts_with("offrig-iso-");
+        let cached_hint = if is_ephemeral {
+            self.vm_hints
+                .read()
+                .ok()
+                .and_then(|g| g.get(&id.0).cloned())
+        } else {
+            None
+        };
 
         let (mut vm_id, mut session_id) = match cached_hint {
             Some(h) => (h.vm_id, h.session_id),
@@ -3783,22 +3804,22 @@ fn ensure_managed_instavm_ssh_keypair_sync(
             key_dir.display()
         ))
     })?;
+    let uid = rustix::process::getuid().as_raw();
+    let dir_meta = fs::symlink_metadata(&key_dir).map_err(|err| {
+        ProviderError::Transport(format!("failed stat on `{}`: {err}", key_dir.display()))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != uid {
+        return Err(ProviderError::Transport(format!(
+            "refusing unsafe InstaVM key directory `{}`",
+            key_dir.display()
+        )));
+    }
     fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
         ProviderError::Transport(format!(
             "failed chmod 0700 on `{}`: {err}",
             key_dir.display()
         ))
     })?;
-    let uid = rustix::process::getuid().as_raw();
-    let dir_meta = fs::symlink_metadata(&key_dir).map_err(|err| {
-        ProviderError::Transport(format!("failed stat on `{}`: {err}", key_dir.display()))
-    })?;
-    if dir_meta.file_type().is_symlink() || dir_meta.uid() != uid {
-        return Err(ProviderError::Transport(format!(
-            "refusing unsafe InstaVM key directory `{}`",
-            key_dir.display()
-        )));
-    }
 
     let lock_path = key_dir.join("instavm_id_ed25519.lock");
     let lock_file = OpenOptions::new()
@@ -3820,6 +3841,7 @@ fn ensure_managed_instavm_ssh_keypair_sync(
             lock_path.display()
         ))
     })?;
+    let _lock_guard = FlockGuard::from_locked_file(lock_file);
 
     let priv_path = key_dir.join("instavm_id_ed25519");
     let pub_path = key_dir.join("instavm_id_ed25519.pub");
@@ -3835,7 +3857,6 @@ fn ensure_managed_instavm_ssh_keypair_sync(
     }
     if let Ok(kh_meta) = fs::symlink_metadata(&known_hosts_path) {
         if kh_meta.file_type().is_symlink() || kh_meta.uid() != uid {
-            let _ = flock(&lock_file, FlockOperation::Unlock);
             return Err(ProviderError::Transport(format!(
                 "refusing unsafe InstaVM known_hosts file `{}`",
                 known_hosts_path.display()
@@ -3854,7 +3875,6 @@ fn ensure_managed_instavm_ssh_keypair_sync(
         && pubm.uid() == uid
     {
         fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            let _ = flock(&lock_file, FlockOperation::Unlock);
             ProviderError::Transport(format!(
                 "failed chmod 0600 on `{}`: {err}",
                 priv_path.display()
@@ -3876,13 +3896,11 @@ fn ensure_managed_instavm_ssh_keypair_sync(
             .stderr(Stdio::piped())
             .output()
             .map_err(|err| {
-                let _ = flock(&lock_file, FlockOperation::Unlock);
                 ProviderError::Transport(format!(
                     "failed executing `{keygen_bin}` to generate InstaVM ed25519 keypair: {err}"
                 ))
             })?;
         if !out.status.success() {
-            let _ = flock(&lock_file, FlockOperation::Unlock);
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(ProviderError::Transport(format!(
                 "`{keygen_bin}` failed ({}): {}",
@@ -3891,7 +3909,6 @@ fn ensure_managed_instavm_ssh_keypair_sync(
             )));
         }
         fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            let _ = flock(&lock_file, FlockOperation::Unlock);
             ProviderError::Transport(format!(
                 "failed chmod 0600 on `{}`: {err}",
                 priv_path.display()
@@ -3902,7 +3919,6 @@ fn ensure_managed_instavm_ssh_keypair_sync(
 
     let pub_key = fs::read_to_string(&pub_path)
         .map_err(|err| {
-            let _ = flock(&lock_file, FlockOperation::Unlock);
             ProviderError::Transport(format!(
                 "failed reading InstaVM public key `{}`: {err}",
                 pub_path.display()
@@ -3910,7 +3926,6 @@ fn ensure_managed_instavm_ssh_keypair_sync(
         })?
         .trim()
         .to_string();
-    let _ = flock(&lock_file, FlockOperation::Unlock);
     if pub_key.is_empty() {
         return Err(ProviderError::Transport(format!(
             "InstaVM public key `{}` is empty",
@@ -3929,6 +3944,16 @@ fn normalize_ssh_pubkey(raw: &str) -> Result<String, ProviderError> {
         ProviderError::Transport("InstaVM SSH public key missing base64 body".to_string())
     })?;
     Ok(format!("{key_type} {body}"))
+}
+
+fn format_instavm_ssh_key_name(normalized_pubkey: &str) -> String {
+    let digest = Sha256::digest(normalized_pubkey.as_bytes());
+    let mut hex = String::with_capacity(12);
+    for b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("offrig-{hex}")
 }
 
 // ---------------------------------------------------------------------------

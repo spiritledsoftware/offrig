@@ -32,10 +32,11 @@ use crate::secrets::{LocalSecretResolver, SecretResolver};
 use crate::snapshot::{
     DepsPlan, DepsPlanSource, DepsSnapshotLookup, SnapshotStore,
     apply_incremental_deps_on_sandbox_with_progress, detect_mise_files, detect_root_lockfiles,
-    ensure_deps_snapshot_safe_for_provider, ensure_snapshot_not_in_use, parse_older_than,
-    plan_base_snapshot, plan_prune, resolve_deps_plan, resolve_local_deps_auth_with_resolver,
-    resolve_snapshot_target, scan_sandbox_before_save_with_progress_and_resolver,
-    snapshot_info_to_ref, validate_saved_snapshot_name,
+    ensure_deps_snapshot_safe_for_provider, ensure_saved_snapshot_allowed_for_provider,
+    ensure_snapshot_not_in_use, parse_older_than, plan_base_snapshot, plan_prune,
+    resolve_deps_plan, resolve_local_deps_auth_with_resolver, resolve_snapshot_target,
+    scan_sandbox_before_save_with_progress_and_resolver, snapshot_info_to_ref,
+    validate_saved_snapshot_name,
 };
 use crate::sync::WorktreeLayout;
 use crate::telemetry::{ReportError, TELEMETRY_SCHEMA_VERSION};
@@ -927,15 +928,7 @@ pub async fn execute_snap_save_envelope_with_resolver(
 
     validate_saved_snapshot_name(name)?;
     provider.validate_saved_snapshot_name(name)?;
-    if provider.snapshots_capture_memory() && !allow_secrets {
-        return Err(OffrigError::Config(
-            "Saved Snapshots on this Rig capture full VM memory + disk (including any secrets \
-             ever staged into guest RAM; ADR-0005 / ADR-0014). Pass `--allow-secrets` (or \
-             `allow_secrets: true` via MCP) to acknowledge memory+disk capture and skip the \
-             pre-snapshot secret scan."
-                .to_string(),
-        ));
-    }
+    ensure_saved_snapshot_allowed_for_provider(provider, allow_secrets)?;
     let existing = provider
         .list_snapshots(&SnapshotFilter {
             kind: Some(SnapshotKind::Saved),
@@ -1739,11 +1732,12 @@ pub async fn execute_sandbox_reset_envelope_with_options(
         tee.warning(w.to_string()).await?;
     }
 
-    let (deps_secrets, deps_git_provider) = if matches!(deps_plan, DepsPlan::Active { .. }) {
-        resolve_local_deps_auth_with_resolver(cfg, non_interactive_git, resolver).await?
-    } else {
-        (Vec::new(), None)
-    };
+    let (deps_secrets, deps_git_provider) =
+        if matches!(deps_plan, DepsPlan::Active { .. }) && !provider.snapshots_capture_memory() {
+            resolve_local_deps_auth_with_resolver(cfg, non_interactive_git, resolver).await?
+        } else {
+            (Vec::new(), None)
+        };
 
     // Build/ensure target Snapshots BEFORE deleting the old persistent Sandbox.
     let parent = store
