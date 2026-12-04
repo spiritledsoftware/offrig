@@ -2603,10 +2603,16 @@ pub fn validate_rig_name(name: &str) -> Result<(), String> {
 }
 
 /// Validate an SSH destination (`[user@]host` or `~/.ssh/config` alias), preventing
-/// OpenSSH option injection (`-`-prefix), whitespace/control chars, and `://` URIs.
+/// OpenSSH option injection (`-`-prefix on destination or host after `@`),
+/// whitespace/control chars, malformed `@` forms, and `://` URIs.
 pub fn validate_ssh_host(host: &str) -> Result<(), String> {
     if host.is_empty() || host.trim().is_empty() {
         return Err("`host` must not be empty".to_string());
+    }
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "invalid SSH host: must not contain whitespace or control characters".to_string(),
+        );
     }
     if host.starts_with('-') {
         return Err(format!(
@@ -2618,13 +2624,22 @@ pub fn validate_ssh_host(host: &str) -> Result<(), String> {
             "invalid SSH host `{host}`: pass an SSH destination (`[user@]host` or `~/.ssh/config` alias), not a URI"
         ));
     }
-    if host
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err(format!(
-            "invalid SSH host `{host}`: must not contain whitespace or control characters"
-        ));
+    if let Some((user_part, host_part)) = host.split_once('@') {
+        if user_part.is_empty() || host_part.is_empty() {
+            return Err(format!(
+                "invalid SSH host `{host}`: user and host around `@` must both be non-empty"
+            ));
+        }
+        if host_part.contains('@') {
+            return Err(format!(
+                "invalid SSH host `{host}`: must not contain multiple `@` characters"
+            ));
+        }
+        if host_part.starts_with('-') {
+            return Err(format!(
+                "invalid SSH host `{host}`: host after `@` must not start with `-` (prevents OpenSSH option injection)"
+            ));
+        }
     }
     Ok(())
 }
@@ -2633,6 +2648,11 @@ pub fn validate_ssh_host(host: &str) -> Result<(), String> {
 pub fn validate_socket_path(socket: &str) -> Result<(), String> {
     if socket.is_empty() || socket.trim().is_empty() {
         return Err("`socket` must not be empty".to_string());
+    }
+    if socket.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "invalid `socket` path: must not contain whitespace or control characters".to_string(),
+        );
     }
     if !socket.starts_with('/') {
         return Err(format!(
@@ -2647,14 +2667,6 @@ pub fn validate_socket_path(socket: &str) -> Result<(), String> {
     if socket.contains(':') {
         return Err(format!(
             "invalid `socket` path `{socket}`: must not contain `:` (use an absolute Unix socket path)"
-        ));
-    }
-    if socket
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err(format!(
-            "invalid `socket` path `{socket}`: must not contain whitespace or control characters"
         ));
     }
     for seg in socket.split('/') {
@@ -5803,5 +5815,79 @@ token_secret = { file = "~/.modal-secret" }
         let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
         assert!(err.to_string().contains("[telemetry]"), "{err}");
         assert!(err.to_string().contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn validate_ssh_host_enforces_unicode_at_and_dash_guards_without_echoing_control_bytes() {
+        // Valid hosts: [user@]host, ~/.ssh/config alias, and IPv6 zone IDs (%en0).
+        for valid in [
+            "my-box",
+            "dev@box.example.com",
+            "fe80::1%en0",
+            "alice@fe80::1%en0",
+        ] {
+            assert!(
+                validate_ssh_host(valid).is_ok(),
+                "expected `{valid}` to be accepted"
+            );
+        }
+
+        // Rejected hosts: empty, leading `-`, `://`, Unicode whitespace, control chars,
+        // multiple `@`, empty user/host around `@`, leading `-` after `@`.
+        for invalid in [
+            "",
+            "   ",
+            "-oProxyCommand=id",
+            "alice@-oProxyCommand=id",
+            "@box",
+            "alice@",
+            "a@b@c",
+            "ssh://alice@box",
+            "alice@box foo",
+            "alice@box\u{00A0}foo",
+            "alice@box\u{2028}foo",
+            "alice@box\nProxyCommand id",
+            "alice@box\rfoo",
+            "alice@box\0foo",
+        ] {
+            assert!(
+                validate_ssh_host(invalid).is_err(),
+                "expected `{invalid:?}` to be rejected"
+            );
+        }
+
+        // Control-character rejections must not echo raw control bytes back into error text.
+        let esc_host = "alice@box\x1b[31mred";
+        let err = validate_ssh_host(esc_host).unwrap_err();
+        assert!(
+            !err.contains('\x1b') && !err.contains("red"),
+            "control-char rejection echoed raw input: {err:?}"
+        );
+        let lf_host = "alice@box\nProxyCommand=id";
+        let err = validate_ssh_host(lf_host).unwrap_err();
+        assert!(
+            !err.contains('\n') && !err.contains("ProxyCommand"),
+            "newline rejection echoed raw input: {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_socket_path_rejects_unicode_whitespace_and_control_chars() {
+        assert!(validate_socket_path("/var/run/docker.sock").is_ok());
+        assert!(validate_socket_path("/run/user/1000/podman/podman.sock").is_ok());
+
+        for invalid in [
+            "/var/run/docker\u{00A0}.sock",
+            "/var/run/docker\u{2028}.sock",
+            "/var/run/docker\x1b.sock",
+            "/var/run/docker\u{0085}.sock",
+            "/var/run/docker\n.sock",
+        ] {
+            let err = validate_socket_path(invalid).unwrap_err();
+            assert!(
+                !err.contains('\x1b') && !err.contains('\n') && !err.contains('\u{0085}'),
+                "socket path error echoed raw control byte: {err:?}"
+            );
+        }
     }
 }

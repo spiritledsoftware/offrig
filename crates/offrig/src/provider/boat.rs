@@ -33,7 +33,10 @@ use crate::provider::base_image::{
 };
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{ENV_CACHE_DIR, WorkerSidecar, WorkerSidecarLocator};
-use crate::provider::ssh::{ensure_ssh_socket_dir, resolve_ssh_bin, resolve_ssh_keygen_bin};
+use crate::provider::ssh::{
+    ensure_ssh_socket_dir, resolve_ssh_bin, resolve_ssh_keygen_bin, validate_ssh_config_path,
+    validate_ssh_hostname, validate_ssh_known_hosts_key, validate_ssh_user,
+};
 use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
     Provider, ProviderDiagnostics, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter,
@@ -3411,35 +3414,29 @@ fn ensure_managed_boat_ssh_keypair_blocking(
     Ok((priv_path, pub_key))
 }
 
-fn validate_no_control_chars(label: &str, value: &str) -> Result<(), ProviderError> {
-    if value.is_empty() || value.chars().any(|c| c.is_control()) {
-        return Err(ProviderError::Transport(format!(
-            "Boat SSH {label} contains invalid control characters"
-        )));
-    }
-    Ok(())
-}
-
 /// Resolve `(host, port)` from `POST /sandboxes/{id}/sshkey`, prioritizing
 /// `sshEndpoint` (`host:port`) over `machineIp` (port 22) (`ADR-0016`).
+///
+/// Fails closed when a present non-empty `sshEndpoint` is malformed instead of
+/// silently falling back to `machineIp`.
 fn resolve_boat_ssh_endpoint(resp: &SshKeyResponseDto) -> Result<(String, u16), ProviderError> {
-    if let Some(ep) = resp
-        .ssh_endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(parsed) = parse_host_port(ep)
-    {
-        return Ok(parsed);
+    if let Some(ep) = resp.ssh_endpoint.as_deref().filter(|s| !s.is_empty()) {
+        let (host, port) = parse_host_port(ep).ok_or_else(|| {
+            ProviderError::Transport(
+                "Boat /sshkey response contained malformed `sshEndpoint`".to_string(),
+            )
+        })?;
+        validate_ssh_hostname("host", &host)?;
+        return Ok((host, port));
     }
-    if let Some(ip) = resp
-        .machine_ip
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(parsed) = parse_host_port(ip)
-    {
-        return Ok(parsed);
+    if let Some(ip) = resp.machine_ip.as_deref().filter(|s| !s.is_empty()) {
+        let (host, port) = parse_host_port(ip).ok_or_else(|| {
+            ProviderError::Transport(
+                "Boat /sshkey response contained malformed `machineIp`".to_string(),
+            )
+        })?;
+        validate_ssh_hostname("host", &host)?;
+        return Ok((host, port));
     }
     Err(ProviderError::Transport(
         "Boat /sshkey response provided neither a valid `sshEndpoint` nor `machineIp`".to_string(),
@@ -3447,35 +3444,49 @@ fn resolve_boat_ssh_endpoint(resp: &SshKeyResponseDto) -> Result<(String, u16), 
 }
 
 fn parse_host_port(raw: &str) -> Option<(String, u16)> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("ssh://")
-        .unwrap_or(raw.trim())
-        .split('/')
-        .next()?;
-    if trimmed.is_empty() {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix('[') {
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("ssh://").unwrap_or(trimmed);
+    let authority = stripped.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
         if host.is_empty() {
             return None;
         }
-        if let Some(port_s) = after.strip_prefix(':') {
-            let port = port_s.parse::<u16>().ok()?;
-            return Some((host.to_string(), port));
+        if after.is_empty() {
+            return Some((host.to_string(), 22));
         }
-        return Some((host.to_string(), 22));
-    }
-    // Distinguish IPv4/hostname:port from bare IPv6 (which has multiple colons).
-    if trimmed.matches(':').count() == 1
-        && let Some((host, port_s)) = trimmed.rsplit_once(':')
-        && !host.is_empty()
-        && let Ok(port) = port_s.parse::<u16>()
-    {
+        let port_s = after.strip_prefix(':')?;
+        let port = port_s.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
         return Some((host.to_string(), port));
     }
-    Some((trimmed.to_string(), 22))
+    // Distinguish IPv4/hostname:port from bare IPv6 (which has multiple colons).
+    if authority.matches(':').count() == 1 {
+        let (host, port_s) = authority.rsplit_once(':')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_s.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host.to_string(), port));
+    }
+    Some((authority.to_string(), 22))
 }
 
 struct TempBoatSshGuard {
@@ -3493,9 +3504,15 @@ impl TempBoatSshGuard {
         identity_file: &Path,
         connect_timeout_secs: u64,
     ) -> Result<Self, ProviderError> {
-        validate_no_control_chars("host", host)?;
-        validate_no_control_chars("user", ssh_user)?;
-        validate_no_control_chars("hostKey", host_key)?;
+        validate_ssh_hostname("host", host)?;
+        validate_ssh_user("user", ssh_user)?;
+        validate_ssh_known_hosts_key("hostKey", host_key)?;
+        let identity_file_str = validate_ssh_config_path("identity file path", identity_file)?;
+        if port == 0 {
+            return Err(ProviderError::Transport(
+                "invalid Boat SSH port: port must be in 1..=65535".to_string(),
+            ));
+        }
 
         let parent = ensure_ssh_socket_dir()?;
         let uid = rustix::process::getuid().as_raw();
@@ -3527,6 +3544,14 @@ impl TempBoatSshGuard {
         }
 
         let known_hosts_path = dir_path.join("known_hosts");
+        let known_hosts_str = match validate_ssh_config_path("known_hosts path", &known_hosts_path)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir_path);
+                return Err(err);
+            }
+        };
         let kh_entry = if port == 22 {
             format!("{host} {host_key}\n")
         } else {
@@ -3542,7 +3567,7 @@ impl TempBoatSshGuard {
              \x20\x20HostName {host}\n\
              \x20\x20Port {port}\n\
              \x20\x20User {ssh_user}\n\
-             \x20\x20IdentityFile \"{}\"\n\
+             \x20\x20IdentityFile \"{identity_file_str}\"\n\
              \x20\x20IdentitiesOnly yes\n\
              \x20\x20IdentityAgent none\n\
              \x20\x20BatchMode yes\n\
@@ -3550,13 +3575,11 @@ impl TempBoatSshGuard {
              \x20\x20ControlMaster no\n\
              \x20\x20ControlPath none\n\
              \x20\x20StrictHostKeyChecking yes\n\
-             \x20\x20UserKnownHostsFile \"{}\"\n\
+             \x20\x20UserKnownHostsFile \"{known_hosts_str}\"\n\
              \x20\x20GlobalKnownHostsFile /dev/null\n\
              \x20\x20ConnectTimeout {connect_timeout_secs}\n\
              \x20\x20ServerAliveInterval 15\n\
-             \x20\x20ServerAliveCountMax 3\n",
-            identity_file.display(),
-            known_hosts_path.display()
+             \x20\x20ServerAliveCountMax 3\n"
         );
         write_private_file(&config_path, cfg_body.as_bytes()).inspect_err(|_| {
             let _ = fs::remove_dir_all(&dir_path);
@@ -4569,5 +4592,112 @@ mod tests {
                 && !rewritten.to_string().contains("OFFRIG_DOCKER_TIMEOUT_SECS"),
             "{rewritten}"
         );
+    }
+
+    #[test]
+    fn boat_ssh_guard_and_endpoint_reject_malicious_corpus_and_port_zero() {
+        use crate::provider::ssh::test_corpus;
+
+        let valid_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBoatHostKey";
+        let valid_id = Path::new("/tmp/offrig/boat id_ed25519");
+
+        // Valid config guard writes expected HostName, Port, User, IdentityFile, UserKnownHostsFile,
+        // and pinned known_hosts entry.
+        let guard =
+            TempBoatSshGuard::create("ssh.boat.dev", 22022, "ubuntu", valid_key, valid_id, 15)
+                .unwrap();
+        let cfg_text = fs::read_to_string(&guard.config_path).unwrap();
+        assert!(cfg_text.contains("Host boat-vm\n"));
+        assert!(cfg_text.contains("HostName ssh.boat.dev\n"));
+        assert!(cfg_text.contains("Port 22022\n"));
+        assert!(cfg_text.contains("User ubuntu\n"));
+        assert!(cfg_text.contains("IdentityFile \"/tmp/offrig/boat id_ed25519\"\n"));
+        let kh_text = fs::read_to_string(&guard.known_hosts_path).unwrap();
+        assert_eq!(kh_text, format!("[ssh.boat.dev]:22022 {valid_key}\n"));
+        drop(guard);
+
+        // Reject port 0.
+        assert!(
+            TempBoatSshGuard::create("ssh.boat.dev", 0, "ubuntu", valid_key, valid_id, 15).is_err()
+        );
+
+        // Reject every malicious hostname, user, hostKey, and identity file path from the corpus.
+        for &bad_host in test_corpus::MALICIOUS_SSH_HOSTNAMES {
+            assert!(
+                TempBoatSshGuard::create(bad_host, 22, "ubuntu", valid_key, valid_id, 15).is_err(),
+                "TempBoatSshGuard must reject host `{bad_host:?}`"
+            );
+        }
+        for &bad_user in test_corpus::MALICIOUS_SSH_USERS {
+            assert!(
+                TempBoatSshGuard::create("ssh.boat.dev", 22, bad_user, valid_key, valid_id, 15)
+                    .is_err(),
+                "TempBoatSshGuard must reject user `{bad_user:?}`"
+            );
+        }
+        for &bad_key in test_corpus::MALICIOUS_SSH_KNOWN_HOSTS_KEYS {
+            assert!(
+                TempBoatSshGuard::create("ssh.boat.dev", 22, "ubuntu", bad_key, valid_id, 15)
+                    .is_err(),
+                "TempBoatSshGuard must reject hostKey `{bad_key:?}`"
+            );
+        }
+        for &bad_path in test_corpus::MALICIOUS_SSH_CONFIG_PATHS {
+            assert!(
+                TempBoatSshGuard::create(
+                    "ssh.boat.dev",
+                    22,
+                    "ubuntu",
+                    valid_key,
+                    Path::new(bad_path),
+                    15,
+                )
+                .is_err(),
+                "TempBoatSshGuard must reject identity path `{bad_path:?}`"
+            );
+        }
+
+        // parse_host_port accepts bare and bracketed IPv6 and rejects port 0 & trailing garbage.
+        assert_eq!(
+            parse_host_port("[::1]:22022"),
+            Some(("::1".to_string(), 22022))
+        );
+        assert_eq!(parse_host_port("[::1]"), Some(("::1".to_string(), 22)));
+        assert_eq!(parse_host_port("::1"), Some(("::1".to_string(), 22)));
+        for bad_ep in [
+            "ssh.boat.dev:0",
+            "ssh.boat.dev:notaport",
+            "[::1]:0",
+            "[::1]trailing",
+            "[::1]:abc",
+            "ssh.boat.dev\nProxyCommand id",
+            "ssh.boat.dev\u{00A0}",
+        ] {
+            assert!(
+                parse_host_port(bad_ep).is_none(),
+                "parse_host_port must reject `{bad_ep:?}`"
+            );
+        }
+
+        // resolve_boat_ssh_endpoint fails closed on malformed non-empty sshEndpoint instead of
+        // silently falling back to a valid machineIp.
+        for bad_ep in [
+            "ssh.boat.dev:0",
+            "[::1]garbage",
+            "-oProxyCommand=id",
+            "ssh.boat.dev\nProxyCommand id",
+            "\n",
+        ] {
+            let dto = SshKeyResponseDto {
+                ssh_user: Some("ubuntu".to_string()),
+                machine_ip: Some("203.0.113.10".to_string()),
+                ssh_endpoint: Some(bad_ep.to_string()),
+                host_key: Some(valid_key.to_string()),
+            };
+            assert!(
+                resolve_boat_ssh_endpoint(&dto).is_err(),
+                "resolve_boat_ssh_endpoint must fail closed on malformed sshEndpoint `{bad_ep:?}`"
+            );
+        }
     }
 }

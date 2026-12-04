@@ -34,7 +34,10 @@ use crate::provider::base_image::{
 };
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{ENV_CACHE_DIR, WorkerSidecar, WorkerSidecarLocator};
-use crate::provider::ssh::{resolve_ssh_bin, resolve_ssh_keygen_bin};
+use crate::provider::ssh::{
+    resolve_ssh_bin, resolve_ssh_keygen_bin, validate_ssh_config_path, validate_ssh_hostname,
+    validate_ssh_user,
+};
 use crate::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, BoxedStream, ContainerRuntimeKind, CreateSandboxReq,
     Provider, ProviderDiagnostics, ProviderError, ResourceSpec, RigCapabilities, SandboxFilter,
@@ -1733,21 +1736,41 @@ impl InstaVmProvider {
         &self,
         dto: &VmInfoResponseDto,
     ) -> Result<InstaVmSshTarget, ProviderError> {
-        let raw_target = dto
-            .ssh_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let raw_target = dto.ssh_host.as_deref().filter(|s| !s.is_empty());
         let (user, host_port) = match raw_target {
-            Some(s) => match s.split_once('@') {
-                Some((u, h)) if !u.is_empty() && !h.is_empty() => (u.to_string(), h.to_string()),
-                _ => (dto.vm_id.clone(), s.to_string()),
-            },
+            Some(s) => {
+                if s.chars()
+                    .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+                {
+                    return Err(ProviderError::Transport(
+                        "invalid InstaVM SSH target: must not contain control characters or non-space whitespace"
+                            .to_string(),
+                    ));
+                }
+                let trimmed = s.trim_matches(' ');
+                if trimmed.is_empty() {
+                    return Err(ProviderError::Transport(
+                        "invalid InstaVM SSH target: must not be empty".to_string(),
+                    ));
+                }
+                match trimmed.split_once('@') {
+                    Some((u, h)) => {
+                        if u.is_empty() || h.is_empty() {
+                            return Err(ProviderError::Transport(
+                                "invalid InstaVM SSH target: user and host around `@` must be non-empty"
+                                    .to_string(),
+                            ));
+                        }
+                        (u.to_string(), h.to_string())
+                    }
+                    None => (dto.vm_id.clone(), trimmed.to_string()),
+                }
+            }
             None => (dto.vm_id.clone(), self.cfg.ssh_host.clone()),
         };
         let (host, port) = parse_ssh_host_port(&host_port)?;
-        validate_no_control_chars("user", &user)?;
-        validate_no_control_chars("host", &host)?;
+        validate_ssh_user("user", &user)?;
+        validate_ssh_hostname("host", &host)?;
         Ok(InstaVmSshTarget { user, host, port })
     }
 
@@ -1756,7 +1779,20 @@ impl InstaVmProvider {
         target: &InstaVmSshTarget,
         auth: &SshAuthFiles,
         remote_cmd: &str,
-    ) -> Command {
+    ) -> Result<Command, ProviderError> {
+        validate_ssh_user("user", &target.user)?;
+        validate_ssh_hostname("host", &target.host)?;
+        if target.port == Some(0) {
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH port: port must be in 1..=65535".to_string(),
+            ));
+        }
+        let known_hosts_str = validate_ssh_config_path("known_hosts path", &auth.known_hosts)?;
+        let known_hosts_opt = if known_hosts_str.contains(' ') {
+            format!("UserKnownHostsFile=\"{known_hosts_str}\"")
+        } else {
+            format!("UserKnownHostsFile={known_hosts_str}")
+        };
         let ssh_bin = self.effective_ssh_bin();
         let mut cmd = Command::new(&ssh_bin);
         cmd.arg("-F")
@@ -1783,7 +1819,7 @@ impl InstaVmProvider {
             .arg("-o")
             .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", auth.known_hosts.display()))
+            .arg(known_hosts_opt)
             .arg("-o")
             .arg("GlobalKnownHostsFile=/dev/null")
             .arg("-o")
@@ -1805,7 +1841,7 @@ impl InstaVmProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        cmd
+        Ok(cmd)
     }
 
     async fn run_ssh_command_to_completion(
@@ -1818,7 +1854,7 @@ impl InstaVmProvider {
         label: &str,
     ) -> Result<String, ProviderError> {
         let mut child = self
-            .build_ssh_command(target, auth, remote_cmd)
+            .build_ssh_command(target, auth, remote_cmd)?
             .spawn()
             .map_err(|err| {
                 ProviderError::Transport(format!(
@@ -1936,7 +1972,7 @@ impl InstaVmProvider {
         remote_cmd: &str,
     ) -> Result<InstaVmBootstrapAttempt, ProviderError> {
         let mut child = self
-            .build_ssh_command(target, auth, remote_cmd)
+            .build_ssh_command(target, auth, remote_cmd)?
             .spawn()
             .map_err(|err| {
                 ProviderError::Transport(format!(
@@ -4104,7 +4140,16 @@ fn is_transient_ssh_boot_error(err: &ProviderError) -> bool {
 }
 
 fn parse_ssh_host_port(raw: &str) -> Result<(String, Option<u16>), ProviderError> {
-    let trimmed = raw.trim();
+    if raw
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return Err(ProviderError::Transport(
+            "invalid InstaVM SSH host: must not contain control characters or non-space whitespace"
+                .to_string(),
+        ));
+    }
+    let trimmed = raw.trim_matches(' ');
     if trimmed.is_empty() {
         return Err(ProviderError::Transport(
             "InstaVM SSH host is empty".to_string(),
@@ -4112,39 +4157,51 @@ fn parse_ssh_host_port(raw: &str) -> Result<(String, Option<u16>), ProviderError
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((host, after)) = rest.split_once(']') else {
-            return Err(ProviderError::Transport(format!(
-                "invalid InstaVM SSH host `{trimmed}`"
-            )));
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH host: unclosed IPv6 bracket".to_string(),
+            ));
         };
-        if let Some(port_s) = after.strip_prefix(':') {
-            let port = port_s.parse::<u16>().map_err(|_| {
-                ProviderError::Transport(format!("invalid InstaVM SSH port `{port_s}`"))
-            })?;
-            return Ok((host.to_string(), Some(port)));
+        if host.is_empty() {
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH host: empty IPv6 host".to_string(),
+            ));
         }
-        return Ok((host.to_string(), None));
+        if after.is_empty() {
+            return Ok((host.to_string(), None));
+        }
+        let Some(port_s) = after.strip_prefix(':') else {
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH host: unexpected trailing characters after `]`".to_string(),
+            ));
+        };
+        let port = port_s.parse::<u16>().map_err(|_| {
+            ProviderError::Transport("invalid InstaVM SSH port: expected 1..=65535".to_string())
+        })?;
+        if port == 0 {
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH port: port must be in 1..=65535".to_string(),
+            ));
+        }
+        return Ok((host.to_string(), Some(port)));
     }
-    if trimmed.matches(':').count() == 1
-        && let Some((host, port_s)) = trimmed.rsplit_once(':')
-        && !host.is_empty()
-        && let Ok(port) = port_s.parse::<u16>()
-    {
+    if trimmed.matches(':').count() == 1 {
+        let (host, port_s) = trimmed.rsplit_once(':').expect("single colon");
+        if host.is_empty() {
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH host: empty host before `:`".to_string(),
+            ));
+        }
+        let port = port_s.parse::<u16>().map_err(|_| {
+            ProviderError::Transport("invalid InstaVM SSH port: expected 1..=65535".to_string())
+        })?;
+        if port == 0 {
+            return Err(ProviderError::Transport(
+                "invalid InstaVM SSH port: port must be in 1..=65535".to_string(),
+            ));
+        }
         return Ok((host.to_string(), Some(port)));
     }
     Ok((trimmed.to_string(), None))
-}
-
-fn validate_no_control_chars(label: &str, value: &str) -> Result<(), ProviderError> {
-    if value.is_empty()
-        || value.starts_with('-')
-        || value.contains('@')
-        || value.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(ProviderError::Transport(format!(
-            "InstaVM SSH {label} contains invalid characters or leading `-`"
-        )));
-    }
-    Ok(())
 }
 
 fn docker_mode_label(mode: DockerMode) -> &'static str {
@@ -4380,12 +4437,197 @@ mod tests {
     }
 
     #[test]
-    fn ssh_target_rejects_leading_dash_option_injection() {
-        assert!(validate_no_control_chars("user", "-oProxyCommand=id").is_err());
-        assert!(validate_no_control_chars("host", "-oProxyCommand=id").is_err());
-        assert!(validate_no_control_chars("user", "vm@evil").is_err());
-        assert!(validate_no_control_chars("user", "vmid-abc-1").is_ok());
-        assert!(validate_no_control_chars("host", "instavm.dev").is_ok());
+    fn ssh_target_and_command_builder_reject_malicious_corpus_and_enforce_separator() {
+        use crate::provider::ssh::test_corpus;
+
+        let provider = InstaVmProvider::new(InstaVmProviderConfig {
+            rig_name: "instavm".to_string(),
+            api_url: "https://api.instavm.io".to_string(),
+            ssh_host: "instavm.dev".to_string(),
+            api_key: SecretValue::new("ivm_test_key".to_string()),
+            api_key_descriptor: "env:INSTAVM_API_KEY".to_string(),
+            idle_minutes: Some(15),
+            hold_cap_minutes: Some(60),
+            ssh_bin: Some("ssh".to_string()),
+            ssh_keygen_bin: None,
+            worker_bin: None,
+            cache_dir: None,
+        })
+        .unwrap();
+
+        let make_dto = |vm_id: &str, ssh_host: Option<&str>| VmInfoResponseDto {
+            vm_id: vm_id.to_string(),
+            session_id: None,
+            status: "running".to_string(),
+            created_at: None,
+            started_at: None,
+            ssh_host: ssh_host.map(str::to_string),
+            vcpu_count: None,
+            memory_mb: None,
+            snapshot_id: None,
+            successor_vm_id: None,
+            metadata: None,
+        };
+
+        // Valid target and command builder place `--` immediately before `user@host`,
+        // leaving UserKnownHostsFile unquoted without spaces and quoted with spaces.
+        let valid_target = provider
+            .resolve_ssh_target(&make_dto("vmid-abc-1", Some("vmid-abc-1@instavm.dev:2222")))
+            .unwrap();
+        assert_eq!(valid_target.user, "vmid-abc-1");
+        assert_eq!(valid_target.host, "instavm.dev");
+        assert_eq!(valid_target.port, Some(2222));
+
+        let auth_no_space = SshAuthFiles {
+            priv_key: PathBuf::from("/tmp/offrig/id_ed25519"),
+            known_hosts: PathBuf::from("/tmp/offrig/instavm_known_hosts"),
+        };
+        let cmd = provider
+            .build_ssh_command(&valid_target, &auth_no_space, "true")
+            .unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let sep_idx = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("missing `--` separator in InstaVM ssh args");
+        assert_eq!(
+            args.get(sep_idx + 1).map(String::as_str),
+            Some("vmid-abc-1@instavm.dev")
+        );
+        assert_eq!(args.get(sep_idx + 2).map(String::as_str), Some("true"));
+        assert!(args.contains(&"UserKnownHostsFile=/tmp/offrig/instavm_known_hosts".to_string()));
+
+        let auth_with_space = SshAuthFiles {
+            priv_key: PathBuf::from("/tmp/offrig/id_ed25519"),
+            known_hosts: PathBuf::from("/tmp/my dir/instavm_known_hosts"),
+        };
+        let cmd_sp = provider
+            .build_ssh_command(&valid_target, &auth_with_space, "true")
+            .unwrap();
+        let args_sp: Vec<String> = cmd_sp
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args_sp.contains(&"UserKnownHostsFile=\"/tmp/my dir/instavm_known_hosts\"".to_string())
+        );
+
+        // Reject port 0 and bracketed-IPv6 trailing garbage in parse_ssh_host_port and build_ssh_command.
+        assert_eq!(
+            parse_ssh_host_port("[::1]:2222").unwrap(),
+            ("::1".to_string(), Some(2222))
+        );
+        assert_eq!(
+            parse_ssh_host_port("[::1]").unwrap(),
+            ("::1".to_string(), None)
+        );
+        for bad_hp in [
+            "instavm.dev:0",
+            "instavm.dev:notaport",
+            "[::1]:0",
+            "[::1]trailing",
+            "[::1]:abc",
+            "[]",
+            "instavm.dev\nProxyCommand id",
+        ] {
+            assert!(
+                parse_ssh_host_port(bad_hp).is_err(),
+                "parse_ssh_host_port must reject `{bad_hp:?}`"
+            );
+        }
+        assert!(
+            provider
+                .build_ssh_command(
+                    &InstaVmSshTarget {
+                        user: "vmid-abc-1".to_string(),
+                        host: "instavm.dev".to_string(),
+                        port: Some(0),
+                    },
+                    &auth_no_space,
+                    "true",
+                )
+                .is_err()
+        );
+
+        // Reject every malicious user, hostname, and known_hosts path from the shared corpus.
+        for &bad_user in test_corpus::MALICIOUS_SSH_USERS {
+            assert!(
+                provider
+                    .resolve_ssh_target(&make_dto(bad_user, None))
+                    .is_err(),
+                "resolve_ssh_target must reject user `{bad_user:?}`"
+            );
+            assert!(
+                provider
+                    .build_ssh_command(
+                        &InstaVmSshTarget {
+                            user: bad_user.to_string(),
+                            host: "instavm.dev".to_string(),
+                            port: None,
+                        },
+                        &auth_no_space,
+                        "true",
+                    )
+                    .is_err(),
+                "build_ssh_command must reject user `{bad_user:?}`"
+            );
+        }
+        for &bad_host in test_corpus::MALICIOUS_SSH_HOSTNAMES {
+            assert!(
+                provider
+                    .build_ssh_command(
+                        &InstaVmSshTarget {
+                            user: "vmid-abc-1".to_string(),
+                            host: bad_host.to_string(),
+                            port: None,
+                        },
+                        &auth_no_space,
+                        "true",
+                    )
+                    .is_err(),
+                "build_ssh_command must reject host `{bad_host:?}`"
+            );
+            if !bad_host.is_empty() && !matches!(bad_host, "[::1]" | "evil.test:22") {
+                assert!(
+                    provider
+                        .resolve_ssh_target(&make_dto(
+                            "vmid-abc-1",
+                            Some(&format!("vmid-abc-1@{bad_host}")),
+                        ))
+                        .is_err(),
+                    "resolve_ssh_target must reject ssh_host with `{bad_host:?}`"
+                );
+            }
+        }
+        // Bracketed IPv6 and `host:port` are accepted at the `ssh_host` endpoint layer
+        // and parsed into bare host + optional port before `build_ssh_command`.
+        let ipv6_target = provider
+            .resolve_ssh_target(&make_dto("vmid-abc-1", Some("vmid-abc-1@[::1]")))
+            .unwrap();
+        assert_eq!(ipv6_target.host, "::1");
+        assert_eq!(ipv6_target.port, None);
+        let hp_target = provider
+            .resolve_ssh_target(&make_dto("vmid-abc-1", Some("vmid-abc-1@evil.test:22")))
+            .unwrap();
+        assert_eq!(hp_target.host, "evil.test");
+        assert_eq!(hp_target.port, Some(22));
+        for &bad_path in test_corpus::MALICIOUS_SSH_CONFIG_PATHS {
+            let bad_auth = SshAuthFiles {
+                priv_key: PathBuf::from("/tmp/offrig/id_ed25519"),
+                known_hosts: PathBuf::from(bad_path),
+            };
+            assert!(
+                provider
+                    .build_ssh_command(&valid_target, &bad_auth, "true")
+                    .is_err(),
+                "build_ssh_command must reject known_hosts path `{bad_path:?}`"
+            );
+        }
         assert!(crate::config::validate_instavm_ssh_host("-oProxyCommand=id").is_err());
     }
 }
