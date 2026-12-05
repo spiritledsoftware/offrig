@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/spiritledsoftware/offrig/compare/v0.7.0...v0.7.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **security:** enforce OpenSSH -- separator and token guards across SSH-backed Providers ([#77](https://github.com/spiritledsoftware/offrig/issues/77)) ([64427ae](https://github.com/spiritledsoftware/offrig/commit/64427aef3f91810cb8201f44901558bd9a649e78))
+
 ## [0.7.0](https://github.com/spiritledsoftware/offrig/compare/v0.6.0...v0.7.0) (2026-12-04)
 
 
