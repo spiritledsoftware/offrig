@@ -756,8 +756,20 @@ async fn loopback_http_sink_verifies_framing_429_4xx_and_redirect_refusal() {
     drain_spool_with_sink(&cache_dir, &decision, &sink, now).await;
     assert_eq!(read_spool_pending_count_readonly(&cache_dir), 2);
     let fstate = read_flush_state(&cache_dir);
-    assert_eq!(fstate.posthog_backoff_until_unix, Some(now + 90));
-    assert_eq!(fstate.sentry_backoff_until_unix, Some(now + 180));
+    assert_eq!(
+        fstate.posthog,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: now + 90,
+        }
+    );
+    assert_eq!(
+        fstate.sentry,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: now + 180,
+        }
+    );
 
     // 3. 302 redirect is refused as PermanentFailure (no redirect followed, records dropped).
     *mode.lock().unwrap() = "302";
@@ -1401,4 +1413,710 @@ fn zero_emission_runs_do_not_create_telemetry_state_file() {
         "bad value: OFFRIGD_PANIC location=/src/crates/offrigd/src/main.rs:1:1 msg=fake".into(),
     );
     assert!(capture_worker_stderr_tail(&cfg_err, &[]).is_none());
+}
+
+struct BlockingPosthogSink {
+    outcome: SinkOutcome,
+    in_flight: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    batches: std::sync::Mutex<Vec<PostHogBatchPayload>>,
+}
+
+#[async_trait::async_trait]
+impl TelemetrySink for BlockingPosthogSink {
+    async fn send_posthog_batch(&self, payload: &PostHogBatchPayload) -> SinkOutcome {
+        self.batches.lock().unwrap().push(payload.clone());
+        self.in_flight.notify_one();
+        self.release.notified().await;
+        self.outcome
+    }
+
+    async fn send_sentry_envelope(&self, _envelope: &SentryEnvelopeBytes) -> SinkOutcome {
+        SinkOutcome::Sent
+    }
+}
+
+#[tokio::test]
+async fn concurrent_append_during_active_drain_does_not_lose_records() {
+    let tmp = TempDir::new("concurrent-append-drain");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+
+    append_spool_record(
+        &cache_dir,
+        &SpoolRecord::Posthog {
+            queued_at_unix: now,
+            event: serde_json::json!({"event": "cli_command_completed", "seq": 1}),
+        },
+        now,
+    )
+    .unwrap();
+
+    let decision = ConsentDecision {
+        enabled: true,
+        usage_enabled: true,
+        errors_enabled: true,
+        reason: "enabled",
+        endpoints: ResolvedEndpoints {
+            posthog: Some(PostHogEndpoint {
+                host: "https://us.i.posthog.com".to_string(),
+                api_key: TEST_PH_KEY.to_string(),
+            }),
+            sentry: None,
+            flush_timeout_secs: 3,
+            runtime_override_active: true,
+            compile_time_configured: CompileTimeConfigured {
+                posthog: false,
+                sentry: false,
+            },
+            warnings: vec![],
+        },
+        install_origin: InstallOrigin::Standalone,
+        warnings: vec![],
+    };
+
+    let sink = Arc::new(BlockingPosthogSink {
+        outcome: SinkOutcome::Sent,
+        in_flight: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        batches: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let sink_for_task = Arc::clone(&sink);
+    let cache_for_task = cache_dir.clone();
+    let decision_for_task = decision.clone();
+    let drain_task = tokio::spawn(async move {
+        drain_spool_with_sink(
+            &cache_for_task,
+            &decision_for_task,
+            sink_for_task.as_ref(),
+            now,
+        )
+        .await;
+    });
+
+    // Wait until the drain is actively blocked inside the HTTP call.
+    sink.in_flight.notified().await;
+
+    // Foreground appends must succeed without blocking on network I/O and survive drain completion.
+    let started = std::time::Instant::now();
+    for seq in 2..=5 {
+        let res = append_spool_record(
+            &cache_dir,
+            &SpoolRecord::Posthog {
+                queued_at_unix: now + seq,
+                event: serde_json::json!({"event": "cli_command_completed", "seq": seq}),
+            },
+            now + seq,
+        )
+        .unwrap();
+        assert!(res.appended);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "foreground appends must not block on in-flight drain network I/O"
+    );
+
+    // Let the active drain finish.
+    sink.release.notify_one();
+    drain_task.await.unwrap();
+
+    assert_eq!(sink.batches.lock().unwrap().len(), 1);
+    assert_eq!(sink.batches.lock().unwrap()[0].batch.len(), 1);
+    assert!(!draining_queue_path(&cache_dir).exists());
+    assert_eq!(
+        read_spool_pending_count_readonly(&cache_dir),
+        4,
+        "all 4 records appended during active drain must survive"
+    );
+    let remaining_seqs: Vec<i64> = read_spool_records(&queue_path(&cache_dir))
+        .into_iter()
+        .filter_map(|rec| match rec {
+            SpoolRecord::Posthog { event, .. } => event["seq"].as_i64(),
+            SpoolRecord::Sentry { .. } => None,
+        })
+        .collect();
+    assert_eq!(remaining_seqs, vec![2, 3, 4, 5]);
+}
+
+fn test_dual_channel_decision() -> ConsentDecision {
+    ConsentDecision {
+        enabled: true,
+        usage_enabled: true,
+        errors_enabled: true,
+        reason: "enabled",
+        endpoints: ResolvedEndpoints {
+            posthog: Some(PostHogEndpoint {
+                host: TEST_PH_HOST.to_string(),
+                api_key: TEST_PH_KEY.to_string(),
+            }),
+            sentry: Some(parse_sentry_dsn(TEST_SENTRY_DSN, false).unwrap()),
+            flush_timeout_secs: 3,
+            runtime_override_active: true,
+            compile_time_configured: CompileTimeConfigured {
+                posthog: false,
+                sentry: false,
+            },
+            warnings: vec![],
+        },
+        install_origin: InstallOrigin::Standalone,
+        warnings: vec![],
+    }
+}
+
+fn posthog_seq_record(now: i64, seq: i64) -> SpoolRecord {
+    SpoolRecord::Posthog {
+        queued_at_unix: now,
+        event: serde_json::json!({"event": "cli_command_completed", "seq": seq}),
+    }
+}
+
+fn sentry_seq_record(now: i64, seq: u32) -> SpoolRecord {
+    let event_id = format!("{seq:032x}");
+    SpoolRecord::Sentry {
+        queued_at_unix: now,
+        event_id: event_id.clone(),
+        event: serde_json::json!({"event_id": event_id, "seq": seq}),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_append_during_retryable_and_cancelled_drains_preserves_order_and_records() {
+    let now = 1_750_000_000i64;
+    let decision = test_dual_channel_decision();
+
+    // 1. Retryable failure merges unsent batch ahead of concurrently appended records.
+    let tmp_retry = TempDir::new("concurrent-append-retryable");
+    let cache_retry = tmp_retry.0.join("cache");
+    append_spool_record(&cache_retry, &posthog_seq_record(now, 1), now).unwrap();
+
+    let retry_sink = Arc::new(BlockingPosthogSink {
+        outcome: SinkOutcome::Retryable {
+            retry_after_secs: Some(120),
+        },
+        in_flight: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        batches: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let sink_task = Arc::clone(&retry_sink);
+    let cache_task = cache_retry.clone();
+    let decision_task = decision.clone();
+    let drain_task = tokio::spawn(async move {
+        drain_spool_with_sink(&cache_task, &decision_task, sink_task.as_ref(), now).await;
+    });
+
+    retry_sink.in_flight.notified().await;
+    let started = std::time::Instant::now();
+    for seq in 2..=3 {
+        let res = append_spool_record(&cache_retry, &posthog_seq_record(now + seq, seq), now + seq)
+            .unwrap();
+        assert!(res.appended);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "foreground appends must stay non-blocking during retryable drain"
+    );
+
+    retry_sink.release.notify_one();
+    drain_task.await.unwrap();
+
+    assert!(!draining_queue_path(&cache_retry).exists());
+    let seqs: Vec<i64> = read_spool_records(&queue_path(&cache_retry))
+        .into_iter()
+        .filter_map(|r| match r {
+            SpoolRecord::Posthog { event, .. } => event["seq"].as_i64(),
+            SpoolRecord::Sentry { .. } => None,
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    let fstate = read_flush_state(&cache_retry);
+    assert_eq!(
+        fstate.posthog,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: now + 120,
+        }
+    );
+    assert_eq!(fstate.sentry, SinkBackoffState::Ready);
+
+    // 2. Cancelled drain (simulating `tokio::time::timeout`) reconciles via `DrainingBatchGuard`.
+    let tmp_cancel = TempDir::new("concurrent-append-cancel");
+    let cache_cancel = tmp_cancel.0.join("cache");
+    append_spool_record(&cache_cancel, &posthog_seq_record(now, 10), now).unwrap();
+
+    let stalled_sink = Arc::new(BlockingPosthogSink {
+        outcome: SinkOutcome::Sent,
+        in_flight: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        batches: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let sink_cancel = Arc::clone(&stalled_sink);
+    let cache_cancel_task = cache_cancel.clone();
+    let decision_cancel = decision.clone();
+    let mut drain_fut = Box::pin(drain_spool_with_sink(
+        &cache_cancel_task,
+        &decision_cancel,
+        sink_cancel.as_ref(),
+        now,
+    ));
+
+    // Poll until the drain future reaches the in-flight HTTP call, then drop it mid-flight.
+    tokio::select! {
+        _ = &mut drain_fut => panic!("stalled drain should not complete before release"),
+        _ = stalled_sink.in_flight.notified() => {}
+    }
+
+    for seq in 11..=12 {
+        append_spool_record(
+            &cache_cancel,
+            &posthog_seq_record(now + seq, seq),
+            now + seq,
+        )
+        .unwrap();
+    }
+
+    drop(drain_fut);
+
+    assert!(
+        !draining_queue_path(&cache_cancel).exists(),
+        "DrainingBatchGuard must clean up draining segment on cancellation"
+    );
+    let cancelled_seqs: Vec<i64> = read_spool_records(&queue_path(&cache_cancel))
+        .into_iter()
+        .filter_map(|r| match r {
+            SpoolRecord::Posthog { event, .. } => event["seq"].as_i64(),
+            SpoolRecord::Sentry { .. } => None,
+        })
+        .collect();
+    assert_eq!(cancelled_seqs, vec![10, 11, 12]);
+}
+
+struct DelayedPosthogSink {
+    delay: Duration,
+    delivered_seqs: std::sync::Mutex<Vec<i64>>,
+}
+
+#[async_trait::async_trait]
+impl TelemetrySink for DelayedPosthogSink {
+    async fn send_posthog_batch(&self, payload: &PostHogBatchPayload) -> SinkOutcome {
+        tokio::time::sleep(self.delay).await;
+        let mut guard = self.delivered_seqs.lock().unwrap();
+        for ev in &payload.batch {
+            if let Some(seq) = ev["seq"].as_i64() {
+                guard.push(seq);
+            }
+        }
+        SinkOutcome::Sent
+    }
+
+    async fn send_sentry_envelope(&self, _envelope: &SentryEnvelopeBytes) -> SinkOutcome {
+        SinkOutcome::Sent
+    }
+}
+
+#[tokio::test]
+async fn multithreaded_concurrent_appends_and_drains_lose_zero_events() {
+    let tmp = TempDir::new("mt-append-drain");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+    let decision = test_dual_channel_decision();
+    let sink = Arc::new(DelayedPosthogSink {
+        delay: Duration::from_millis(15),
+        delivered_seqs: std::sync::Mutex::new(Vec::new()),
+    });
+
+    // Spawn 4 OS threads appending 25 records each (100 total, well under MAX_SPOOL_EVENTS = 200)
+    // concurrently while the async task repeatedly drains against a slow sink.
+    let mut handles = Vec::new();
+    for worker in 0..4i64 {
+        let dir = cache_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..25i64 {
+                let seq = worker * 25 + i;
+                let res = append_spool_record(&dir, &posthog_seq_record(now, seq), now).unwrap();
+                assert!(res.appended);
+            }
+        }));
+    }
+
+    for _ in 0..6 {
+        drain_spool_with_sink(&cache_dir, &decision, sink.as_ref(), now).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Final drain to sweep any remaining records appended after the loop.
+    drain_spool_with_sink(&cache_dir, &decision, sink.as_ref(), now).await;
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
+    assert!(!draining_queue_path(&cache_dir).exists());
+
+    let mut delivered = sink.delivered_seqs.lock().unwrap().clone();
+    delivered.sort_unstable();
+    let expected: Vec<i64> = (0..100).collect();
+    assert_eq!(
+        delivered, expected,
+        "every concurrently appended event must be delivered exactly once"
+    );
+}
+
+#[tokio::test]
+async fn crash_recovery_reclaims_draining_segment_and_purge_cleans_both_files() {
+    let tmp = TempDir::new("crash-recovery");
+    let cache_dir = tmp.0.join("cache");
+    let now = 1_750_000_000i64;
+    let decision = test_dual_channel_decision();
+
+    // Simulate a crashed flusher leaving records in `telemetry-queue.draining.jsonl` while new
+    // foreground commands appended to `telemetry-queue.jsonl`.
+    fs::create_dir_all(&cache_dir).unwrap();
+    let crashed_lines = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&posthog_seq_record(now - 20, 1)).unwrap(),
+        serde_json::to_string(&posthog_seq_record(now - 10, 2)).unwrap(),
+    );
+    fs::write(draining_queue_path(&cache_dir), crashed_lines).unwrap();
+    append_spool_record(&cache_dir, &posthog_seq_record(now, 3), now).unwrap();
+    append_spool_record(&cache_dir, &posthog_seq_record(now + 1, 4), now + 1).unwrap();
+
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 4);
+
+    let sink = FakeTelemetrySink::new(SinkOutcome::Sent, SinkOutcome::Sent);
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now + 2).await;
+
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 0);
+    assert!(!queue_path(&cache_dir).exists());
+    assert!(!draining_queue_path(&cache_dir).exists());
+
+    let batches = sink.posthog_batches.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    let delivered_seqs: Vec<i64> = batches[0]
+        .batch
+        .iter()
+        .filter_map(|v| v["seq"].as_i64())
+        .collect();
+    assert_eq!(delivered_seqs, vec![1, 2, 3, 4]);
+
+    // Channel-scoped purge must also sweep leftover `.draining.jsonl` records.
+    let mixed_draining = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&posthog_seq_record(now, 10)).unwrap(),
+        serde_json::to_string(&sentry_seq_record(now, 20)).unwrap(),
+    );
+    fs::write(draining_queue_path(&cache_dir), mixed_draining).unwrap();
+    append_spool_record(&cache_dir, &posthog_seq_record(now, 11), now).unwrap();
+
+    let purged_usage = purge_spool_under_lock(&cache_dir, PurgeScope::UsageOnly).unwrap();
+    assert_eq!(purged_usage, 2);
+    assert!(!draining_queue_path(&cache_dir).exists());
+    let remaining = read_spool_records(&queue_path(&cache_dir));
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].is_sentry());
+
+    let purged_all = purge_spool_under_lock(&cache_dir, PurgeScope::All).unwrap();
+    assert_eq!(purged_all, 1);
+    assert!(!queue_path(&cache_dir).exists());
+}
+
+#[tokio::test]
+async fn sink_backoff_state_transitions_and_channel_independence() {
+    let now = 1_750_000_000i64;
+
+    // 1. Direct state-machine transitions for `SinkBackoffState`.
+    let mut st = SinkBackoffState::default();
+    assert_eq!(st, SinkBackoffState::Ready);
+    assert!(!st.is_backed_off(now));
+    assert_eq!(st.consecutive_failures(), 0);
+    assert_eq!(st.until_unix(), None);
+
+    // Retryable progression: 300s -> 900s -> 3600s -> 3600s cap.
+    st.record_retryable(now, None);
+    assert_eq!(
+        st,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: now + 300,
+        }
+    );
+    assert!(st.is_backed_off(now + 299));
+    assert!(!st.is_backed_off(now + 300));
+
+    st.record_retryable(now + 300, None);
+    assert_eq!(
+        st,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 2,
+            until_unix: now + 300 + 900,
+        }
+    );
+
+    st.record_retryable(now + 1_200, None);
+    assert_eq!(
+        st,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 3,
+            until_unix: now + 1_200 + 3_600,
+        }
+    );
+
+    // Explicit `Retry-After` clamping (`0` -> `1s`, `99999` -> `3600s`).
+    st.record_retryable(now + 5_000, Some(0));
+    assert_eq!(
+        st,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 4,
+            until_unix: now + 5_001,
+        }
+    );
+    st.record_retryable(now + 5_001, Some(99_999));
+    assert_eq!(
+        st,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 5,
+            until_unix: now + 5_001 + 3_600,
+        }
+    );
+
+    // Far-future clock skew guard treats > 1h + 300s ahead as inactive.
+    let skewed = SinkBackoffState::BackedOff {
+        consecutive_failures: 1,
+        until_unix: now + 3_600 + FUTURE_SKEW_TOLERANCE_SECS + 1,
+    };
+    assert!(!skewed.is_backed_off(now));
+
+    // Success and permanent failure transition back to `Ready`.
+    st.record_success();
+    assert_eq!(st, SinkBackoffState::Ready);
+    st.record_permanent_failure();
+    assert_eq!(st, SinkBackoffState::Ready);
+    st.record_retryable(now, Some(60));
+    st.record_permanent_failure();
+    assert_eq!(st, SinkBackoffState::Ready);
+
+    // 2. End-to-end channel independence across PostHog and Sentry in `drain_spool_with_sink`.
+    let tmp = TempDir::new("channel-independence");
+    let cache_dir = tmp.0.join("cache");
+    let decision = test_dual_channel_decision();
+
+    append_spool_record(&cache_dir, &posthog_seq_record(now, 1), now).unwrap();
+    append_spool_record(&cache_dir, &sentry_seq_record(now, 1), now).unwrap();
+
+    // PostHog gets 429 (`Retry-After: 90`), Sentry succeeds.
+    let sink = FakeTelemetrySink::new(
+        SinkOutcome::Retryable {
+            retry_after_secs: Some(90),
+        },
+        SinkOutcome::Sent,
+    );
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now).await;
+
+    let fs1 = read_flush_state(&cache_dir);
+    assert_eq!(
+        fs1.posthog,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: now + 90,
+        }
+    );
+    assert_eq!(fs1.sentry, SinkBackoffState::Ready);
+    assert_eq!(sink.posthog_batches.lock().unwrap().len(), 1);
+    assert_eq!(sink.sentry_envelopes.lock().unwrap().len(), 1);
+    let queued1 = read_spool_records(&queue_path(&cache_dir));
+    assert_eq!(queued1.len(), 1);
+    assert!(!queued1[0].is_sentry(), "only PostHog record should remain");
+
+    // Detached flush gating respects each channel independently.
+    assert!(!should_spawn_detached_flush(false, 25, 0, &fs1, now + 30));
+    assert!(should_spawn_detached_flush(true, 1, 0, &fs1, now + 30));
+
+    // While PostHog is still backed off (`now + 30`), a new Sentry record drains cleanly without
+    // touching PostHog's HTTP sink or dropping PostHog's queued event.
+    append_spool_record(&cache_dir, &sentry_seq_record(now + 30, 2), now + 30).unwrap();
+    *sink.posthog_outcome.lock().unwrap() = SinkOutcome::Sent;
+    *sink.sentry_outcome.lock().unwrap() = SinkOutcome::Sent;
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now + 30).await;
+
+    assert_eq!(
+        sink.posthog_batches.lock().unwrap().len(),
+        1,
+        "backed-off PostHog must not be called before until_unix"
+    );
+    assert_eq!(
+        sink.sentry_envelopes.lock().unwrap().len(),
+        2,
+        "Sentry must continue draining independently while PostHog is backed off"
+    );
+    let fs2 = read_flush_state(&cache_dir);
+    assert_eq!(fs2.posthog, fs1.posthog);
+    assert_eq!(fs2.sentry, SinkBackoffState::Ready);
+
+    // Now reverse: after PostHog backoff expires (`now + 100`), PostHog gets permanent 4xx drop
+    // while Sentry gets retryable rate-limit on first of 2 envelopes (second envelope not sent).
+    append_spool_record(&cache_dir, &sentry_seq_record(now + 100, 3), now + 100).unwrap();
+    append_spool_record(&cache_dir, &sentry_seq_record(now + 100, 4), now + 100).unwrap();
+    *sink.posthog_outcome.lock().unwrap() = SinkOutcome::PermanentFailure;
+    *sink.sentry_outcome.lock().unwrap() = SinkOutcome::Retryable {
+        retry_after_secs: Some(180),
+    };
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now + 100).await;
+
+    assert_eq!(sink.posthog_batches.lock().unwrap().len(), 2);
+    assert_eq!(
+        sink.sentry_envelopes.lock().unwrap().len(),
+        3,
+        "Sentry must stop after first retryable failure without sending second envelope"
+    );
+    let fs3 = read_flush_state(&cache_dir);
+    assert_eq!(
+        fs3.posthog,
+        SinkBackoffState::Ready,
+        "PostHog 4xx drop clears expired backoff without poisoning"
+    );
+    assert_eq!(
+        fs3.sentry,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: now + 280,
+        }
+    );
+    let queued3 = read_spool_records(&queue_path(&cache_dir));
+    assert_eq!(queued3.len(), 2);
+    assert!(queued3.iter().all(SpoolRecord::is_sentry));
+
+    // Detached flush gating now blocks Sentry but allows PostHog.
+    assert!(should_spawn_detached_flush(false, 25, 0, &fs3, now + 150));
+    assert!(!should_spawn_detached_flush(true, 1, 0, &fs3, now + 150));
+
+    // PostHog 200 OK while Sentry is backed off leaves Sentry's backoff untouched.
+    append_spool_record(&cache_dir, &posthog_seq_record(now + 150, 2), now + 150).unwrap();
+    *sink.posthog_outcome.lock().unwrap() = SinkOutcome::Sent;
+    drain_spool_with_sink(&cache_dir, &decision, &sink, now + 150).await;
+
+    let fs4 = read_flush_state(&cache_dir);
+    assert_eq!(fs4.posthog, SinkBackoffState::Ready);
+    assert_eq!(fs4.sentry, fs3.sentry);
+    assert_eq!(read_spool_pending_count_readonly(&cache_dir), 2);
+}
+
+#[test]
+fn flush_state_round_trip_and_legacy_backward_compatible_deserialization() {
+    let tmp = TempDir::new("flush-state-serde");
+    let cache_dir = tmp.0.join("cache");
+
+    // 1. Explicit enum serialization & disk round-trip across Ready / BackedOff combinations.
+    let states = [
+        FlushState {
+            last_flush_attempt_unix: None,
+            posthog: SinkBackoffState::Ready,
+            sentry: SinkBackoffState::Ready,
+        },
+        FlushState {
+            last_flush_attempt_unix: Some(1_750_000_000),
+            posthog: SinkBackoffState::BackedOff {
+                consecutive_failures: 2,
+                until_unix: 1_750_000_900,
+            },
+            sentry: SinkBackoffState::Ready,
+        },
+        FlushState {
+            last_flush_attempt_unix: Some(1_750_000_100),
+            posthog: SinkBackoffState::Ready,
+            sentry: SinkBackoffState::BackedOff {
+                consecutive_failures: 1,
+                until_unix: 1_750_000_400,
+            },
+        },
+        FlushState {
+            last_flush_attempt_unix: Some(1_750_000_200),
+            posthog: SinkBackoffState::BackedOff {
+                consecutive_failures: 3,
+                until_unix: 1_750_003_800,
+            },
+            sentry: SinkBackoffState::BackedOff {
+                consecutive_failures: 2,
+                until_unix: 1_750_001_100,
+            },
+        },
+    ];
+
+    for expected in &states {
+        let json = serde_json::to_string_pretty(expected).unwrap();
+        let parsed: FlushState = serde_json::from_str(&json).unwrap();
+        assert_eq!(&parsed, expected);
+
+        write_flush_state_atomic(&cache_dir, expected).unwrap();
+        assert_eq!(&read_flush_state(&cache_dir), expected);
+    }
+
+    // Verify tagged enum wire representation.
+    let wire: serde_json::Value = serde_json::to_value(&states[1]).unwrap();
+    assert_eq!(wire["posthog"]["state"], "backed_off");
+    assert_eq!(wire["posthog"]["consecutive_failures"], 2);
+    assert_eq!(wire["posthog"]["until_unix"], 1_750_000_900);
+    assert_eq!(wire["sentry"]["state"], "ready");
+
+    // 2. Legacy flat-field JSON deserializes cleanly into explicit `SinkBackoffState`.
+    let legacy_mixed = r#"{
+        "last_flush_attempt_unix": 1750000000,
+        "posthog_consecutive_failures": 0,
+        "posthog_backoff_until_unix": null,
+        "sentry_consecutive_failures": 2,
+        "sentry_backoff_until_unix": 1750000900
+    }"#;
+    let parsed_legacy: FlushState = serde_json::from_str(legacy_mixed).unwrap();
+    assert_eq!(
+        parsed_legacy,
+        FlushState {
+            last_flush_attempt_unix: Some(1_750_000_000),
+            posthog: SinkBackoffState::Ready,
+            sentry: SinkBackoffState::BackedOff {
+                consecutive_failures: 2,
+                until_unix: 1_750_000_900,
+            },
+        }
+    );
+
+    // Divergent legacy fields normalize cleanly without violating invariants.
+    let legacy_divergent = r#"{
+        "last_flush_attempt_unix": 1750000050,
+        "posthog_consecutive_failures": 0,
+        "posthog_backoff_until_unix": 1750000350,
+        "sentry_consecutive_failures": 4,
+        "sentry_backoff_until_unix": null
+    }"#;
+    let parsed_divergent: FlushState = serde_json::from_str(legacy_divergent).unwrap();
+    assert_eq!(
+        parsed_divergent,
+        FlushState {
+            last_flush_attempt_unix: Some(1_750_000_050),
+            posthog: SinkBackoffState::BackedOff {
+                consecutive_failures: 1,
+                until_unix: 1_750_000_350,
+            },
+            sentry: SinkBackoffState::Ready,
+        }
+    );
+
+    // New-format `BackedOff` with `consecutive_failures: 0` normalizes to `1`.
+    let zero_failures_new = r#"{
+        "last_flush_attempt_unix": 1750000050,
+        "posthog": { "state": "backed_off", "consecutive_failures": 0, "until_unix": 1750000350 },
+        "sentry": { "state": "ready" }
+    }"#;
+    let parsed_norm: FlushState = serde_json::from_str(zero_failures_new).unwrap();
+    assert_eq!(
+        parsed_norm.posthog,
+        SinkBackoffState::BackedOff {
+            consecutive_failures: 1,
+            until_unix: 1_750_000_350,
+        }
+    );
+
+    // Corrupt flush-state file on disk safely falls back to default (`Ready` / `Ready`).
+    fs::write(flush_state_path(&cache_dir), "{corrupt").unwrap();
+    assert_eq!(read_flush_state(&cache_dir), FlushState::default());
 }

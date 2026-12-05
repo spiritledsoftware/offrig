@@ -301,6 +301,221 @@ async fn telemetry_flush_honors_timeout_and_preserves_spool_on_stalled_server() 
         cache_dir.join("telemetry-queue.jsonl").exists(),
         "stalled flush must preserve queued event for retry"
     );
+    assert!(
+        !cache_dir.join("telemetry-queue.draining.jsonl").exists(),
+        "stalled flush must reconcile and remove draining segment on timeout"
+    );
 
     stalled_server.abort();
+}
+
+#[tokio::test]
+async fn cli_concurrent_appends_during_active_flush_lose_zero_events_and_persist_backoff_state() {
+    let bin = env!("CARGO_BIN_EXE_offrig");
+    let tmp = TempDir::new("concurrent-flush-e2e");
+    let cfg_path = tmp.0.join("config.toml");
+    let state_dir = tmp.0.join("state");
+    let cache_dir = tmp.0.join("cache");
+
+    let captured_batches = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let mode = Arc::new(Mutex::new("hold_once_ok"));
+    let first_req_in_flight = Arc::new(tokio::sync::Notify::new());
+    let release_first_req = Arc::new(tokio::sync::Notify::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let cap_srv = Arc::clone(&captured_batches);
+    let mode_srv = Arc::clone(&mode);
+    let in_flight_srv = Arc::clone(&first_req_in_flight);
+    let release_srv = Arc::clone(&release_first_req);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cap = Arc::clone(&cap_srv);
+            let mode_ref = Arc::clone(&mode_srv);
+            let in_flight = Arc::clone(&in_flight_srv);
+            let release = Arc::clone(&release_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let he = header_end.unwrap_or(buf.len());
+                let body_json: serde_json::Value =
+                    serde_json::from_slice(&buf[he..]).unwrap_or_default();
+                cap.lock().unwrap().push(body_json);
+
+                let current_mode = {
+                    let mut m = mode_ref.lock().unwrap();
+                    let cur = *m;
+                    if cur == "hold_once_ok" {
+                        *m = "ok";
+                    }
+                    cur
+                };
+
+                if current_mode == "hold_once_ok" {
+                    in_flight.notify_one();
+                    release.notified().await;
+                }
+
+                let response: &[u8] = match current_mode {
+                    "429" => {
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    _ => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                };
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let base_cmd = || {
+        let mut c = Command::new(bin);
+        c.env_clear()
+            .env("HOME", &tmp.0)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("OFFRIG_CONFIG", &cfg_path)
+            .env("OFFRIG_STATE_DIR", &state_dir)
+            .env("OFFRIG_CACHE_DIR", &cache_dir)
+            .env("OFFRIG_NO_UPDATE_NOTIFIER", "1")
+            .env("OFFRIG_TELEMETRY", "1")
+            .env("OFFRIG_TELEMETRY_POSTHOG_HOST", format!("http://{addr}"))
+            .env("OFFRIG_TELEMETRY_POSTHOG_API_KEY", "phc_e2e_concurrent_123")
+            .env("OFFRIG_TELEMETRY_FLUSH_TIMEOUT_SECS", "10")
+            .env("OFFRIG_NO_TELEMETRY_FLUSH", "1");
+        c
+    };
+
+    // 1. Spool initial event #1.
+    let first = base_cmd()
+        .args(["rig", "ls", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+    assert!(cache_dir.join("telemetry-queue.jsonl").exists());
+
+    // 2. Start `offrig telemetry --flush` which claims event #1 and blocks in-flight on HTTP.
+    let flush_child = base_cmd()
+        .args(["telemetry", "--flush"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    first_req_in_flight.notified().await;
+
+    // 3. While flush is blocked on HTTP, run 3 foreground commands; they must not block on HTTP.
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let out = base_cmd()
+            .args(["rig", "ls", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "foreground CLI commands must not block on in-flight flush HTTP"
+    );
+
+    // 4. Release the in-flight flush HTTP response and wait for `--flush` to exit cleanly.
+    release_first_req.notify_one();
+    let flush_out = flush_child.wait_with_output().await.unwrap();
+    assert!(flush_out.status.success());
+    assert!(flush_out.stdout.is_empty());
+    assert!(flush_out.stderr.is_empty());
+    assert!(!cache_dir.join("telemetry-queue.draining.jsonl").exists());
+
+    // The 3 events appended during the active flush must remain intact in `telemetry-queue.jsonl`.
+    let remaining_lines = fs::read_to_string(cache_dir.join("telemetry-queue.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        remaining_lines, 3,
+        "all 3 events appended during active flush must survive"
+    );
+
+    // 5. Second flush drains the remaining 3 events (4 delivered total, zero lost).
+    let flush2_out = base_cmd()
+        .args(["telemetry", "--flush"])
+        .output()
+        .await
+        .unwrap();
+    assert!(flush2_out.status.success());
+    assert!(!cache_dir.join("telemetry-queue.jsonl").exists());
+
+    {
+        let batches = captured_batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0]["batch"].as_array().unwrap().len(), 1);
+        assert_eq!(batches[1]["batch"].as_array().unwrap().len(), 3);
+    }
+
+    // Flush-state file on disk uses explicit per-sink state enum (`ready`).
+    let state_after_ok: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(cache_dir.join("telemetry-flush-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state_after_ok["posthog"]["state"], "ready");
+    assert_eq!(state_after_ok["sentry"]["state"], "ready");
+
+    // 6. Verify 429 `Retry-After: 120` transitions only PostHog to `backed_off` and preserves queue.
+    *mode.lock().unwrap() = "429";
+    let out = base_cmd()
+        .args(["rig", "ls", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let flush_429 = base_cmd()
+        .args(["telemetry", "--flush"])
+        .output()
+        .await
+        .unwrap();
+    assert!(flush_429.status.success());
+    assert!(cache_dir.join("telemetry-queue.jsonl").exists());
+
+    let state_after_429: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(cache_dir.join("telemetry-flush-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state_after_429["posthog"]["state"], "backed_off");
+    assert_eq!(state_after_429["posthog"]["consecutive_failures"], 1);
+    assert!(state_after_429["posthog"]["until_unix"].as_i64().is_some());
+    assert_eq!(state_after_429["sentry"]["state"], "ready");
+
+    server.abort();
 }

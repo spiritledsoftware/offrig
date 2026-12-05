@@ -13,6 +13,7 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -45,10 +46,10 @@ use crate::product_telemetry::scrub::{
 };
 use crate::product_telemetry::sink::{HttpTelemetrySink, SinkOutcome, TelemetrySink};
 use crate::product_telemetry::spool::{
-    PurgeScope, SpoolRecord, append_spool_record, compact_records, lock_path,
-    purge_spool_under_lock, queue_path, read_flush_state, read_spool_pending_count_readonly,
-    read_spool_records, should_spawn_detached_flush, write_flush_state_atomic,
-    write_spool_records_atomic,
+    FlushState, PurgeScope, SpoolRecord, append_spool_record, claim_spool_batch, compact_records,
+    draining_queue_path, lock_path, purge_spool_under_lock, queue_path, read_flush_state,
+    read_spool_pending_count_readonly, reconcile_draining_batch, should_spawn_detached_flush,
+    write_flush_state_atomic,
 };
 use crate::product_telemetry::state::{
     TELEMETRY_STATE_FILENAME, generate_sentry_event_id, load_or_init_state, mark_notice_shown,
@@ -307,6 +308,7 @@ fn build_worker_or_reportable_sentry_record(
 fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
     if ACTIVE_COMMAND_IS_FLUSH.load(Ordering::Acquire)
         || ACTIVE_COMMAND_HARD_EXCLUDED.load(Ordering::Acquire)
+        || spool::is_spool_lock_held_on_current_thread()
     {
         return;
     }
@@ -824,10 +826,48 @@ pub async fn drain_spool_from_env(max_timeout_override: Option<Duration>) {
     .await;
 }
 
+/// Cancellation-safe RAII guard for a claimed draining batch.
+///
+/// Declared after `_flush_lock` inside [`drain_spool_with_sink`] so even if the drain future
+/// is cancelled mid-HTTP request (e.g. via `tokio::time::timeout`), any unsent records are
+/// reconciled back into `telemetry-queue.jsonl` (preserving concurrent foreground appends)
+/// and `telemetry-flush-state.json` is persisted before `telemetry-flush.lock` is released.
+struct DrainingBatchGuard<'a> {
+    cache_dir: &'a Path,
+    now_unix: i64,
+    flush_state: FlushState,
+    posthog_remaining: Vec<SpoolRecord>,
+    sentry_remaining: VecDeque<SpoolRecord>,
+    committed: bool,
+}
+
+impl DrainingBatchGuard<'_> {
+    fn finalize(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        let mut remaining =
+            Vec::with_capacity(self.posthog_remaining.len() + self.sentry_remaining.len());
+        remaining.append(&mut self.posthog_remaining);
+        remaining.extend(self.sentry_remaining.drain(..));
+        let _ = write_flush_state_atomic(self.cache_dir, &self.flush_state);
+        let _ = reconcile_draining_batch(self.cache_dir, &remaining, self.now_unix);
+    }
+}
+
+impl Drop for DrainingBatchGuard<'_> {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
+
 /// Core `flock`-serialized spool drain tested directly against `FakeTelemetrySink` and loopback HTTP.
 ///
 /// Re-checks consent before transmitting: queued records for now-disabled channels are dropped
-/// immediately without touching the network.
+/// immediately without touching the network. Claims pending records into a separate draining
+/// segment under the short-held `telemetry-spool.lock` before network I/O so foreground appends
+/// never block on HTTP and are never overwritten when the drain finishes or times out.
 pub async fn drain_spool_with_sink(
     cache_dir: &Path,
     decision: &ConsentDecision,
@@ -835,19 +875,21 @@ pub async fn drain_spool_with_sink(
     now_unix: i64,
 ) {
     let qpath = queue_path(cache_dir);
-    if !qpath.exists() {
+    let dpath = draining_queue_path(cache_dir);
+    if !qpath.exists() && !dpath.exists() {
         return;
     }
     if crate::update::install::ensure_private_dir_euid(cache_dir).is_err() {
         return;
     }
-    let Ok(Some(_lock)) = try_acquire_nonblocking_lock(&lock_path(cache_dir)) else {
+    let Ok(Some(_flush_lock)) = try_acquire_nonblocking_lock(&lock_path(cache_dir)) else {
         return;
     };
 
-    let raw_records = read_spool_records(&qpath);
+    let Ok(raw_records) = claim_spool_batch(cache_dir) else {
+        return;
+    };
     if raw_records.is_empty() {
-        let _ = write_spool_records_atomic(cache_dir, &[]);
         return;
     }
 
@@ -857,7 +899,7 @@ pub async fn drain_spool_with_sink(
     flush_state.last_flush_attempt_unix = Some(now_unix);
 
     let mut posthog_items: Vec<SpoolRecord> = Vec::new();
-    let mut sentry_items: Vec<SpoolRecord> = Vec::new();
+    let mut sentry_items: VecDeque<SpoolRecord> = VecDeque::new();
     for rec in records {
         match rec {
             SpoolRecord::Posthog { .. } => {
@@ -868,89 +910,96 @@ pub async fn drain_spool_with_sink(
             }
             SpoolRecord::Sentry { .. } => {
                 if decision.errors_enabled && decision.endpoints.sentry.is_some() {
-                    sentry_items.push(rec);
+                    sentry_items.push_back(rec);
                 }
                 // Otherwise silently drop (consent disabled for errors).
             }
         }
     }
 
-    let mut remaining: Vec<SpoolRecord> = Vec::new();
+    let mut guard = DrainingBatchGuard {
+        cache_dir,
+        now_unix,
+        flush_state,
+        posthog_remaining: posthog_items,
+        sentry_remaining: sentry_items,
+        committed: false,
+    };
 
     // 1. Drain PostHog batch unless backed off.
-    if !posthog_items.is_empty() {
-        if flush_state.is_posthog_backed_off(now_unix) {
-            remaining.extend(posthog_items);
-        } else if let Some(ref ph_ep) = decision.endpoints.posthog {
-            let batch: Vec<serde_json::Value> = posthog_items
-                .iter()
-                .filter_map(|r| match r {
-                    SpoolRecord::Posthog { event, .. } => Some(event.clone()),
-                    SpoolRecord::Sentry { .. } => None,
-                })
-                .collect();
-            let payload = PostHogBatchPayload {
-                api_key: ph_ep.api_key.clone(),
-                historical_migration: false,
-                batch,
-            };
-            match sink.send_posthog_batch(&payload).await {
-                SinkOutcome::Sent => {
-                    flush_state.record_posthog_success();
-                }
-                SinkOutcome::Retryable { retry_after_secs } => {
-                    flush_state.record_posthog_retryable(now_unix, retry_after_secs);
-                    remaining.extend(posthog_items);
-                }
-                SinkOutcome::PermanentFailure => {
-                    // Drop permanently invalid/4xx batch without backoff poisoning.
-                }
+    if !guard.posthog_remaining.is_empty()
+        && !guard.flush_state.is_posthog_backed_off(now_unix)
+        && let Some(ref ph_ep) = decision.endpoints.posthog
+    {
+        let batch: Vec<serde_json::Value> = guard
+            .posthog_remaining
+            .iter()
+            .filter_map(|r| match r {
+                SpoolRecord::Posthog { event, .. } => Some(event.clone()),
+                SpoolRecord::Sentry { .. } => None,
+            })
+            .collect();
+        let payload = PostHogBatchPayload {
+            api_key: ph_ep.api_key.clone(),
+            historical_migration: false,
+            batch,
+        };
+        match sink.send_posthog_batch(&payload).await {
+            SinkOutcome::Sent => {
+                guard.flush_state.record_posthog_success();
+                guard.posthog_remaining.clear();
+            }
+            SinkOutcome::Retryable { retry_after_secs } => {
+                guard
+                    .flush_state
+                    .record_posthog_retryable(now_unix, retry_after_secs);
+            }
+            SinkOutcome::PermanentFailure => {
+                // Drop permanently invalid/4xx batch without backoff poisoning.
+                guard.flush_state.record_posthog_permanent_failure();
+                guard.posthog_remaining.clear();
             }
         }
     }
 
     // 2. Drain Sentry envelopes individually unless backed off.
-    if !sentry_items.is_empty() {
-        if flush_state.is_sentry_backed_off(now_unix) {
-            remaining.extend(sentry_items);
-        } else if let Some(ref sentry_ep) = decision.endpoints.sentry {
-            let mut stop_retrying = false;
-            for rec in sentry_items {
-                if stop_retrying {
-                    remaining.push(rec);
-                    continue;
+    if !guard.sentry_remaining.is_empty()
+        && !guard.flush_state.is_sentry_backed_off(now_unix)
+        && let Some(ref sentry_ep) = decision.endpoints.sentry
+    {
+        while let Some(rec) = guard.sentry_remaining.front() {
+            let SpoolRecord::Sentry {
+                event_id, event, ..
+            } = rec
+            else {
+                guard.sentry_remaining.pop_front();
+                continue;
+            };
+            let Ok(envelope) = format_sentry_envelope(sentry_ep, event_id, event, now_unix) else {
+                guard.sentry_remaining.pop_front();
+                continue;
+            };
+            match sink.send_sentry_envelope(&envelope).await {
+                SinkOutcome::Sent => {
+                    guard.flush_state.record_sentry_success();
+                    guard.sentry_remaining.pop_front();
                 }
-                let SpoolRecord::Sentry {
-                    ref event_id,
-                    ref event,
-                    ..
-                } = rec
-                else {
-                    continue;
-                };
-                let Ok(envelope) = format_sentry_envelope(sentry_ep, event_id, event, now_unix)
-                else {
-                    continue;
-                };
-                match sink.send_sentry_envelope(&envelope).await {
-                    SinkOutcome::Sent => {
-                        flush_state.record_sentry_success();
-                    }
-                    SinkOutcome::Retryable { retry_after_secs } => {
-                        flush_state.record_sentry_retryable(now_unix, retry_after_secs);
-                        remaining.push(rec);
-                        stop_retrying = true;
-                    }
-                    SinkOutcome::PermanentFailure => {
-                        // Drop 4xx envelope permanently.
-                    }
+                SinkOutcome::Retryable { retry_after_secs } => {
+                    guard
+                        .flush_state
+                        .record_sentry_retryable(now_unix, retry_after_secs);
+                    break;
+                }
+                SinkOutcome::PermanentFailure => {
+                    // Drop 4xx envelope permanently without backoff poisoning.
+                    guard.flush_state.record_sentry_permanent_failure();
+                    guard.sentry_remaining.pop_front();
                 }
             }
         }
     }
 
-    let _ = write_flush_state_atomic(cache_dir, &flush_state);
-    let _ = write_spool_records_atomic(cache_dir, &remaining);
+    guard.finalize();
 }
 
 // ---------------------------------------------------------------------------

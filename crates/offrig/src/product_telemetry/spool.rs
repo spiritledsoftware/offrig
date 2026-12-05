@@ -1,7 +1,11 @@
-//! Disposable local telemetry spool (`telemetry-queue.jsonl`), `flock` serialization,
-//! cap enforcement (evicting oldest PostHog records first to preserve crashes), and
-//! failure/rate-limit backoff state (`telemetry-flush-state.json`) under `<cache_root>` (`ADR-0023`).
+//! Disposable local telemetry spool (`telemetry-queue.jsonl`), short-held spool `flock`
+//! serialization (`telemetry-spool.lock`) separated from flush serialization
+//! (`telemetry-flush.lock`), crash-recoverable draining segments
+//! (`telemetry-queue.draining.jsonl`), cap enforcement (evicting oldest PostHog records first
+//! to preserve crashes), and explicit per-sink failure/rate-limit backoff state
+//! (`telemetry-flush-state.json`) under `<cache_root>` (`ADR-0023`).
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,10 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::flock::FlockGuard;
 use crate::product_telemetry::state::write_private_file_atomic;
-use crate::update::install::{ensure_private_dir_euid, try_acquire_nonblocking_lock};
+use crate::update::install::ensure_private_dir_euid;
 
 pub const TELEMETRY_QUEUE_FILENAME: &str = "telemetry-queue.jsonl";
+pub const TELEMETRY_DRAINING_QUEUE_FILENAME: &str = "telemetry-queue.draining.jsonl";
 pub const TELEMETRY_FLUSH_LOCK_FILENAME: &str = "telemetry-flush.lock";
+pub const TELEMETRY_SPOOL_LOCK_FILENAME: &str = "telemetry-spool.lock";
 pub const TELEMETRY_FLUSH_STATE_FILENAME: &str = "telemetry-flush-state.json";
 
 pub const MAX_SPOOL_EVENTS: usize = 200;
@@ -26,6 +32,28 @@ pub const FLUSH_BATCH_THRESHOLD_EVENTS: usize = 20;
 pub const FLUSH_BATCH_THRESHOLD_BYTES: usize = 16 * 1024;
 pub const FLUSH_COOLDOWN_SECS: i64 = 30;
 pub const FUTURE_SKEW_TOLERANCE_SECS: i64 = 300;
+
+thread_local! {
+    /// Tracks whether the current thread holds `telemetry-spool.lock` so a panic hook
+    /// under `panic = "abort"` cannot self-deadlock by re-locking the same lockfile.
+    static IN_SPOOL_LOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_spool_lock_held_on_current_thread() -> bool {
+    IN_SPOOL_LOCK.with(Cell::get)
+}
+
+/// Short-held exclusive `flock` guard for `telemetry-spool.lock` (local disk mutations only;
+/// never held across network I/O).
+struct SpoolLockGuard {
+    _flock: FlockGuard,
+}
+
+impl Drop for SpoolLockGuard {
+    fn drop(&mut self) {
+        IN_SPOOL_LOCK.with(|flag| flag.set(false));
+    }
+}
 
 /// Pre-scrubbed telemetry record stored as one JSONL line in `telemetry-queue.jsonl`.
 /// Never contains PostHog API keys or Sentry DSNs (attached at flush time).
@@ -65,17 +93,20 @@ pub enum PurgeScope {
     ErrorsOnly,
 }
 
-/// Persistent flush cooldown & exponential failure backoff state (`telemetry-flush-state.json`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlushState {
-    pub last_flush_attempt_unix: Option<i64>,
-    pub posthog_consecutive_failures: u32,
-    pub posthog_backoff_until_unix: Option<i64>,
-    pub sentry_consecutive_failures: u32,
-    pub sentry_backoff_until_unix: Option<i64>,
+/// Explicit per-sink retry/backoff state so failure counters and backoff expiry windows
+/// cannot diverge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SinkBackoffState {
+    #[default]
+    Ready,
+    BackedOff {
+        consecutive_failures: u32,
+        until_unix: i64,
+    },
 }
 
-impl FlushState {
+impl SinkBackoffState {
     /// Compute backoff duration for a failure (`300s → 900s → 3600s` cap, or explicit `retry_after_secs`).
     pub fn next_backoff_secs(consecutive_failures: u32, retry_after_secs: Option<u64>) -> i64 {
         if let Some(secs) = retry_after_secs {
@@ -88,46 +119,171 @@ impl FlushState {
         }
     }
 
-    pub fn record_posthog_success(&mut self) {
-        self.posthog_consecutive_failures = 0;
-        self.posthog_backoff_until_unix = None;
+    pub fn consecutive_failures(&self) -> u32 {
+        match *self {
+            Self::Ready => 0,
+            Self::BackedOff {
+                consecutive_failures,
+                ..
+            } => consecutive_failures,
+        }
     }
 
-    pub fn record_posthog_retryable(&mut self, now_unix: i64, retry_after_secs: Option<u64>) {
-        self.posthog_consecutive_failures = self.posthog_consecutive_failures.saturating_add(1);
-        let delay = Self::next_backoff_secs(self.posthog_consecutive_failures, retry_after_secs);
-        self.posthog_backoff_until_unix = Some(now_unix.saturating_add(delay));
+    pub fn until_unix(&self) -> Option<i64> {
+        match *self {
+            Self::Ready => None,
+            Self::BackedOff { until_unix, .. } => Some(until_unix),
+        }
     }
 
-    pub fn record_sentry_success(&mut self) {
-        self.sentry_consecutive_failures = 0;
-        self.sentry_backoff_until_unix = None;
+    pub fn is_backed_off(&self, now_unix: i64) -> bool {
+        match *self {
+            Self::Ready => false,
+            Self::BackedOff { until_unix, .. } => is_future_timestamp_active(until_unix, now_unix),
+        }
     }
 
-    pub fn record_sentry_retryable(&mut self, now_unix: i64, retry_after_secs: Option<u64>) {
-        self.sentry_consecutive_failures = self.sentry_consecutive_failures.saturating_add(1);
-        let delay = Self::next_backoff_secs(self.sentry_consecutive_failures, retry_after_secs);
-        self.sentry_backoff_until_unix = Some(now_unix.saturating_add(delay));
+    pub fn record_success(&mut self) {
+        *self = Self::Ready;
     }
 
-    pub fn is_posthog_backed_off(&self, now_unix: i64) -> bool {
-        is_future_timestamp_active(self.posthog_backoff_until_unix, now_unix)
+    pub fn record_retryable(&mut self, now_unix: i64, retry_after_secs: Option<u64>) {
+        let consecutive_failures = self.consecutive_failures().saturating_add(1);
+        let delay = Self::next_backoff_secs(consecutive_failures, retry_after_secs);
+        *self = Self::BackedOff {
+            consecutive_failures,
+            until_unix: now_unix.saturating_add(delay),
+        };
     }
 
-    pub fn is_sentry_backed_off(&self, now_unix: i64) -> bool {
-        is_future_timestamp_active(self.sentry_backoff_until_unix, now_unix)
+    /// Permanent 4xx/3xx drops records without poisoning backoff and clears any expired backoff.
+    pub fn record_permanent_failure(&mut self) {
+        *self = Self::Ready;
     }
 }
 
-fn is_future_timestamp_active(until: Option<i64>, now_unix: i64) -> bool {
-    let Some(t) = until else {
-        return false;
-    };
+/// Persistent flush cooldown & per-sink failure backoff state (`telemetry-flush-state.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FlushState {
+    pub last_flush_attempt_unix: Option<i64>,
+    pub posthog: SinkBackoffState,
+    pub sentry: SinkBackoffState,
+}
+
+#[derive(Deserialize)]
+struct RawFlushState {
+    #[serde(default)]
+    last_flush_attempt_unix: Option<i64>,
+    #[serde(default)]
+    posthog: Option<SinkBackoffState>,
+    #[serde(default)]
+    sentry: Option<SinkBackoffState>,
+    // Legacy flat fields preserved for backward-compatible deserialization.
+    #[serde(default)]
+    posthog_consecutive_failures: Option<u32>,
+    #[serde(default)]
+    posthog_backoff_until_unix: Option<i64>,
+    #[serde(default)]
+    sentry_consecutive_failures: Option<u32>,
+    #[serde(default)]
+    sentry_backoff_until_unix: Option<i64>,
+}
+
+fn sink_state_from_legacy(
+    consecutive_failures: Option<u32>,
+    backoff_until_unix: Option<i64>,
+) -> SinkBackoffState {
+    match backoff_until_unix {
+        Some(until_unix) => SinkBackoffState::BackedOff {
+            consecutive_failures: consecutive_failures.unwrap_or(1).max(1),
+            until_unix,
+        },
+        None => SinkBackoffState::Ready,
+    }
+}
+
+fn normalize_sink_state(state: SinkBackoffState) -> SinkBackoffState {
+    match state {
+        SinkBackoffState::Ready => SinkBackoffState::Ready,
+        SinkBackoffState::BackedOff {
+            consecutive_failures,
+            until_unix,
+        } => SinkBackoffState::BackedOff {
+            consecutive_failures: consecutive_failures.max(1),
+            until_unix,
+        },
+    }
+}
+
+impl<'de> Deserialize<'de> for FlushState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawFlushState::deserialize(deserializer)?;
+        Ok(Self {
+            last_flush_attempt_unix: raw.last_flush_attempt_unix,
+            posthog: raw.posthog.map(normalize_sink_state).unwrap_or_else(|| {
+                sink_state_from_legacy(
+                    raw.posthog_consecutive_failures,
+                    raw.posthog_backoff_until_unix,
+                )
+            }),
+            sentry: raw.sentry.map(normalize_sink_state).unwrap_or_else(|| {
+                sink_state_from_legacy(
+                    raw.sentry_consecutive_failures,
+                    raw.sentry_backoff_until_unix,
+                )
+            }),
+        })
+    }
+}
+
+impl FlushState {
+    /// Compute backoff duration for a failure (`300s → 900s → 3600s` cap, or explicit `retry_after_secs`).
+    pub fn next_backoff_secs(consecutive_failures: u32, retry_after_secs: Option<u64>) -> i64 {
+        SinkBackoffState::next_backoff_secs(consecutive_failures, retry_after_secs)
+    }
+
+    pub fn record_posthog_success(&mut self) {
+        self.posthog.record_success();
+    }
+
+    pub fn record_posthog_retryable(&mut self, now_unix: i64, retry_after_secs: Option<u64>) {
+        self.posthog.record_retryable(now_unix, retry_after_secs);
+    }
+
+    pub fn record_posthog_permanent_failure(&mut self) {
+        self.posthog.record_permanent_failure();
+    }
+
+    pub fn record_sentry_success(&mut self) {
+        self.sentry.record_success();
+    }
+
+    pub fn record_sentry_retryable(&mut self, now_unix: i64, retry_after_secs: Option<u64>) {
+        self.sentry.record_retryable(now_unix, retry_after_secs);
+    }
+
+    pub fn record_sentry_permanent_failure(&mut self) {
+        self.sentry.record_permanent_failure();
+    }
+
+    pub fn is_posthog_backed_off(&self, now_unix: i64) -> bool {
+        self.posthog.is_backed_off(now_unix)
+    }
+
+    pub fn is_sentry_backed_off(&self, now_unix: i64) -> bool {
+        self.sentry.is_backed_off(now_unix)
+    }
+}
+
+fn is_future_timestamp_active(until_unix: i64, now_unix: i64) -> bool {
     // Guard against far-future clock skew (anything > 1h + tolerance ahead is treated as skewed).
-    if t > now_unix.saturating_add(3_600 + FUTURE_SKEW_TOLERANCE_SECS) {
+    if until_unix > now_unix.saturating_add(3_600 + FUTURE_SKEW_TOLERANCE_SECS) {
         return false;
     }
-    now_unix < t
+    now_unix < until_unix
 }
 
 /// Summary returned after hot-appending a record to `telemetry-queue.jsonl`.
@@ -142,31 +298,102 @@ pub fn queue_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join(TELEMETRY_QUEUE_FILENAME)
 }
 
+pub fn draining_queue_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(TELEMETRY_DRAINING_QUEUE_FILENAME)
+}
+
 pub fn lock_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join(TELEMETRY_FLUSH_LOCK_FILENAME)
+}
+
+pub fn spool_lock_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(TELEMETRY_SPOOL_LOCK_FILENAME)
 }
 
 pub fn flush_state_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join(TELEMETRY_FLUSH_STATE_FILENAME)
 }
 
-/// Strictly read-only inspection of pending queued events (never creates files or directories).
-pub fn read_spool_pending_count_readonly(cache_dir: &Path) -> usize {
-    let path = queue_path(cache_dir);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
+fn count_nonempty_lines_readonly(path: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return 0;
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = fs::read_to_string(path) else {
         return 0;
     };
     raw.lines().filter(|line| !line.trim().is_empty()).count()
 }
 
+/// Strictly read-only inspection of pending queued events across both `telemetry-queue.jsonl`
+/// and any in-flight/recovered `telemetry-queue.draining.jsonl` (never creates files or dirs).
+pub fn read_spool_pending_count_readonly(cache_dir: &Path) -> usize {
+    count_nonempty_lines_readonly(&queue_path(cache_dir))
+        + count_nonempty_lines_readonly(&draining_queue_path(cache_dir))
+}
+
+fn ensure_not_symlink(path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to operate on symlinked `{}`", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn remove_regular_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing to remove symlinked `{}`", path.display()),
+                ));
+            }
+            if meta.file_type().is_file() {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_records_atomic_to(
+    cache_dir: &Path,
+    filename: &str,
+    records: &[SpoolRecord],
+) -> std::io::Result<()> {
+    let target = cache_dir.join(filename);
+    if records.is_empty() {
+        return remove_regular_file_if_exists(&target);
+    }
+
+    let mut buf = Vec::new();
+    for rec in records {
+        if let Ok(bytes) = serde_json::to_vec(rec) {
+            buf.extend_from_slice(&bytes);
+            buf.push(b'\n');
+        }
+    }
+    write_private_file_atomic(cache_dir, filename, &buf)
+}
+
 /// Hot-path `O_APPEND` of a pre-scrubbed [`SpoolRecord`] (dropping records > 16 KiB).
-/// Triggers bounded compaction under `flock` only when the spool exceeds size/count caps.
+/// Serialized with a short-held local `telemetry-spool.lock` (never held across network I/O)
+/// so concurrent appends, compaction, and background drains cannot overwrite each other.
 pub fn append_spool_record(
     cache_dir: &Path,
     record: &SpoolRecord,
@@ -189,15 +416,10 @@ pub fn append_spool_record(
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
     })?;
 
+    let _spool_lock = acquire_spool_lock(cache_dir)?;
+
     let qpath = queue_path(cache_dir);
-    if let Ok(meta) = fs::symlink_metadata(&qpath)
-        && meta.file_type().is_symlink()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing to append to symlinked `{}`", qpath.display()),
-        ));
-    }
+    ensure_not_symlink(&qpath)?;
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -211,12 +433,11 @@ pub fn append_spool_record(
         .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
         .unwrap_or(line.len());
 
-    // Fast path: count lines cheaply when file is small; compact only if cap exceeded.
-    let mut approx_events = read_spool_pending_count_readonly(cache_dir);
+    // Fast path: count lines cheaply when file is small; compact under the same short spool lock
+    // only when size or event caps are exceeded.
+    let mut approx_events = count_nonempty_lines_readonly(&qpath);
     let mut approx_bytes = size_bytes;
-    if (approx_events > MAX_SPOOL_EVENTS || approx_bytes > MAX_SPOOL_BYTES)
-        && let Ok(Some(_lock)) = try_acquire_nonblocking_lock(&lock_path(cache_dir))
-    {
+    if approx_events > MAX_SPOOL_EVENTS || approx_bytes > MAX_SPOOL_BYTES {
         let records = read_spool_records(&qpath);
         let compacted = compact_records(records, now_unix);
         if write_spool_records_atomic(cache_dir, &compacted).is_ok() {
@@ -232,6 +453,95 @@ pub fn append_spool_record(
         approx_events,
         approx_bytes,
     })
+}
+
+/// Atomically claim pending records for an active flush by rotating `telemetry-queue.jsonl`
+/// into `telemetry-queue.draining.jsonl` (merging any leftover draining segment left by a
+/// previously crashed flusher) under the short-held `telemetry-spool.lock`.
+///
+/// Callers must hold `telemetry-flush.lock`. Releases `telemetry-spool.lock` before returning
+/// so foreground appends land in a fresh `telemetry-queue.jsonl` without blocking on network I/O.
+pub fn claim_spool_batch(cache_dir: &Path) -> std::io::Result<Vec<SpoolRecord>> {
+    ensure_private_dir_euid(cache_dir).map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+    })?;
+
+    let _spool_lock = acquire_spool_lock(cache_dir)?;
+
+    let qpath = queue_path(cache_dir);
+    let dpath = draining_queue_path(cache_dir);
+    ensure_not_symlink(&qpath)?;
+    ensure_not_symlink(&dpath)?;
+
+    let q_exists = is_regular_file(&qpath);
+    let d_exists = is_regular_file(&dpath);
+
+    if !d_exists && !q_exists {
+        return Ok(Vec::new());
+    }
+
+    if !d_exists {
+        match fs::rename(&qpath, &dpath) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        }
+        let records = read_spool_records(&dpath);
+        if records.is_empty() {
+            let _ = remove_regular_file_if_exists(&dpath);
+        }
+        return Ok(records);
+    }
+
+    // Crash recovery path: a leftover `telemetry-queue.draining.jsonl` already exists.
+    let mut records = read_spool_records(&dpath);
+    if q_exists {
+        let queued = read_spool_records(&qpath);
+        if !queued.is_empty() {
+            records.extend(queued);
+            write_records_atomic_to(cache_dir, TELEMETRY_DRAINING_QUEUE_FILENAME, &records)?;
+        }
+        remove_regular_file_if_exists(&qpath)?;
+    }
+
+    if records.is_empty() {
+        let _ = remove_regular_file_if_exists(&dpath);
+    }
+    Ok(records)
+}
+
+/// Complete or roll back a claimed draining batch under the short-held `telemetry-spool.lock`.
+///
+/// - When `remaining` is empty, removes `telemetry-queue.draining.jsonl` without touching
+///   `telemetry-queue.jsonl`, leaving all concurrently appended foreground records intact.
+/// - When `remaining` is non-empty, merges `remaining` ahead of any concurrently appended
+///   records in `telemetry-queue.jsonl`, applies spool compaction caps, atomically updates
+///   `telemetry-queue.jsonl`, and removes `telemetry-queue.draining.jsonl`.
+///
+/// Callers must hold `telemetry-flush.lock`.
+pub fn reconcile_draining_batch(
+    cache_dir: &Path,
+    remaining: &[SpoolRecord],
+    now_unix: i64,
+) -> std::io::Result<()> {
+    let _spool_lock = acquire_spool_lock(cache_dir)?;
+
+    let qpath = queue_path(cache_dir);
+    let dpath = draining_queue_path(cache_dir);
+    ensure_not_symlink(&qpath)?;
+    ensure_not_symlink(&dpath)?;
+
+    if remaining.is_empty() {
+        return remove_regular_file_if_exists(&dpath);
+    }
+
+    let newly_appended = read_spool_records(&qpath);
+    let mut combined = Vec::with_capacity(remaining.len() + newly_appended.len());
+    combined.extend_from_slice(remaining);
+    combined.extend(newly_appended);
+    let compacted = compact_records(combined, now_unix);
+    write_spool_records_atomic(cache_dir, &compacted)?;
+    remove_regular_file_if_exists(&dpath)
 }
 
 /// Enforce `7d` max age, `200` max events, and `256 KiB` max total bytes,
@@ -290,38 +600,28 @@ pub fn write_spool_records_atomic(
     cache_dir: &Path,
     records: &[SpoolRecord],
 ) -> std::io::Result<()> {
-    let qpath = queue_path(cache_dir);
-    if records.is_empty() {
-        if let Ok(meta) = fs::symlink_metadata(&qpath)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = fs::remove_file(&qpath);
-        }
-        return Ok(());
-    }
-
-    let mut buf = Vec::new();
-    for rec in records {
-        if let Ok(bytes) = serde_json::to_vec(rec) {
-            buf.extend_from_slice(&bytes);
-            buf.push(b'\n');
-        }
-    }
-    write_private_file_atomic(cache_dir, TELEMETRY_QUEUE_FILENAME, &buf)
+    write_records_atomic_to(cache_dir, TELEMETRY_QUEUE_FILENAME, records)
 }
 
-/// Purge all or channel-scoped records from `telemetry-queue.jsonl` under `flock`.
+/// Purge all or channel-scoped records from `telemetry-queue.jsonl` (and any leftover
+/// `telemetry-queue.draining.jsonl`) under `telemetry-flush.lock` → `telemetry-spool.lock`.
 pub fn purge_spool_under_lock(cache_dir: &Path, scope: PurgeScope) -> std::io::Result<usize> {
     let qpath = queue_path(cache_dir);
-    if !qpath.exists() {
+    let dpath = draining_queue_path(cache_dir);
+    if !qpath.exists() && !dpath.exists() {
         return Ok(0);
     }
     ensure_private_dir_euid(cache_dir).map_err(|err| {
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
     })?;
-    let _lock = acquire_blocking_lock_with_fallback(&lock_path(cache_dir))?;
+    let _flush_lock = acquire_blocking_lock(&lock_path(cache_dir))?;
+    let _spool_lock = acquire_spool_lock(cache_dir)?;
 
-    let records = read_spool_records(&qpath);
+    ensure_not_symlink(&qpath)?;
+    ensure_not_symlink(&dpath)?;
+
+    let mut records = read_spool_records(&dpath);
+    records.extend(read_spool_records(&qpath));
     let before = records.len();
     let remaining: Vec<SpoolRecord> = match scope {
         PurgeScope::All => Vec::new(),
@@ -330,10 +630,23 @@ pub fn purge_spool_under_lock(cache_dir: &Path, scope: PurgeScope) -> std::io::R
     };
     let purged = before.saturating_sub(remaining.len());
     write_spool_records_atomic(cache_dir, &remaining)?;
+    remove_regular_file_if_exists(&dpath)?;
     Ok(purged)
 }
 
-fn acquire_blocking_lock_with_fallback(lock_file: &Path) -> std::io::Result<FlockGuard> {
+fn acquire_spool_lock(cache_dir: &Path) -> std::io::Result<SpoolLockGuard> {
+    if is_spool_lock_held_on_current_thread() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "telemetry spool lock already held on current thread",
+        ));
+    }
+    let flock = acquire_blocking_lock(&spool_lock_path(cache_dir))?;
+    IN_SPOOL_LOCK.with(|flag| flag.set(true));
+    Ok(SpoolLockGuard { _flock: flock })
+}
+
+fn acquire_blocking_lock(lock_file: &Path) -> std::io::Result<FlockGuard> {
     if let Ok(meta) = fs::symlink_metadata(lock_file)
         && meta.file_type().is_symlink()
     {
@@ -352,7 +665,13 @@ fn acquire_blocking_lock_with_fallback(lock_file: &Path) -> std::io::Result<Floc
         .truncate(false)
         .mode(0o600)
         .open(lock_file)?;
-    let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive);
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
     Ok(FlockGuard::from_locked_file(file))
 }
 
