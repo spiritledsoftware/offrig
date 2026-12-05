@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use offrig_protocol::{
-    GlobRuleSet, HoldCapOutcome, OomEvent, ProtocolError, ProtocolLimits, PtySpec, RunEvent,
-    RunSignalKind, RunStart, SyncEntryKind, WorkerSession,
+    GlobRuleSet, HoldCapOutcome, OomEvent, ProtocolError, ProtocolLimits, PtySpec, RunComplete,
+    RunEvent, RunOutput, RunSignalKind, RunStart, RunStdin, SyncEntryKind, WorkerSession,
 };
 use rustix::stdio::stdin as raw_stdin;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
@@ -1241,37 +1241,42 @@ pub async fn execute_run_core_with_timing(
     .await
     .map_err(early_err)?;
 
-    let cleanup_id = acquired.ephemeral_id.clone();
-    let sandbox_id = acquired.sandbox.id.clone();
-    let _ = sink
-        .sandbox_acquired(&acquired.sandbox, cleanup_id.is_some())
-        .await;
-    let use_local_lease_refresh = pool.is_none() || req.isolated;
-    let run_fut = execute_on_acquired_sandbox_core(
-        provider,
-        pool,
-        &rig_cfg,
-        &req,
-        &endpoint_fp,
-        &deps_plan,
-        acquired,
-        started,
-        git_cred_tx,
-        git_provider_override,
-        &mut input_rx,
-        timing,
-        sink,
-    );
-    let res = if use_local_lease_refresh {
-        crate::provider::run_with_lease_refresh(provider, &sandbox_id, req.quiet, run_fut).await
-    } else {
-        run_fut.await
+    // Ephemeral `--isolated` Sandboxes notify `sandbox_acquired` before `start_sandbox`
+    // inside `acquire_sandbox_for_run`; persistent Sandboxes notify here once acquired.
+    if !acquired.is_ephemeral() {
+        let _ = sink.sandbox_acquired(acquired.sandbox(), false).await;
+    }
+    let use_local_lease_refresh = pool.is_none() || acquired.is_ephemeral();
+    let res = {
+        let run_fut = execute_on_acquired_sandbox_core(
+            provider,
+            pool,
+            &rig_cfg,
+            &req,
+            &endpoint_fp,
+            &deps_plan,
+            &acquired,
+            started,
+            git_cred_tx,
+            git_provider_override,
+            &mut input_rx,
+            timing,
+            sink,
+        );
+        if use_local_lease_refresh {
+            crate::provider::run_with_lease_refresh(
+                provider,
+                acquired.sandbox_id(),
+                req.quiet,
+                run_fut,
+            )
+            .await
+        } else {
+            run_fut.await
+        }
     };
 
-    if let Some(iso_id) = cleanup_id {
-        let _ =
-            tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id)).await;
-    }
+    acquired.cleanup_ephemeral(provider).await;
 
     res.map_err(|mut core_err| {
         core_err.error = redact_err(core_err.error);
@@ -1506,11 +1511,105 @@ pub async fn execute_sync_pull_core_with_timing(
     }
 }
 
-struct AcquiredSandbox {
-    sandbox: SandboxInfo,
-    ephemeral_id: Option<SandboxId>,
-    needs_incremental_deps: bool,
-    is_newly_created: bool,
+/// Discriminated acquisition result for a **Run**'s **Sandbox**, making invalid flag
+/// combinations (such as a reused persistent Sandbox carrying an ephemeral cleanup ID or
+/// requiring initial incremental deps) unrepresentable and giving ephemeral `--isolated`
+/// Sandboxes one unambiguous cleanup owner.
+#[derive(Debug)]
+enum AcquiredSandbox {
+    ReusedPersistent {
+        sandbox: SandboxInfo,
+    },
+    NewPersistent {
+        sandbox: SandboxInfo,
+        needs_incremental_deps: bool,
+    },
+    IsolatedEphemeral {
+        sandbox: SandboxInfo,
+        needs_incremental_deps: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalDepsDecision {
+    Run,
+    Skip,
+    WarnLockfileDrift,
+}
+
+impl AcquiredSandbox {
+    fn isolated(sandbox: SandboxInfo, needs_incremental_deps: bool) -> Self {
+        Self::IsolatedEphemeral {
+            sandbox,
+            needs_incremental_deps,
+        }
+    }
+
+    fn sandbox(&self) -> &SandboxInfo {
+        match self {
+            Self::ReusedPersistent { sandbox }
+            | Self::NewPersistent { sandbox, .. }
+            | Self::IsolatedEphemeral { sandbox, .. } => sandbox,
+        }
+    }
+
+    fn sandbox_id(&self) -> &SandboxId {
+        &self.sandbox().id
+    }
+
+    fn is_ephemeral(&self) -> bool {
+        matches!(self, Self::IsolatedEphemeral { .. })
+    }
+
+    fn incremental_deps_decision(
+        &self,
+        session_applied_lock_hash: Option<&str>,
+        target_lock_hash: &str,
+        auto_update: bool,
+    ) -> IncrementalDepsDecision {
+        match self {
+            Self::NewPersistent {
+                needs_incremental_deps,
+                ..
+            }
+            | Self::IsolatedEphemeral {
+                needs_incremental_deps,
+                ..
+            } => {
+                if *needs_incremental_deps {
+                    IncrementalDepsDecision::Run
+                } else {
+                    IncrementalDepsDecision::Skip
+                }
+            }
+            Self::ReusedPersistent { sandbox } => {
+                let effective_applied =
+                    session_applied_lock_hash.or_else(|| sandbox.effective_lock_hash());
+                if effective_applied.is_some_and(|h| hash_prefix_matches(h, target_lock_hash)) {
+                    IncrementalDepsDecision::Skip
+                } else if auto_update {
+                    IncrementalDepsDecision::Run
+                } else {
+                    IncrementalDepsDecision::WarnLockfileDrift
+                }
+            }
+        }
+    }
+
+    /// Consume the acquired Sandbox handle and delete any owned ephemeral `--isolated`
+    /// Sandbox through the single cleanup path.
+    async fn cleanup_ephemeral(self, provider: &dyn Provider) {
+        match self {
+            Self::ReusedPersistent { .. } | Self::NewPersistent { .. } => {}
+            Self::IsolatedEphemeral { sandbox, .. } => {
+                let _ = tokio::time::timeout(
+                    ISOLATED_CLEANUP_TIMEOUT,
+                    provider.delete_sandbox(&sandbox.id),
+                )
+                .await;
+            }
+        }
+    }
 }
 
 /// Compute the [`offrig_protocol::RuntimePolicy`] pushed to `offrigd supervisor`.
@@ -1665,11 +1764,11 @@ async fn acquire_sandbox_for_run(
             },
         )
         .await?;
-        let iso_id = created.id.clone();
+        let acquired = AcquiredSandbox::isolated(created, parent.needs_incremental_deps);
         // Record the ephemeral Sandbox BEFORE `start_sandbox` so cancelling or timing out
         // while the Sandbox is starting can still clean it up cleanly, while preserving
         // the single `CreateSandbox` progress phase.
-        let _ = sink.sandbox_acquired(&created, true).await;
+        let _ = sink.sandbox_acquired(acquired.sandbox(), true).await;
         let start_and_complete: Result<(), OffrigError> = async {
             drive_with_phase_heartbeat(
                 sink,
@@ -1679,7 +1778,7 @@ async fn acquire_sandbox_for_run(
                 &mut next_hb_mult,
                 async {
                     provider
-                        .start_sandbox(&iso_id)
+                        .start_sandbox(acquired.sandbox_id())
                         .await
                         .map_err(OffrigError::from)
                 },
@@ -1694,17 +1793,10 @@ async fn acquire_sandbox_for_run(
         }
         .await;
         if let Err(err) = start_and_complete {
-            let _ =
-                tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&iso_id))
-                    .await;
+            acquired.cleanup_ephemeral(provider).await;
             return Err(err);
         }
-        return Ok(AcquiredSandbox {
-            sandbox: created,
-            ephemeral_id: Some(iso_id),
-            needs_incremental_deps: parent.needs_incremental_deps,
-            is_newly_created: true,
-        });
+        return Ok(acquired);
     }
 
     if let Some(p) = pool
@@ -1786,11 +1878,9 @@ async fn acquire_sandbox_for_run(
             },
         )
         .await?;
-        return Ok(AcquiredSandbox {
+        return Ok(AcquiredSandbox::NewPersistent {
             sandbox: created,
-            ephemeral_id: None,
             needs_incremental_deps: parent.needs_incremental_deps,
-            is_newly_created: true,
         });
     }
 
@@ -1858,12 +1948,7 @@ async fn acquire_sandbox_for_run(
             )
             .await?;
         }
-        return Ok(AcquiredSandbox {
-            sandbox: sb,
-            ephemeral_id: None,
-            needs_incremental_deps: false,
-            is_newly_created: false,
-        });
+        return Ok(AcquiredSandbox::ReusedPersistent { sandbox: sb });
     }
 
     let parent = store
@@ -1906,12 +1991,310 @@ async fn acquire_sandbox_for_run(
         },
     )
     .await?;
-    Ok(AcquiredSandbox {
+    Ok(AcquiredSandbox::NewPersistent {
         sandbox: created,
-        ephemeral_id: None,
         needs_incremental_deps: parent.needs_incremental_deps,
-        is_newly_created: true,
     })
+}
+
+/// Terminal outcome of an active **Run** loop, replacing independent mutable exit flags.
+#[derive(Debug)]
+enum RunTermination {
+    Completed {
+        complete: RunComplete,
+        live_oom_events: Vec<OomEvent>,
+        forwarded_interrupt: bool,
+    },
+    ForcedAbort {
+        exit_code: i32,
+        signal: i32,
+        live_oom_events: Vec<OomEvent>,
+    },
+    ClientDisconnected,
+    StreamError(OffrigError),
+    MissingCompleteFrame,
+}
+
+/// Wire skip reason recorded in [`WritebackStats::skipped_reason`] when Write-back is gated off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritebackSkipReason {
+    SignalAbort,
+    OomKilled,
+    RemoteSignal,
+    SignalInterrupt,
+    ReadOnly,
+}
+
+impl WritebackSkipReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SignalAbort => "signal_abort",
+            Self::OomKilled => "oom_killed",
+            Self::RemoteSignal => "remote_signal",
+            Self::SignalInterrupt => "signal_interrupt",
+            Self::ReadOnly => "read_only",
+        }
+    }
+}
+
+/// Non-termination inputs needed to evaluate post-Run **Write-back** gating (`ADR-0004`, `ADR-0014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WritebackGateContext {
+    has_pty: bool,
+    ro: bool,
+    has_pull_globs: bool,
+}
+
+/// Exhaustive Write-back action for a completed or force-aborted **Run**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritebackDecision {
+    Execute,
+    Skip(WritebackSkipReason),
+}
+
+/// Resolved post-loop disposition produced by the single exhaustive match on [`RunTermination`].
+#[derive(Debug)]
+enum PostRunOutcome {
+    Abort(OffrigError),
+    Complete {
+        exit_code: i32,
+        signal: Option<i32>,
+        peak_memory_bytes: Option<u64>,
+        cpu_ms: Option<u64>,
+        oom_events: Vec<OomEvent>,
+        newly_discovered_oom_events: Vec<OomEvent>,
+        writeback: WritebackDecision,
+    },
+}
+
+/// Owns active-Run tunnel leases and unpooled `WorkerSession` lifecycle so every exit
+/// path executes cleanup in strict order (tunnels released before any unpooled shutdown).
+struct RunSessionCleanup {
+    session: Arc<WorkerSession>,
+    pooled_slot: Option<Arc<PooledSlot>>,
+    tunnel_leases: Option<TunnelLeaseSet>,
+}
+
+impl RunSessionCleanup {
+    fn new(session: Arc<WorkerSession>, pooled_slot: Option<Arc<PooledSlot>>) -> Self {
+        Self {
+            session,
+            pooled_slot,
+            tunnel_leases: None,
+        }
+    }
+
+    fn set_tunnel_leases(&mut self, leases: TunnelLeaseSet) {
+        self.tunnel_leases = Some(leases);
+    }
+
+    async fn release_tunnels(&mut self) {
+        if let Some(leases) = self.tunnel_leases.take() {
+            leases.release().await;
+        }
+    }
+
+    async fn finish(mut self) {
+        self.release_tunnels().await;
+        if self.pooled_slot.is_none() {
+            let _ = self.session.shutdown().await;
+        }
+    }
+}
+
+fn forced_abort_exit(signal: RunSignalKind) -> (i32, i32) {
+    match signal {
+        RunSignalKind::Int => (130, 2),
+        RunSignalKind::Term => (143, 15),
+        _ => (137, 9),
+    }
+}
+
+/// Merge live-streamed OOM events with final events reported in `RunComplete`, returning
+/// `(deduplicated_all, newly_discovered_to_emit)`.
+fn merge_oom_events(
+    live_oom_events: Vec<OomEvent>,
+    complete_oom_events: Vec<OomEvent>,
+) -> (Vec<OomEvent>, Vec<OomEvent>) {
+    let mut merged = live_oom_events;
+    let mut newly_discovered = Vec::new();
+    for ev in complete_oom_events {
+        let already_seen = merged.iter().any(|seen| {
+            seen.pid == ev.pid && seen.signal == ev.signal && seen.timestamp == ev.timestamp
+        });
+        if !already_seen {
+            newly_discovered.push(ev.clone());
+            merged.push(ev);
+        }
+    }
+    (merged, newly_discovered)
+}
+
+/// Resolve OOM event deduplication, error mapping, and exhaustive **Write-back** gating
+/// from a single [`RunTermination`] outcome (`ADR-0004`, `ADR-0014`).
+fn evaluate_run_termination(
+    termination: RunTermination,
+    ctx: WritebackGateContext,
+) -> PostRunOutcome {
+    match termination {
+        RunTermination::StreamError(err) => PostRunOutcome::Abort(err),
+        RunTermination::ClientDisconnected => PostRunOutcome::Abort(OffrigError::Sync(
+            "client disconnected during active Run".to_string(),
+        )),
+        RunTermination::MissingCompleteFrame => {
+            PostRunOutcome::Abort(OffrigError::Protocol(ProtocolError::InvalidFrame(
+                "Worker closed Run substream without RunComplete".to_string(),
+            )))
+        }
+        RunTermination::ForcedAbort {
+            exit_code,
+            signal,
+            live_oom_events,
+        } => PostRunOutcome::Complete {
+            exit_code,
+            signal: Some(signal),
+            peak_memory_bytes: None,
+            cpu_ms: None,
+            oom_events: live_oom_events,
+            newly_discovered_oom_events: Vec::new(),
+            writeback: WritebackDecision::Skip(WritebackSkipReason::SignalAbort),
+        },
+        RunTermination::Completed {
+            complete,
+            live_oom_events,
+            forwarded_interrupt,
+        } => {
+            let (oom_events, newly_discovered_oom_events) =
+                merge_oom_events(live_oom_events, complete.oom_events);
+            // Post-Run smart Write-back evaluation: OOM interventions MUST take precedence over
+            // generic `remote_signal` so callers see `skipped_reason = "oom_killed"` (`ADR-0014`).
+            let writeback = if !oom_events.is_empty() {
+                WritebackDecision::Skip(WritebackSkipReason::OomKilled)
+            } else if complete.signal.is_some() {
+                WritebackDecision::Skip(WritebackSkipReason::RemoteSignal)
+            } else if !ctx.has_pty && forwarded_interrupt && complete.exit_code != 0 {
+                WritebackDecision::Skip(WritebackSkipReason::SignalInterrupt)
+            } else if ctx.ro && !ctx.has_pull_globs {
+                WritebackDecision::Skip(WritebackSkipReason::ReadOnly)
+            } else {
+                WritebackDecision::Execute
+            };
+            PostRunOutcome::Complete {
+                exit_code: complete.exit_code,
+                signal: complete.signal,
+                peak_memory_bytes: complete.peak_memory_bytes,
+                cpu_ms: complete.cpu_ms,
+                oom_events,
+                newly_discovered_oom_events,
+                writeback,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_active_run_loop(
+    session: &WorkerSession,
+    run_id: u64,
+    mut run_stdin: RunStdin,
+    mut run_output: RunOutput,
+    input_rx: &mut mpsc::Receiver<RunInputControl>,
+    has_pty: bool,
+    capture_streams: bool,
+    sandbox_name: &str,
+    captured_stdout: &mut Vec<u8>,
+    captured_stderr: &mut Vec<u8>,
+    sink: &mut dyn ExecutionSink,
+) -> RunTermination {
+    let mut live_oom_events: Vec<OomEvent> = Vec::new();
+    let mut forwarded_interrupt = false;
+    let mut input_closed = false;
+
+    loop {
+        tokio::select! {
+            ev = run_output.next_event() => {
+                match ev {
+                    Ok(Some(RunEvent::Stdout(bytes))) => {
+                        if capture_streams {
+                            captured_stdout.extend_from_slice(&bytes);
+                        }
+                        if let Err(err) = sink.stdout(&bytes).await {
+                            break RunTermination::StreamError(err);
+                        }
+                    }
+                    Ok(Some(RunEvent::Stderr(bytes))) => {
+                        if capture_streams {
+                            captured_stderr.extend_from_slice(&bytes);
+                        }
+                        if let Err(err) = sink.stderr(&bytes).await {
+                            break RunTermination::StreamError(err);
+                        }
+                    }
+                    Ok(Some(RunEvent::OomEvent(oom))) => {
+                        if let Err(err) = sink.oom_event(sandbox_name, &oom).await {
+                            break RunTermination::StreamError(err);
+                        }
+                        live_oom_events.push(oom);
+                    }
+                    Ok(Some(RunEvent::Complete(complete))) => {
+                        break RunTermination::Completed {
+                            complete,
+                            live_oom_events,
+                            forwarded_interrupt,
+                        };
+                    }
+                    Ok(None) => break RunTermination::MissingCompleteFrame,
+                    Err(err) => break RunTermination::StreamError(err.into()),
+                }
+            }
+            maybe_ctl = input_rx.recv(), if !input_closed => {
+                match maybe_ctl {
+                    Some(RunInputControl::Stdin(chunk)) => {
+                        let _ = run_stdin.write(&chunk).await;
+                    }
+                    Some(RunInputControl::StdinEof) => {
+                        if !has_pty {
+                            let _ = run_stdin.close().await;
+                        }
+                    }
+                    Some(RunInputControl::ResizePty { cols, rows }) => {
+                        let _ = session.resize_pty(run_id, cols, rows).await;
+                    }
+                    Some(RunInputControl::Signal { signal, forced_abort }) => {
+                        if forced_abort {
+                            let _ = tokio::time::timeout(
+                                FORCE_KILL_TIMEOUT,
+                                session.send_signal(run_id, RunSignalKind::Kill),
+                            )
+                            .await;
+                            let (exit_code, sig_num) = forced_abort_exit(signal);
+                            break RunTermination::ForcedAbort {
+                                exit_code,
+                                signal: sig_num,
+                                live_oom_events,
+                            };
+                        } else {
+                            if matches!(signal, RunSignalKind::Int | RunSignalKind::Term) {
+                                forwarded_interrupt = true;
+                            }
+                            let _ = session.send_signal(run_id, signal).await;
+                        }
+                    }
+                    Some(RunInputControl::ClientDisconnected) => {
+                        let _ = tokio::time::timeout(
+                            FORCE_KILL_TIMEOUT,
+                            session.send_signal(run_id, RunSignalKind::Kill),
+                        )
+                        .await;
+                        break RunTermination::ClientDisconnected;
+                    }
+                    None => {
+                        input_closed = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct PreRunSetup {
@@ -2023,7 +2406,7 @@ async fn execute_on_acquired_sandbox_core(
     req: &DaemonRunRequest,
     endpoint_fp: &str,
     deps_plan: &DepsPlan,
-    acquired: AcquiredSandbox,
+    acquired: &AcquiredSandbox,
     started: Instant,
     git_cred_tx: Option<GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
@@ -2031,7 +2414,7 @@ async fn execute_on_acquired_sandbox_core(
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
-    let sandbox = acquired.sandbox.clone();
+    let sandbox = acquired.sandbox();
     let sandbox_name = sandbox.name.clone();
 
     let sync_engine = build_sync_engine(
@@ -2054,7 +2437,7 @@ async fn execute_on_acquired_sandbox_core(
         })
     })?;
 
-    let slot: Option<Arc<PooledSlot>> = match (&pool, req.isolated) {
+    let slot: Option<Arc<PooledSlot>> = match (&pool, acquired.is_ephemeral()) {
         (Some(p), false) => {
             let slot = p
                 .get_or_create_slot(
@@ -2086,7 +2469,7 @@ async fn execute_on_acquired_sandbox_core(
         &sync_engine,
         req,
         deps_plan,
-        &acquired,
+        acquired,
         git_cred_tx.as_ref(),
         git_provider_override,
         timing,
@@ -2140,7 +2523,7 @@ async fn execute_on_acquired_sandbox_core(
         && !run_env.iter().any(|(k, _)| k == "COMPOSE_PROJECT_NAME")
     {
         let short_wt = &req.layout.worktree_hash[..req.layout.worktree_hash.len().min(12)];
-        let compose_project = if req.isolated {
+        let compose_project = if acquired.is_ephemeral() {
             let iso_hash = blake3::hash(sandbox.id.0.as_bytes()).to_hex();
             format!("offrig-{short_wt}-{}", &iso_hash[..8])
         } else {
@@ -2149,9 +2532,11 @@ async fn execute_on_acquired_sandbox_core(
         run_env.push(("COMPOSE_PROJECT_NAME".to_string(), compose_project));
     }
 
-    let mut tunnel_leases: Option<TunnelLeaseSet> =
+    let mut cleanup = RunSessionCleanup::new(Arc::clone(&session), slot.clone());
+
+    let run_result: Result<RunExecutionResult, Box<CoreRunError>> = async {
         if !req.forward_ports.is_empty() || !req.reverse_ports.is_empty() {
-            match tunnels
+            let leases = tunnels
                 .acquire_leases(
                     sandbox_key.clone(),
                     Arc::clone(&session),
@@ -2159,374 +2544,217 @@ async fn execute_on_acquired_sandbox_core(
                     &req.reverse_ports,
                 )
                 .await
-            {
-                Ok(leases) => Some(leases),
-                Err(err) => {
-                    if slot.is_none() {
-                        let _ = session.shutdown().await;
-                    }
-                    return Err(fail_with(err, &[], &[], None, None));
-                }
+                .map_err(|err| fail_with(err, &[], &[], None, None))?;
+            cleanup.set_tunnel_leases(leases);
+        }
+
+        // Allocate a unique `run_id` and register the daemon git-credential route BEFORE
+        // starting the remote command so early `git credential fill` callbacks never race.
+        let allocated_run_id = pool.as_ref().map(|p| p.allocate_run_id()).unwrap_or(0);
+        let _git_route_guard = match (&pool, &slot, &git_cred_tx) {
+            (Some(p), Some(_), Some(tx)) if allocated_run_id != 0 => {
+                Some(p.git_bridge().register_run(allocated_run_id, tx.clone()))
             }
-        } else {
-            None
+            _ => None,
         };
 
-    // Allocate a unique `run_id` and register the daemon git-credential route BEFORE
-    // starting the remote command so early `git credential fill` callbacks never race.
-    let allocated_run_id = pool.as_ref().map(|p| p.allocate_run_id()).unwrap_or(0);
-    let _git_route_guard = match (&pool, &slot, &git_cred_tx) {
-        (Some(p), Some(_), Some(tx)) if allocated_run_id != 0 => {
-            Some(p.git_bridge().register_run(allocated_run_id, tx.clone()))
-        }
-        _ => None,
-    };
+        let secrets_wire: Vec<(String, String)> = req
+            .secrets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.expose().to_string()))
+            .collect();
+        let git_credentials_enabled = !req.config.git.credential_hosts.is_empty();
 
-    let secrets_wire: Vec<(String, String)> = req
-        .secrets
-        .iter()
-        .map(|(k, v)| (k.clone(), v.expose().to_string()))
-        .collect();
-    let git_credentials_enabled = !req.config.git.credential_hosts.is_empty();
+        let run = session
+            .start_run(RunStart {
+                run_id: allocated_run_id,
+                argv: req.cmd.clone(),
+                cwd: req.layout.relative_cwd.clone(),
+                env: run_env,
+                secrets: secrets_wire,
+                git_credentials_enabled,
+                stdin_closed: req.stdin_closed,
+                pty: req.pty,
+            })
+            .await
+            .map_err(|err| fail_with(err.into(), &[], &[], None, None))?;
+        let run_id = run.run_id();
+        sink.run_started(run_id, &sandbox_name)
+            .await
+            .map_err(|err| fail_with(err, &[], &[], None, None))?;
 
-    let run = match session
-        .start_run(RunStart {
-            run_id: allocated_run_id,
-            argv: req.cmd.clone(),
-            cwd: req.layout.relative_cwd.clone(),
-            env: run_env,
-            secrets: secrets_wire,
-            git_credentials_enabled,
-            stdin_closed: req.stdin_closed,
-            pty: req.pty,
-        })
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            if let Some(leases) = tunnel_leases.take() {
-                leases.release().await;
-            }
-            if slot.is_none() {
-                let _ = session.shutdown().await;
-            }
-            return Err(fail_with(err.into(), &[], &[], None, None));
-        }
-    };
-    let run_id = run.run_id();
-    if let Err(err) = sink.run_started(run_id, &sandbox_name).await {
-        if let Some(leases) = tunnel_leases.take() {
-            leases.release().await;
-        }
-        if slot.is_none() {
-            let _ = session.shutdown().await;
-        }
-        return Err(fail_with(err, &[], &[], None, None));
-    }
+        let (run_stdin, run_output) = run.split();
+        let mut captured_stdout = Vec::new();
+        let mut captured_stderr = Vec::new();
 
-    let (mut run_stdin, mut run_output) = run.split();
-    let mut captured_stdout = Vec::new();
-    let mut captured_stderr = Vec::new();
-    let mut live_oom_events: Vec<OomEvent> = Vec::new();
-    let mut forced_exit: Option<(i32, i32)> = None;
-    let mut received_forwarded_interrupt = false;
-    let mut client_disconnected = false;
-    let mut complete_frame = None;
-    let mut stream_err: Option<OffrigError> = None;
+        let termination = drive_active_run_loop(
+            &session,
+            run_id,
+            run_stdin,
+            run_output,
+            input_rx,
+            req.pty.is_some(),
+            req.capture_streams,
+            &sandbox_name,
+            &mut captured_stdout,
+            &mut captured_stderr,
+            sink,
+        )
+        .await;
 
-    loop {
-        tokio::select! {
-            ev = run_output.next_event() => {
-                match ev {
-                    Ok(Some(RunEvent::Stdout(bytes))) => {
-                        if req.capture_streams {
-                            captured_stdout.extend_from_slice(&bytes);
-                        }
-                        if let Err(err) = sink.stdout(&bytes).await {
-                            stream_err = Some(err);
-                            break;
-                        }
-                    }
-                    Ok(Some(RunEvent::Stderr(bytes))) => {
-                        if req.capture_streams {
-                            captured_stderr.extend_from_slice(&bytes);
-                        }
-                        if let Err(err) = sink.stderr(&bytes).await {
-                            stream_err = Some(err);
-                            break;
-                        }
-                    }
-                    Ok(Some(RunEvent::OomEvent(oom))) => {
-                        if let Err(err) = sink.oom_event(&sandbox_name, &oom).await {
-                            stream_err = Some(err);
-                            break;
-                        }
-                        live_oom_events.push(oom);
-                    }
-                    Ok(Some(RunEvent::Complete(c))) => {
-                        complete_frame = Some(c);
-                        break;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        stream_err = Some(err.into());
-                        break;
-                    }
-                }
-            }
-            maybe_ctl = input_rx.recv() => {
-                match maybe_ctl {
-                    Some(RunInputControl::Stdin(chunk)) => {
-                        let _ = run_stdin.write(&chunk).await;
-                    }
-                    Some(RunInputControl::StdinEof) => {
-                        if req.pty.is_none() {
-                            let _ = run_stdin.close().await;
-                        }
-                    }
-                    Some(RunInputControl::ResizePty { cols, rows }) => {
-                        let _ = session.resize_pty(run_id, cols, rows).await;
-                    }
-                    Some(RunInputControl::Signal { signal, forced_abort }) => {
-                        if forced_abort {
-                            let _ = tokio::time::timeout(
-                                FORCE_KILL_TIMEOUT,
-                                session.send_signal(run_id, RunSignalKind::Kill),
-                            )
-                            .await;
-                            let (code, sig_num) = match signal {
-                                RunSignalKind::Int => (130, 2),
-                                RunSignalKind::Term => (143, 15),
-                                _ => (137, 9),
-                            };
-                            forced_exit = Some((code, sig_num));
-                            break;
-                        } else {
-                            if req.pty.is_none()
-                                && matches!(signal, RunSignalKind::Int | RunSignalKind::Term)
-                            {
-                                received_forwarded_interrupt = true;
-                            }
-                            let _ = session.send_signal(run_id, signal).await;
-                        }
-                    }
-                    Some(RunInputControl::ClientDisconnected) => {
-                        let _ = tokio::time::timeout(
-                            FORCE_KILL_TIMEOUT,
-                            session.send_signal(run_id, RunSignalKind::Kill),
-                        )
-                        .await;
-                        client_disconnected = true;
-                        break;
-                    }
-                    None => {}
-                }
-            }
-        }
-    }
+        // Release tunnel leases as soon as the active Run finishes (before Write-back or
+        // unpooled session shutdown).
+        cleanup.release_tunnels().await;
 
-    if let Some(leases) = tunnel_leases.take() {
-        leases.release().await;
-    }
+        let gate_ctx = WritebackGateContext {
+            has_pty: req.pty.is_some(),
+            ro: req.ro,
+            has_pull_globs: !req.pull_globs.is_empty(),
+        };
 
-    if let Some(err) = stream_err {
-        if slot.is_none() {
-            let _ = session.shutdown().await;
-        }
-        return Err(fail_with(
-            err,
-            &captured_stdout,
-            &captured_stderr,
-            None,
-            None,
-        ));
-    }
-
-    if client_disconnected {
-        if slot.is_none() {
-            let _ = session.shutdown().await;
-        }
-        return Err(fail_with(
-            OffrigError::Sync("client disconnected during active Run".to_string()),
-            &captured_stdout,
-            &captured_stderr,
-            None,
-            None,
-        ));
-    }
-
-    let (exit_code, sig_num, peak_memory_bytes, cpu_ms, complete_oom_events) =
-        if let Some((code, sig)) = forced_exit {
-            (code, Some(sig), None, None, Vec::new())
-        } else if let Some(c) = complete_frame {
-            (
-                c.exit_code,
-                c.signal,
-                c.peak_memory_bytes,
-                c.cpu_ms,
-                c.oom_events,
-            )
-        } else {
-            if slot.is_none() {
-                let _ = session.shutdown().await;
-            }
-            return Err(fail_with(
-                OffrigError::Protocol(ProtocolError::InvalidFrame(
-                    "Worker closed Run substream without RunComplete".to_string(),
-                )),
+        match evaluate_run_termination(termination, gate_ctx) {
+            PostRunOutcome::Abort(err) => Err(fail_with(
+                err,
                 &captured_stdout,
                 &captured_stderr,
                 None,
                 None,
-            ));
-        };
-
-    // Merge live-streamed OOM events with any final events reported in `RunComplete`.
-    let mut oom_events = live_oom_events;
-    for ev in complete_oom_events {
-        let already_seen = oom_events.iter().any(|seen| {
-            seen.pid == ev.pid && seen.signal == ev.signal && seen.timestamp == ev.timestamp
-        });
-        if !already_seen {
-            let _ = sink.oom_event(&sandbox_name, &ev).await;
-            oom_events.push(ev);
-        }
-    }
-
-    // Post-Run smart Write-back evaluation: OOM interventions MUST take precedence over
-    // generic `remote_signal` so callers see `skipped_reason = "oom_killed"` (`ADR-0014`).
-    let skip_reason: Option<&'static str> = if forced_exit.is_some() {
-        Some("signal_abort")
-    } else if !oom_events.is_empty() {
-        Some("oom_killed")
-    } else if sig_num.is_some() {
-        Some("remote_signal")
-    } else if req.pty.is_none() && received_forwarded_interrupt && exit_code != 0 {
-        Some("signal_interrupt")
-    } else if req.ro && req.pull_globs.is_empty() {
-        Some("read_only")
-    } else {
-        None
-    };
-
-    let writeback_stats = if let Some(reason) = skip_reason {
-        let stats = skipped_writeback_stats(req.conflict_policy, reason, Some(exit_code));
-        sink.writeback_complete(&sandbox_name, &stats)
-            .await
-            .map_err(|e| {
-                fail_with(
-                    e,
-                    &captured_stdout,
-                    &captured_stderr,
-                    Some(stats.clone()),
-                    Some(exit_code),
-                )
-            })?;
-        Some(stats)
-    } else {
-        let wb_opts = WritebackOptions {
-            ro: req.ro,
-            pull_globs: req.pull_globs.clone(),
-            conflict_policy: req.conflict_policy,
-            remote_only: req.config.sync.remote_only.clone(),
-            sync_include: req.config.sync.include.clone(),
-            remote_exit_code: Some(exit_code),
-        };
-        let _sync_gate = match &slot {
-            Some(s) => Some(s.lock_sync_gate().await),
-            None => None,
-        };
-        let wb_res = sync_engine
-            .apply_writeback(
-                &session,
-                &req.layout.root,
-                &wb_opts,
-                pre_run_manifest.as_ref(),
-            )
-            .await;
-        match wb_res {
-            Ok(WritebackOutcome::Completed {
-                stats,
-                new_remote_digest,
-            }) => {
-                if let (Some(s), Some(d)) = (&slot, new_remote_digest) {
-                    s.set_remote_manifest_digest(Some(d)).await;
+            )),
+            PostRunOutcome::Complete {
+                exit_code,
+                signal: sig_num,
+                peak_memory_bytes,
+                cpu_ms,
+                oom_events,
+                newly_discovered_oom_events,
+                writeback,
+            } => {
+                for ev in &newly_discovered_oom_events {
+                    let _ = sink.oom_event(&sandbox_name, ev).await;
                 }
-                sink.writeback_complete(&sandbox_name, &stats)
-                    .await
-                    .map_err(|e| {
-                        fail_with(
-                            e,
-                            &captured_stdout,
-                            &captured_stderr,
-                            Some(stats.clone()),
+
+                let writeback_stats = match writeback {
+                    WritebackDecision::Skip(reason) => {
+                        let stats = skipped_writeback_stats(
+                            req.conflict_policy,
+                            reason.as_str(),
                             Some(exit_code),
-                        )
-                    })?;
-                Some(stats)
-            }
-            Ok(WritebackOutcome::Conflict { stats, error }) => {
-                let _ = sink.writeback_complete(&sandbox_name, &stats).await;
-                if slot.is_none() {
-                    let _ = session.shutdown().await;
-                }
-                return Err(fail_with(
-                    error,
-                    &captured_stdout,
-                    &captured_stderr,
-                    Some(stats),
-                    Some(exit_code),
-                ));
-            }
-            Err(err) => {
-                if slot.is_none() {
-                    let _ = session.shutdown().await;
-                }
-                return Err(fail_with(
-                    err,
-                    &captured_stdout,
-                    &captured_stderr,
-                    None,
-                    Some(exit_code),
-                ));
+                        );
+                        sink.writeback_complete(&sandbox_name, &stats)
+                            .await
+                            .map_err(|e| {
+                                fail_with(
+                                    e,
+                                    &captured_stdout,
+                                    &captured_stderr,
+                                    Some(stats.clone()),
+                                    Some(exit_code),
+                                )
+                            })?;
+                        Some(stats)
+                    }
+                    WritebackDecision::Execute => {
+                        let wb_opts = WritebackOptions {
+                            ro: req.ro,
+                            pull_globs: req.pull_globs.clone(),
+                            conflict_policy: req.conflict_policy,
+                            remote_only: req.config.sync.remote_only.clone(),
+                            sync_include: req.config.sync.include.clone(),
+                            remote_exit_code: Some(exit_code),
+                        };
+                        let _sync_gate = match &slot {
+                            Some(s) => Some(s.lock_sync_gate().await),
+                            None => None,
+                        };
+                        let wb_res = sync_engine
+                            .apply_writeback(
+                                &session,
+                                &req.layout.root,
+                                &wb_opts,
+                                pre_run_manifest.as_ref(),
+                            )
+                            .await
+                            .map_err(|err| {
+                                fail_with(
+                                    err,
+                                    &captured_stdout,
+                                    &captured_stderr,
+                                    None,
+                                    Some(exit_code),
+                                )
+                            })?;
+                        match wb_res {
+                            WritebackOutcome::Completed {
+                                stats,
+                                new_remote_digest,
+                            } => {
+                                if let (Some(s), Some(d)) = (&slot, new_remote_digest) {
+                                    s.set_remote_manifest_digest(Some(d)).await;
+                                }
+                                sink.writeback_complete(&sandbox_name, &stats)
+                                    .await
+                                    .map_err(|e| {
+                                        fail_with(
+                                            e,
+                                            &captured_stdout,
+                                            &captured_stderr,
+                                            Some(stats.clone()),
+                                            Some(exit_code),
+                                        )
+                                    })?;
+                                Some(stats)
+                            }
+                            WritebackOutcome::Conflict { stats, error } => {
+                                let _ = sink.writeback_complete(&sandbox_name, &stats).await;
+                                Err(fail_with(
+                                    error,
+                                    &captured_stdout,
+                                    &captured_stderr,
+                                    Some(stats),
+                                    Some(exit_code),
+                                ))?
+                            }
+                        }
+                    }
+                };
+
+                let duration_ms = elapsed_ms(started);
+                let report = RunReport {
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    exit_code,
+                    signal: sig_num,
+                    duration_ms,
+                    rig: req.rig.clone(),
+                    sandbox: Some(sandbox_name.clone()),
+                    sync: sync_stats.clone(),
+                    writeback: writeback_stats,
+                    stdout: req
+                        .capture_streams
+                        .then(|| String::from_utf8_lossy(&captured_stdout).into_owned()),
+                    stderr: req
+                        .capture_streams
+                        .then(|| String::from_utf8_lossy(&captured_stderr).into_owned()),
+                    telemetry: RunTelemetry {
+                        peak_memory_bytes,
+                        cpu_ms,
+                        oom_events,
+                        estimated_cost_usd: None,
+                    },
+                    error: None,
+                };
+
+                let exit_u8 = u8::try_from(exit_code).unwrap_or(1);
+                Ok(RunExecutionResult {
+                    exit_code: exit_u8,
+                    report,
+                })
             }
         }
-    };
-
-    if slot.is_none() {
-        let _ = session.shutdown().await;
     }
+    .await;
 
-    let duration_ms = elapsed_ms(started);
-    let report = RunReport {
-        schema_version: TELEMETRY_SCHEMA_VERSION,
-        exit_code,
-        signal: sig_num,
-        duration_ms,
-        rig: req.rig.clone(),
-        sandbox: Some(sandbox_name),
-        sync: sync_stats,
-        writeback: writeback_stats,
-        stdout: req
-            .capture_streams
-            .then(|| String::from_utf8_lossy(&captured_stdout).into_owned()),
-        stderr: req
-            .capture_streams
-            .then(|| String::from_utf8_lossy(&captured_stderr).into_owned()),
-        telemetry: RunTelemetry {
-            peak_memory_bytes,
-            cpu_ms,
-            oom_events,
-            estimated_cost_usd: None,
-        },
-        error: None,
-    };
-
-    let exit_u8 = u8::try_from(exit_code).unwrap_or(1);
-    Ok(RunExecutionResult {
-        exit_code: exit_u8,
-        report,
-    })
+    cleanup.finish().await;
+    run_result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2574,7 +2802,7 @@ async fn perform_pre_run_setup(
                 None,
                 timing.grace,
                 timing.heartbeat,
-                s.get_or_connect(provider, &acquired.sandbox.id),
+                s.get_or_connect(provider, acquired.sandbox_id()),
             )
             .await?
         };
@@ -2582,7 +2810,7 @@ async fn perform_pre_run_setup(
         (sess, reused, mgr, s.sandbox_key())
     } else {
         let local_tunnels = TunnelManager::new();
-        let sb_key = format!("{}:{}:{}", req.rig, endpoint_fp, acquired.sandbox.id.0);
+        let sb_key = format!("{}:{}:{}", req.rig, endpoint_fp, acquired.sandbox_id().0);
         let non_interactive = req.quiet || req.pty.is_none();
         let git_prov: Arc<dyn GitCredentialProvider> = if let Some(tx) = git_cred_tx {
             ChannelGitCredentialProvider::new(tx.clone())
@@ -2602,7 +2830,7 @@ async fn perform_pre_run_setup(
             None,
             timing.grace,
             timing.heartbeat,
-            connect_worker_session_with_handler(provider, &acquired.sandbox.id, handler),
+            connect_worker_session_with_handler(provider, acquired.sandbox_id(), handler),
         )
         .await?;
         (sess, false, local_tunnels, sb_key)
@@ -2612,7 +2840,7 @@ async fn perform_pre_run_setup(
         &req.config,
         rig_cfg,
         provider,
-        pool.is_some() && !req.isolated,
+        pool.is_some() && !acquired.is_ephemeral(),
     );
 
     let first_attempt = run_pre_command_sync_and_deps(
@@ -2633,15 +2861,18 @@ async fn perform_pre_run_setup(
 
     let sync_stats = match first_attempt {
         Ok(stats) => stats,
-        Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
-            if let Some(ref s) = slot {
+        Err(err) => {
+            if was_reused
+                && is_reconnectable_transport_error(&err)
+                && let Some(ref s) = slot
+            {
                 session = run_phase_with_heartbeat(
                     &mut ExecutionProgressSink(sink),
                     ProgressPhase::BootstrapWorker,
                     None,
                     timing.grace,
                     timing.heartbeat,
-                    s.reconnect_after_transport_error(provider, &acquired.sandbox.id, &session),
+                    s.reconnect_after_transport_error(provider, acquired.sandbox_id(), &session),
                 )
                 .await?;
                 run_pre_command_sync_and_deps(
@@ -2660,10 +2891,12 @@ async fn perform_pre_run_setup(
                 )
                 .await?
             } else {
+                if slot.is_none() {
+                    let _ = session.shutdown().await;
+                }
                 return Err(err);
             }
         }
-        Err(err) => return Err(err),
     };
 
     let pre_run_manifest = local_manifest.as_ref().map(|m| m.to_entry_map());
@@ -2696,7 +2929,7 @@ async fn run_pre_command_sync_and_deps(
     // Push current dynamic lifecycle + memory-guard policy onto existing/reused Sandboxes (`ADR-0014`).
     session.configure_runtime(runtime_policy.clone()).await?;
 
-    let sandbox_name = &acquired.sandbox.name;
+    let sandbox_name = &acquired.sandbox().name;
     let (known_ws_digest, known_git_digest) = match slot {
         Some(s) => s.known_remote_digests().await,
         None => (None, None),
@@ -2772,32 +3005,22 @@ async fn run_pre_command_sync_and_deps(
         ..
     } = deps_plan
     {
-        let should_run_incremental = if acquired.needs_incremental_deps {
-            true
-        } else if !acquired.is_newly_created {
-            let effective_applied = session
-                .server_hello()
-                .applied_lock_hash
-                .as_deref()
-                .or_else(|| acquired.sandbox.effective_lock_hash());
-            if !effective_applied.is_some_and(|h| hash_prefix_matches(h, target_lock_hash.as_str()))
-            {
-                if req.config.deps.auto_update {
-                    true
-                } else {
-                    sink.warning(format!(
-                        "lockfile changed since Sandbox `{sandbox_name}` was prepared; \
-                         reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
-                         or run `offrig sandbox reset`)."
-                    ))
-                    .await?;
-                    false
-                }
-            } else {
+        let should_run_incremental = match acquired.incremental_deps_decision(
+            session.server_hello().applied_lock_hash.as_deref(),
+            target_lock_hash.as_str(),
+            req.config.deps.auto_update,
+        ) {
+            IncrementalDepsDecision::Run => true,
+            IncrementalDepsDecision::Skip => false,
+            IncrementalDepsDecision::WarnLockfileDrift => {
+                sink.warning(format!(
+                    "lockfile changed since Sandbox `{sandbox_name}` was prepared; \
+                     reusing it intact (set `[deps] auto_update = true`, run `offrig snap build deps`, \
+                     or run `offrig sandbox reset`)."
+                ))
+                .await?;
                 false
             }
-        } else {
-            false
         };
 
         if should_run_incremental {
@@ -3987,5 +4210,1800 @@ mod tests {
         let json_stream =
             LocalTerminalSink::new(Some(JsonMode::Stream), "local", &[], true, false, None);
         assert!(!json_stream.should_emit_progress());
+    }
+
+    fn test_sandbox_info(id: &str, kind: SandboxKind, lock_hash: &str) -> SandboxInfo {
+        SandboxInfo {
+            id: SandboxId(id.to_string()),
+            name: format!("offrig-{id}"),
+            kind,
+            state: SandboxState::Running,
+            worktree_hash: "wt-hash-1234567890".to_string(),
+            worktree_path: Some("/tmp/wt".to_string()),
+            repo_id: Some("repo-1".to_string()),
+            env_hash: "env-hash".to_string(),
+            lock_hash: lock_hash.to_string(),
+            applied_lock_hash: None,
+            image: Some("offrig-base".to_string()),
+            image_id: Some("snap-base".to_string()),
+            arch: Some(crate::provider::TargetArch::X86_64),
+            created_at: None,
+            resources: ResourceSpec::default(),
+            docker_mode: crate::config::DockerMode::Off,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    struct CleanupRecordingProvider {
+        deleted_sandboxes: std::sync::Mutex<Vec<SandboxId>>,
+    }
+
+    impl CleanupRecordingProvider {
+        fn new() -> Self {
+            Self {
+                deleted_sandboxes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn deleted(&self) -> Vec<SandboxId> {
+            self.deleted_sandboxes.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for CleanupRecordingProvider {
+        async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
+            Ok(RigCapabilities {
+                arch: crate::provider::TargetArch::X86_64,
+                runtime_kind: crate::provider::ContainerRuntimeKind::Docker,
+                runtime_version: Some("mock".to_string()),
+                rootless: Some(false),
+                max_cpu: None,
+                max_memory_mib: None,
+                max_disk_mib: None,
+                supports_resize: true,
+                supports_live_snapshot: true,
+                supports_shared_snapshots: true,
+                supports_dind: false,
+                supports_host_docker: false,
+            })
+        }
+
+        async fn lookup_base_snapshot(
+            &self,
+            _spec: &crate::provider::BaseSnapshotSpec,
+        ) -> Result<Option<SnapshotRef>, ProviderError> {
+            Ok(None)
+        }
+
+        async fn ensure_base_snapshot(
+            &self,
+            _spec: &crate::provider::BaseSnapshotSpec,
+        ) -> Result<SnapshotRef, ProviderError> {
+            Ok(SnapshotRef {
+                id: crate::provider::SnapshotId("snap-base".to_string()),
+                tag: "offrig-base".to_string(),
+                env_hash: "env-hash".to_string(),
+                arch: crate::provider::TargetArch::X86_64,
+            })
+        }
+
+        async fn capture_snapshot(
+            &self,
+            _sandbox_id: &SandboxId,
+            _meta: &crate::provider::SnapshotMeta,
+        ) -> Result<SnapshotRef, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "not used".into(),
+            })
+        }
+
+        async fn list_snapshots(
+            &self,
+            _filter: &crate::provider::SnapshotFilter,
+        ) -> Result<Vec<crate::provider::SnapshotInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete_snapshot(
+            &self,
+            _id: &crate::provider::SnapshotId,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn create_sandbox(
+            &self,
+            _req: &CreateSandboxReq,
+        ) -> Result<SandboxInfo, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "not used".into(),
+            })
+        }
+
+        async fn start_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn stop_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+            self.deleted_sandboxes.lock().unwrap().push(id.clone());
+            Ok(())
+        }
+
+        async fn resize_sandbox(
+            &self,
+            _id: &SandboxId,
+            _resources: &ResourceSpec,
+        ) -> Result<SandboxInfo, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "not used".into(),
+            })
+        }
+
+        async fn list_sandboxes(
+            &self,
+            _filter: &SandboxFilter,
+        ) -> Result<Vec<SandboxInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn open_worker_stream(
+            &self,
+            _id: &SandboxId,
+        ) -> Result<crate::provider::BoxedStream, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "not used".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn acquired_sandbox_discriminates_persistent_and_isolated_incremental_deps_policy() {
+        let reused = AcquiredSandbox::ReusedPersistent {
+            sandbox: test_sandbox_info("sb-reused", SandboxKind::Sandbox, "aaaa1111"),
+        };
+        assert!(!reused.is_ephemeral());
+        assert_eq!(reused.sandbox_id().0, "sb-reused");
+        assert_eq!(
+            reused.incremental_deps_decision(None, "aaaa1111", false),
+            IncrementalDepsDecision::Skip
+        );
+        assert_eq!(
+            reused.incremental_deps_decision(None, "bbbb2222", false),
+            IncrementalDepsDecision::WarnLockfileDrift
+        );
+        assert_eq!(
+            reused.incremental_deps_decision(None, "bbbb2222", true),
+            IncrementalDepsDecision::Run
+        );
+        // Worker hello applied_lock_hash supersedes Sandbox metadata lock_hash.
+        assert_eq!(
+            reused.incremental_deps_decision(Some("bbbb2222"), "bbbb2222", false),
+            IncrementalDepsDecision::Skip
+        );
+
+        let new_with_deps = AcquiredSandbox::NewPersistent {
+            sandbox: test_sandbox_info("sb-new-1", SandboxKind::Sandbox, ""),
+            needs_incremental_deps: true,
+        };
+        assert!(!new_with_deps.is_ephemeral());
+        assert_eq!(
+            new_with_deps.incremental_deps_decision(None, "bbbb2222", false),
+            IncrementalDepsDecision::Run
+        );
+
+        let new_without_deps = AcquiredSandbox::NewPersistent {
+            sandbox: test_sandbox_info("sb-new-2", SandboxKind::Sandbox, "aaaa1111"),
+            needs_incremental_deps: false,
+        };
+        assert_eq!(
+            new_without_deps.incremental_deps_decision(None, "bbbb2222", true),
+            IncrementalDepsDecision::Skip
+        );
+
+        let isolated = AcquiredSandbox::isolated(
+            test_sandbox_info("sb-iso-1", SandboxKind::Isolated, ""),
+            true,
+        );
+        assert!(isolated.is_ephemeral());
+        assert_eq!(isolated.sandbox_id().0, "sb-iso-1");
+        assert_eq!(
+            isolated.incremental_deps_decision(None, "bbbb2222", false),
+            IncrementalDepsDecision::Run
+        );
+    }
+
+    #[tokio::test]
+    async fn acquired_sandbox_cleanup_ephemeral_deletes_only_isolated_sandbox() {
+        let provider = CleanupRecordingProvider::new();
+
+        let reused = AcquiredSandbox::ReusedPersistent {
+            sandbox: test_sandbox_info("sb-reused", SandboxKind::Sandbox, ""),
+        };
+        reused.cleanup_ephemeral(&provider).await;
+        assert!(provider.deleted().is_empty());
+
+        let created = AcquiredSandbox::NewPersistent {
+            sandbox: test_sandbox_info("sb-created", SandboxKind::Sandbox, ""),
+            needs_incremental_deps: false,
+        };
+        created.cleanup_ephemeral(&provider).await;
+        assert!(provider.deleted().is_empty());
+
+        let isolated = AcquiredSandbox::isolated(
+            test_sandbox_info("sb-iso-cleanup", SandboxKind::Isolated, ""),
+            false,
+        );
+        isolated.cleanup_ephemeral(&provider).await;
+        assert_eq!(
+            provider.deleted(),
+            vec![SandboxId("sb-iso-cleanup".to_string())]
+        );
+    }
+
+    fn test_oom_event(pid: u32, signal: i32, timestamp: &str) -> OomEvent {
+        OomEvent {
+            pid,
+            comm: "worker-proc".to_string(),
+            rss_bytes: 512 * 1024 * 1024,
+            used_bytes: 900 * 1024 * 1024,
+            limit_bytes: 1024 * 1024 * 1024,
+            signal,
+            trigger: offrig_protocol::OomTrigger::Hard,
+            threshold_key: "resources.memory_guard_hard_pct".to_string(),
+            timestamp: timestamp.to_string(),
+            run_id: Some(7),
+        }
+    }
+
+    #[test]
+    fn merge_oom_events_deduplicates_across_live_and_complete_frames() {
+        let ev1 = test_oom_event(100, 9, "2026-12-01T12:00:00Z");
+        let ev1_dup = test_oom_event(100, 9, "2026-12-01T12:00:00Z");
+        let ev2_new = test_oom_event(101, 15, "2026-12-01T12:00:01Z");
+        let ev2_dup = test_oom_event(101, 15, "2026-12-01T12:00:01Z");
+
+        let (merged, newly_discovered) =
+            merge_oom_events(vec![ev1.clone()], vec![ev1_dup, ev2_new.clone(), ev2_dup]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].pid, 100);
+        assert_eq!(merged[1].pid, 101);
+        assert_eq!(newly_discovered.len(), 1);
+        assert_eq!(newly_discovered[0].pid, 101);
+    }
+
+    #[test]
+    fn evaluate_run_termination_covers_all_terminal_outcomes_and_writeback_gating() {
+        let default_ctx = WritebackGateContext {
+            has_pty: false,
+            ro: false,
+            has_pull_globs: false,
+        };
+
+        // 1. Normal completion (exit 0 and non-zero exit) executes Write-back (ADR-0004).
+        for exit_code in [0, 7] {
+            let out = evaluate_run_termination(
+                RunTermination::Completed {
+                    complete: offrig_protocol::RunComplete {
+                        exit_code,
+                        signal: None,
+                        peak_memory_bytes: Some(1234),
+                        cpu_ms: Some(55),
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    forwarded_interrupt: false,
+                },
+                default_ctx,
+            );
+            match out {
+                PostRunOutcome::Complete {
+                    exit_code: ec,
+                    signal,
+                    peak_memory_bytes,
+                    cpu_ms,
+                    oom_events,
+                    newly_discovered_oom_events,
+                    writeback,
+                } => {
+                    assert_eq!(ec, exit_code);
+                    assert_eq!(signal, None);
+                    assert_eq!(peak_memory_bytes, Some(1234));
+                    assert_eq!(cpu_ms, Some(55));
+                    assert!(oom_events.is_empty());
+                    assert!(newly_discovered_oom_events.is_empty());
+                    assert_eq!(writeback, WritebackDecision::Execute);
+                }
+                other => panic!("expected Complete, got {other:?}"),
+            }
+        }
+
+        // 2. OOM takes precedence over fatal signal (`ADR-0014`) and deduplicates live + complete.
+        let oom = test_oom_event(4242, 9, "2026-12-01T12:00:00Z");
+        let out = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 137,
+                    signal: Some(9),
+                    peak_memory_bytes: Some(999),
+                    cpu_ms: Some(10),
+                    oom_events: vec![oom.clone()],
+                },
+                live_oom_events: vec![oom.clone()],
+                forwarded_interrupt: true,
+            },
+            WritebackGateContext {
+                has_pty: false,
+                ro: true,
+                has_pull_globs: false,
+            },
+        );
+        match out {
+            PostRunOutcome::Complete {
+                exit_code,
+                signal,
+                oom_events,
+                newly_discovered_oom_events,
+                writeback,
+                ..
+            } => {
+                assert_eq!(exit_code, 137);
+                assert_eq!(signal, Some(9));
+                assert_eq!(oom_events.len(), 1);
+                assert!(newly_discovered_oom_events.is_empty());
+                assert_eq!(
+                    writeback,
+                    WritebackDecision::Skip(WritebackSkipReason::OomKilled)
+                );
+                assert_eq!(WritebackSkipReason::OomKilled.as_str(), "oom_killed");
+            }
+            other => panic!("expected Complete with OomKilled, got {other:?}"),
+        }
+
+        // 3. Fatal signal without OOM skips with `"remote_signal"`.
+        let out = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 137,
+                    signal: Some(9),
+                    peak_memory_bytes: None,
+                    cpu_ms: None,
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                forwarded_interrupt: true,
+            },
+            default_ctx,
+        );
+        assert!(matches!(
+            out,
+            PostRunOutcome::Complete {
+                writeback: WritebackDecision::Skip(WritebackSkipReason::RemoteSignal),
+                ..
+            }
+        ));
+        assert_eq!(WritebackSkipReason::RemoteSignal.as_str(), "remote_signal");
+
+        // 4. Non-PTY forwarded interrupt with non-zero exit skips with `"signal_interrupt"`,
+        //    while exit 0 or PTY mode still executes Write-back.
+        let non_pty_nonzero = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 130,
+                    signal: None,
+                    peak_memory_bytes: None,
+                    cpu_ms: None,
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                forwarded_interrupt: true,
+            },
+            default_ctx,
+        );
+        assert!(matches!(
+            non_pty_nonzero,
+            PostRunOutcome::Complete {
+                writeback: WritebackDecision::Skip(WritebackSkipReason::SignalInterrupt),
+                ..
+            }
+        ));
+        assert_eq!(
+            WritebackSkipReason::SignalInterrupt.as_str(),
+            "signal_interrupt"
+        );
+
+        let non_pty_zero = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 0,
+                    signal: None,
+                    peak_memory_bytes: None,
+                    cpu_ms: None,
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                forwarded_interrupt: true,
+            },
+            default_ctx,
+        );
+        assert!(matches!(
+            non_pty_zero,
+            PostRunOutcome::Complete {
+                writeback: WritebackDecision::Execute,
+                ..
+            }
+        ));
+
+        let pty_nonzero = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 130,
+                    signal: None,
+                    peak_memory_bytes: None,
+                    cpu_ms: None,
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                forwarded_interrupt: true,
+            },
+            WritebackGateContext {
+                has_pty: true,
+                ro: false,
+                has_pull_globs: false,
+            },
+        );
+        assert!(matches!(
+            pty_nonzero,
+            PostRunOutcome::Complete {
+                writeback: WritebackDecision::Execute,
+                ..
+            }
+        ));
+
+        // 5. Read-only without `--pull` skips with `"read_only"`; `--ro --pull` executes.
+        let ro_no_pull = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 0,
+                    signal: None,
+                    peak_memory_bytes: None,
+                    cpu_ms: None,
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                forwarded_interrupt: false,
+            },
+            WritebackGateContext {
+                has_pty: false,
+                ro: true,
+                has_pull_globs: false,
+            },
+        );
+        assert!(matches!(
+            ro_no_pull,
+            PostRunOutcome::Complete {
+                writeback: WritebackDecision::Skip(WritebackSkipReason::ReadOnly),
+                ..
+            }
+        ));
+        assert_eq!(WritebackSkipReason::ReadOnly.as_str(), "read_only");
+
+        let ro_with_pull = evaluate_run_termination(
+            RunTermination::Completed {
+                complete: offrig_protocol::RunComplete {
+                    exit_code: 0,
+                    signal: None,
+                    peak_memory_bytes: None,
+                    cpu_ms: None,
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                forwarded_interrupt: false,
+            },
+            WritebackGateContext {
+                has_pty: false,
+                ro: true,
+                has_pull_globs: true,
+            },
+        );
+        assert!(matches!(
+            ro_with_pull,
+            PostRunOutcome::Complete {
+                writeback: WritebackDecision::Execute,
+                ..
+            }
+        ));
+
+        // 6. ForcedAbort always skips with `"signal_abort"` while preserving live OOM events.
+        let forced = evaluate_run_termination(
+            RunTermination::ForcedAbort {
+                exit_code: 130,
+                signal: 2,
+                live_oom_events: vec![oom],
+            },
+            default_ctx,
+        );
+        match forced {
+            PostRunOutcome::Complete {
+                exit_code,
+                signal,
+                peak_memory_bytes,
+                cpu_ms,
+                oom_events,
+                newly_discovered_oom_events,
+                writeback,
+            } => {
+                assert_eq!(exit_code, 130);
+                assert_eq!(signal, Some(2));
+                assert_eq!(peak_memory_bytes, None);
+                assert_eq!(cpu_ms, None);
+                assert_eq!(oom_events.len(), 1);
+                assert!(newly_discovered_oom_events.is_empty());
+                assert_eq!(
+                    writeback,
+                    WritebackDecision::Skip(WritebackSkipReason::SignalAbort)
+                );
+                assert_eq!(WritebackSkipReason::SignalAbort.as_str(), "signal_abort");
+            }
+            other => panic!("expected Complete for ForcedAbort, got {other:?}"),
+        }
+
+        // 7. ClientDisconnected, StreamError, and MissingCompleteFrame abort without Write-back.
+        assert!(matches!(
+            evaluate_run_termination(RunTermination::ClientDisconnected, default_ctx),
+            PostRunOutcome::Abort(OffrigError::Sync(msg)) if msg.contains("client disconnected")
+        ));
+        assert!(matches!(
+            evaluate_run_termination(
+                RunTermination::StreamError(OffrigError::Sync("stream boom".to_string())),
+                default_ctx,
+            ),
+            PostRunOutcome::Abort(OffrigError::Sync(msg)) if msg == "stream boom"
+        ));
+        assert!(matches!(
+            evaluate_run_termination(RunTermination::MissingCompleteFrame, default_ctx),
+            PostRunOutcome::Abort(OffrigError::Protocol(ProtocolError::InvalidFrame(_)))
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // End-to-end `execute_run_core` tests covering unified cleanup, `--isolated`,
+    // OOM deduplication, signal abort, and Write-back gating for every outcome.
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    enum MockRunBehavior {
+        Complete {
+            complete: RunComplete,
+            live_oom_events: Vec<OomEvent>,
+            stdout_chunks: Vec<Vec<u8>>,
+        },
+        WaitForSignalThenComplete {
+            complete: RunComplete,
+            live_oom_events: Vec<OomEvent>,
+        },
+        WaitForever {
+            live_oom_events: Vec<OomEvent>,
+        },
+        DropWithoutComplete,
+    }
+
+    struct LifecycleRecorder {
+        events: std::sync::Mutex<Vec<&'static str>>,
+        signals: std::sync::Mutex<Vec<RunSignalKind>>,
+        session_closed: tokio::sync::Notify,
+        session_closed_flag: AtomicBool,
+        run_entered: tokio::sync::Notify,
+        run_entered_flag: AtomicBool,
+        signal_seen: tokio::sync::Notify,
+    }
+
+    impl LifecycleRecorder {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: std::sync::Mutex::new(Vec::new()),
+                signals: std::sync::Mutex::new(Vec::new()),
+                session_closed: tokio::sync::Notify::new(),
+                session_closed_flag: AtomicBool::new(false),
+                run_entered: tokio::sync::Notify::new(),
+                run_entered_flag: AtomicBool::new(false),
+                signal_seen: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn record(&self, event: &'static str) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn events(&self) -> Vec<&'static str> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn signals(&self) -> Vec<RunSignalKind> {
+            self.signals.lock().unwrap().clone()
+        }
+
+        async fn wait_run_entered(&self) {
+            if self.run_entered_flag.load(Ordering::Acquire) {
+                return;
+            }
+            self.run_entered.notified().await;
+        }
+
+        async fn wait_session_closed(&self) {
+            if self.session_closed_flag.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::timeout(Duration::from_secs(2), self.session_closed.notified())
+                .await
+                .expect("expected unpooled WorkerSession to shut down promptly");
+        }
+    }
+
+    struct LifecycleWorkerHandler {
+        behavior: MockRunBehavior,
+        recorder: Arc<LifecycleRecorder>,
+        fail_configure_runtime: bool,
+        fail_writeback_plan: bool,
+    }
+
+    impl offrig_protocol::WorkerHandler for LifecycleWorkerHandler {
+        fn server_hello(&self) -> offrig_protocol::ServerHello {
+            offrig_protocol::ServerHello {
+                protocol_version: offrig_protocol::PROTOCOL_VERSION,
+                worker_version: "0.1.0-test".to_string(),
+                arch: "x86_64".to_string(),
+                pid: 1,
+                manifest_digest: None,
+                git_manifest_digest: None,
+                applied_lock_hash: None,
+                started_marker_ns: 0,
+            }
+        }
+
+        fn handle_configure_runtime(
+            &self,
+            _policy: offrig_protocol::RuntimePolicy,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), offrig_protocol::ErrorFrame>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let fail = self.fail_configure_runtime;
+            Box::pin(async move {
+                if fail {
+                    Err(offrig_protocol::ErrorFrame::new(
+                        offrig_protocol::ErrorCode::Internal,
+                        "configure_runtime failed in test",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn handle_reverse_forward_bind(
+            &self,
+            _bind_id: u64,
+            _remote_port: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), offrig_protocol::ErrorFrame>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.recorder.record("tunnel_acquired");
+            Box::pin(async { Ok(()) })
+        }
+
+        fn handle_reverse_forward_unbind(
+            &self,
+            _bind_id: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), offrig_protocol::ErrorFrame>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.recorder.record("tunnel_released");
+            Box::pin(async { Ok(()) })
+        }
+
+        fn handle_writeback_plan(
+            &self,
+            _req: offrig_protocol::WritebackPlanRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            offrig_protocol::WritebackPlanResponse,
+                            offrig_protocol::ErrorFrame,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            self.recorder.record("writeback_plan");
+            let fail = self.fail_writeback_plan;
+            Box::pin(async move {
+                if fail {
+                    Err(offrig_protocol::ErrorFrame::new(
+                        offrig_protocol::ErrorCode::Internal,
+                        "writeback plan failed in test",
+                    ))
+                } else {
+                    Ok(offrig_protocol::WritebackPlanResponse {
+                        changes: Vec::new(),
+                    })
+                }
+            })
+        }
+
+        fn handle_run_signal(
+            &self,
+            _run_id: u64,
+            signal: RunSignalKind,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), offrig_protocol::ErrorFrame>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.recorder.signals.lock().unwrap().push(signal);
+            self.recorder.signal_seen.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+
+        fn handle_run(
+            &self,
+            _req: RunStart,
+            _stdin: offrig_protocol::RunStdinReader,
+            mut responder: offrig_protocol::RunResponder,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            let behavior = self.behavior.clone();
+            let recorder = Arc::clone(&self.recorder);
+            Box::pin(async move {
+                recorder.run_entered_flag.store(true, Ordering::Release);
+                recorder.run_entered.notify_waiters();
+                match behavior {
+                    MockRunBehavior::Complete {
+                        complete,
+                        live_oom_events,
+                        stdout_chunks,
+                    } => {
+                        for chunk in stdout_chunks {
+                            let _ = responder.send_stdout(&chunk).await;
+                        }
+                        for ev in &live_oom_events {
+                            let _ = responder.send_oom_event(ev).await;
+                        }
+                        let _ = responder.finish(complete).await;
+                    }
+                    MockRunBehavior::WaitForSignalThenComplete {
+                        complete,
+                        live_oom_events,
+                    } => {
+                        for ev in &live_oom_events {
+                            let _ = responder.send_oom_event(ev).await;
+                        }
+                        recorder.signal_seen.notified().await;
+                        let _ = responder.finish(complete).await;
+                    }
+                    MockRunBehavior::WaitForever { live_oom_events } => {
+                        for ev in &live_oom_events {
+                            let _ = responder.send_oom_event(ev).await;
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            recorder.session_closed.notified(),
+                        )
+                        .await;
+                    }
+                    MockRunBehavior::DropWithoutComplete => {
+                        drop(responder);
+                    }
+                }
+            })
+        }
+
+        fn on_session_close(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            let recorder = Arc::clone(&self.recorder);
+            Box::pin(async move {
+                recorder.record("session_closed");
+                recorder.session_closed_flag.store(true, Ordering::Release);
+                recorder.session_closed.notify_waiters();
+            })
+        }
+    }
+
+    struct LifecycleMockProvider {
+        persistent_sandbox: SandboxInfo,
+        isolated_sandbox: SandboxInfo,
+        behavior: MockRunBehavior,
+        recorder: Arc<LifecycleRecorder>,
+        fail_start_sandbox: bool,
+        fail_configure_runtime: bool,
+        fail_writeback_plan: bool,
+        deleted_sandboxes: std::sync::Mutex<Vec<SandboxId>>,
+    }
+
+    impl LifecycleMockProvider {
+        fn new(
+            worktree_hash: &str,
+            behavior: MockRunBehavior,
+            recorder: Arc<LifecycleRecorder>,
+        ) -> Self {
+            let mut persistent = test_sandbox_info("sb-persist", SandboxKind::Sandbox, "");
+            persistent.worktree_hash = worktree_hash.to_string();
+            let mut isolated = test_sandbox_info("sb-isolated", SandboxKind::Isolated, "");
+            isolated.worktree_hash = worktree_hash.to_string();
+            Self {
+                persistent_sandbox: persistent,
+                isolated_sandbox: isolated,
+                behavior,
+                recorder,
+                fail_start_sandbox: false,
+                fail_configure_runtime: false,
+                fail_writeback_plan: false,
+                deleted_sandboxes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn deleted(&self) -> Vec<SandboxId> {
+            self.deleted_sandboxes.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for LifecycleMockProvider {
+        async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
+            Ok(RigCapabilities {
+                arch: crate::provider::TargetArch::X86_64,
+                runtime_kind: crate::provider::ContainerRuntimeKind::Docker,
+                runtime_version: Some("mock".to_string()),
+                rootless: Some(false),
+                max_cpu: None,
+                max_memory_mib: None,
+                max_disk_mib: None,
+                supports_resize: true,
+                supports_live_snapshot: true,
+                supports_shared_snapshots: true,
+                supports_dind: false,
+                supports_host_docker: false,
+            })
+        }
+
+        async fn lookup_base_snapshot(
+            &self,
+            _spec: &crate::provider::BaseSnapshotSpec,
+        ) -> Result<Option<SnapshotRef>, ProviderError> {
+            Ok(None)
+        }
+
+        async fn ensure_base_snapshot(
+            &self,
+            _spec: &crate::provider::BaseSnapshotSpec,
+        ) -> Result<SnapshotRef, ProviderError> {
+            Ok(SnapshotRef {
+                id: crate::provider::SnapshotId("snap-base".to_string()),
+                tag: "offrig-base".to_string(),
+                env_hash: "env-hash".to_string(),
+                arch: crate::provider::TargetArch::X86_64,
+            })
+        }
+
+        async fn capture_snapshot(
+            &self,
+            _sandbox_id: &SandboxId,
+            _meta: &crate::provider::SnapshotMeta,
+        ) -> Result<SnapshotRef, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "capture_snapshot".into(),
+            })
+        }
+
+        async fn list_snapshots(
+            &self,
+            _filter: &crate::provider::SnapshotFilter,
+        ) -> Result<Vec<crate::provider::SnapshotInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete_snapshot(
+            &self,
+            _id: &crate::provider::SnapshotId,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn create_sandbox(
+            &self,
+            req: &CreateSandboxReq,
+        ) -> Result<SandboxInfo, ProviderError> {
+            match req.kind {
+                SandboxKind::Isolated => Ok(self.isolated_sandbox.clone()),
+                _ => Ok(self.persistent_sandbox.clone()),
+            }
+        }
+
+        async fn start_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            if self.fail_start_sandbox {
+                return Err(ProviderError::Transport("start_sandbox failed".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn stop_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+            self.deleted_sandboxes.lock().unwrap().push(id.clone());
+            Ok(())
+        }
+
+        async fn resize_sandbox(
+            &self,
+            _id: &SandboxId,
+            _resources: &ResourceSpec,
+        ) -> Result<SandboxInfo, ProviderError> {
+            Ok(self.persistent_sandbox.clone())
+        }
+
+        async fn list_sandboxes(
+            &self,
+            _filter: &SandboxFilter,
+        ) -> Result<Vec<SandboxInfo>, ProviderError> {
+            Ok(vec![self.persistent_sandbox.clone()])
+        }
+
+        async fn open_worker_stream(
+            &self,
+            _id: &SandboxId,
+        ) -> Result<crate::provider::BoxedStream, ProviderError> {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let handler = Arc::new(LifecycleWorkerHandler {
+                behavior: self.behavior.clone(),
+                recorder: Arc::clone(&self.recorder),
+                fail_configure_runtime: self.fail_configure_runtime,
+                fail_writeback_plan: self.fail_writeback_plan,
+            });
+            tokio::spawn(async move {
+                let _ = offrig_protocol::WorkerServer::serve(
+                    server_io,
+                    handler,
+                    ProtocolLimits::default(),
+                )
+                .await;
+            });
+            Ok(Box::pin(client_io))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        sandbox_acquired_calls: Vec<(SandboxId, bool)>,
+        oom_events: Vec<OomEvent>,
+        oom_seen_notify: Option<Arc<tokio::sync::Notify>>,
+        writeback_stats: Vec<WritebackStats>,
+        fail_on_run_started: bool,
+        fail_on_stdout: bool,
+        fail_on_writeback_complete: bool,
+    }
+
+    #[async_trait]
+    impl ExecutionSink for RecordingSink {
+        async fn sandbox_acquired(
+            &mut self,
+            sandbox: &SandboxInfo,
+            is_ephemeral: bool,
+        ) -> Result<(), OffrigError> {
+            self.sandbox_acquired_calls
+                .push((sandbox.id.clone(), is_ephemeral));
+            Ok(())
+        }
+
+        async fn warning(&mut self, _message: String) -> Result<(), OffrigError> {
+            Ok(())
+        }
+
+        async fn sync_complete(
+            &mut self,
+            _sandbox: &str,
+            _stats: &SyncStats,
+        ) -> Result<(), OffrigError> {
+            Ok(())
+        }
+
+        async fn run_started(&mut self, _run_id: u64, _sandbox: &str) -> Result<(), OffrigError> {
+            if self.fail_on_run_started {
+                return Err(OffrigError::Sync("run_started sink failure".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn oom_event(&mut self, _sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
+            self.oom_events.push(event.clone());
+            if let Some(ref notify) = self.oom_seen_notify {
+                notify.notify_waiters();
+            }
+            Ok(())
+        }
+
+        async fn stdout(&mut self, _bytes: &[u8]) -> Result<(), OffrigError> {
+            if self.fail_on_stdout {
+                return Err(OffrigError::Sync("stdout sink failure".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn stderr(&mut self, _bytes: &[u8]) -> Result<(), OffrigError> {
+            Ok(())
+        }
+
+        async fn writeback_complete(
+            &mut self,
+            _sandbox: &str,
+            stats: &WritebackStats,
+        ) -> Result<(), OffrigError> {
+            self.writeback_stats.push(stats.clone());
+            if self.fail_on_writeback_complete {
+                return Err(OffrigError::Sync(
+                    "writeback_complete sink failure".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("offrig-runner-test-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_test_run_request(
+        worktree: &Path,
+        isolated: bool,
+        ro: bool,
+        with_reverse_tunnel: bool,
+    ) -> (WorktreeLayout, DaemonRunRequest) {
+        std::fs::write(worktree.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();
+        let cfg = ResolvedConfig::load_with_env(worktree, |k| {
+            (k == crate::config::ENV_OFFRIG_CONFIG).then(|| "/dev/null".to_string())
+        })
+        .unwrap();
+        let layout = WorktreeLayout::discover(worktree).unwrap();
+        let args = RunArgs {
+            rig: None,
+            env: Vec::new(),
+            secret: Vec::new(),
+            port: Vec::new(),
+            reverse_port: if with_reverse_tunnel {
+                vec!["18080:18080".to_string()]
+            } else {
+                Vec::new()
+            },
+            no_ports: false,
+            json: None,
+            report_file: None,
+            tty: false,
+            no_tty: true,
+            isolated,
+            recreate: false,
+            ro,
+            pull: Vec::new(),
+            conflict: None,
+            no_daemon: true,
+        };
+        let io_cfg = RunIoConfig {
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            forward_local_stdin: false,
+        };
+        let req = build_daemon_run_request(
+            &cfg,
+            &layout,
+            &args,
+            &["true".to_string()],
+            io_cfg,
+            true, // skip pre-run sync; tests focus on active-Run termination, cleanup & Write-back gating
+        )
+        .unwrap();
+        (layout, req)
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_normal_completion_releases_tunnels_runs_writeback_and_shuts_down() {
+        let tmp = TestTempDir::new();
+        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+        let recorder = LifecycleRecorder::new();
+        let provider = LifecycleMockProvider::new(
+            &layout.worktree_hash,
+            MockRunBehavior::Complete {
+                complete: RunComplete {
+                    exit_code: 0,
+                    signal: None,
+                    peak_memory_bytes: Some(4096),
+                    cpu_ms: Some(12),
+                    oom_events: Vec::new(),
+                },
+                live_oom_events: Vec::new(),
+                stdout_chunks: Vec::new(),
+            },
+            Arc::clone(&recorder),
+        );
+        let (_tx, rx) = mpsc::channel(4);
+        let mut sink = RecordingSink::default();
+
+        let res = execute_run_core(&provider, None, req, rx, &mut sink)
+            .await
+            .expect("normal completion should succeed");
+        recorder.wait_session_closed().await;
+
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(
+            res.report
+                .writeback
+                .as_ref()
+                .and_then(|w| w.skipped_reason.as_deref()),
+            None
+        );
+        assert_eq!(
+            recorder.events(),
+            vec![
+                "tunnel_acquired",
+                "tunnel_released",
+                "writeback_plan",
+                "session_closed",
+            ]
+        );
+        assert!(provider.deleted().is_empty());
+        assert_eq!(
+            sink.sandbox_acquired_calls,
+            vec![(SandboxId("sb-persist".to_string()), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_oom_deduplicates_skips_writeback_and_cleans_up() {
+        let tmp = TestTempDir::new();
+        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+        let recorder = LifecycleRecorder::new();
+        let oom_live = test_oom_event(10, 9, "2026-12-01T12:00:00Z");
+        let oom_new_in_complete = test_oom_event(11, 9, "2026-12-01T12:00:01Z");
+        let provider = LifecycleMockProvider::new(
+            &layout.worktree_hash,
+            MockRunBehavior::Complete {
+                complete: RunComplete {
+                    exit_code: 137,
+                    signal: Some(9),
+                    peak_memory_bytes: Some(1024),
+                    cpu_ms: Some(20),
+                    oom_events: vec![oom_live.clone(), oom_new_in_complete.clone()],
+                },
+                live_oom_events: vec![oom_live],
+                stdout_chunks: Vec::new(),
+            },
+            Arc::clone(&recorder),
+        );
+        let (_tx, rx) = mpsc::channel(4);
+        let mut sink = RecordingSink::default();
+
+        let res = execute_run_core(&provider, None, req, rx, &mut sink)
+            .await
+            .expect("OOM completion returns RunExecutionResult");
+        recorder.wait_session_closed().await;
+
+        assert_eq!(res.exit_code, 137);
+        assert_eq!(res.report.signal, Some(9));
+        assert_eq!(res.report.telemetry.oom_events.len(), 2);
+        assert_eq!(sink.oom_events.len(), 2);
+        assert_eq!(
+            res.report
+                .writeback
+                .as_ref()
+                .and_then(|w| w.skipped_reason.as_deref()),
+            Some("oom_killed")
+        );
+        assert_eq!(
+            recorder.events(),
+            vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_remote_signal_read_only_and_signal_interrupt_skip_writeback() {
+        // 1. Fatal signal without OOM -> `remote_signal`
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 137,
+                        signal: Some(9),
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let res = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap();
+            recorder.wait_session_closed().await;
+            assert_eq!(
+                res.report
+                    .writeback
+                    .as_ref()
+                    .and_then(|w| w.skipped_reason.as_deref()),
+                Some("remote_signal")
+            );
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+
+        // 2. `--ro` without `--pull` -> `read_only`
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, true, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let res = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap();
+            recorder.wait_session_closed().await;
+            assert_eq!(
+                res.report
+                    .writeback
+                    .as_ref()
+                    .and_then(|w| w.skipped_reason.as_deref()),
+                Some("read_only")
+            );
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+
+        // 3. Non-PTY forwarded SIGINT + non-zero exit without signal -> `signal_interrupt`
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::WaitForSignalThenComplete {
+                    complete: RunComplete {
+                        exit_code: 130,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (tx, rx) = mpsc::channel(4);
+            let rec_for_sig = Arc::clone(&recorder);
+            tokio::spawn(async move {
+                rec_for_sig.wait_run_entered().await;
+                let _ = tx
+                    .send(RunInputControl::Signal {
+                        signal: RunSignalKind::Int,
+                        forced_abort: false,
+                    })
+                    .await;
+            });
+            let mut sink = RecordingSink::default();
+            let res = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap();
+            recorder.wait_session_closed().await;
+            assert_eq!(recorder.signals(), vec![RunSignalKind::Int]);
+            assert_eq!(
+                res.report
+                    .writeback
+                    .as_ref()
+                    .and_then(|w| w.skipped_reason.as_deref()),
+                Some("signal_interrupt")
+            );
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_forced_abort_sends_kill_skips_writeback_and_cleans_up() {
+        let tmp = TestTempDir::new();
+        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+        let recorder = LifecycleRecorder::new();
+        let live_oom = test_oom_event(99, 9, "2026-12-01T12:00:00Z");
+        let provider = LifecycleMockProvider::new(
+            &layout.worktree_hash,
+            MockRunBehavior::WaitForever {
+                live_oom_events: vec![live_oom],
+            },
+            Arc::clone(&recorder),
+        );
+        let (tx, rx) = mpsc::channel(4);
+        let oom_seen = Arc::new(tokio::sync::Notify::new());
+        let oom_seen_for_sig = Arc::clone(&oom_seen);
+        tokio::spawn(async move {
+            oom_seen_for_sig.notified().await;
+            let _ = tx
+                .send(RunInputControl::Signal {
+                    signal: RunSignalKind::Int,
+                    forced_abort: true,
+                })
+                .await;
+        });
+        let mut sink = RecordingSink {
+            oom_seen_notify: Some(oom_seen),
+            ..Default::default()
+        };
+
+        let res = execute_run_core(&provider, None, req, rx, &mut sink)
+            .await
+            .expect("forced abort produces RunExecutionResult");
+        recorder.wait_session_closed().await;
+
+        assert_eq!(res.exit_code, 130);
+        assert_eq!(res.report.signal, Some(2));
+        assert_eq!(res.report.telemetry.oom_events.len(), 1);
+        assert_eq!(
+            res.report
+                .writeback
+                .as_ref()
+                .and_then(|w| w.skipped_reason.as_deref()),
+            Some("signal_abort")
+        );
+        assert_eq!(recorder.signals(), vec![RunSignalKind::Kill]);
+        assert_eq!(
+            recorder.events(),
+            vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_abort_outcomes_release_tunnels_and_shut_down_without_writeback() {
+        // 1. ClientDisconnected
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::WaitForever {
+                    live_oom_events: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (tx, rx) = mpsc::channel(4);
+            let rec_for_dc = Arc::clone(&recorder);
+            tokio::spawn(async move {
+                rec_for_dc.wait_run_entered().await;
+                let _ = tx.send(RunInputControl::ClientDisconnected).await;
+            });
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(
+                err.error.to_string().contains("client disconnected"),
+                "err={}",
+                err.error
+            );
+            assert!(sink.writeback_stats.is_empty());
+            assert_eq!(recorder.signals(), vec![RunSignalKind::Kill]);
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+
+        // 2. StreamError (stdout sink error)
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: vec![b"boom".to_vec()],
+                },
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink {
+                fail_on_stdout: true,
+                ..Default::default()
+            };
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(err.error.to_string().contains("stdout sink failure"));
+            assert!(sink.writeback_stats.is_empty());
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+
+        // 3. MissingCompleteFrame
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::DropWithoutComplete,
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(matches!(
+                err.error,
+                OffrigError::Protocol(ProtocolError::InvalidFrame(_))
+            ));
+            assert!(sink.writeback_stats.is_empty());
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+
+        // 4. Early failure in `sink.run_started` & late failure in `sink.writeback_complete`
+        //    both still release tunnels and shut down the unpooled Worker session.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::WaitForever {
+                    live_oom_events: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink {
+                fail_on_run_started: true,
+                ..Default::default()
+            };
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(err.error.to_string().contains("run_started sink failure"));
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, true, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink {
+                fail_on_writeback_complete: true,
+                ..Default::default()
+            };
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(
+                err.error
+                    .to_string()
+                    .contains("writeback_complete sink failure")
+            );
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_isolated_ephemeral_cleans_up_once_on_success_start_error_and_abort() {
+        // 1. Normal completion cleans up ephemeral Sandbox once and notifies `sandbox_acquired` once.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let res = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap();
+            recorder.wait_session_closed().await;
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(
+                provider.deleted(),
+                vec![SandboxId("sb-isolated".to_string())]
+            );
+            assert_eq!(
+                sink.sandbox_acquired_calls,
+                vec![(SandboxId("sb-isolated".to_string()), true)]
+            );
+        }
+
+        // 2. `start_sandbox` failure still cleans up ephemeral Sandbox once.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
+            let recorder = LifecycleRecorder::new();
+            let mut provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::DropWithoutComplete,
+                Arc::clone(&recorder),
+            );
+            provider.fail_start_sandbox = true;
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            assert!(err.error.to_string().contains("start_sandbox failed"));
+            assert_eq!(
+                provider.deleted(),
+                vec![SandboxId("sb-isolated".to_string())]
+            );
+            assert_eq!(
+                sink.sandbox_acquired_calls,
+                vec![(SandboxId("sb-isolated".to_string()), true)]
+            );
+        }
+
+        // 3. Active-Run abort (`MissingCompleteFrame`) still cleans up ephemeral Sandbox once and shuts down session.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), true, false, true);
+            let recorder = LifecycleRecorder::new();
+            let provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::DropWithoutComplete,
+                Arc::clone(&recorder),
+            );
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(matches!(
+                err.error,
+                OffrigError::Protocol(ProtocolError::InvalidFrame(_))
+            ));
+            assert_eq!(
+                provider.deleted(),
+                vec![SandboxId("sb-isolated".to_string())]
+            );
+            assert_eq!(
+                recorder.events(),
+                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_pooled_run_releases_tunnels_without_shutting_down_warm_session() {
+        let tmp = TestTempDir::new();
+        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+        let recorder = LifecycleRecorder::new();
+        let provider = LifecycleMockProvider::new(
+            &layout.worktree_hash,
+            MockRunBehavior::DropWithoutComplete,
+            Arc::clone(&recorder),
+        );
+        let pool = Arc::new(DaemonPool::new(4));
+        let (_tx, rx) = mpsc::channel(4);
+        let mut sink = RecordingSink::default();
+
+        let err = execute_run_core(&provider, Some(Arc::clone(&pool)), req, rx, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.error,
+            OffrigError::Protocol(ProtocolError::InvalidFrame(_))
+        ));
+        // Tunnel lease MUST be released on abort, while the pooled warm WorkerSession
+        // stays open (`ADR-0011`) until the pool itself invalidates/shuts it down.
+        assert_eq!(
+            recorder.events(),
+            vec!["tunnel_acquired", "tunnel_released"]
+        );
+        assert!(!recorder.session_closed_flag.load(Ordering::Acquire));
+        assert_eq!(pool.tunnels().active_tunnels_total(), 0);
+        pool.invalidate_sandbox("local", Some("sb-persist"), None)
+            .await;
+        recorder.wait_session_closed().await;
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_writeback_and_pre_run_setup_errors_shut_down_unpooled_session() {
+        // 1. Write-back failure after normal completion still shuts down unpooled session cleanly.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let mut provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            provider.fail_writeback_plan = true;
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(matches!(err.error, OffrigError::Protocol(_)));
+            assert_eq!(
+                recorder.events(),
+                vec![
+                    "tunnel_acquired",
+                    "tunnel_released",
+                    "writeback_plan",
+                    "session_closed"
+                ]
+            );
+        }
+
+        // 2. Pre-run setup failure shuts down unpooled session cleanly and deletes `--isolated` Sandbox.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
+            let recorder = LifecycleRecorder::new();
+            let mut provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            provider.fail_configure_runtime = true;
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(matches!(err.error, OffrigError::Protocol(_)));
+            assert_eq!(
+                provider.deleted(),
+                vec![SandboxId("sb-isolated".to_string())]
+            );
+            assert_eq!(recorder.events(), vec!["session_closed"]);
+        }
     }
 }
