@@ -400,11 +400,6 @@ const providers = [
         color: var(--riso-ink-muted);
       }
 
-      .install-prompt-hint code {
-        font-size: 0.94em;
-        color: var(--riso-ink);
-      }
-
       .install-prompt-text {
         font-family: var(--font-sans);
         font-size: clamp(0.8125rem, 0.3rem + 0.68cqi, 0.98rem);
@@ -421,11 +416,17 @@ const providers = [
         white-space: nowrap;
       }
 
-      .install-prompt-text code.is-url {
-        white-space: normal;
+      .install-prompt-url {
+        font-family: var(--font-mono);
+        font-size: 0.88em;
+        color: var(--riso-cobalt);
+        text-decoration: underline;
+        text-underline-offset: 3px;
         overflow-wrap: anywhere;
-        box-decoration-break: clone;
-        -webkit-box-decoration-break: clone;
+      }
+
+      .install-prompt-url:hover {
+        color: var(--riso-coral);
       }
 
       .copy-btn {
@@ -1057,17 +1058,6 @@ const providers = [
 
 
 
-      /* ─── Narrow Desktop Vertical Clearance Guard ─── */
-      @media (min-width: 961px) and (max-width: 1180px) {
-        .hero-stage {
-          min-height: 700px;
-        }
-
-        .r-hero-actions {
-          top: 50%;
-        }
-      }
-
       /* ─── Tablet & Mobile Responsive Layout ─── */
       @media (max-width: 960px) {
         .hero-stage {
@@ -1361,10 +1351,15 @@ const providers = [
                 <span class="install-prompt-hint">Paste into your coding agent</span>
                 <p class="install-prompt-text" id="install-prompt-display">
                   {agentPromptTokens.map((token) =>
-                    token.kind === "text" ? (
-                      token.text
+                    token.kind === "url" ? (
+                      <a
+                        class="install-prompt-url"
+                        href={new URL(token.text).pathname}
+                      >{token.text}</a>
+                    ) : token.kind === "code" ? (
+                      <code>{token.text}</code>
                     ) : (
-                      <code class={token.kind === "url" ? "is-url" : undefined}>{token.text}</code>
+                      token.text
                     ),
                   )}
                 </p>
