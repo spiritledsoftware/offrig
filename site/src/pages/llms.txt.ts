@@ -11,6 +11,7 @@ export const GET: APIRoute = async () => {
     "",
     "- Website: https://offrig.dev/",
     "- Full documentation corpus: https://offrig.dev/llms-full.txt",
+    "- Agent install skill: https://offrig.dev/install-offrig/SKILL.md",
     "- Shell installer: https://offrig.dev/install.sh",
     "- Repository: https://github.com/spiritledsoftware/offrig",
     "",

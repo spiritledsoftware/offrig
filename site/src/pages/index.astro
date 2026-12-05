@@ -4,23 +4,9 @@ import Telemetry from "../components/Telemetry.astro";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 
-const agentPrompt =
-  "Read https://offrig.dev/llms.txt and set up offrig on this machine: install via https://offrig.dev/install.sh (or Homebrew), run `offrig doctor`, ask which Provider I want for my default Rig and configure it, offer `offrig init`, `offrig skill install`, and `offrig mcp`, then verify with a test Run.";
-
-type PromptToken = { text: string; kind: "text" | "code" | "url" };
-
-const agentPromptTokens: PromptToken[] = agentPrompt
-  .split(/(https:\/\/\S+?(?=[,):]?(?:\s|$))|`[^`]+`)/g)
-  .filter(Boolean)
-  .map((part) => {
-    if (part.startsWith("`") && part.endsWith("`")) {
-      return { text: part.slice(1, -1), kind: "code" };
-    }
-    if (part.startsWith("https://")) {
-      return { text: part, kind: "url" };
-    }
-    return { text: part, kind: "text" };
-  });
+const installSkillPath = "/install-offrig/SKILL.md";
+const installSkillUrl = `https://offrig.dev${installSkillPath}`;
+const agentPrompt = `Follow the instructions at ${installSkillUrl} to install and set up offrig.`;
 
 const providers = [
   {
@@ -400,11 +386,6 @@ const providers = [
         color: var(--riso-ink-muted);
       }
 
-      .install-prompt-hint code {
-        font-size: 0.94em;
-        color: var(--riso-ink);
-      }
-
       .install-prompt-text {
         font-family: var(--font-sans);
         font-size: clamp(0.8125rem, 0.3rem + 0.68cqi, 0.98rem);
@@ -412,20 +393,17 @@ const providers = [
         color: var(--riso-ink);
       }
 
-      .install-prompt-text code {
+      .install-prompt-url {
+        font-family: var(--font-mono);
         font-size: 0.88em;
-        background: var(--riso-surface-alt);
-        border: 1px solid var(--riso-rule);
-        border-radius: 4px;
-        padding: 0.04em 0.3em;
-        white-space: nowrap;
+        color: var(--riso-cobalt);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        overflow-wrap: anywhere;
       }
 
-      .install-prompt-text code.is-url {
-        white-space: normal;
-        overflow-wrap: anywhere;
-        box-decoration-break: clone;
-        -webkit-box-decoration-break: clone;
+      .install-prompt-url:hover {
+        color: var(--riso-coral);
       }
 
       .copy-btn {
@@ -1057,17 +1035,6 @@ const providers = [
 
 
 
-      /* ─── Narrow Desktop Vertical Clearance Guard ─── */
-      @media (min-width: 961px) and (max-width: 1180px) {
-        .hero-stage {
-          min-height: 700px;
-        }
-
-        .r-hero-actions {
-          top: 50%;
-        }
-      }
-
       /* ─── Tablet & Mobile Responsive Layout ─── */
       @media (max-width: 960px) {
         .hero-stage {
@@ -1358,17 +1325,11 @@ const providers = [
               data-mode="prompt"
             >
               <div class="install-prompt-wrap">
-                <span class="install-prompt-hint">
-                  Paste into your coding agent · reads{" "}<code>offrig.dev/llms.txt</code>
-                </span>
+                <span class="install-prompt-hint">Paste into your coding agent</span>
                 <p class="install-prompt-text" id="install-prompt-display">
-                  {agentPromptTokens.map((token) =>
-                    token.kind === "text" ? (
-                      token.text
-                    ) : (
-                      <code class={token.kind === "url" ? "is-url" : undefined}>{token.text}</code>
-                    ),
-                  )}
+                  Follow the instructions at{" "}
+                  <a class="install-prompt-url" href={installSkillPath}>{installSkillUrl}</a>{" "}
+                  to install and set up offrig.
                 </p>
               </div>
               <code class="install-code" id="install-cmd">curl -fsSL https://offrig.dev/install.sh | bash</code>

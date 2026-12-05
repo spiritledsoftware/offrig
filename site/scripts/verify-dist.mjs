@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const siteDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = resolve(siteDir, "dist");
 const rootInstall = resolve(siteDir, "..", "install.sh");
+const rootInstallSkill = resolve(siteDir, "..", "skills", "install-offrig", "SKILL.md");
 
 for (const rel of [
   "index.html",
@@ -23,6 +24,7 @@ for (const rel of [
   "docs/reference/telemetry/index.html",
   "docs/reference/glossary/index.html",
   "install.sh",
+  "install-offrig/SKILL.md",
   "llms.txt",
   "llms-full.txt",
   "robots.txt",
@@ -40,6 +42,14 @@ for (const rel of [
 const rootScript = readFileSync(rootInstall, "utf8");
 const builtScript = readFileSync(resolve(distDir, "install.sh"), "utf8");
 assert.equal(builtScript, rootScript, "dist/install.sh must match root install.sh byte-for-byte");
+
+const rootSkill = readFileSync(rootInstallSkill, "utf8");
+const builtSkill = readFileSync(resolve(distDir, "install-offrig/SKILL.md"), "utf8");
+assert.equal(
+  builtSkill,
+  rootSkill,
+  "dist/install-offrig/SKILL.md must match skills/install-offrig/SKILL.md byte-for-byte",
+);
 
 const indexHtml = readFileSync(resolve(distDir, "index.html"), "utf8");
 assert.ok(
@@ -77,10 +87,13 @@ assert.ok(
   "Landing page hero tabs must order Agent prompt first ahead of install.sh, Homebrew, and Cargo",
 );
 assert.ok(
-  indexHtml.includes("https://offrig.dev/llms.txt") &&
+  indexHtml.includes("https://offrig.dev/install-offrig/SKILL.md") &&
+    /<a\b[^>]*\bclass="install-prompt-url"[^>]*\bhref="\/install-offrig\/SKILL\.md"[^>]*>https:\/\/offrig\.dev\/install-offrig\/SKILL\.md<\/a>/.test(
+      indexHtml,
+    ) &&
     indexHtml.includes("brew install spiritledsoftware/tap/offrig") &&
     indexHtml.includes("cargo install --locked offrig"),
-  "Landing page hero must include the agent setup prompt plus Homebrew and Cargo install commands",
+  "Landing page hero must include the clickable install-offrig skill prompt link plus Homebrew and Cargo install commands",
 );
 const indexText = indexHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 assert.ok(
@@ -122,6 +135,10 @@ for (const file of walkStyleSources(resolve(siteDir, "src"))) {
 }
 
 const llmsTxt = readFileSync(resolve(distDir, "llms.txt"), "utf8");
+assert.ok(
+  llmsTxt.includes("https://offrig.dev/install-offrig/SKILL.md"),
+  "llms.txt missing install-offrig skill",
+);
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/quickstart/"), "llms.txt missing quickstart");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/cloudflare/"), "llms.txt missing cloudflare");
 assert.ok(llmsTxt.includes("https://offrig.dev/docs/providers/modal/"), "llms.txt missing modal");
