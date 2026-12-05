@@ -2270,10 +2270,11 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
         .aborted,
     ).toBe(false);
 
-    // Case 1: Idle stop + new Run arrives mid-snapshot + post-snapshot scan CLEAN:
-    // keeps container running, transitions stopping -> supervised, re-arms alarm, AND reconciles
-    // the clean snapshot handle into RegistryDO while keeping state = "running"!
-    const midClean = seedRunningSandbox(h, "sb-mid-clean", {
+    // Case 1: Idle stop + new Run arrives mid-snapshot:
+    // MUST fail closed (TOCTOU): never run a post-snapshot scan to bless `capturedId` and NEVER
+    // promote `capturedId`! Keeps container running, preserves prior `cf-snap-prior` intact while
+    // updating `state = "running"`, transitions `stopping -> supervised`, and re-arms alarm.
+    const midRun = seedRunningSandbox(h, "sb-mid-clean", {
       latest_cf_snapshot_id: "cf-snap-prior",
     });
     await handleGatewayRequest(
@@ -2296,7 +2297,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     );
     let probes1 = 0;
     let scans1 = 0;
-    midClean.container.setExecHandler(async (cmd) => {
+    midRun.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
         probes1++;
         return {
@@ -2314,16 +2315,16 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }
       return { exitCode: 0 };
     });
-    await midClean.doObj.alarm();
-    expect(midClean.container.running).toBe(true);
-    expect(midClean.container.destroyCount).toBe(0);
-    expect(scans1).toBe(2);
-    expect((await midClean.doObj.getDoState())?.phase).toBe("supervised");
-    expect(await midClean.state.storage.getAlarm()).not.toBeNull();
-    const midCleanRec = h.registry.getSandbox("sb-mid-clean")!;
-    expect(midCleanRec.state).toBe("running");
-    expect(midCleanRec.latest_cf_snapshot_id).toBe("cf-snap-1");
-    expect(midCleanRec.last_stop_warning).toBeNull();
+    await midRun.doObj.alarm();
+    expect(midRun.container.running).toBe(true);
+    expect(midRun.container.destroyCount).toBe(0);
+    expect(scans1).toBe(1);
+    expect((await midRun.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await midRun.state.storage.getAlarm()).not.toBeNull();
+    const midRunRec = h.registry.getSandbox("sb-mid-clean")!;
+    expect(midRunRec.state).toBe("running");
+    expect(midRunRec.latest_cf_snapshot_id).toBe("cf-snap-prior");
+    expect(midRunRec.last_stop_warning).toBeNull();
 
     // Case 2: Idle stop + new Run arrives mid-snapshot + post-snapshot scan detects LEAK (exit 10):
     // fails closed on the mid-Run snapshot -> MUST preserve prior `cf-snap-prior` intact!
@@ -2430,8 +2431,11 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(holdCompleteRec.state).toBe("stopped");
     expect(holdCompleteRec.latest_cf_snapshot_id).toBe("cf-snap-1");
 
-    // Case 4: Hold-cap stop where a new Run arrives mid-snapshot MUST abort, re-arm, and reconcile!
-    const holdAbort = seedRunningSandbox(h, "sb-hold-abort");
+    // Case 4: Hold-cap stop where a new Run arrives mid-snapshot MUST abort, re-arm, and fail
+    // closed without promoting the unverified mid-Run snapshot!
+    const holdAbort = seedRunningSandbox(h, "sb-hold-abort", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
     await handleGatewayRequest(
       new Request("https://gw.example/v1/sandboxes/sb-hold-abort/start", {
         method: "POST",
@@ -2475,7 +2479,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(await holdAbort.state.storage.getAlarm()).not.toBeNull();
     const holdAbortRec = h.registry.getSandbox("sb-hold-abort")!;
     expect(holdAbortRec.state).toBe("running");
-    expect(holdAbortRec.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(holdAbortRec.latest_cf_snapshot_id).toBe("cf-snap-prior");
 
     // Case 5: Eviction recovery while in `stopping` with verified captured snapshot finishes stop cleanly!
     const evictedStop = seedRunningSandbox(h, "sb-evict-stop", { state: "running" });
@@ -2594,5 +2598,477 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(h.registry.getSandbox("sb-evict-unverified")?.latest_cf_snapshot_id).toBe(
       "cf-snap-prior",
     );
+  });
+
+  it("guards concurrent starts with 409 sandbox_booting, arms a booting watchdog alarm, and recovers mid-boot DO eviction", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-boot-guard");
+
+    let bootExecStartedResolve!: () => void;
+    const bootExecStarted = new Promise<void>((r) => {
+      bootExecStartedResolve = r;
+    });
+    let resolveBootExec!: (val: { exitCode: number }) => void;
+
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        bootExecStartedResolve();
+        return await new Promise<{ exitCode: number }>((resolve) => {
+          resolveBootExec = resolve;
+        });
+      }
+      return { exitCode: 0 };
+    });
+
+    // Launch first start (stalls mid-boot inside readiness `exec(["true"])`).
+    const firstStartPromise = handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-boot-guard/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await bootExecStarted;
+
+    // Persisted phase is `booting` AND watchdog alarm MUST already be armed!
+    expect((await entry.doObj.getDoState())?.phase).toBe("booting");
+    expect(await entry.state.storage.getAlarm()).not.toBeNull();
+
+    // Concurrent start while boot is actively in flight MUST reject with 409 sandbox_booting!
+    const concurrentStart = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-boot-guard/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(concurrentStart.status).toBe(409);
+    const concurrentBody = (await concurrentStart.json()) as { error: string };
+    expect(concurrentBody.error).toBe("sandbox_booting");
+
+    // Concurrent worker upload and snapshot capture while booting also reject with 409 sandbox_booting.
+    const workerDuringBoot = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-boot-guard/worker", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+      h.env,
+    );
+    expect(workerDuringBoot.status).toBe(409);
+    expect(((await workerDuringBoot.json()) as { error: string }).error).toBe("sandbox_booting");
+
+    const snapDuringBoot = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-boot-guard/snapshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ kind: "saved", name: "during-boot", env_hash: "env-sm", arch: "x86_64" }),
+      }),
+      h.env,
+    );
+    expect(snapDuringBoot.status).toBe(409);
+    expect(((await snapDuringBoot.json()) as { error: string }).error).toBe("sandbox_booting");
+
+    // Watchdog alarm firing on the SAME live instance re-arms without interrupting boot.
+    await entry.doObj.alarm();
+    expect((await entry.doObj.getDoState())?.phase).toBe("booting");
+    expect(await entry.state.storage.getAlarm()).not.toBeNull();
+
+    // Finish the first boot cleanly and verify `bootInProgress` cleared in `finally`.
+    resolveBootExec({ exitCode: 0 });
+    const firstStartRes = await firstStartPromise;
+    expect(firstStartRes.status).toBe(200);
+    expect((await entry.doObj.getDoState())?.phase).toBe("startup_grace");
+
+    // Mid-boot DO eviction case A: container is running when DO is evicted -> alarm reconciles
+    // `booting -> startup_grace`, keeps idle alarm armed, and updates RegistryDO state to `running`.
+    const evictedRunning = seedRunningSandbox(h, "sb-evict-boot-run", { state: "stopped" });
+    evictedRunning.container.running = true;
+    await evictedRunning.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-evict-boot-run",
+      phase: "booting",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+    });
+    const recoveredRunningDo = new SandboxDO(evictedRunning.state, h.env, { now: () => Date.now() });
+    await recoveredRunningDo.alarm();
+    expect((await recoveredRunningDo.getDoState())?.phase).toBe("startup_grace");
+    expect(await evictedRunning.state.storage.getAlarm()).not.toBeNull();
+    expect(h.registry.getSandbox("sb-evict-boot-run")?.state).toBe("running");
+
+    // Mid-boot DO eviction case B: container is NOT running when DO is evicted -> alarm reconciles
+    // `booting -> stopped`, deletes alarm, and updates RegistryDO state to `stopped`.
+    const evictedStopped = seedRunningSandbox(h, "sb-evict-boot-stop", { state: "running" });
+    evictedStopped.container.running = false;
+    await evictedStopped.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-evict-boot-stop",
+      phase: "booting",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+    });
+    await evictedStopped.state.storage.setAlarm(Date.now() + 1000);
+    const recoveredStoppedDo = new SandboxDO(evictedStopped.state, h.env, { now: () => Date.now() });
+    await recoveredStoppedDo.alarm();
+    expect((await recoveredStoppedDo.getDoState())?.phase).toBe("stopped");
+    expect(await evictedStopped.state.storage.getAlarm()).toBeNull();
+    expect(h.registry.getSandbox("sb-evict-boot-stop")?.state).toBe("stopped");
+  });
+
+  it("enforces stopping recovery and 409 guards on /internal/snapshot and /internal/worker", async () => {
+    const h = createHarness();
+
+    // 1. Active stop in flight -> /snapshot and /worker both reject with 409 sandbox_stopping.
+    const activeStop = seedRunningSandbox(h, "sb-guard-stop");
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-guard-stop/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-guard-stop/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+
+    let scanStartedResolve!: () => void;
+    const scanStarted = new Promise<void>((r) => {
+      scanStartedResolve = r;
+    });
+    let resolveScan!: (val: { exitCode: number; stdout: string }) => void;
+    activeStop.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        scanStartedResolve();
+        return await new Promise<{ exitCode: number; stdout: string }>((resolve) => {
+          resolveScan = resolve;
+        });
+      }
+      return { exitCode: 0 };
+    });
+
+    const stopPromise = handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-guard-stop/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await scanStarted;
+
+    const snapWhileStopping = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-guard-stop/snapshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ kind: "saved", name: "while-stopping", env_hash: "env-sm", arch: "x86_64" }),
+      }),
+      h.env,
+    );
+    expect(snapWhileStopping.status).toBe(409);
+    expect(((await snapWhileStopping.json()) as { error: string }).error).toBe("sandbox_stopping");
+
+    const workerWhileStopping = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-guard-stop/worker", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+      h.env,
+    );
+    expect(workerWhileStopping.status).toBe(409);
+    expect(((await workerWhileStopping.json()) as { error: string }).error).toBe("sandbox_stopping");
+
+    resolveScan({ exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) });
+    expect((await stopPromise).status).toBe(200);
+
+    // 2. Stale `stopping` with verified snapshot -> /snapshot MUST recover evicted stop FIRST
+    //    and save the newly committed `cf-snap-fresh` (NEVER the stale `cf-snap-stale`)!
+    const staleSnap = seedRunningSandbox(h, "sb-snap-evict", {
+      state: "running",
+      latest_cf_snapshot_id: "cf-snap-stale",
+    });
+    staleSnap.container.running = true;
+    await staleSnap.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-snap-evict",
+      phase: "stopping",
+      reason: "explicit_stop",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+      was_supervised: true,
+      supervised_at_ms: 2000,
+      stopping_since_ms: 3000,
+      captured_cf_snapshot_id: "cf-snap-fresh",
+      snapshot_verified: true,
+    });
+    const savedRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-snap-evict/snapshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ kind: "saved", name: "after-evict", env_hash: "env-sm", arch: "x86_64" }),
+      }),
+      h.env,
+    );
+    expect(savedRes.status).toBe(200);
+    const savedSnap = (await savedRes.json()) as SnapshotRecord;
+    expect(savedSnap.cf_snapshot_id).toBe("cf-snap-fresh");
+    expect(staleSnap.container.running).toBe(false);
+    expect(staleSnap.container.destroyCount).toBe(1);
+    expect(h.registry.getSandbox("sb-snap-evict")?.latest_cf_snapshot_id).toBe("cf-snap-fresh");
+
+    // 3. Stale `stopping` with verified snapshot -> PUT /worker recovers evicted stop first and
+    //    rejects with 409 sandbox_not_running rather than uploading into a dying container.
+    const staleWorker = seedRunningSandbox(h, "sb-worker-evict", {
+      state: "running",
+      latest_cf_snapshot_id: "cf-snap-old",
+    });
+    staleWorker.container.running = true;
+    await staleWorker.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-worker-evict",
+      phase: "stopping",
+      reason: "idle_timeout",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+      was_supervised: true,
+      supervised_at_ms: 2000,
+      stopping_since_ms: 3000,
+      captured_cf_snapshot_id: "cf-snap-committed",
+      snapshot_verified: true,
+    });
+    const workerRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-worker-evict/worker", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+        body: new Uint8Array([9, 8, 7]),
+      }),
+      h.env,
+    );
+    expect(workerRes.status).toBe(409);
+    expect(((await workerRes.json()) as { error: string }).error).toBe("sandbox_not_running");
+    expect(staleWorker.container.running).toBe(false);
+    expect(h.registry.getSandbox("sb-worker-evict")?.latest_cf_snapshot_id).toBe("cf-snap-committed");
+  });
+
+  it("fails closed when post-snapshot supervisor probe returns null during automated stop", async () => {
+    const h = createHarness();
+    const before = mkProbe({ had_run_since_boot: true, active_runs: 0 });
+    expect(hasMidSnapshotActivity("idle_timeout", before, null, 2, 60)).toEqual({
+      aborted: false,
+      runActivity: false,
+      tunnelActivity: false,
+      probeFailed: true,
+    });
+
+    const entry = seedRunningSandbox(h, "sb-after-probe-null", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-after-probe-null/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-after-probe-null/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+
+    let probeCount = 0;
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        probeCount++;
+        if (probeCount === 1) {
+          return { exitCode: 0, stdout: JSON.stringify(before) };
+        }
+        // Post-snapshot probe fails / times out -> probeSupervisor() returns null.
+        return { exitCode: 1, stderr: "probe timed out" };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+
+    await entry.doObj.alarm();
+    expect(entry.container.snapshots).toHaveLength(1);
+    expect(entry.container.running).toBe(false);
+    expect(entry.container.destroyCount).toBe(1);
+    expect((await entry.doObj.getDoState())?.phase).toBe("stopped");
+    expect(await entry.state.storage.getAlarm()).toBeNull();
+    const rec = h.registry.getSandbox("sb-after-probe-null")!;
+    expect(rec.state).toBe("stopped");
+    expect(rec.latest_cf_snapshot_id).toBe("cf-snap-prior");
+    expect(rec.last_stop_warning).toMatch(/post-snapshot supervisor probe failed/i);
+  });
+
+  it("restores the freshly committed snapshot in POST /start after an evicted verified stop", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-start-after-evict", {
+      state: "running",
+      latest_cf_snapshot_id: "cf-snap-stale",
+    });
+    entry.container.running = true;
+    await entry.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-start-after-evict",
+      phase: "stopping",
+      reason: "idle_timeout",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+      was_supervised: true,
+      supervised_at_ms: 2000,
+      stopping_since_ms: 3000,
+      captured_cf_snapshot_id: "cf-snap-newly-committed",
+      snapshot_verified: true,
+    });
+
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-start-after-evict/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+    const body = (await startRes.json()) as SandboxRecord;
+    expect(body.state).toBe("running");
+    expect(body.latest_cf_snapshot_id).toBe("cf-snap-newly-committed");
+    expect(entry.container.destroyCount).toBe(1);
+    expect(entry.container.starts).toHaveLength(1);
+    expect(entry.container.starts[0]).toMatchObject({
+      containerSnapshot: { id: "cf-snap-newly-committed" },
+    });
+    expect((await entry.doObj.getDoState())?.phase).toBe("startup_grace");
+  });
+
+  it("fails closed when runSecretScan exec rejects without stranding SandboxDO in stopping", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-scan-reject", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-scan-reject/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-scan-reject/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        throw new Error("container exec EIO");
+      }
+      return { exitCode: 0 };
+    });
+
+    // 1. Explicit stop fails closed with 422, keeps container running, and rolls back `stopping -> supervised`.
+    const stopRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-scan-reject/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(stopRes.status).toBe(422);
+    const stopBody = (await stopRes.json()) as {
+      error: string;
+      message: string;
+      sandbox_still_running: boolean;
+    };
+    expect(stopBody.error).toBe("stop_blocked_secret_scan");
+    expect(stopBody.sandbox_still_running).toBe(true);
+    expect(stopBody.message).toContain("container exec EIO");
+    expect(entry.container.running).toBe(true);
+    expect(entry.container.destroyCount).toBe(0);
+    expect((await entry.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await entry.state.storage.getAlarm()).not.toBeNull();
+
+    // 2. Live resize also fails closed with 422, keeps container running, and rolls back `stopping -> supervised`.
+    const resizeRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-scan-reject/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 4 }),
+      }),
+      h.env,
+    );
+    expect(resizeRes.status).toBe(422);
+    const resizeBody = (await resizeRes.json()) as {
+      error: string;
+      message: string;
+      sandbox_still_running: boolean;
+    };
+    expect(resizeBody.error).toBe("resize_blocked_secret_scan");
+    expect(resizeBody.sandbox_still_running).toBe(true);
+    expect(resizeBody.message).toContain("container exec EIO");
+    expect(entry.container.running).toBe(true);
+    expect(entry.container.destroyCount).toBe(0);
+    expect((await entry.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await entry.state.storage.getAlarm()).not.toBeNull();
+
+    // 3. Automated idle stop fails closed on snapshot, destroys container to bound billing,
+    //    transitions to `stopped`, preserves prior snapshot, and records sticky `last_stop_warning`.
+    await entry.doObj.alarm();
+    expect(entry.container.running).toBe(false);
+    expect(entry.container.destroyCount).toBe(1);
+    expect(entry.container.snapshots).toHaveLength(0);
+    expect((await entry.doObj.getDoState())?.phase).toBe("stopped");
+    expect(await entry.state.storage.getAlarm()).toBeNull();
+    const rec = h.registry.getSandbox("sb-scan-reject")!;
+    expect(rec.state).toBe("stopped");
+    expect(rec.latest_cf_snapshot_id).toBe("cf-snap-prior");
+    expect(rec.last_stop_warning).toContain("container exec EIO");
   });
 });

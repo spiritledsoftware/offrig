@@ -208,7 +208,26 @@ export interface MidSnapshotActivityResult {
   aborted: boolean;
   runActivity: boolean;
   tunnelActivity: boolean;
+  probeFailed: boolean;
 }
+
+export type SecretScanResult =
+  | {
+      ok: true;
+      exitCode: 0;
+      parsed: SecretScanJson | null;
+      rawStdout: string;
+      rawStderr: string;
+    }
+  | {
+      ok: false;
+      kind: "leak" | "timeout" | "error";
+      exitCode: number | null;
+      parsed: SecretScanJson | null;
+      detail: string;
+      rawStdout: string;
+      rawStderr: string;
+    };
 
 /**
  * Evaluate whether new Run or tunnel activity arrived while `snapshotContainer()` executed
@@ -216,6 +235,8 @@ export interface MidSnapshotActivityResult {
  *
  * Crucially, for `hold_cap_expired`, the already-expired tunnel that triggered the Hold cap
  * must NOT spuriously abort shutdown unless a new Run, a new tunnel, or a phase reset occurred.
+ * If `afterProbe` is `null` (probe failed/timed out), `probeFailed: true` forces callers to
+ * fail closed without promoting the captured snapshot.
  */
 export function hasMidSnapshotActivity(
   reason: "idle_timeout" | "hold_cap_expired",
@@ -225,14 +246,15 @@ export function hasMidSnapshotActivity(
   fallbackHoldCapMinutes = DEFAULT_HOLD_CAP_MINUTES,
 ): MidSnapshotActivityResult {
   if (!afterProbe) {
-    return { aborted: false, runActivity: false, tunnelActivity: false };
+    return { aborted: false, runActivity: false, tunnelActivity: false, probeFailed: true };
   }
 
   const runActivity =
     afterProbe.lifecycle_state === "run_held" ||
     afterProbe.active_runs > 0 ||
     afterProbe.started_marker_ns !== beforeProbe.started_marker_ns ||
-    afterProbe.phase_elapsed_ms < beforeProbe.phase_elapsed_ms;
+    afterProbe.phase_elapsed_ms < beforeProbe.phase_elapsed_ms ||
+    afterProbe.had_run_since_boot !== beforeProbe.had_run_since_boot;
 
   const beforeTunnels = beforeProbe.forward_tunnels + beforeProbe.reverse_tunnels;
   const afterTunnels = afterProbe.forward_tunnels + afterProbe.reverse_tunnels;
@@ -247,7 +269,7 @@ export function hasMidSnapshotActivity(
     fallbackHoldCapMinutes,
   );
   const aborted = runActivity || tunnelActivity || decision.action !== "stop";
-  return { aborted, runActivity, tunnelActivity };
+  return { aborted, runActivity, tunnelActivity, probeFailed: false };
 }
 
 export interface WebSocketLike {
@@ -910,20 +932,66 @@ export class SandboxDO {
     return digest;
   }
 
-  private async startContainerForSandbox(sb: SandboxRecord): Promise<void> {
-    let existing = await this.getDoState(sb.id);
-    this.assertRole(existing, "sandbox", sb.id);
-    if (existing && existing.role === "sandbox" && existing.phase === "stopping") {
-      if (this.stopInProgress) {
-        throw new GatewayHttpError(
-          409,
-          "sandbox_stopping",
-          `Sandbox \`${sb.name}\` is currently stopping; retry shortly`,
-        );
-      }
-      await this.recoverEvictedStop(existing);
-      existing = await this.getDoState(sb.id);
+  /**
+   * Shared guard for all `role === "sandbox"` endpoints:
+   * - Enforces `role === "sandbox"` and `sandbox_id` binding.
+   * - Rejects concurrent requests with `409` while a boot or stop is actively in flight.
+   * - Recovers stale `stopping` or `booting` state left behind by a prior DO eviction.
+   */
+  private async guardAndReconcileSandboxState(
+    sandboxId: string,
+  ): Promise<SandboxHostDoState | null> {
+    let state = await this.getDoState(sandboxId);
+    this.assertRole(state, "sandbox", sandboxId);
+
+    if (this.stopInProgress) {
+      throw new GatewayHttpError(
+        409,
+        "sandbox_stopping",
+        `Sandbox \`${sandboxId}\` is currently stopping; retry shortly`,
+      );
     }
+    if (this.bootInProgress) {
+      throw new GatewayHttpError(
+        409,
+        "sandbox_booting",
+        `Sandbox \`${sandboxId}\` is currently booting; retry shortly`,
+      );
+    }
+
+    if (!state || state.role !== "sandbox") {
+      return null;
+    }
+
+    if (state.phase === "stopping") {
+      await this.recoverEvictedStop(state);
+      const refreshed = await this.getDoState(sandboxId);
+      this.assertRole(refreshed, "sandbox", sandboxId);
+      state = refreshed && refreshed.role === "sandbox" ? refreshed : null;
+      if (!state) {
+        return null;
+      }
+    }
+
+    if (state.phase === "booting") {
+      state = await this.reconcileStaleBooting(state);
+    }
+
+    return state;
+  }
+
+  private async startContainerForSandbox(initialSb: SandboxRecord): Promise<void> {
+    const preExisting = await this.getDoState(initialSb.id);
+    this.assertRole(preExisting, "sandbox", initialSb.id);
+    const hadStaleTransition =
+      preExisting !== null &&
+      preExisting.role === "sandbox" &&
+      (preExisting.phase === "stopping" || preExisting.phase === "booting");
+
+    let existing = await this.guardAndReconcileSandboxState(initialSb.id);
+    // Re-read SandboxRecord if eviction recovery ran so any newly committed
+    // `captured_cf_snapshot_id` is restored instead of a stale pre-recovery handle.
+    const sb = hadStaleTransition ? await this.getSandboxRecord(initialSb.id) : initialSb;
 
     if (this.container.running) {
       if (!existing) {
@@ -935,6 +1003,7 @@ export class SandboxDO {
           phase: "startup_grace",
           started_at_ms: this.now(),
         });
+        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
       } else if (existing.role === "sandbox" && existing.phase === "stopped") {
         const booting = await this.transitionDoState(existing, {
           role: "sandbox",
@@ -952,202 +1021,301 @@ export class SandboxDO {
           phase: "startup_grace",
           started_at_ms: this.now(),
         });
+        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
       }
       return;
     }
 
-    if (existing && existing.role === "sandbox" && existing.phase !== "stopped") {
-      existing = await this.transitionDoState(existing, {
+    // Re-check liveness guards synchronously immediately prior to acquiring `bootInProgress`.
+    if (this.stopInProgress) {
+      throw new GatewayHttpError(
+        409,
+        "sandbox_stopping",
+        `Sandbox \`${sb.name}\` is currently stopping; retry shortly`,
+      );
+    }
+    if (this.bootInProgress) {
+      throw new GatewayHttpError(
+        409,
+        "sandbox_booting",
+        `Sandbox \`${sb.name}\` is currently booting; retry shortly`,
+      );
+    }
+    this.bootInProgress = true;
+
+    let bootingState: Extract<SandboxHostDoState, { phase: "booting" }> | null = null;
+    let monitorPromise: Promise<void> | undefined;
+    try {
+      if (existing && existing.role === "sandbox" && existing.phase !== "stopped") {
+        existing = await this.transitionDoState(existing, {
+          role: "sandbox",
+          sandbox_id: sb.id,
+          idle_minutes: sb.idle_minutes,
+          hold_cap_minutes: sb.hold_cap_minutes,
+          phase: "stopped",
+          stopped_at_ms: this.now(),
+        });
+      }
+
+      let snapshotToRestore: { cfId: string; catalogId?: string; isLayer2: boolean } | null = null;
+      if (sb.latest_cf_snapshot_id) {
+        snapshotToRestore = { cfId: sb.latest_cf_snapshot_id, isLayer2: true };
+      } else {
+        const sourceSnap = await this.getSnapshotRecord(sb.source_snapshot_id);
+        if (sourceSnap && sourceSnap.cf_snapshot_id) {
+          snapshotToRestore = {
+            cfId: sourceSnap.cf_snapshot_id,
+            catalogId: sourceSnap.id,
+            isLayer2: false,
+          };
+        }
+      }
+
+      bootingState = await this.transitionDoState(existing, {
         role: "sandbox",
         sandbox_id: sb.id,
         idle_minutes: sb.idle_minutes,
         hold_cap_minutes: sb.hold_cap_minutes,
-        phase: "stopped",
-        stopped_at_ms: this.now(),
+        phase: "booting",
+        started_at_ms: this.now(),
       });
-    }
+      // Arm watchdog alarm upon entering `booting` so DO eviction mid-boot recovers cleanly
+      // instead of stranding state in `booting` with no idle alarm.
+      await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
 
-    let snapshotToRestore: { cfId: string; catalogId?: string; isLayer2: boolean } | null = null;
-    if (sb.latest_cf_snapshot_id) {
-      snapshotToRestore = { cfId: sb.latest_cf_snapshot_id, isLayer2: true };
-    } else {
-      const sourceSnap = await this.getSnapshotRecord(sb.source_snapshot_id);
-      if (sourceSnap && sourceSnap.cf_snapshot_id) {
-        snapshotToRestore = {
-          cfId: sourceSnap.cf_snapshot_id,
-          catalogId: sourceSnap.id,
-          isLayer2: false,
-        };
-      }
-    }
+      const instance = resourcesToContainerInstance(sb.resources);
+      // Cloudflare Containers caps container label names at 16 bytes; full `dev.offrig.*`
+      // labels live in RegistryDO SQLite.
+      const labels: Record<string, string> = {
+        offrig_managed: "true",
+        offrig_sb_id: sb.id.slice(0, 64),
+        offrig_kind: sb.kind,
+      };
 
-    const bootingState = await this.transitionDoState(existing, {
-      role: "sandbox",
-      sandbox_id: sb.id,
-      idle_minutes: sb.idle_minutes,
-      hold_cap_minutes: sb.hold_cap_minutes,
-      phase: "booting",
-      started_at_ms: this.now(),
-    });
-    this.bootInProgress = true;
-
-    const instance = resourcesToContainerInstance(sb.resources);
-    // Cloudflare Containers caps container label names at 16 bytes; full `dev.offrig.*`
-    // labels live in RegistryDO SQLite.
-    const labels: Record<string, string> = {
-      offrig_managed: "true",
-      offrig_sb_id: sb.id.slice(0, 64),
-      offrig_kind: sb.kind,
-    };
-
-    let monitorPromise: Promise<void> | undefined;
-    try {
-      if (snapshotToRestore) {
-        this.container.start({
-          containerSnapshot: { id: snapshotToRestore.cfId },
-          instance,
-          enableInternet: true,
-          labels,
-        });
-      } else {
-        this.container.start({
-          image: this.getBaseImageDigest(),
-          instance,
-          enableInternet: true,
-          labels,
-        });
-      }
-
-      // Monitor container startup / unexpected exit.
-      monitorPromise = this.container.monitor();
-      // Wait briefly or await readiness via a trivial `exec(["true"])` raced with `monitor()` failure.
-      await Promise.race([
-        monitorPromise.then(() => {
-          throw new Error("Container exited unexpectedly during startup");
-        }),
-        runExecCollect(this.container, ["true"]).then((res) => {
-          if (res.exitCode !== 0) {
-            throw new Error(`Container startup readiness probe exited with ${res.exitCode}`);
-          }
-        }),
-      ]);
-    } catch (err) {
-      // Prevent unhandled rejection if `monitorPromise` rejects after readiness failure.
-      monitorPromise?.catch(() => undefined);
       try {
-        if (this.container.running) {
-          await this.container.destroy();
+        if (snapshotToRestore) {
+          this.container.start({
+            containerSnapshot: { id: snapshotToRestore.cfId },
+            instance,
+            enableInternet: true,
+            labels,
+          });
+        } else {
+          this.container.start({
+            image: this.getBaseImageDigest(),
+            instance,
+            enableInternet: true,
+            labels,
+          });
         }
-      } catch {
-        // Best-effort cleanup on failed boot.
+
+        // Monitor container startup / unexpected exit.
+        monitorPromise = this.container.monitor();
+        // Wait briefly or await readiness via a trivial `exec(["true"])` raced with `monitor()` failure.
+        await Promise.race([
+          monitorPromise.then(() => {
+            throw new Error("Container exited unexpectedly during startup");
+          }),
+          runExecCollect(this.container, ["true"]).then((res) => {
+            if (res.exitCode !== 0) {
+              throw new Error(`Container startup readiness probe exited with ${res.exitCode}`);
+            }
+          }),
+        ]);
+      } catch (err) {
+        // Prevent unhandled rejection if `monitorPromise` rejects after readiness failure.
+        monitorPromise?.catch(() => undefined);
+        try {
+          if (this.container.running) {
+            await this.container.destroy();
+          }
+        } catch {
+          // Best-effort cleanup on failed boot.
+        }
+        await this.transitionDoState(bootingState, {
+          role: "sandbox",
+          sandbox_id: sb.id,
+          idle_minutes: sb.idle_minutes,
+          hold_cap_minutes: sb.hold_cap_minutes,
+          phase: "stopped",
+          stopped_at_ms: this.now(),
+        });
+        bootingState = null;
+        await this.ctx.storage.deleteAlarm();
+        if (snapshotToRestore?.isLayer2 && isSnapshotNotFoundError(err)) {
+          throw new GatewayHttpError(
+            410,
+            "snapshot_expired",
+            `Sandbox \`${sb.name}\` Layer-2 snapshot expired or could not be restored (${err instanceof Error ? err.message : String(err)}); run \`offrig sandbox reset\` to recreate it cleanly`,
+          );
+        }
+        if (snapshotToRestore && isSnapshotNotFoundError(err)) {
+          throw new GatewayHttpError(
+            410,
+            "snapshot_expired",
+            `Snapshot \`${snapshotToRestore.catalogId ?? snapshotToRestore.cfId}\` expired or could not be restored; rebuild or run \`offrig sandbox reset\``,
+          );
+        }
+        throw new GatewayHttpError(
+          502,
+          "container_start_failed",
+          `failed starting Cloudflare Container for Sandbox \`${sb.name}\`: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
+
+      // Transition out of `booting` as soon as readiness succeeds while keeping
+      // `bootInProgress = true` until post-boot bookkeeping completes.
       await this.transitionDoState(bootingState, {
         role: "sandbox",
         sandbox_id: sb.id,
         idle_minutes: sb.idle_minutes,
         hold_cap_minutes: sb.hold_cap_minutes,
-        phase: "stopped",
-        stopped_at_ms: this.now(),
+        phase: "startup_grace",
+        started_at_ms: this.now(),
       });
-      await this.ctx.storage.deleteAlarm();
-      if (snapshotToRestore?.isLayer2 && isSnapshotNotFoundError(err)) {
-        throw new GatewayHttpError(
-          410,
-          "snapshot_expired",
-          `Sandbox \`${sb.name}\` Layer-2 snapshot expired or could not be restored (${err instanceof Error ? err.message : String(err)}); run \`offrig sandbox reset\` to recreate it cleanly`,
-        );
+      bootingState = null;
+
+      // Refresh rolling 30-day TTL timestamp in RegistryDO on verified restore.
+      if (snapshotToRestore?.catalogId) {
+        await this.touchSnapshotRestored(snapshotToRestore.catalogId);
       }
-      if (snapshotToRestore && isSnapshotNotFoundError(err)) {
-        throw new GatewayHttpError(
-          410,
-          "snapshot_expired",
-          `Snapshot \`${snapshotToRestore.catalogId ?? snapshotToRestore.cfId}\` expired or could not be restored; rebuild or run \`offrig sandbox reset\``,
-        );
+
+      await this.patchSandboxRecord(sb.id, { state: "running" });
+
+      // Schedule idle / Hold-cap monitoring alarm.
+      await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+    } catch (err) {
+      if (bootingState) {
+        try {
+          if (this.container.running) {
+            await this.container.destroy();
+          }
+        } catch {
+          // Best-effort cleanup on unexpected boot error.
+        }
+        try {
+          await this.transitionDoState(bootingState, {
+            role: "sandbox",
+            sandbox_id: sb.id,
+            idle_minutes: sb.idle_minutes,
+            hold_cap_minutes: sb.hold_cap_minutes,
+            phase: "stopped",
+            stopped_at_ms: this.now(),
+          });
+          await this.ctx.storage.deleteAlarm();
+        } catch {
+          // Best-effort rollback so DO state is not stranded in `booting`.
+        }
       }
-      throw new GatewayHttpError(
-        502,
-        "container_start_failed",
-        `failed starting Cloudflare Container for Sandbox \`${sb.name}\`: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      throw err;
     } finally {
       this.bootInProgress = false;
     }
 
-    // Refresh rolling 30-day TTL timestamp in RegistryDO on verified restore.
-    if (snapshotToRestore?.catalogId) {
-      await this.touchSnapshotRestored(snapshotToRestore.catalogId);
-    }
-
-    await this.transitionDoState(bootingState, {
-      role: "sandbox",
-      sandbox_id: sb.id,
-      idle_minutes: sb.idle_minutes,
-      hold_cap_minutes: sb.hold_cap_minutes,
-      phase: "startup_grace",
-      started_at_ms: this.now(),
-    });
-    await this.patchSandboxRecord(sb.id, { state: "running" });
-
-    // Schedule idle / Hold-cap monitoring alarm.
-    await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
-
     // Push unexpected exit reconciliation back to DO storage and RegistryDO.
-    this.ctx.waitUntil(
-      monitorPromise
-        .catch(() => undefined)
-        .finally(async () => {
-          if (!this.container.running && !this.bootInProgress && !this.stopInProgress) {
-            try {
-              const cur = await this.getDoState(sb.id);
-              if (
-                cur &&
-                cur.role === "sandbox" &&
-                (cur.phase === "startup_grace" || cur.phase === "supervised")
-              ) {
-                await this.transitionDoState(cur, {
-                  role: "sandbox",
-                  sandbox_id: cur.sandbox_id,
-                  idle_minutes: cur.idle_minutes,
-                  hold_cap_minutes: cur.hold_cap_minutes,
-                  phase: "stopped",
-                  stopped_at_ms: this.now(),
-                });
-                await this.ctx.storage.deleteAlarm();
-                await this.patchSandboxRecord(sb.id, { state: "stopped" });
+    if (monitorPromise) {
+      this.ctx.waitUntil(
+        monitorPromise
+          .catch(() => undefined)
+          .finally(async () => {
+            if (!this.container.running && !this.bootInProgress && !this.stopInProgress) {
+              try {
+                const cur = await this.getDoState(sb.id);
+                if (
+                  cur &&
+                  cur.role === "sandbox" &&
+                  (cur.phase === "startup_grace" || cur.phase === "supervised")
+                ) {
+                  await this.transitionDoState(cur, {
+                    role: "sandbox",
+                    sandbox_id: cur.sandbox_id,
+                    idle_minutes: cur.idle_minutes,
+                    hold_cap_minutes: cur.hold_cap_minutes,
+                    phase: "stopped",
+                    stopped_at_ms: this.now(),
+                  });
+                  await this.ctx.storage.deleteAlarm();
+                  await this.patchSandboxRecord(sb.id, { state: "stopped" });
+                }
+              } catch {
+                // Sandbox may already have been deleted or transitioned.
               }
-            } catch {
-              // Sandbox may already have been deleted or transitioned.
             }
-          }
-        }),
-    );
+          }),
+      );
+    }
   }
 
-  private async runSecretScan(timeoutSecs = 30): Promise<{
-    exitCode: number;
-    parsed: SecretScanJson | null;
-    rawStdout: string;
-    rawStderr: string;
-  }> {
-    const res = await runExecCollect(
-      this.container,
-      [
-        WORKER_REMOTE_PATH,
-        "secret-scan",
-        "--socket",
-        SUPERVISOR_SOCKET_PATH,
-        "--json",
-        "--timeout-secs",
-        String(timeoutSecs),
-      ],
-      { user: "ubuntu" },
-    );
-    return {
-      exitCode: res.exitCode,
-      parsed: parseSecretScanJson(res.stdout),
-      rawStdout: res.stdout,
-      rawStderr: res.stderr,
-    };
+  private async runSecretScan(timeoutSecs = 30): Promise<SecretScanResult> {
+    try {
+      const res = await runExecCollect(
+        this.container,
+        [
+          WORKER_REMOTE_PATH,
+          "secret-scan",
+          "--socket",
+          SUPERVISOR_SOCKET_PATH,
+          "--json",
+          "--timeout-secs",
+          String(timeoutSecs),
+        ],
+        { user: "ubuntu" },
+      );
+      const parsed = parseSecretScanJson(res.stdout);
+      if (res.exitCode === 0) {
+        return {
+          ok: true,
+          exitCode: 0,
+          parsed,
+          rawStdout: res.stdout,
+          rawStderr: res.stderr,
+        };
+      }
+      if (res.exitCode === 10) {
+        return {
+          ok: false,
+          kind: "leak",
+          exitCode: 10,
+          parsed,
+          detail: parsed?.message?.trim() || res.stderr.trim() || "secret leak detected",
+          rawStdout: res.stdout,
+          rawStderr: res.stderr,
+        };
+      }
+      if (res.exitCode === 11) {
+        return {
+          ok: false,
+          kind: "timeout",
+          exitCode: 11,
+          parsed,
+          detail:
+            parsed?.message?.trim() ||
+            "secret_scan_timeout exceeded (configure via OFFRIG_SECRET_SCAN_TIMEOUT_SECS or --timeout-secs)",
+          rawStdout: res.stdout,
+          rawStderr: res.stderr,
+        };
+      }
+      return {
+        ok: false,
+        kind: "error",
+        exitCode: res.exitCode,
+        parsed,
+        detail: parsed?.message?.trim() || res.stderr.trim() || `exit ${res.exitCode}`,
+        rawStdout: res.stdout,
+        rawStderr: res.stderr,
+      };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        kind: "error",
+        exitCode: null,
+        parsed: null,
+        detail: detail || "secret-scan exec failed",
+        rawStdout: "",
+        rawStderr: detail,
+      };
+    }
   }
 
   private async probeSupervisor(): Promise<SupervisorProbeJson | null> {
@@ -1176,8 +1344,8 @@ export class SandboxDO {
   }
 
   private formatScanWarning(
-    scan: { exitCode: number; parsed: SecretScanJson | null },
-    reason: StopReason | string,
+    scan: Extract<SecretScanResult, { ok: false }>,
+    reason: StopReason,
   ): string {
     const prefix =
       reason === "explicit_stop"
@@ -1185,23 +1353,23 @@ export class SandboxDO {
         : reason === "resize"
           ? "resize aborted to preserve active Sandbox state"
           : `auto-snapshot skipped on ${reason}`;
-    if (scan.exitCode === 10) {
+    if (scan.kind === "leak") {
       const paths = (scan.parsed?.matches ?? [])
         .slice(0, 5)
         .map((m) => `${m.path} (${m.secret_name})`)
         .join(", ");
       return `${prefix}: secret leak detected in ${paths || "Sandbox filesystem"}`;
     }
-    if (scan.exitCode === 11) {
-      const detail =
-        scan.parsed?.message?.trim() ||
-        "secret_scan_timeout exceeded (configure via OFFRIG_SECRET_SCAN_TIMEOUT_SECS or --timeout-secs)";
-      return `${prefix}: ${detail}`;
+    if (scan.kind === "timeout") {
+      return `${prefix}: ${scan.detail}`;
     }
-    const detail = scan.parsed?.message?.trim();
-    return detail
-      ? `${prefix}: pre-snapshot secret scan failed (exit ${scan.exitCode}): ${detail}`
-      : `${prefix}: pre-snapshot secret scan failed (exit ${scan.exitCode})`;
+    if (scan.exitCode !== null) {
+      const detail = scan.parsed?.message?.trim() || scan.detail.trim();
+      return detail && detail !== `exit ${scan.exitCode}`
+        ? `${prefix}: pre-snapshot secret scan failed (exit ${scan.exitCode}): ${detail}`
+        : `${prefix}: pre-snapshot secret scan failed (exit ${scan.exitCode})`;
+    }
+    return `${prefix}: pre-snapshot secret scan exec failed: ${scan.detail}`;
   }
 
   private async reconcileStaleBooting(state: SandboxHostDoState): Promise<SandboxHostDoState> {
@@ -1215,24 +1383,35 @@ export class SandboxDO {
         `Sandbox \`${state.sandbox_id}\` is currently booting; retry shortly`,
       );
     }
-    if (this.container.running) {
-      return await this.transitionDoState(state, {
+    this.bootInProgress = true;
+    try {
+      if (this.container.running) {
+        const next = await this.transitionDoState(state, {
+          role: "sandbox",
+          sandbox_id: state.sandbox_id,
+          idle_minutes: state.idle_minutes,
+          hold_cap_minutes: state.hold_cap_minutes,
+          phase: "startup_grace",
+          started_at_ms: state.started_at_ms,
+        });
+        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+        await this.patchSandboxRecord(state.sandbox_id, { state: "running" }).catch(() => undefined);
+        return next;
+      }
+      const next = await this.transitionDoState(state, {
         role: "sandbox",
         sandbox_id: state.sandbox_id,
         idle_minutes: state.idle_minutes,
         hold_cap_minutes: state.hold_cap_minutes,
-        phase: "startup_grace",
-        started_at_ms: state.started_at_ms,
+        phase: "stopped",
+        stopped_at_ms: this.now(),
       });
+      await this.ctx.storage.deleteAlarm();
+      await this.patchSandboxRecord(state.sandbox_id, { state: "stopped" }).catch(() => undefined);
+      return next;
+    } finally {
+      this.bootInProgress = false;
     }
-    return await this.transitionDoState(state, {
-      role: "sandbox",
-      sandbox_id: state.sandbox_id,
-      idle_minutes: state.idle_minutes,
-      hold_cap_minutes: state.hold_cap_minutes,
-      phase: "stopped",
-      stopped_at_ms: this.now(),
-    });
   }
 
   private async resumeRunningPhaseFromStopping(
@@ -1262,10 +1441,39 @@ export class SandboxDO {
   private async recoverEvictedStop(
     stoppingState: Extract<SandboxHostDoState, { phase: "stopping" }>,
   ): Promise<void> {
-    if (stoppingState.snapshot_verified && stoppingState.captured_cf_snapshot_id) {
-      if (this.container.running) {
-        await this.container.destroy();
+    this.stopInProgress = true;
+    try {
+      if (stoppingState.snapshot_verified && stoppingState.captured_cf_snapshot_id) {
+        if (this.container.running) {
+          await this.container.destroy();
+        }
+        await this.transitionDoState(stoppingState, {
+          role: "sandbox",
+          sandbox_id: stoppingState.sandbox_id,
+          idle_minutes: stoppingState.idle_minutes,
+          hold_cap_minutes: stoppingState.hold_cap_minutes,
+          phase: "stopped",
+          stopped_at_ms: this.now(),
+        });
+        await this.ctx.storage.deleteAlarm();
+        try {
+          await this.patchSandboxRecord(stoppingState.sandbox_id, {
+            state: "stopped",
+            latest_cf_snapshot_id: stoppingState.captured_cf_snapshot_id,
+            last_stop_warning: null,
+          });
+        } catch {
+          // Sandbox may have been deleted while stopping.
+        }
+        return;
       }
+
+      if (this.container.running) {
+        await this.resumeRunningPhaseFromStopping(stoppingState);
+        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+        return;
+      }
+
       await this.transitionDoState(stoppingState, {
         role: "sandbox",
         sandbox_id: stoppingState.sandbox_id,
@@ -1278,64 +1486,26 @@ export class SandboxDO {
       try {
         await this.patchSandboxRecord(stoppingState.sandbox_id, {
           state: "stopped",
-          latest_cf_snapshot_id: stoppingState.captured_cf_snapshot_id,
-          last_stop_warning: null,
+          ...(stoppingState.was_supervised
+            ? { last_stop_warning: "auto-snapshot interrupted by Durable Object eviction during stop" }
+            : {}),
         });
       } catch {
         // Sandbox may have been deleted while stopping.
       }
-      return;
-    }
-
-    if (this.container.running) {
-      await this.resumeRunningPhaseFromStopping(stoppingState);
-      await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
-      return;
-    }
-
-    await this.transitionDoState(stoppingState, {
-      role: "sandbox",
-      sandbox_id: stoppingState.sandbox_id,
-      idle_minutes: stoppingState.idle_minutes,
-      hold_cap_minutes: stoppingState.hold_cap_minutes,
-      phase: "stopped",
-      stopped_at_ms: this.now(),
-    });
-    await this.ctx.storage.deleteAlarm();
-    try {
-      await this.patchSandboxRecord(stoppingState.sandbox_id, {
-        state: "stopped",
-        ...(stoppingState.was_supervised
-          ? { last_stop_warning: "auto-snapshot interrupted by Durable Object eviction during stop" }
-          : {}),
-      });
-    } catch {
-      // Sandbox may have been deleted while stopping.
+    } finally {
+      this.stopInProgress = false;
     }
   }
 
   /**
-   * Perform stop + optional auto-snapshot sequence (`ADR-0017`).
-   * - `explicit_stop`: fail-closed on supervisor unavailability, secret scan, or snapshot failure
-   *   (HTTP 422, keeping the running Container alive so unsnapshotted work is never discarded).
-   * - `idle_timeout` / `hold_cap_expired`: on leak, timeout, crashed supervisor, or snapshot error,
-   *   skips Layer-2 snapshot update, records sticky `last_stop_warning`, and STILL destroys the
-   *   Container to bound Cloudflare billing. On mid-snapshot activity abort, keeps Container alive,
-   *   transitions `stopping -> supervised`, re-arms alarm, and reconciles snapshot state with
-   *   `RegistryDO` fail-closed.
+   * Perform automated `idle_timeout` / `hold_cap_expired` stop + optional auto-snapshot (`ADR-0017`).
+   * On secret leak, scan timeout/error, crashed/unreachable supervisor (including post-snapshot probe
+   * failure), or snapshot error, skips Layer-2 snapshot promotion, preserves the prior restore handle,
+   * records sticky `last_stop_warning`, and STILL destroys the Container to bound Cloudflare billing.
+   * On mid-snapshot activity abort, keeps Container alive, transitions `stopping -> supervised`,
+   * re-arms alarm, and fails closed on `mid.runActivity` (never promoting a TOCTOU snapshot).
    */
-  async executeIdleStop(
-    sandboxId: string,
-    probe: SupervisorProbeJson | null,
-    reason: "idle_timeout" | "hold_cap_expired" | "explicit_stop",
-  ): Promise<{ snapshotted: boolean; warning: string | null }> {
-    if (reason === "explicit_stop") {
-      return await this.executeExplicitStop(sandboxId, probe);
-    }
-    const state = await this.requireSandboxHostState(sandboxId);
-    return await this.executeAutomatedStop(state, probe, reason);
-  }
-
   private async executeAutomatedStop(
     initialState: SandboxHostDoState,
     probe: SupervisorProbeJson | null,
@@ -1343,6 +1513,11 @@ export class SandboxDO {
   ): Promise<{ snapshotted: boolean; warning: string | null }> {
     const sandboxId = initialState.sandbox_id;
     let state = initialState;
+
+    if (this.stopInProgress || this.bootInProgress) {
+      await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+      return { snapshotted: false, warning: null };
+    }
 
     if (!this.container.running) {
       if (state.phase !== "stopped") {
@@ -1379,9 +1554,17 @@ export class SandboxDO {
         : this.now();
     const supervisedAtMs = state.phase === "supervised" ? state.supervised_at_ms : undefined;
 
+    if (this.stopInProgress || this.bootInProgress) {
+      await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+      return { snapshotted: false, warning: null };
+    }
+
     this.stopInProgress = true;
+    let stoppingState: SandboxStoppingDoState | null = null;
+    let leftStopping = false;
+    let warning: string | null = null;
     try {
-      let stoppingState: SandboxStoppingDoState = await this.transitionDoState<SandboxStoppingDoState>(state, {
+      stoppingState = await this.transitionDoState<SandboxStoppingDoState>(state, {
         role: "sandbox",
         sandbox_id: sandboxId,
         idle_minutes: state.idle_minutes,
@@ -1408,6 +1591,7 @@ export class SandboxDO {
           phase: "stopped",
           stopped_at_ms: this.now(),
         });
+        leftStopping = true;
         await this.ctx.storage.deleteAlarm();
         await this.patchSandboxRecord(sandboxId, { state: "stopped" });
         return { snapshotted: false, warning: null };
@@ -1416,14 +1600,13 @@ export class SandboxDO {
       // Arm watchdog alarm so DO eviction mid-stop recovers deterministically.
       await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
 
-      let warning: string | null = null;
       let newSnapshotId: string | null = null;
 
       if (!probe) {
         warning = `auto-snapshot skipped on ${reason}: supervisor probe unavailable`;
       } else {
         const scan = await this.runSecretScan(30);
-        if (scan.exitCode !== 0) {
+        if (!scan.ok) {
           warning = this.formatScanWarning(scan, reason);
         } else {
           let capturedId: string | null = null;
@@ -1446,10 +1629,8 @@ export class SandboxDO {
               snapshot_verified: false,
             });
 
-            // Mid-snapshot activity re-check: if a new Run or tunnel arrived during snapshotContainer(),
-            // abort stopping, re-arm cleanly, and reconcile snapshot state with RegistryDO fail-closed.
-            // Kept outside snapshotContainer's catch so post-check errors never accidentally destroy an
-            // active running Container.
+            // Mid-snapshot activity re-check: evaluate whether a new Run or tunnel arrived
+            // during `snapshotContainer()`, or whether the post-snapshot supervisor probe failed.
             const afterProbe = await this.probeSupervisor();
             const mid = hasMidSnapshotActivity(
               reason,
@@ -1458,37 +1639,51 @@ export class SandboxDO {
               state.idle_minutes,
               state.hold_cap_minutes,
             );
-            if (mid.aborted) {
-              let snapshotClean = !mid.runActivity;
-              if (mid.runActivity) {
-                try {
-                  const postScan = await this.runSecretScan(30);
-                  snapshotClean = postScan.exitCode === 0;
-                } catch {
-                  snapshotClean = false;
+            if (mid.probeFailed) {
+              // Fail closed: post-snapshot probe failed/timed out so we cannot verify the
+              // frozen snapshot is free of concurrent Run writes/secrets. Preserve prior
+              // restore handle intact, record sticky warning, and destroy to bound billing.
+              warning = `auto-snapshot skipped on ${reason}: post-snapshot supervisor probe failed; prior snapshot preserved`;
+            } else if (mid.aborted) {
+              // Fail closed on Run activity: scanning the live filesystem after `snapshotContainer()`
+              // cannot prove the already-frozen `capturedId` lacks transient secrets or torn files
+              // from the concurrent Run. Leave `capturedId` unpromoted (Cloudflare ContainerHandle
+              // exposes no snapshot delete API; unpromoted snapshots age out via TTL) and preserve
+              // RegistryDO's prior `latest_cf_snapshot_id` intact. Only promote `capturedId` when
+              // solely tunnel activity occurred with no Run activity (`mid.runActivity === false`).
+              const safeToPromote =
+                !mid.runActivity &&
+                afterProbe !== null &&
+                afterProbe.active_runs === 0 &&
+                afterProbe.lifecycle_state !== "run_held" &&
+                afterProbe.had_run_since_boot === probe.had_run_since_boot;
+              let promoted = false;
+              try {
+                if (safeToPromote) {
+                  await this.patchSandboxRecord(sandboxId, {
+                    state: "running",
+                    latest_cf_snapshot_id: capturedId,
+                    last_stop_warning: null,
+                  });
+                  promoted = true;
+                } else {
+                  await this.patchSandboxRecord(sandboxId, { state: "running" });
                 }
-              }
-              if (snapshotClean) {
-                await this.patchSandboxRecord(sandboxId, {
-                  state: "running",
-                  latest_cf_snapshot_id: capturedId,
-                  last_stop_warning: null,
-                });
-              } else {
-                // Fail closed: preserve prior restore handle untouched while reconciling running state.
-                await this.patchSandboxRecord(sandboxId, { state: "running" });
+              } catch {
+                // Never destroy an active running Container on transient RegistryDO error.
               }
               await this.resumeRunningPhaseFromStopping(stoppingState);
+              leftStopping = true;
               await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
-              return { snapshotted: snapshotClean, warning: null };
+              return { snapshotted: promoted, warning: null };
+            } else {
+              stoppingState = await this.transitionDoState(stoppingState, {
+                ...stoppingState,
+                captured_cf_snapshot_id: capturedId,
+                snapshot_verified: true,
+              });
+              newSnapshotId = capturedId;
             }
-
-            stoppingState = await this.transitionDoState(stoppingState, {
-              ...stoppingState,
-              captured_cf_snapshot_id: capturedId,
-              snapshot_verified: true,
-            });
-            newSnapshotId = capturedId;
           }
         }
       }
@@ -1503,6 +1698,7 @@ export class SandboxDO {
         phase: "stopped",
         stopped_at_ms: this.now(),
       });
+      leftStopping = true;
       await this.ctx.storage.deleteAlarm();
 
       if (newSnapshotId) {
@@ -1519,37 +1715,79 @@ export class SandboxDO {
         last_stop_warning: warning,
       });
       return { snapshotted: false, warning };
+    } catch (err) {
+      // Fail closed on unexpected error during automated stop: preserve prior snapshot,
+      // destroy the Container to bound billing, record sticky warning, and exit `stopping`.
+      const detail = err instanceof Error ? err.message : String(err);
+      warning = warning ?? `auto-snapshot skipped on ${reason}: unexpected error during stop (${detail})`;
+      try {
+        if (this.container.running) {
+          await this.container.destroy();
+        }
+      } catch {
+        // Best-effort cleanup to bound billing.
+      }
+      if (stoppingState && !leftStopping) {
+        try {
+          await this.transitionDoState(stoppingState, {
+            role: "sandbox",
+            sandbox_id: sandboxId,
+            idle_minutes: state.idle_minutes,
+            hold_cap_minutes: state.hold_cap_minutes,
+            phase: "stopped",
+            stopped_at_ms: this.now(),
+          });
+          leftStopping = true;
+        } catch {
+          // Best-effort state cleanup.
+        }
+      }
+      await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      await this.patchSandboxRecord(sandboxId, {
+        state: "stopped",
+        last_stop_warning: warning,
+      }).catch(() => undefined);
+      return { snapshotted: false, warning };
     } finally {
+      if (stoppingState && !leftStopping) {
+        try {
+          if (this.container.running) {
+            await this.resumeRunningPhaseFromStopping(stoppingState);
+            await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+          } else {
+            await this.transitionDoState(stoppingState, {
+              role: "sandbox",
+              sandbox_id: sandboxId,
+              idle_minutes: state.idle_minutes,
+              hold_cap_minutes: state.hold_cap_minutes,
+              phase: "stopped",
+              stopped_at_ms: this.now(),
+            });
+            await this.ctx.storage.deleteAlarm();
+          }
+        } catch {
+          // Best-effort rollback so DO state is never stranded in `stopping`.
+        }
+      }
       this.stopInProgress = false;
     }
   }
 
+  /**
+   * Perform explicit user-initiated stop (`ADR-0017`):
+   * Fail-closed on supervisor unavailability, secret scan failure, snapshot failure, or any
+   * unexpected pre-destroy error (HTTP 422, rolling back `stopping` and keeping the running
+   * Container alive so unsnapshotted work is never discarded).
+   */
   private async executeExplicitStop(
     sandboxId: string,
-    preProbed?: SupervisorProbeJson | null,
   ): Promise<{ snapshotted: boolean; warning: string | null }> {
+    await this.guardAndReconcileSandboxState(sandboxId);
     const sb = await this.getSandboxRecord(sandboxId);
     let state = await this.requireSandboxHostState(sandboxId, {
       idle_minutes: sb.idle_minutes,
       hold_cap_minutes: sb.hold_cap_minutes,
     });
-
-    if (state.phase === "stopping") {
-      if (this.stopInProgress) {
-        throw new GatewayHttpError(
-          409,
-          "sandbox_stopping",
-          `Sandbox \`${sb.name}\` is currently stopping; retry shortly`,
-        );
-      }
-      await this.recoverEvictedStop(state);
-      state = await this.requireSandboxHostState(sandboxId, {
-        idle_minutes: sb.idle_minutes,
-        hold_cap_minutes: sb.hold_cap_minutes,
-      });
-    }
-
-    state = await this.reconcileStaleBooting(state);
 
     if (!this.container.running) {
       if (state.phase !== "stopped") {
@@ -1567,7 +1805,7 @@ export class SandboxDO {
       return { snapshotted: false, warning: null };
     }
 
-    const probe = preProbed !== undefined ? preProbed : await this.probeSupervisor();
+    const probe = await this.probeSupervisor();
     if (probe && state.phase === "startup_grace") {
       state = await this.transitionDoState(state, {
         role: "sandbox",
@@ -1589,9 +1827,25 @@ export class SandboxDO {
 
     // Unchanged rootfs: no supervisor started yet, or no Run since boot -> stop cleanly without snapshot.
     if ((!probe && !wasSupervised) || (probe && !probe.had_run_since_boot)) {
+      if (this.stopInProgress) {
+        throw new GatewayHttpError(
+          409,
+          "sandbox_stopping",
+          `Sandbox \`${sb.name}\` is currently stopping; retry shortly`,
+        );
+      }
+      if (this.bootInProgress) {
+        throw new GatewayHttpError(
+          409,
+          "sandbox_booting",
+          `Sandbox \`${sb.name}\` is currently booting; retry shortly`,
+        );
+      }
       this.stopInProgress = true;
+      let stoppingState: SandboxStoppingDoState | null = null;
+      let leftStopping = false;
       try {
-        const stoppingState = await this.transitionDoState(state, {
+        stoppingState = await this.transitionDoState<SandboxStoppingDoState>(state, {
           role: "sandbox",
           sandbox_id: sandboxId,
           idle_minutes: state.idle_minutes,
@@ -1614,10 +1868,32 @@ export class SandboxDO {
           phase: "stopped",
           stopped_at_ms: this.now(),
         });
+        leftStopping = true;
         await this.ctx.storage.deleteAlarm();
         await this.patchSandboxRecord(sandboxId, { state: "stopped" });
         return { snapshotted: false, warning: null };
       } finally {
+        if (stoppingState && !leftStopping) {
+          try {
+            if (this.container.running) {
+              await this.resumeRunningPhaseFromStopping(stoppingState);
+              await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+            } else {
+              await this.transitionDoState(stoppingState, {
+                role: "sandbox",
+                sandbox_id: sandboxId,
+                idle_minutes: state.idle_minutes,
+                hold_cap_minutes: state.hold_cap_minutes,
+                phase: "stopped",
+                stopped_at_ms: this.now(),
+              });
+              await this.ctx.storage.deleteAlarm();
+              await this.patchSandboxRecord(sandboxId, { state: "stopped" }).catch(() => undefined);
+            }
+          } catch {
+            // Best-effort rollback so DO state is never stranded in `stopping`.
+          }
+        }
         this.stopInProgress = false;
       }
     }
@@ -1633,9 +1909,25 @@ export class SandboxDO {
       );
     }
 
+    if (this.stopInProgress) {
+      throw new GatewayHttpError(
+        409,
+        "sandbox_stopping",
+        `Sandbox \`${sb.name}\` is currently stopping; retry shortly`,
+      );
+    }
+    if (this.bootInProgress) {
+      throw new GatewayHttpError(
+        409,
+        "sandbox_booting",
+        `Sandbox \`${sb.name}\` is currently booting; retry shortly`,
+      );
+    }
     this.stopInProgress = true;
+    let stoppingState: SandboxStoppingDoState | null = null;
+    let leftStopping = false;
     try {
-      let stoppingState: SandboxStoppingDoState = await this.transitionDoState<SandboxStoppingDoState>(state, {
+      stoppingState = await this.transitionDoState<SandboxStoppingDoState>(state, {
         role: "sandbox",
         sandbox_id: sandboxId,
         idle_minutes: state.idle_minutes,
@@ -1652,8 +1944,9 @@ export class SandboxDO {
       await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
 
       const scan = await this.runSecretScan(30);
-      if (scan.exitCode !== 0) {
+      if (!scan.ok) {
         await this.resumeRunningPhaseFromStopping(stoppingState);
+        leftStopping = true;
         await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
         throw new GatewayHttpError(
           422,
@@ -1677,6 +1970,7 @@ export class SandboxDO {
         capturedId = captured.id;
       } catch (err) {
         await this.resumeRunningPhaseFromStopping(stoppingState);
+        leftStopping = true;
         await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
         throw new GatewayHttpError(
           422,
@@ -1701,6 +1995,7 @@ export class SandboxDO {
         phase: "stopped",
         stopped_at_ms: this.now(),
       });
+      leftStopping = true;
       await this.ctx.storage.deleteAlarm();
       await this.patchSandboxRecord(sandboxId, {
         state: "stopped",
@@ -1708,7 +2003,44 @@ export class SandboxDO {
         last_stop_warning: null,
       });
       return { snapshotted: true, warning: null };
+    } catch (err) {
+      if (err instanceof GatewayHttpError) {
+        throw err;
+      }
+      if (stoppingState && !leftStopping && this.container.running) {
+        await this.resumeRunningPhaseFromStopping(stoppingState);
+        leftStopping = true;
+        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS).catch(() => undefined);
+        throw new GatewayHttpError(
+          422,
+          "stop_aborted",
+          `stop aborted to preserve active Sandbox state: ${err instanceof Error ? err.message : String(err)}`,
+          { sandbox_still_running: true },
+        );
+      }
+      throw err;
     } finally {
+      if (stoppingState && !leftStopping) {
+        try {
+          if (this.container.running) {
+            await this.resumeRunningPhaseFromStopping(stoppingState);
+            await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+          } else {
+            await this.transitionDoState(stoppingState, {
+              role: "sandbox",
+              sandbox_id: sandboxId,
+              idle_minutes: state.idle_minutes,
+              hold_cap_minutes: state.hold_cap_minutes,
+              phase: "stopped",
+              stopped_at_ms: this.now(),
+            });
+            await this.ctx.storage.deleteAlarm();
+            await this.patchSandboxRecord(sandboxId, { state: "stopped" }).catch(() => undefined);
+          }
+        } catch {
+          // Best-effort rollback so DO state is never stranded in `stopping`.
+        }
+      }
       this.stopInProgress = false;
     }
   }
@@ -1833,32 +2165,7 @@ export class SandboxDO {
         await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
         return;
       }
-      if (this.container.running) {
-        await this.transitionDoState(state, {
-          role: "sandbox",
-          sandbox_id: sandboxId,
-          idle_minutes: state.idle_minutes,
-          hold_cap_minutes: state.hold_cap_minutes,
-          phase: "startup_grace",
-          started_at_ms: state.started_at_ms,
-        });
-        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
-      } else {
-        await this.transitionDoState(state, {
-          role: "sandbox",
-          sandbox_id: sandboxId,
-          idle_minutes: state.idle_minutes,
-          hold_cap_minutes: state.hold_cap_minutes,
-          phase: "stopped",
-          stopped_at_ms: this.now(),
-        });
-        await this.ctx.storage.deleteAlarm();
-        try {
-          await this.patchSandboxRecord(sandboxId, { state: "stopped" });
-        } catch {
-          // Already deleted.
-        }
-      }
+      await this.reconcileStaleBooting(state);
       return;
     }
 
@@ -2132,8 +2439,7 @@ export class SandboxDO {
   }
 
   private async handlePutWorker(sandboxId: string, request: Request): Promise<Response> {
-    const existing = await this.getDoState(sandboxId);
-    this.assertRole(existing, "sandbox", sandboxId);
+    await this.guardAndReconcileSandboxState(sandboxId);
     if (!this.container.running) {
       return errorResponse(409, "sandbox_not_running", "Sandbox Container is not running");
     }
@@ -2165,14 +2471,7 @@ export class SandboxDO {
   }
 
   private async handleStartSupervisor(sandboxId: string, request: Request): Promise<Response> {
-    const existing = await this.getDoState(sandboxId);
-    this.assertRole(existing, "sandbox", sandboxId);
-    if (existing && existing.role === "sandbox" && existing.phase === "stopping") {
-      if (this.stopInProgress) {
-        return errorResponse(409, "sandbox_stopping", "Sandbox is currently stopping; retry shortly");
-      }
-      await this.recoverEvictedStop(existing);
-    }
+    await this.guardAndReconcileSandboxState(sandboxId);
     if (!this.container.running) {
       return errorResponse(409, "sandbox_not_running", "Sandbox Container is not running");
     }
@@ -2300,14 +2599,7 @@ export class SandboxDO {
    * is not yet ready (`ADR-0017`).
    */
   private async handleStream(sandboxId: string, request: Request): Promise<Response> {
-    const existing = await this.getDoState(sandboxId);
-    this.assertRole(existing, "sandbox", sandboxId);
-    if (existing && existing.role === "sandbox" && existing.phase === "stopping") {
-      if (this.stopInProgress) {
-        return errorResponse(409, "sandbox_stopping", "Sandbox is currently stopping; retry shortly");
-      }
-      await this.recoverEvictedStop(existing);
-    }
+    await this.guardAndReconcileSandboxState(sandboxId);
 
     const sb = await this.getSandboxRecord(sandboxId);
     if (!this.container.running) {
@@ -2644,22 +2936,12 @@ export class SandboxDO {
    *   HTTP `422` and keeps the running Container alive so unsnapshotted work is never discarded!
    */
   private async handleResize(sandboxId: string, request: Request): Promise<Response> {
+    await this.guardAndReconcileSandboxState(sandboxId);
     const sb = await this.getSandboxRecord(sandboxId);
     let state = await this.requireSandboxHostState(sandboxId, {
       idle_minutes: sb.idle_minutes,
       hold_cap_minutes: sb.hold_cap_minutes,
     });
-    if (state.phase === "stopping") {
-      if (this.stopInProgress) {
-        return errorResponse(409, "sandbox_stopping", "Sandbox is currently stopping; retry shortly");
-      }
-      await this.recoverEvictedStop(state);
-      state = await this.requireSandboxHostState(sandboxId, {
-        idle_minutes: sb.idle_minutes,
-        hold_cap_minutes: sb.hold_cap_minutes,
-      });
-    }
-    state = await this.reconcileStaleBooting(state);
 
     const body = (await request.json()) as ResizeSandboxRequest;
     const merged = validateAndNormalizeResources(
@@ -2719,10 +3001,18 @@ export class SandboxDO {
     // restored snapshot, so destroy and restart cleanly on the new spec without requiring
     // `supervisor.sock` or capturing a redundant snapshot.
     if ((!probe && !wasSupervised) || (probe && !probe.had_run_since_boot)) {
+      if (this.stopInProgress) {
+        return errorResponse(409, "sandbox_stopping", "Sandbox is currently stopping; retry shortly");
+      }
+      if (this.bootInProgress) {
+        return errorResponse(409, "sandbox_booting", "Sandbox is currently booting; retry shortly");
+      }
       this.stopInProgress = true;
+      let stoppingState: SandboxStoppingDoState | null = null;
+      let leftStopping = false;
       let updated: SandboxRecord;
       try {
-        const stoppingState = await this.transitionDoState(state, {
+        stoppingState = await this.transitionDoState<SandboxStoppingDoState>(state, {
           role: "sandbox",
           sandbox_id: sandboxId,
           idle_minutes: state.idle_minutes,
@@ -2745,11 +3035,33 @@ export class SandboxDO {
           phase: "stopped",
           stopped_at_ms: this.now(),
         });
+        leftStopping = true;
         updated = await this.patchSandboxRecord(sandboxId, {
           resources: merged,
           state: "stopped",
         });
       } finally {
+        if (stoppingState && !leftStopping) {
+          try {
+            if (this.container.running) {
+              await this.resumeRunningPhaseFromStopping(stoppingState);
+              await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+            } else {
+              await this.transitionDoState(stoppingState, {
+                role: "sandbox",
+                sandbox_id: sandboxId,
+                idle_minutes: state.idle_minutes,
+                hold_cap_minutes: state.hold_cap_minutes,
+                phase: "stopped",
+                stopped_at_ms: this.now(),
+              });
+              await this.ctx.storage.deleteAlarm();
+              await this.patchSandboxRecord(sandboxId, { state: "stopped" }).catch(() => undefined);
+            }
+          } catch {
+            // Best-effort rollback so DO state is never stranded in `stopping`.
+          }
+        }
         this.stopInProgress = false;
       }
       await this.startContainerForSandbox(updated);
@@ -2768,10 +3080,18 @@ export class SandboxDO {
     }
 
     // Running Sandbox with active/dirty state: fail closed on scan/snapshot and keep Container alive!
+    if (this.stopInProgress) {
+      return errorResponse(409, "sandbox_stopping", "Sandbox is currently stopping; retry shortly");
+    }
+    if (this.bootInProgress) {
+      return errorResponse(409, "sandbox_booting", "Sandbox is currently booting; retry shortly");
+    }
     this.stopInProgress = true;
+    let stoppingState: SandboxStoppingDoState | null = null;
+    let leftStopping = false;
     let updated: SandboxRecord;
     try {
-      let stoppingState: SandboxStoppingDoState = await this.transitionDoState<SandboxStoppingDoState>(state, {
+      stoppingState = await this.transitionDoState<SandboxStoppingDoState>(state, {
         role: "sandbox",
         sandbox_id: sandboxId,
         idle_minutes: state.idle_minutes,
@@ -2788,8 +3108,9 @@ export class SandboxDO {
       await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
 
       const scan = await this.runSecretScan(30);
-      if (scan.exitCode !== 0) {
+      if (!scan.ok) {
         await this.resumeRunningPhaseFromStopping(stoppingState);
+        leftStopping = true;
         await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
         return errorResponse(
           422,
@@ -2813,6 +3134,7 @@ export class SandboxDO {
         capturedId = captured.id;
       } catch (err) {
         await this.resumeRunningPhaseFromStopping(stoppingState);
+        leftStopping = true;
         await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
         return errorResponse(
           422,
@@ -2837,13 +3159,48 @@ export class SandboxDO {
         phase: "stopped",
         stopped_at_ms: this.now(),
       });
+      leftStopping = true;
       updated = await this.patchSandboxRecord(sandboxId, {
         resources: merged,
         latest_cf_snapshot_id: capturedId,
         last_stop_warning: null,
         state: "stopped",
       });
+    } catch (err) {
+      if (stoppingState && !leftStopping && this.container.running) {
+        await this.resumeRunningPhaseFromStopping(stoppingState);
+        leftStopping = true;
+        await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS).catch(() => undefined);
+        return errorResponse(
+          422,
+          "resize_aborted",
+          `resize aborted to preserve active Sandbox state: ${err instanceof Error ? err.message : String(err)}`,
+          { sandbox_still_running: true },
+        );
+      }
+      throw err;
     } finally {
+      if (stoppingState && !leftStopping) {
+        try {
+          if (this.container.running) {
+            await this.resumeRunningPhaseFromStopping(stoppingState);
+            await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
+          } else {
+            await this.transitionDoState(stoppingState, {
+              role: "sandbox",
+              sandbox_id: sandboxId,
+              idle_minutes: state.idle_minutes,
+              hold_cap_minutes: state.hold_cap_minutes,
+              phase: "stopped",
+              stopped_at_ms: this.now(),
+            });
+            await this.ctx.storage.deleteAlarm();
+            await this.patchSandboxRecord(sandboxId, { state: "stopped" }).catch(() => undefined);
+          }
+        } catch {
+          // Best-effort rollback so DO state is never stranded in `stopping`.
+        }
+      }
       this.stopInProgress = false;
     }
     await this.startContainerForSandbox(updated);
@@ -2852,8 +3209,7 @@ export class SandboxDO {
   }
 
   private async handleCaptureSnapshot(sandboxId: string, request: Request): Promise<Response> {
-    const existing = await this.getDoState(sandboxId);
-    this.assertRole(existing, "sandbox", sandboxId);
+    await this.guardAndReconcileSandboxState(sandboxId);
     const sb = await this.getSandboxRecord(sandboxId);
     const meta = (await request.json()) as CaptureSnapshotRequest;
 
@@ -2978,8 +3334,7 @@ export class SandboxDO {
       }
 
       if (method === "POST" && path === "/internal/start") {
-        const existing = await this.getDoState(sandboxId);
-        this.assertRole(existing, "sandbox", sandboxId);
+        await this.guardAndReconcileSandboxState(sandboxId);
         const sb = await this.getSandboxRecord(sandboxId);
         await this.startContainerForSandbox(sb);
         const fresh = await this.getSandboxRecord(sandboxId);
@@ -2987,8 +3342,6 @@ export class SandboxDO {
       }
 
       if (method === "POST" && path === "/internal/stop") {
-        const existing = await this.getDoState(sandboxId);
-        this.assertRole(existing, "sandbox", sandboxId);
         const outcome = await this.executeExplicitStop(sandboxId);
         const fresh = await this.getSandboxRecord(sandboxId);
         return jsonResponse({ sandbox: fresh, ...outcome }, 200);
