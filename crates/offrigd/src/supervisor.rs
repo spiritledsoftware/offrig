@@ -15,7 +15,7 @@ use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::memory_guard::{
     LinuxMemoryPlatform, MemoryGuard, MemoryGuardContext, MemoryGuardPlatform,
@@ -491,7 +491,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     }));
 
     let (push_tx, _) = broadcast::channel::<SupervisorBroadcast>(128);
-    let shutdown_notify = Arc::new(Notify::new());
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     // Spawn supervisor.sock IPC accept loop.
     let ipc_task = tokio::spawn(run_supervisor_ipc_loop(
@@ -505,13 +505,13 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     let guard_task = tokio::spawn(run_guard_and_lifecycle_loop(
         Arc::clone(&state),
         push_tx.clone(),
-        Arc::clone(&shutdown_notify),
+        shutdown_tx,
     ));
 
     // Run mode-specific nested Docker or basic signal loop until SIGTERM/SIGINT or autonomous stop.
     let exit_code = match &config.mode {
         SupervisorMode::Basic => {
-            run_basic_loop(&mut sigchld, &mut sigterm, &mut sigint, &shutdown_notify).await
+            run_basic_loop(&mut sigchld, &mut sigterm, &mut sigint, &mut shutdown_rx).await
         }
         SupervisorMode::HostDocker {
             upstream_socket,
@@ -530,7 +530,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
                 &mut sigchld,
                 &mut sigterm,
                 &mut sigint,
-                &shutdown_notify,
+                &mut shutdown_rx,
             )
             .await
         }
@@ -549,7 +549,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
                 &mut sigchld,
                 &mut sigterm,
                 &mut sigint,
-                &shutdown_notify,
+                &mut shutdown_rx,
             )
             .await
         }
@@ -875,10 +875,19 @@ fn step_guard_and_lifecycle<P: MemoryGuardPlatform>(
     }
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    // Wait until the latched shutdown flag becomes `true`. If `shutdown_tx` already sent `true`
+    // (and exited) while the main loop was busy awaiting an async step (e.g., `DindDriver::on_tick`),
+    // `wait_for` inspects the current value first and returns immediately instead of losing the wakeup.
+    if shutdown_rx.wait_for(|&stopped| stopped).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn run_guard_and_lifecycle_loop(
     state: Arc<StdMutex<SharedState>>,
     push_tx: broadcast::Sender<SupervisorBroadcast>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
 ) {
     let platform = LinuxMemoryPlatform::default_linux();
     let mut guard = MemoryGuard::new();
@@ -889,7 +898,7 @@ async fn run_guard_and_lifecycle_loop(
         tick.tick().await;
         let now = Instant::now();
         if step_guard_and_lifecycle(now, &platform, &mut guard, &state, &push_tx) {
-            shutdown_notify.notify_waiters();
+            let _ = shutdown_tx.send(true);
             break;
         }
     }
@@ -899,7 +908,7 @@ async fn run_basic_loop(
     sigchld: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
-    shutdown_notify: &Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> ExitCode {
     reap_zombies();
     loop {
@@ -915,7 +924,7 @@ async fn run_basic_loop(
                 reap_zombies();
                 return ExitCode::SUCCESS;
             }
-            _ = shutdown_notify.notified() => {
+            _ = wait_for_shutdown(shutdown_rx) => {
                 reap_zombies();
                 return ExitCode::SUCCESS;
             }
@@ -934,7 +943,7 @@ async fn run_host_docker_loop(
     sigchld: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
-    shutdown_notify: &Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> ExitCode {
     let _ = fs::remove_file(ready_file);
     let _ = fs::remove_file(failed_file);
@@ -950,7 +959,7 @@ async fn run_host_docker_loop(
         );
         state.lock().unwrap().dind_failed = Some(msg.clone());
         write_marker_file(failed_file, &format!("{msg}\n"));
-        return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
+        return run_basic_loop(sigchld, sigterm, sigint, shutdown_rx).await;
     }
 
     let listener = match UnixListener::bind(listen_socket) {
@@ -962,7 +971,7 @@ async fn run_host_docker_loop(
             );
             state.lock().unwrap().dind_failed = Some(msg.clone());
             write_marker_file(failed_file, &format!("{msg}\n"));
-            return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
+            return run_basic_loop(sigchld, sigterm, sigint, shutdown_rx).await;
         }
     };
 
@@ -970,7 +979,7 @@ async fn run_host_docker_loop(
         let _ = fs::remove_file(listen_socket);
         state.lock().unwrap().dind_failed = Some(err.clone());
         write_marker_file(failed_file, &format!("{err}\n"));
-        return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
+        return run_basic_loop(sigchld, sigterm, sigint, shutdown_rx).await;
     }
 
     state.lock().unwrap().dind_ready = true;
@@ -998,7 +1007,7 @@ async fn run_host_docker_loop(
             _ = sigint.recv() => {
                 break;
             }
-            _ = shutdown_notify.notified() => {
+            _ = wait_for_shutdown(shutdown_rx) => {
                 break;
             }
         }
@@ -1516,7 +1525,7 @@ async fn run_dind_loop(
     sigchld: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
-    shutdown_notify: &Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> ExitCode {
     let mut driver = DindDriver::start(
         Instant::now(),
@@ -1532,7 +1541,7 @@ async fn run_dind_loop(
     );
 
     if driver.is_terminal() {
-        return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
+        return run_basic_loop(sigchld, sigterm, sigint, shutdown_rx).await;
     }
 
     let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
@@ -1540,7 +1549,7 @@ async fn run_dind_loop(
 
     loop {
         if driver.is_terminal() {
-            return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
+            return run_basic_loop(sigchld, sigterm, sigint, shutdown_rx).await;
         }
         let should_poll = driver.needs_polling();
         tokio::select! {
@@ -1557,7 +1566,7 @@ async fn run_dind_loop(
             _ = sigint.recv() => {
                 break;
             }
-            _ = shutdown_notify.notified() => {
+            _ = wait_for_shutdown(shutdown_rx) => {
                 break;
             }
         }
@@ -3208,5 +3217,19 @@ staff:x:50:
                     .contains("dind_boot_timeout")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn latched_shutdown_wakeup_is_preserved_after_sender_exits() {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = shutdown_tx.send(true);
+        drop(shutdown_tx);
+
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_shutdown(&mut shutdown_rx),
+        )
+        .await
+        .expect("latched shutdown signal must not be lost when sent before polling");
     }
 }
