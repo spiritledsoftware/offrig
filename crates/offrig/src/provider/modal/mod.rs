@@ -28,12 +28,16 @@ use crate::provider::base_image::DAYTONA_RUNTIME_USER_FILE;
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::modal::auth::parse_modal_gpu_config;
 use crate::provider::modal::catalog::{
-    CATALOG_SCHEMA_VERSION, CatalogResources, MODAL_TAG_PREFIX, SandboxCatalogRecord,
-    build_live_sandbox_tags, describe_unattended_termination, ephemeral_sandbox_id,
+    CATALOG_SCHEMA_VERSION, CacheReconcileAction, CachedLiveObservation, CatalogResources,
+    LiveModalObservation, MODAL_TAG_PREFIX, PersistedSandboxState, ReconciledSandbox,
+    ReconciledSandboxState, SandboxCatalogRecord, SecretScanDecision, SecretScanOutcome,
+    SnapshotErrorDecision, StopMode, StopProbeDecision, StopProbeOutcome, SupervisorProbeJson,
+    WorkerBootstrapState, build_live_sandbox_tags, decide_stop_from_probe,
+    decide_stop_from_secret_scan, decide_stop_from_snapshot_error, ephemeral_sandbox_id,
     is_managed_live_sandbox, live_modal_sandbox_to_info, modal_arch_token, modal_base_snapshot_tag,
     modal_deps_snapshot_tag, modal_saved_snapshot_tag, modal_state_volume_name, now_rfc3339,
     parse_modal_arch_token, parse_modal_snapshot_tag_with_ts, persistent_sandbox_id,
-    qualify_image_delete_tag, sandbox_catalog_path, tags_to_map,
+    qualify_image_delete_tag, reconcile_sandbox_state, sandbox_catalog_path, tags_to_map,
     validate_modal_saved_snapshot_name,
 };
 use crate::provider::modal::client::{
@@ -208,30 +212,8 @@ fn build_modal_proto_resources(
 }
 
 // ---------------------------------------------------------------------------
-// Supervisor probe & secret-scan JSON models (`crates/offrigd/src/supervisor.rs`)
+// Secret-scan JSON wire models (`crates/offrigd/src/supervisor.rs`)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Deserialize)]
-struct SupervisorProbeJson {
-    #[serde(default)]
-    started_marker_ns: i64,
-    #[serde(default)]
-    phase_elapsed_ms: u64,
-    #[serde(default)]
-    active_runs: usize,
-    #[serde(default)]
-    forward_tunnels: usize,
-    #[serde(default)]
-    reverse_tunnels: usize,
-    #[serde(default)]
-    had_run_since_boot: bool,
-}
-
-impl SupervisorProbeJson {
-    fn has_active_holds(&self) -> bool {
-        self.active_runs > 0 || self.forward_tunnels > 0 || self.reverse_tunnels > 0
-    }
-}
 
 #[derive(Debug, Clone, Deserialize)]
 struct SecretScanMatchJson {
@@ -251,15 +233,10 @@ struct SecretScanJson {
     message: Option<String>,
 }
 
-enum StopProbeOutcome {
-    ColdNeverBootstrapped,
-    Probed(SupervisorProbeJson),
-    SupervisorUnreachable(String),
-}
-
-enum SecretScanOutcome {
-    Clean,
-    Blocked(String),
+enum StopOutcome {
+    StoppedPersistent(Box<SandboxCatalogRecord>),
+    StoppedEphemeral,
+    AbortedKeepRunning,
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +250,7 @@ struct CachedLiveSandbox {
     docker_mode: DockerMode,
     idle_minutes: u64,
     hold_cap_minutes: u64,
+    bootstrap_state: WorkerBootstrapState,
 }
 
 pub struct ModalProvider {
@@ -835,20 +813,34 @@ impl ModalProvider {
                     .await
                 {
                     Ok(resp) => {
-                        let (url, jwt, task_id) = self
-                            .control
-                            .get_command_router_access(&resp.sandbox_id, None)
-                            .await
-                            .map_err(|st| self.map_grpc_err("TaskGetCommandRouterAccess", st))?;
-                        let tcr = TcrClient::connect(
-                            &url,
-                            jwt,
-                            resp.sandbox_id.clone(),
-                            task_id.clone(),
-                            Arc::clone(&self.control),
-                        )
-                        .await?;
-                        return Ok((resp.sandbox_id, task_id, tcr));
+                        let modal_sb_id = resp.sandbox_id;
+                        let attach_res: Result<(String, TcrClient), ProviderError> = async {
+                            let (url, jwt, task_id) = self
+                                .control
+                                .get_command_router_access(&modal_sb_id, None)
+                                .await
+                                .map_err(|st| {
+                                    self.map_grpc_err("TaskGetCommandRouterAccess", st)
+                                })?;
+                            let tcr = TcrClient::connect(
+                                &url,
+                                jwt,
+                                modal_sb_id.clone(),
+                                task_id.clone(),
+                                Arc::clone(&self.control),
+                            )
+                            .await?;
+                            Ok((task_id, tcr))
+                        }
+                        .await;
+                        match attach_res {
+                            Ok((task_id, tcr)) => return Ok((modal_sb_id, task_id, tcr)),
+                            Err(err) => {
+                                return Err(self
+                                    .rollback_created_sandbox(logical_id, &modal_sb_id, err)
+                                    .await);
+                            }
+                        }
                     }
                     Err(st) if st.code() == Code::AlreadyExists && attempt < backoffs_ms.len() => {
                         tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
@@ -878,31 +870,45 @@ impl ModalProvider {
                     .await
                 {
                     Ok(resp) => {
-                        let (url, jwt, task_id) = match resp.command_router_access {
-                            Some(access) if !access.url.is_empty() && !access.jwt.is_empty() => {
-                                (access.url, access.jwt, resp.task_id)
+                        let modal_sb_id = resp.sandbox_id;
+                        let attach_res: Result<(String, TcrClient), ProviderError> = async {
+                            let (url, jwt, task_id) = match resp.command_router_access {
+                                Some(access)
+                                    if !access.url.is_empty() && !access.jwt.is_empty() =>
+                                {
+                                    (access.url, access.jwt, resp.task_id)
+                                }
+                                _ => self
+                                    .control
+                                    .get_command_router_access(
+                                        &modal_sb_id,
+                                        (!resp.task_id.is_empty()).then_some(resp.task_id.as_str()),
+                                    )
+                                    .await
+                                    .map_err(|st| {
+                                        self.map_grpc_err("SandboxGetCommandRouterAccess", st)
+                                    })?,
+                            };
+                            let tcr = TcrClient::connect(
+                                &url,
+                                jwt,
+                                modal_sb_id.clone(),
+                                task_id.clone(),
+                                Arc::clone(&self.control),
+                            )
+                            .await?;
+                            tcr.wait_until_ready(self.limits.sandbox).await?;
+                            Ok((task_id, tcr))
+                        }
+                        .await;
+                        match attach_res {
+                            Ok((task_id, tcr)) => return Ok((modal_sb_id, task_id, tcr)),
+                            Err(err) => {
+                                return Err(self
+                                    .rollback_created_sandbox(logical_id, &modal_sb_id, err)
+                                    .await);
                             }
-                            _ => self
-                                .control
-                                .get_command_router_access(
-                                    &resp.sandbox_id,
-                                    (!resp.task_id.is_empty()).then_some(resp.task_id.as_str()),
-                                )
-                                .await
-                                .map_err(|st| {
-                                    self.map_grpc_err("SandboxGetCommandRouterAccess", st)
-                                })?,
-                        };
-                        let tcr = TcrClient::connect(
-                            &url,
-                            jwt,
-                            resp.sandbox_id.clone(),
-                            task_id.clone(),
-                            Arc::clone(&self.control),
-                        )
-                        .await?;
-                        tcr.wait_until_ready(self.limits.sandbox).await?;
-                        return Ok((resp.sandbox_id, task_id, tcr));
+                        }
                     }
                     Err(st) if st.code() == Code::AlreadyExists && attempt < backoffs_ms.len() => {
                         tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
@@ -1000,6 +1006,7 @@ impl ModalProvider {
             docker_mode,
             idle_minutes,
             hold_cap_minutes,
+            bootstrap_state: WorkerBootstrapState::Unknown,
         };
         self.live_cache
             .lock()
@@ -1008,8 +1015,298 @@ impl ModalProvider {
         Ok(Some(live))
     }
 
+    async fn cached_live_observation(&self, logical_id: &str) -> Option<CachedLiveObservation> {
+        self.live_cache
+            .lock()
+            .await
+            .get(logical_id)
+            .map(|c| CachedLiveObservation {
+                modal_sandbox_id: c.modal_sandbox_id.clone(),
+                bootstrap_state: c.bootstrap_state,
+            })
+    }
+
+    async fn apply_cache_reconcile(
+        &self,
+        logical_id: &str,
+        action: CacheReconcileAction,
+        expected_evicted_id: Option<&str>,
+    ) {
+        if action == CacheReconcileAction::Evict {
+            let mut cache = self.live_cache.lock().await;
+            if let Some(evict_id) = expected_evicted_id {
+                if cache
+                    .get(logical_id)
+                    .is_some_and(|c| c.modal_sandbox_id == evict_id)
+                {
+                    cache.remove(logical_id);
+                }
+            } else {
+                cache.remove(logical_id);
+            }
+        }
+    }
+
+    async fn mark_cached_bootstrapped(&self, logical_id: &str, modal_sandbox_id: &str) {
+        let mut cache = self.live_cache.lock().await;
+        if let Some(entry) = cache.get_mut(logical_id)
+            && entry.modal_sandbox_id == modal_sandbox_id
+        {
+            entry.bootstrap_state = WorkerBootstrapState::Bootstrapped;
+        }
+    }
+
+    /// Reconcile a Sandbox from an already-fetched Volume v2 catalog record and live Modal
+    /// observation, applying any cache eviction emitted by [`reconcile_sandbox_state`].
+    async fn reconcile_sandbox_with_observation(
+        &self,
+        logical_id: &str,
+        catalog: Option<SandboxCatalogRecord>,
+        live: LiveModalObservation,
+    ) -> ReconciledSandbox {
+        let cached = self.cached_live_observation(logical_id).await;
+        let reconciled = reconcile_sandbox_state(catalog, live, cached.as_ref());
+        self.apply_cache_reconcile(
+            logical_id,
+            reconciled.cache_action,
+            reconciled.evicted_modal_id.as_deref(),
+        )
+        .await;
+        reconciled
+    }
+
+    /// Reconcile one Sandbox authoritatively across Volume v2 catalog, live Modal V2/V1
+    /// control-plane state, and local `live_cache` (`ADR-0018`).
+    async fn reconcile_sandbox(&self, id: &SandboxId) -> Result<ReconciledSandbox, ProviderError> {
+        let catalog = self.read_catalog_record(&id.0).await?;
+        let live_id = self.lookup_live_sandbox_by_name(&id.0).await?;
+        Ok(self
+            .reconcile_sandbox_with_observation(
+                &id.0,
+                catalog,
+                LiveModalObservation::from_live_id(live_id),
+            )
+            .await)
+    }
+
+    /// Reconcile an [`ReconciledSandboxState::UnattendedExit`] catalog record to `Stopped`
+    /// with an actionable sticky `dev.offrig.last_stop_warning`.
+    async fn reconcile_unattended_exit_record(
+        &self,
+        mut record: SandboxCatalogRecord,
+        exited_modal_id: Option<&str>,
+        observed_status: Option<&SandboxStatus>,
+        propagate_write_err: bool,
+    ) -> Result<SandboxCatalogRecord, ProviderError> {
+        let fetched_status = if observed_status.is_none() {
+            match exited_modal_id {
+                Some(mid) if !mid.is_empty() => self.fetch_modal_sandbox_status(mid).await,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_status = observed_status.or(fetched_status.as_ref());
+        record.mark_unattended_exit(effective_status);
+        match self.write_catalog_record(&record).await {
+            Ok(()) => Ok(record),
+            Err(err) if propagate_write_err => Err(err),
+            Err(_) => Ok(record),
+        }
+    }
+
+    /// Reuse or connect a TCR session for an already-verified live persistent Modal Sandbox.
+    async fn ensure_live_session_for_record(
+        &self,
+        id: &SandboxId,
+        live_modal_id: &str,
+        record: &SandboxCatalogRecord,
+    ) -> Result<CachedLiveSandbox, ProviderError> {
+        if let Some(cached) = self.live_cache.lock().await.get(&id.0).cloned()
+            && cached.modal_sandbox_id == live_modal_id
+        {
+            return Ok(cached);
+        }
+
+        let (url, jwt, task_id) = self
+            .control
+            .get_command_router_access(live_modal_id, None)
+            .await
+            .map_err(|st| self.map_grpc_err("get_command_router_access", st))?;
+        let tcr = TcrClient::connect(
+            &url,
+            jwt,
+            live_modal_id.to_string(),
+            task_id,
+            Arc::clone(&self.control),
+        )
+        .await?;
+        let live = CachedLiveSandbox {
+            modal_sandbox_id: live_modal_id.to_string(),
+            tcr,
+            docker_mode: DockerMode::from_label(&record.docker_mode).unwrap_or(DockerMode::Off),
+            idle_minutes: record.idle_minutes,
+            hold_cap_minutes: record.hold_cap_minutes,
+            bootstrap_state: WorkerBootstrapState::Unknown,
+        };
+        self.live_cache
+            .lock()
+            .await
+            .insert(id.0.clone(), live.clone());
+        Ok(live)
+    }
+
+    /// Launch a persistent Sandbox from a catalog record using `resources` (used by
+    /// `start_sandbox`, `resize_sandbox`, and `rollback_failed_live_resize`).
+    async fn launch_persistent_modal_sandbox(
+        &self,
+        record: &SandboxCatalogRecord,
+        resources: &CatalogResources,
+    ) -> Result<(String, TcrClient, DockerMode), ProviderError> {
+        let app_id = self.ensure_app_id().await?;
+        let arch = parse_modal_arch_token(&record.arch).unwrap_or(self.config.arch);
+        let docker_mode = DockerMode::from_label(&record.docker_mode).unwrap_or(DockerMode::Off);
+        let tags = build_live_sandbox_tags(
+            SandboxKind::Sandbox,
+            &record.worktree_hash,
+            &record.env_hash,
+            &record.lock_hash,
+            record.repo_id.as_deref().unwrap_or(""),
+            arch,
+            docker_mode,
+            self.config.runtime,
+        );
+        let (modal_sb_id, _task_id, tcr) = self
+            .launch_modal_sandbox(
+                &app_id,
+                &record.id,
+                &record.latest_image_id,
+                &resources.to_resource_spec(),
+                record.idle_minutes,
+                tags,
+            )
+            .await?;
+        Ok((modal_sb_id, tcr, docker_mode))
+    }
+
+    /// Deterministic rollback for a newly created Modal Sandbox when post-create attach,
+    /// readiness wait, or Volume catalog write fails: terminates the orphaned Sandbox and
+    /// clears any matching `live_cache` entry.
+    async fn rollback_created_sandbox(
+        &self,
+        logical_id: &str,
+        modal_sb_id: &str,
+        cause: ProviderError,
+    ) -> ProviderError {
+        {
+            let mut cache = self.live_cache.lock().await;
+            if cache
+                .get(logical_id)
+                .is_some_and(|c| c.modal_sandbox_id == modal_sb_id)
+            {
+                cache.remove(logical_id);
+            }
+        }
+        match self.control.sandbox_terminate(modal_sb_id).await {
+            Ok(()) => cause,
+            Err(st) if st.code() == Code::NotFound => cause,
+            Err(st) => {
+                let term_err = self.map_grpc_err("SandboxTerminate (rollback)", st);
+                ProviderError::Transport(format!(
+                    "{cause}; rollback termination of Modal Sandbox `{modal_sb_id}` also failed: {term_err}"
+                ))
+            }
+        }
+    }
+
+    /// Deterministic rollback when `SandboxTerminate` fails after a stop catalog record was
+    /// already written: restores the `Running` catalog record pointing to the still-live
+    /// Sandbox, restores `live_cache`, and best-effort deletes any uncommitted Layer-2 image.
+    async fn rollback_failed_stop(
+        &self,
+        logical_id: &str,
+        prev_record: &SandboxCatalogRecord,
+        prev_live: CachedLiveSandbox,
+        uncommitted_layer2_image: Option<&str>,
+        cause: ProviderError,
+    ) -> ProviderError {
+        let mut restored = prev_record.clone();
+        restored.state = PersistedSandboxState::Running;
+        restored.modal_sandbox_id = Some(prev_live.modal_sandbox_id.clone());
+        let restore_res = self.write_catalog_record(&restored).await;
+        self.live_cache
+            .lock()
+            .await
+            .insert(logical_id.to_string(), prev_live);
+        if let Some(img) = uncommitted_layer2_image {
+            self.best_effort_delete_unreferenced_image(img).await;
+        }
+        match restore_res {
+            Ok(()) => cause,
+            Err(restore_err) => ProviderError::Transport(format!(
+                "{cause}; additionally failed restoring catalog record for `{logical_id}` during stop rollback: {restore_err}"
+            )),
+        }
+    }
+
+    /// Deterministic live-resize rollback after the old Sandbox was cleanly stopped into
+    /// `stopped_record` (preserving previous resources and any captured Layer-2 image) and
+    /// launching with the new resources failed: relaunches with previous resources so live
+    /// compute and catalog remain consistent.
+    async fn rollback_failed_live_resize(
+        &self,
+        stopped_record: &SandboxCatalogRecord,
+        resize_err: ProviderError,
+    ) -> ProviderError {
+        match self
+            .launch_persistent_modal_sandbox(stopped_record, &stopped_record.resources)
+            .await
+        {
+            Ok((restored_mid, restored_tcr, docker_mode)) => {
+                let mut restored_rec = stopped_record.clone();
+                restored_rec.mark_running(restored_mid.clone());
+                match self.write_catalog_record(&restored_rec).await {
+                    Ok(()) => {
+                        self.live_cache.lock().await.insert(
+                            restored_rec.id.clone(),
+                            CachedLiveSandbox {
+                                modal_sandbox_id: restored_mid,
+                                tcr: restored_tcr,
+                                docker_mode,
+                                idle_minutes: restored_rec.idle_minutes,
+                                hold_cap_minutes: restored_rec.hold_cap_minutes,
+                                bootstrap_state: WorkerBootstrapState::ColdUnbootstrapped,
+                            },
+                        );
+                        ProviderError::Other(format!(
+                            "live resize of Sandbox `{}` failed ({resize_err}); rolled back to previous resources",
+                            stopped_record.name
+                        ))
+                    }
+                    Err(cat_err) => {
+                        let rb_err = self
+                            .rollback_created_sandbox(&restored_rec.id, &restored_mid, cat_err)
+                            .await;
+                        ProviderError::Other(format!(
+                            "live resize of Sandbox `{}` failed ({resize_err}); rollback catalog commit also failed ({rb_err}); Sandbox remains stopped with previous resources",
+                            stopped_record.name
+                        ))
+                    }
+                }
+            }
+            Err(relaunch_err) => ProviderError::Other(format!(
+                "live resize of Sandbox `{}` failed ({resize_err}); rollback restart with previous resources also failed ({relaunch_err}); Sandbox remains stopped with previous resources",
+                stopped_record.name
+            )),
+        }
+    }
+
     async fn stopped_or_not_found_error(&self, id: &SandboxId) -> ProviderError {
         match self.read_catalog_record(&id.0).await {
+            Ok(Some(rec)) if rec.has_unattended_exit_drift() => ProviderError::Other(format!(
+                "Sandbox `{}` terminated unattended (now `stopped`); start it first",
+                rec.name
+            )),
             Ok(Some(rec)) => ProviderError::Other(format!(
                 "Sandbox `{}` is currently `{}`; start it first",
                 rec.name, rec.state
@@ -1377,175 +1674,265 @@ impl ModalProvider {
     async fn stop_sandbox_inner(
         &self,
         id: &SandboxId,
-        automated_idle: bool,
-    ) -> Result<(), ProviderError> {
-        let record_opt = self.read_catalog_record(&id.0).await?;
+        mode: StopMode,
+    ) -> Result<StopOutcome, ProviderError> {
+        let reconciled = self.reconcile_sandbox(id).await?;
 
-        // Ephemeral Sandbox (no persistent Volume catalog record): simply terminate live session.
-        let Some(mut record) = record_opt else {
-            let live_id = if let Some(cached) = self.live_cache.lock().await.remove(&id.0) {
-                Some(cached.modal_sandbox_id)
-            } else {
-                self.lookup_live_sandbox_by_name(&id.0).await?
-            };
-            let Some(mid) = live_id else {
+        let (mut record, live_modal_id) = match reconciled.state {
+            ReconciledSandboxState::NotFound => {
                 return Err(ProviderError::SandboxNotFound(id.0.clone()));
-            };
-            match self.control.sandbox_terminate(&mid).await {
-                Ok(()) => return Ok(()),
-                Err(st) if st.code() == Code::NotFound => return Ok(()),
-                Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
             }
+            ReconciledSandboxState::LiveEphemeral { live_modal_id, .. } => {
+                self.live_cache.lock().await.remove(&id.0);
+                match self.control.sandbox_terminate(&live_modal_id).await {
+                    Ok(()) => return Ok(StopOutcome::StoppedEphemeral),
+                    Err(st) if st.code() == Code::NotFound => {
+                        return Ok(StopOutcome::StoppedEphemeral);
+                    }
+                    Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
+                }
+            }
+            ReconciledSandboxState::Stopped { record } => {
+                return Ok(StopOutcome::StoppedPersistent(Box::new(record)));
+            }
+            ReconciledSandboxState::UnattendedExit {
+                record,
+                exited_modal_id,
+                observed_status,
+            } => {
+                let healed = self
+                    .reconcile_unattended_exit_record(
+                        record,
+                        exited_modal_id.as_deref(),
+                        observed_status.as_ref(),
+                        true,
+                    )
+                    .await?;
+                return Ok(StopOutcome::StoppedPersistent(Box::new(healed)));
+            }
+            ReconciledSandboxState::ColdUnbootstrapped {
+                record,
+                live_modal_id,
+                ..
+            }
+            | ReconciledSandboxState::Running {
+                record,
+                live_modal_id,
+                ..
+            } => (record, live_modal_id),
         };
 
-        // Persistent Sandbox: resolve live Modal Sandbox, refreshing once if a warm cached
-        // handle is stale (e.g. unattended termination or CLI-side restart).
-        let mut live_opt = self.resolve_live_sandbox_opt(id, false).await?;
-        let mut probe_opt: Option<StopProbeOutcome> = None;
+        let mut live = self
+            .ensure_live_session_for_record(id, &live_modal_id, &record)
+            .await?;
 
-        if let Some(ref live) = live_opt {
-            match self.probe_supervisor_for_stop(&live.tcr).await {
-                Ok(p) => probe_opt = Some(p),
-                Err(err) if Self::should_retry_stale_live(&err) => {
-                    self.live_cache.lock().await.remove(&id.0);
-                    live_opt = self.resolve_live_sandbox_opt(id, true).await?;
-                    if let Some(ref refreshed) = live_opt {
-                        probe_opt = Some(self.probe_supervisor_for_stop(&refreshed.tcr).await?);
+        // Probe supervisor authoritatively, re-reconciling once if a warm TCR handle went stale
+        // (e.g. unattended termination or concurrent restart from another process).
+        let probe = match self.probe_supervisor_for_stop(&live.tcr).await {
+            Ok(p) => p,
+            Err(err) if Self::should_retry_stale_live(&err) => {
+                self.live_cache.lock().await.remove(&id.0);
+                match self.reconcile_sandbox(id).await?.state {
+                    ReconciledSandboxState::UnattendedExit {
+                        record: rec,
+                        exited_modal_id,
+                        observed_status,
+                    } => {
+                        let healed = self
+                            .reconcile_unattended_exit_record(
+                                rec,
+                                exited_modal_id.as_deref(),
+                                observed_status.as_ref(),
+                                true,
+                            )
+                            .await?;
+                        return Ok(StopOutcome::StoppedPersistent(Box::new(healed)));
+                    }
+                    ReconciledSandboxState::Stopped { record: rec } => {
+                        return Ok(StopOutcome::StoppedPersistent(Box::new(rec)));
+                    }
+                    ReconciledSandboxState::NotFound => {
+                        return Err(ProviderError::SandboxNotFound(id.0.clone()));
+                    }
+                    ReconciledSandboxState::LiveEphemeral {
+                        live_modal_id: eph_id,
+                        ..
+                    } => match self.control.sandbox_terminate(&eph_id).await {
+                        Ok(()) => return Ok(StopOutcome::StoppedEphemeral),
+                        Err(st) if st.code() == Code::NotFound => {
+                            return Ok(StopOutcome::StoppedEphemeral);
+                        }
+                        Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
+                    },
+                    ReconciledSandboxState::ColdUnbootstrapped {
+                        record: rec,
+                        live_modal_id: refreshed_id,
+                        ..
+                    }
+                    | ReconciledSandboxState::Running {
+                        record: rec,
+                        live_modal_id: refreshed_id,
+                        ..
+                    } => {
+                        record = rec;
+                        live = self
+                            .ensure_live_session_for_record(id, &refreshed_id, &record)
+                            .await?;
+                        match self.probe_supervisor_for_stop(&live.tcr).await {
+                            Ok(p) => p,
+                            Err(retry_err) => match mode {
+                                StopMode::Explicit => return Err(retry_err),
+                                StopMode::AutomatedIdle => StopProbeOutcome::SupervisorUnreachable(
+                                    self.control.redact(&retry_err.to_string()),
+                                ),
+                            },
+                        }
                     }
                 }
-                Err(err) => return Err(err),
             }
+            Err(err) => match mode {
+                StopMode::Explicit => return Err(err),
+                StopMode::AutomatedIdle => {
+                    StopProbeOutcome::SupervisorUnreachable(self.control.redact(&err.to_string()))
+                }
+            },
+        };
+
+        if matches!(probe, StopProbeOutcome::Probed(_)) {
+            self.mark_cached_bootstrapped(&id.0, &live.modal_sandbox_id)
+                .await;
+            live.bootstrap_state = WorkerBootstrapState::Bootstrapped;
         }
 
-        let (live, probe) = match (live_opt, probe_opt) {
-            (Some(live), Some(probe)) => (live, probe),
-            _ => {
-                // Already stopped or terminated unattended; reconcile catalog idempotently.
-                if record.state != "stopped" || record.modal_sandbox_id.is_some() {
-                    if let Some(ref old_mid) = record.modal_sandbox_id {
-                        let st = self.fetch_modal_sandbox_status(old_mid).await;
-                        record.last_stop_warning =
-                            Some(describe_unattended_termination(st.as_ref()));
-                    }
-                    record.state = "stopped".to_string();
-                    record.modal_sandbox_id = None;
-                    self.write_catalog_record(&record).await?;
-                }
-                self.live_cache.lock().await.remove(&id.0);
-                return Ok(());
-            }
-        };
         let mut new_layer2_image: Option<String> = None;
         let mut warning_to_persist: Option<String> = None;
 
-        match probe {
-            StopProbeOutcome::ColdNeverBootstrapped => {
-                // Never bootstrapped -> no Layer-2 writes possible; skip scan & snapshot.
+        match decide_stop_from_probe(mode, &record.name, probe) {
+            StopProbeDecision::TerminateWithoutSnapshot => {
+                // Never bootstrapped or no Run since boot: no Layer-2 writes possible.
             }
-            StopProbeOutcome::SupervisorUnreachable(reason) => {
-                if !automated_idle {
-                    return Err(ProviderError::Other(format!(
-                        "aborting stop of Sandbox `{}` (kept running): {reason}",
-                        record.name
-                    )));
-                }
-                warning_to_persist = Some(format!(
-                    "skipped idle auto-snapshot because supervisor could not be verified ({reason}); \
-                     terminated Sandbox to bound billing"
-                ));
+            StopProbeDecision::AbortKeepRunning => {
+                // Another client holds an active Run or tunnel: abort automated idle stop.
+                return Ok(StopOutcome::AbortedKeepRunning);
             }
-            StopProbeOutcome::Probed(pre_probe) => {
-                if automated_idle && pre_probe.has_active_holds() {
-                    // Another client holds an active Run or tunnel — abort automated idle stop.
-                    return Ok(());
-                }
-                if pre_probe.had_run_since_boot {
-                    match self.run_pre_snapshot_secret_scan(&live.tcr).await? {
-                        SecretScanOutcome::Clean => {
-                            let snap_img = live
-                                .tcr
-                                .snapshot_filesystem(
-                                    self.snapshot_ttl_seconds(),
-                                    self.limits.snapshot,
-                                    ENV_MODAL_SNAPSHOT_TIMEOUT_SECS,
-                                )
-                                .await?;
-
-                            // Mid-snapshot activity re-check on automated idle stop (`ADR-0018`):
-                            // if a concurrent Run/tunnel started while snapshotting, discard the
-                            // snapshot image and leave the Sandbox running!
-                            if automated_idle
-                                && let Ok(StopProbeOutcome::Probed(post_probe)) =
-                                    self.probe_supervisor_for_stop(&live.tcr).await
-                                && (post_probe.has_active_holds()
-                                    || post_probe.started_marker_ns != pre_probe.started_marker_ns
-                                    || post_probe.phase_elapsed_ms < pre_probe.phase_elapsed_ms)
-                            {
-                                let _: Result<Empty, _> = self
-                                    .control
-                                    .unary(
-                                        "/modal.client.ModalClient/ImageDelete",
-                                        ImageDeleteRequest { image_id: snap_img },
-                                        None,
-                                    )
-                                    .await;
-                                return Ok(());
-                            }
-                            new_layer2_image = Some(snap_img);
+            StopProbeDecision::FailClosedKeepRunning(msg) => {
+                return Err(ProviderError::Other(msg));
+            }
+            StopProbeDecision::TerminateWithWarning(warn) => {
+                warning_to_persist = Some(warn);
+            }
+            StopProbeDecision::ScanAndSnapshot { pre_probe } => {
+                let scan_outcome = match self.run_pre_snapshot_secret_scan(&live.tcr).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => match mode {
+                        StopMode::Explicit => return Err(err),
+                        StopMode::AutomatedIdle => {
+                            SecretScanOutcome::Blocked(self.control.redact(&err.to_string()))
                         }
-                        SecretScanOutcome::Blocked(reason) => {
-                            if !automated_idle {
-                                // Explicit stop aborts fail-closed and keeps Sandbox running!
-                                return Err(ProviderError::Other(format!(
-                                    "refusing to snapshot/stop Sandbox `{}` (Sandbox left running): {reason}",
-                                    record.name
-                                )));
+                    },
+                };
+
+                match decide_stop_from_secret_scan(mode, &record.name, scan_outcome) {
+                    SecretScanDecision::FailClosedKeepRunning(msg) => {
+                        return Err(ProviderError::Other(msg));
+                    }
+                    SecretScanDecision::SkipSnapshotTerminateWithWarning(warn) => {
+                        warning_to_persist = Some(warn);
+                    }
+                    SecretScanDecision::CaptureSnapshot => {
+                        match live
+                            .tcr
+                            .snapshot_filesystem(
+                                self.snapshot_ttl_seconds(),
+                                self.limits.snapshot,
+                                ENV_MODAL_SNAPSHOT_TIMEOUT_SECS,
+                            )
+                            .await
+                        {
+                            Ok(snap_img) => {
+                                // Mid-snapshot activity re-check on automated idle stop (`ADR-0018`):
+                                // if a concurrent Run, tunnel, or supervisor restart happened while
+                                // snapshotting, discard the snapshot image and keep the Sandbox running.
+                                if mode == StopMode::AutomatedIdle
+                                    && let Ok(StopProbeOutcome::Probed(post_probe)) =
+                                        self.probe_supervisor_for_stop(&live.tcr).await
+                                    && post_probe.indicates_activity_since(&pre_probe)
+                                {
+                                    let _: Result<Empty, _> = self
+                                        .control
+                                        .unary(
+                                            "/modal.client.ModalClient/ImageDelete",
+                                            ImageDeleteRequest { image_id: snap_img },
+                                            None,
+                                        )
+                                        .await;
+                                    return Ok(StopOutcome::AbortedKeepRunning);
+                                }
+                                new_layer2_image = Some(snap_img);
                             }
-                            // Automated idle stop skips snapshot, persists sticky warning, and
-                            // still terminates to bound serverless billing (`ADR-0017`, `ADR-0018`).
-                            warning_to_persist = Some(format!(
-                                "skipped idle auto-snapshot ({reason}); terminated Sandbox to bound billing"
-                            ));
+                            Err(snap_err) => {
+                                let redacted_detail = self.control.redact(&snap_err.to_string());
+                                match decide_stop_from_snapshot_error(mode, &redacted_detail) {
+                                    SnapshotErrorDecision::FailClosedKeepRunning => {
+                                        return Err(snap_err);
+                                    }
+                                    SnapshotErrorDecision::SkipSnapshotTerminateWithWarning(
+                                        warn,
+                                    ) => {
+                                        warning_to_persist = Some(warn);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let old_private_image = if new_layer2_image.is_some()
-            && record.is_private_layer2_image
-            && record.latest_image_id != record.source_snapshot_id
-        {
-            Some(record.latest_image_id.clone())
+        let prev_record = record.clone();
+        let old_private_image = if new_layer2_image.is_some() {
+            record.superseded_private_layer2_image(new_layer2_image.as_deref())
         } else {
             None
         };
 
-        if let Some(ref img) = new_layer2_image {
-            record.latest_image_id = img.clone();
-            record.is_private_layer2_image = true;
-            record.last_stop_warning = None;
-        } else if let Some(warn) = warning_to_persist {
-            record.last_stop_warning = Some(warn);
+        if let Some(warn) = warning_to_persist {
+            record.mark_stopped_with_warning(self.control.redact(&warn));
+        } else {
+            record.mark_stopped_clean(new_layer2_image.clone());
         }
-        record.state = "stopped".to_string();
-        record.modal_sandbox_id = None;
-        self.write_catalog_record(&record).await?;
+
+        if let Err(err) = self.write_catalog_record(&record).await {
+            if let Some(ref uncommitted_img) = new_layer2_image {
+                self.best_effort_delete_unreferenced_image(uncommitted_img)
+                    .await;
+            }
+            return Err(err);
+        }
 
         self.live_cache.lock().await.remove(&id.0);
         match self.control.sandbox_terminate(&live.modal_sandbox_id).await {
             Ok(()) => {}
             Err(st) if st.code() == Code::NotFound => {}
-            Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
+            Err(st) => {
+                let cause = self.map_grpc_err("SandboxTerminate", st);
+                return Err(self
+                    .rollback_failed_stop(
+                        &id.0,
+                        &prev_record,
+                        live,
+                        new_layer2_image.as_deref(),
+                        cause,
+                    )
+                    .await);
+            }
         }
 
-        if let Some(old_img) = old_private_image
-            && Some(old_img.as_str()) != new_layer2_image.as_deref()
-        {
+        if let Some(old_img) = old_private_image {
             self.best_effort_delete_unreferenced_image(&old_img).await;
         }
 
-        Ok(())
+        Ok(StopOutcome::StoppedPersistent(Box::new(record)))
     }
 }
 
@@ -2070,23 +2457,21 @@ impl Provider for ModalProvider {
             .await?;
 
         let created_at = now_rfc3339();
-        self.live_cache.lock().await.insert(
-            logical_id.0.clone(),
-            CachedLiveSandbox {
-                modal_sandbox_id: modal_sb_id.clone(),
-                tcr,
-                docker_mode: effective_docker_mode,
-                idle_minutes,
-                hold_cap_minutes,
-            },
-        );
+        let cached_entry = CachedLiveSandbox {
+            modal_sandbox_id: modal_sb_id.clone(),
+            tcr,
+            docker_mode: effective_docker_mode,
+            idle_minutes,
+            hold_cap_minutes,
+            bootstrap_state: WorkerBootstrapState::ColdUnbootstrapped,
+        };
 
         if req.kind == SandboxKind::Sandbox {
             let record = SandboxCatalogRecord {
                 schema_version: CATALOG_SCHEMA_VERSION,
                 id: logical_id.0.clone(),
                 name: logical_id.0.clone(),
-                state: "running".to_string(),
+                state: PersistedSandboxState::Running,
                 modal_sandbox_id: Some(modal_sb_id.clone()),
                 env_hash: req.snapshot.env_hash.clone(),
                 lock_hash: req.lock_hash.clone(),
@@ -2109,14 +2494,22 @@ impl Provider for ModalProvider {
                 last_stop_warning: None,
             };
             if let Err(err) = self.write_catalog_record(&record).await {
-                self.live_cache.lock().await.remove(&logical_id.0);
-                let _ = self.control.sandbox_terminate(&modal_sb_id).await;
-                return Err(err);
+                return Err(self
+                    .rollback_created_sandbox(&logical_id.0, &modal_sb_id, err)
+                    .await);
             }
+            self.live_cache
+                .lock()
+                .await
+                .insert(logical_id.0.clone(), cached_entry);
             return Ok(record.to_sandbox_info(true));
         }
 
         // Ephemeral Isolated/Builder Sandbox: zero Volume writes (`ADR-0018`).
+        self.live_cache
+            .lock()
+            .await
+            .insert(logical_id.0.clone(), cached_entry);
         let mut labels = BTreeMap::new();
         labels.insert("dev.offrig.managed".into(), "true".into());
         labels.insert("dev.offrig.kind".into(), req.kind.as_label().into());
@@ -2147,72 +2540,85 @@ impl Provider for ModalProvider {
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        // Always check Modal authoritatively instead of trusting `live_cache`, so an
-        // unattended termination or CLI-side stop/restart cannot leave `start_sandbox`
-        // returning a false-positive `Ok(())`.
-        if let Some(live_mid) = self.lookup_live_sandbox_by_name(&id.0).await? {
-            let mut cache = self.live_cache.lock().await;
-            if cache
-                .get(&id.0)
-                .is_some_and(|c| c.modal_sandbox_id != live_mid)
-            {
-                cache.remove(&id.0);
+        let reconciled = self.reconcile_sandbox(id).await?;
+        let (record, unattended_ctx) = match reconciled.state {
+            ReconciledSandboxState::NotFound => {
+                return Err(ProviderError::SandboxNotFound(id.0.clone()));
             }
-            return Ok(());
-        }
-        self.live_cache.lock().await.remove(&id.0);
-
-        let Some(mut record) = self.read_catalog_record(&id.0).await? else {
-            return Err(ProviderError::SandboxNotFound(id.0.clone()));
+            ReconciledSandboxState::LiveEphemeral { .. } => return Ok(()),
+            ReconciledSandboxState::ColdUnbootstrapped {
+                mut record,
+                live_modal_id,
+                catalog_drift,
+            }
+            | ReconciledSandboxState::Running {
+                mut record,
+                live_modal_id,
+                catalog_drift,
+                ..
+            } => {
+                if catalog_drift {
+                    record.mark_running(live_modal_id);
+                    self.write_catalog_record(&record).await?;
+                }
+                return Ok(());
+            }
+            ReconciledSandboxState::Stopped { record } => (record, None),
+            ReconciledSandboxState::UnattendedExit {
+                record,
+                exited_modal_id,
+                observed_status,
+            } => (record, Some((exited_modal_id, observed_status))),
         };
 
-        let app_id = self.ensure_app_id().await?;
-        let arch = parse_modal_arch_token(&record.arch).unwrap_or(self.config.arch);
-        let docker_mode = DockerMode::from_label(&record.docker_mode).unwrap_or(DockerMode::Off);
-        let tags = build_live_sandbox_tags(
-            SandboxKind::Sandbox,
-            &record.worktree_hash,
-            &record.env_hash,
-            &record.lock_hash,
-            record.repo_id.as_deref().unwrap_or(""),
-            arch,
-            docker_mode,
-            self.config.runtime,
-        );
-        let (modal_sb_id, _task_id, tcr) = self
-            .launch_modal_sandbox(
-                &app_id,
-                &record.id,
-                &record.latest_image_id,
-                &record.resources.to_resource_spec(),
-                record.idle_minutes,
-                tags,
-            )
-            .await?;
+        let (modal_sb_id, tcr, docker_mode) = match self
+            .launch_persistent_modal_sandbox(&record, &record.resources)
+            .await
+        {
+            Ok(launched) => launched,
+            Err(launch_err) => {
+                // If we entered from UnattendedExit and launch failed (e.g. expired image),
+                // heal the stale `running` catalog record to `stopped` + sticky warning so
+                // catalog does not contradict Modal.
+                if let Some((exited_modal_id, observed_status)) = unattended_ctx {
+                    let _ = self
+                        .reconcile_unattended_exit_record(
+                            record,
+                            exited_modal_id.as_deref(),
+                            observed_status.as_ref(),
+                            false,
+                        )
+                        .await;
+                }
+                return Err(launch_err);
+            }
+        };
 
-        record.state = "running".to_string();
-        record.modal_sandbox_id = Some(modal_sb_id.clone());
-        record.last_stop_warning = None;
-        if let Err(err) = self.write_catalog_record(&record).await {
-            let _ = self.control.sandbox_terminate(&modal_sb_id).await;
-            return Err(err);
+        let mut running = record;
+        running.mark_running(modal_sb_id.clone());
+        if let Err(err) = self.write_catalog_record(&running).await {
+            return Err(self
+                .rollback_created_sandbox(&running.id, &modal_sb_id, err)
+                .await);
         }
 
         self.live_cache.lock().await.insert(
-            record.id.clone(),
+            running.id.clone(),
             CachedLiveSandbox {
                 modal_sandbox_id: modal_sb_id,
                 tcr,
                 docker_mode,
-                idle_minutes: record.idle_minutes,
-                hold_cap_minutes: record.hold_cap_minutes,
+                idle_minutes: running.idle_minutes,
+                hold_cap_minutes: running.hold_cap_minutes,
+                bootstrap_state: WorkerBootstrapState::ColdUnbootstrapped,
             },
         );
         Ok(())
     }
 
     async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        self.stop_sandbox_inner(id, false).await
+        let _ = self.stop_sandbox_inner(id, StopMode::Explicit).await?;
+        Ok(())
     }
 
     fn uses_client_idle_stop(&self) -> bool {
@@ -2220,10 +2626,12 @@ impl Provider for ModalProvider {
     }
 
     async fn stop_sandbox_on_idle(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        self.stop_sandbox_inner(id, true).await
+        let _ = self.stop_sandbox_inner(id, StopMode::AutomatedIdle).await?;
+        Ok(())
     }
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let reconciled = self.reconcile_sandbox(id).await?;
         let mut existed = false;
         let mut to_terminate: Vec<String> = Vec::new();
         let mut push_unique = |mid: String| {
@@ -2232,21 +2640,58 @@ impl Provider for ModalProvider {
             }
         };
 
+        if let Some(evicted) = reconciled.evicted_modal_id {
+            existed = true;
+            push_unique(evicted);
+        }
         if let Some(cached) = self.live_cache.lock().await.remove(&id.0) {
             existed = true;
             push_unique(cached.modal_sandbox_id);
         }
-        if let Some(mid) = self.lookup_live_sandbox_by_name(&id.0).await? {
-            existed = true;
-            push_unique(mid);
-        }
-        let rec_opt = self.read_catalog_record(&id.0).await?;
-        if let Some(ref rec) = rec_opt {
-            existed = true;
-            if let Some(ref mid) = rec.modal_sandbox_id {
-                push_unique(mid.clone());
+
+        let catalog_record = match reconciled.state {
+            ReconciledSandboxState::NotFound => None,
+            ReconciledSandboxState::LiveEphemeral { live_modal_id, .. } => {
+                existed = true;
+                push_unique(live_modal_id);
+                None
             }
-        }
+            ReconciledSandboxState::ColdUnbootstrapped {
+                record,
+                live_modal_id,
+                ..
+            }
+            | ReconciledSandboxState::Running {
+                record,
+                live_modal_id,
+                ..
+            } => {
+                existed = true;
+                push_unique(live_modal_id);
+                if let Some(ref mid) = record.modal_sandbox_id {
+                    push_unique(mid.clone());
+                }
+                Some(record)
+            }
+            ReconciledSandboxState::Stopped { record } => {
+                existed = true;
+                Some(record)
+            }
+            ReconciledSandboxState::UnattendedExit {
+                record,
+                exited_modal_id,
+                ..
+            } => {
+                existed = true;
+                if let Some(mid) = exited_modal_id {
+                    push_unique(mid);
+                }
+                if let Some(ref mid) = record.modal_sandbox_id {
+                    push_unique(mid.clone());
+                }
+                Some(record)
+            }
+        };
 
         // Terminate every live/recorded Modal Sandbox ID first; propagate non-NotFound errors
         // before removing the catalog record so we never orphan a running billed Sandbox.
@@ -2260,11 +2705,10 @@ impl Provider for ModalProvider {
 
         self.bootstrap_locks.lock().await.remove(&id.0);
 
-        if let Some(rec) = rec_opt {
+        if let Some(rec) = catalog_record {
             self.remove_catalog_record(&id.0).await?;
-            if rec.is_private_layer2_image && rec.latest_image_id != rec.source_snapshot_id {
-                self.best_effort_delete_unreferenced_image(&rec.latest_image_id)
-                    .await;
+            if let Some(old_img) = rec.superseded_private_layer2_image(None) {
+                self.best_effort_delete_unreferenced_image(&old_img).await;
             }
         }
 
@@ -2281,51 +2725,89 @@ impl Provider for ModalProvider {
     ) -> Result<SandboxInfo, ProviderError> {
         validate_modal_resources(resources)?;
 
-        let Some(mut record) = self.read_catalog_record(&id.0).await? else {
-            return Err(ProviderError::SandboxNotFound(id.0.clone()));
-        };
-
-        let mut updated = record.resources.clone();
-        if let Some(cpu) = resources.cpu {
-            updated.cpu = Some(cpu);
-        }
-        if let Some(mem) = resources.memory_mib {
-            updated.memory_mib = Some(mem);
-        }
-
-        // Check authoritatively whether currently running on Modal (evict stale cache entries).
-        let live_mid = self.lookup_live_sandbox_by_name(&id.0).await?;
-        if let Some(ref mid) = live_mid {
-            let mut cache = self.live_cache.lock().await;
-            if cache.get(&id.0).is_some_and(|c| &c.modal_sandbox_id != mid) {
-                cache.remove(&id.0);
+        let reconciled = self.reconcile_sandbox(id).await?;
+        match reconciled.state {
+            ReconciledSandboxState::NotFound | ReconciledSandboxState::LiveEphemeral { .. } => {
+                Err(ProviderError::SandboxNotFound(id.0.clone()))
             }
-        } else {
-            self.live_cache.lock().await.remove(&id.0);
-        }
+            ReconciledSandboxState::Stopped { mut record } => {
+                record.resources = record.resources.merged_with(resources);
+                self.write_catalog_record(&record).await?;
+                Ok(record.to_sandbox_info(false))
+            }
+            ReconciledSandboxState::UnattendedExit {
+                mut record,
+                exited_modal_id,
+                observed_status,
+            } => {
+                let fetched_status = if observed_status.is_none() {
+                    match exited_modal_id.as_deref() {
+                        Some(mid) if !mid.is_empty() => self.fetch_modal_sandbox_status(mid).await,
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                record.mark_unattended_exit(observed_status.as_ref().or(fetched_status.as_ref()));
+                record.resources = record.resources.merged_with(resources);
+                self.write_catalog_record(&record).await?;
+                Ok(record.to_sandbox_info(false))
+            }
+            ReconciledSandboxState::ColdUnbootstrapped { record, .. }
+            | ReconciledSandboxState::Running { record, .. } => {
+                let updated = record.resources.merged_with(resources);
 
-        if live_mid.is_none() {
-            record.resources = updated;
-            record.state = "stopped".to_string();
-            record.modal_sandbox_id = None;
-            self.write_catalog_record(&record).await?;
-            return Ok(record.to_sandbox_info(false));
-        }
+                // Step 1: explicit fail-closed secret-scan + Layer-2 snapshot + terminate.
+                // Keeps original running Sandbox intact on any probe, secret-scan, snapshot,
+                // catalog, or terminate failure. Previous `record.resources` remain persisted
+                // in `stopped_record` until the resized Sandbox is launched and committed.
+                let stopped_record = match self.stop_sandbox_inner(id, StopMode::Explicit).await? {
+                    StopOutcome::StoppedPersistent(rec) => *rec,
+                    StopOutcome::StoppedEphemeral | StopOutcome::AbortedKeepRunning => {
+                        return Err(ProviderError::SandboxNotFound(id.0.clone()));
+                    }
+                };
 
-        // Live resize: explicit fail-closed secret-scan + snapshot -> terminate -> reboot with new resources!
-        self.stop_sandbox_inner(id, false).await?;
-        let mut refreshed = self
-            .read_catalog_record(&id.0)
-            .await?
-            .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-        refreshed.resources = updated;
-        self.write_catalog_record(&refreshed).await?;
-        self.start_sandbox(id).await?;
-        let final_rec = self
-            .read_catalog_record(&id.0)
-            .await?
-            .ok_or_else(|| ProviderError::SandboxNotFound(id.0.clone()))?;
-        Ok(final_rec.to_sandbox_info(true))
+                // Step 2: launch resized Sandbox with `updated` resources from `stopped_record`'s
+                // latest image; on launch failure, deterministically roll back to previous resources.
+                let (new_mid, new_tcr, docker_mode) = match self
+                    .launch_persistent_modal_sandbox(&stopped_record, &updated)
+                    .await
+                {
+                    Ok(launched) => launched,
+                    Err(resize_err) => {
+                        return Err(self
+                            .rollback_failed_live_resize(&stopped_record, resize_err)
+                            .await);
+                    }
+                };
+
+                // Step 3: commit updated catalog record; on failure, terminate newly created
+                // resized Sandbox so zero orphaned compute remains and catalog stays cleanly
+                // Stopped with previous resources and preserved Layer-2 snapshot.
+                let mut resized_rec = stopped_record;
+                resized_rec.resources = updated;
+                resized_rec.mark_running(new_mid.clone());
+                if let Err(cat_err) = self.write_catalog_record(&resized_rec).await {
+                    return Err(self
+                        .rollback_created_sandbox(&resized_rec.id, &new_mid, cat_err)
+                        .await);
+                }
+
+                self.live_cache.lock().await.insert(
+                    resized_rec.id.clone(),
+                    CachedLiveSandbox {
+                        modal_sandbox_id: new_mid,
+                        tcr: new_tcr,
+                        docker_mode,
+                        idle_minutes: resized_rec.idle_minutes,
+                        hold_cap_minutes: resized_rec.hold_cap_minutes,
+                        bootstrap_state: WorkerBootstrapState::ColdUnbootstrapped,
+                    },
+                );
+                Ok(resized_rec.to_sandbox_info(true))
+            }
+        }
     }
 
     async fn list_sandboxes(
@@ -2348,7 +2830,15 @@ impl Provider for ModalProvider {
                 } else {
                     sb.name.clone()
                 };
-                live_by_name.insert(key, sb);
+                let is_non_terminal = sb.status.as_ref().is_none_or(|st| !st.is_terminal);
+                match live_by_name.get(&key) {
+                    Some(existing)
+                        if existing.status.as_ref().is_none_or(|st| !st.is_terminal)
+                            && !is_non_terminal => {}
+                    _ => {
+                        live_by_name.insert(key, sb);
+                    }
+                }
             }
         }
 
@@ -2369,35 +2859,54 @@ impl Provider for ModalProvider {
                 self.list_all_catalog_records().await?
             };
 
-            for mut rec in records {
-                let live_entry = live_by_name
-                    .get(&rec.id)
-                    .filter(|sb| sb.status.as_ref().is_none_or(|st| !st.is_terminal));
-                let is_live = live_entry.is_some();
-                if let Some(sb) = live_entry {
-                    let mut cache = self.live_cache.lock().await;
-                    if cache
-                        .get(&rec.id)
-                        .is_some_and(|c| c.modal_sandbox_id != sb.id)
-                    {
-                        cache.remove(&rec.id);
+            for rec in records {
+                let logical_id = rec.id.clone();
+                let live_obs =
+                    LiveModalObservation::from_modal_info(live_by_name.get(&logical_id).cloned());
+                let reconciled = self
+                    .reconcile_sandbox_with_observation(&logical_id, Some(rec), live_obs)
+                    .await;
+                seen_ids.insert(logical_id);
+
+                match reconciled.state {
+                    ReconciledSandboxState::ColdUnbootstrapped {
+                        mut record,
+                        live_modal_id,
+                        catalog_drift,
                     }
-                } else {
-                    self.live_cache.lock().await.remove(&rec.id);
-                    if rec.state == "running" {
-                        // Unattended exit detected: check termination reason and persist sticky warning.
-                        let st = match rec.modal_sandbox_id.as_deref() {
-                            Some(mid) => self.fetch_modal_sandbox_status(mid).await,
-                            None => None,
-                        };
-                        rec.state = "stopped".to_string();
-                        rec.modal_sandbox_id = None;
-                        rec.last_stop_warning = Some(describe_unattended_termination(st.as_ref()));
-                        let _ = self.write_catalog_record(&rec).await;
+                    | ReconciledSandboxState::Running {
+                        mut record,
+                        live_modal_id,
+                        catalog_drift,
+                        ..
+                    } => {
+                        if catalog_drift {
+                            record.mark_running(live_modal_id);
+                            let _ = self.write_catalog_record(&record).await;
+                        }
+                        out.push(record.to_sandbox_info(true));
                     }
+                    ReconciledSandboxState::Stopped { record } => {
+                        out.push(record.to_sandbox_info(false));
+                    }
+                    ReconciledSandboxState::UnattendedExit {
+                        record,
+                        exited_modal_id,
+                        observed_status,
+                    } => {
+                        let healed = self
+                            .reconcile_unattended_exit_record(
+                                record,
+                                exited_modal_id.as_deref(),
+                                observed_status.as_ref(),
+                                false,
+                            )
+                            .await?;
+                        out.push(healed.to_sandbox_info(false));
+                    }
+                    ReconciledSandboxState::NotFound
+                    | ReconciledSandboxState::LiveEphemeral { .. } => {}
                 }
-                seen_ids.insert(rec.id.clone());
-                out.push(rec.to_sandbox_info(is_live));
             }
         }
 
@@ -2406,7 +2915,17 @@ impl Provider for ModalProvider {
                 if seen_ids.contains(&name) {
                     continue;
                 }
-                if let Some(info) = live_modal_sandbox_to_info(&live) {
+                let reconciled = self
+                    .reconcile_sandbox_with_observation(
+                        &name,
+                        None,
+                        LiveModalObservation::from_modal_info(Some(live)),
+                    )
+                    .await;
+                if let ReconciledSandboxState::LiveEphemeral { info: Some(sb), .. } =
+                    reconciled.state
+                    && let Some(info) = live_modal_sandbox_to_info(&sb)
+                {
                     out.push(info);
                 }
             }
@@ -2483,12 +3002,18 @@ impl Provider for ModalProvider {
         };
 
         match first_attempt {
-            WorkerDuplexOutcome::Ready(stream) => return Ok(Box::pin(stream)),
+            WorkerDuplexOutcome::Ready(stream) => {
+                self.mark_cached_bootstrapped(&id.0, &live.modal_sandbox_id)
+                    .await;
+                return Ok(Box::pin(stream));
+            }
             WorkerDuplexOutcome::ExitedBeforeReady { exit_code: 42, .. } => {
                 // Cold or version-mismatched worker: serialize bootstrap per Sandbox.
                 let lock = self.bootstrap_lock_for(&id.0).await;
                 let _guard = lock.lock().await;
                 self.cold_bootstrap_worker(&live, &sidecar).await?;
+                self.mark_cached_bootstrapped(&id.0, &live.modal_sandbox_id)
+                    .await;
             }
             WorkerDuplexOutcome::ExitedBeforeReady { exit_code, stderr } => {
                 return Err(ProviderError::WorkerSidecar(format!(
@@ -2513,7 +3038,11 @@ impl Provider for ModalProvider {
             )
             .await?
         {
-            WorkerDuplexOutcome::Ready(stream) => Ok(Box::pin(stream)),
+            WorkerDuplexOutcome::Ready(stream) => {
+                self.mark_cached_bootstrapped(&id.0, &live.modal_sandbox_id)
+                    .await;
+                Ok(Box::pin(stream))
+            }
             WorkerDuplexOutcome::ExitedBeforeReady { exit_code, stderr } => {
                 Err(ProviderError::WorkerSidecar(format!(
                     "Modal worker failed after bootstrap (exit {exit_code}){}",
