@@ -47,7 +47,7 @@ impl SessionState {
         }
     }
 
-    /// Update the cached workspace manifest digest only when a live `WorkerSession` is active.
+    /// Update the cached Worktree manifest digest only when a live `WorkerSession` is active.
     pub(crate) fn set_manifest_digest(&mut self, digest: Option<[u8; 32]>) -> bool {
         match self {
             Self::Connected {
@@ -133,30 +133,57 @@ pub(crate) enum LeaseRefreshOutcome {
     ReleaseNow,
 }
 
+/// Action required by the caller during permanent slot shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseShutdownAction {
+    /// No lease release or in-flight lease RPC needs draining.
+    Idle,
+    /// Transitioned to `Releasing`; caller now owns calling `Provider::release_lease`
+    /// followed by [`LeaseState::finish_release`].
+    ReleaseNow,
+    /// A lease refresh or release is already in flight; caller should await lease quiescence
+    /// with a bounded timeout so the in-flight release drains before shutdown returns.
+    WaitInFlight,
+}
+
 /// Lifecycle state for a pooled **Sandbox** slot's active-hold Provider lease
 /// (`ADR-0016`, `ADR-0020`).
+///
+/// `last_refresh_at` is initialized to slot creation and updated only when `Provider::refresh_lease`
+/// succeeds, so `initial_lease_delay() == None` Providers (`ADR-0016`) never lose track of the
+/// Sandbox's server-side TTL across idle releases or transient refresh errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeaseState {
     Unacquired {
-        since: Instant,
+        last_refresh_at: Instant,
     },
     Refreshing {
+        last_refresh_at: Instant,
         was_acquired: bool,
         release_on_complete: bool,
     },
     Acquired {
-        refreshed_at: Instant,
+        last_refresh_at: Instant,
     },
     Backoff {
+        last_refresh_at: Instant,
         retry_at: Instant,
         was_acquired: bool,
     },
-    Releasing,
+    Releasing {
+        last_refresh_at: Instant,
+    },
 }
 
 impl LeaseState {
     pub(crate) fn new(now: Instant) -> Self {
-        Self::Unacquired { since: now }
+        Self::Unacquired {
+            last_refresh_at: now,
+        }
+    }
+
+    pub(crate) fn is_in_flight(&self) -> bool {
+        matches!(self, Self::Refreshing { .. } | Self::Releasing { .. })
     }
 
     /// Attempt to start a lease refresh for an active, non-shutting-down slot.
@@ -175,13 +202,14 @@ impl LeaseState {
         F: FnOnce() -> Instant,
     {
         match *self {
-            Self::Unacquired { since } => {
+            Self::Unacquired { last_refresh_at } => {
                 let due = match initial_delay {
                     Some(delay) => now.saturating_duration_since(active_since()) >= delay,
-                    None => now.saturating_duration_since(since) >= interval,
+                    None => now.saturating_duration_since(last_refresh_at) >= interval,
                 };
                 if due {
                     *self = Self::Refreshing {
+                        last_refresh_at,
                         was_acquired: false,
                         release_on_complete: false,
                     };
@@ -190,9 +218,10 @@ impl LeaseState {
                     false
                 }
             }
-            Self::Acquired { refreshed_at } => {
-                if now.saturating_duration_since(refreshed_at) >= interval {
+            Self::Acquired { last_refresh_at } => {
+                if now.saturating_duration_since(last_refresh_at) >= interval {
                     *self = Self::Refreshing {
+                        last_refresh_at,
                         was_acquired: true,
                         release_on_complete: false,
                     };
@@ -202,11 +231,13 @@ impl LeaseState {
                 }
             }
             Self::Backoff {
+                last_refresh_at,
                 retry_at,
                 was_acquired,
             } => {
                 if now >= retry_at {
                     *self = Self::Refreshing {
+                        last_refresh_at,
                         was_acquired,
                         release_on_complete: false,
                     };
@@ -215,7 +246,7 @@ impl LeaseState {
                     false
                 }
             }
-            Self::Refreshing { .. } | Self::Releasing => false,
+            Self::Refreshing { .. } | Self::Releasing { .. } => false,
         }
     }
 
@@ -223,46 +254,53 @@ impl LeaseState {
     ///
     /// Returns `true` when transitioned to [`LeaseState::Releasing`] and the caller now owns
     /// invoking `Provider::release_lease` followed by [`Self::finish_release`].
-    pub(crate) fn on_idle(&mut self, now: Instant) -> bool {
+    pub(crate) fn on_idle(&mut self) -> bool {
         match *self {
-            Self::Acquired { .. }
+            Self::Acquired { last_refresh_at }
             | Self::Backoff {
-                was_acquired: true, ..
+                last_refresh_at,
+                was_acquired: true,
+                ..
             } => {
-                *self = Self::Releasing;
+                *self = Self::Releasing { last_refresh_at };
                 true
             }
             Self::Backoff {
+                last_refresh_at,
                 was_acquired: false,
                 ..
             } => {
-                *self = Self::Unacquired { since: now };
+                *self = Self::Unacquired { last_refresh_at };
                 false
             }
             // If a refresh is already in flight, its completion handler checks `!is_active`
             // and hands off cleanly to `Releasing` without issuing a duplicate release.
-            Self::Unacquired { .. } | Self::Refreshing { .. } | Self::Releasing => false,
+            Self::Unacquired { .. } | Self::Refreshing { .. } | Self::Releasing { .. } => false,
         }
     }
 
     /// Coordinate lease cleanup with permanent slot shutdown.
     ///
-    /// Returns `true` when transitioned to [`LeaseState::Releasing`] and the caller now owns
-    /// invoking `Provider::release_lease` followed by [`Self::finish_release`]. When a refresh
-    /// is currently in flight, marks `release_on_complete = true` so the refresh task performs
-    /// the single release handoff on completion.
-    pub(crate) fn on_shutdown(&mut self, now: Instant, has_provider: bool) -> bool {
+    /// Returns [`LeaseShutdownAction::ReleaseNow`] when transitioned to [`LeaseState::Releasing`]
+    /// so the caller owns invoking `Provider::release_lease` followed by [`Self::finish_release`].
+    /// When a refresh is currently in flight, marks `release_on_complete = true` and returns
+    /// [`LeaseShutdownAction::WaitInFlight`] so shutdown drains the single release handoff on
+    /// completion.
+    pub(crate) fn on_shutdown(&mut self, has_provider: bool) -> LeaseShutdownAction {
         match self {
-            Self::Acquired { .. }
+            Self::Acquired { last_refresh_at }
             | Self::Backoff {
-                was_acquired: true, ..
+                last_refresh_at,
+                was_acquired: true,
+                ..
             } => {
+                let last_refresh_at = *last_refresh_at;
                 if has_provider {
-                    *self = Self::Releasing;
-                    true
+                    *self = Self::Releasing { last_refresh_at };
+                    LeaseShutdownAction::ReleaseNow
                 } else {
-                    *self = Self::Unacquired { since: now };
-                    false
+                    *self = Self::Unacquired { last_refresh_at };
+                    LeaseShutdownAction::Idle
                 }
             }
             Self::Refreshing {
@@ -270,16 +308,18 @@ impl LeaseState {
                 ..
             } => {
                 *release_on_complete = true;
-                false
+                LeaseShutdownAction::WaitInFlight
             }
-            Self::Releasing => false,
-            Self::Unacquired { .. }
-            | Self::Backoff {
+            Self::Releasing { .. } => LeaseShutdownAction::WaitInFlight,
+            Self::Unacquired { .. } => LeaseShutdownAction::Idle,
+            Self::Backoff {
+                last_refresh_at,
                 was_acquired: false,
                 ..
             } => {
-                *self = Self::Unacquired { since: now };
-                false
+                let last_refresh_at = *last_refresh_at;
+                *self = Self::Unacquired { last_refresh_at };
+                LeaseShutdownAction::Idle
             }
         }
     }
@@ -297,10 +337,14 @@ impl LeaseState {
                 ..
             } => {
                 if is_shutting_down || release_on_complete || !is_active {
-                    *self = Self::Releasing;
+                    *self = Self::Releasing {
+                        last_refresh_at: now,
+                    };
                     LeaseRefreshOutcome::ReleaseNow
                 } else {
-                    *self = Self::Acquired { refreshed_at: now };
+                    *self = Self::Acquired {
+                        last_refresh_at: now,
+                    };
                     LeaseRefreshOutcome::Settled
                 }
             }
@@ -318,19 +362,21 @@ impl LeaseState {
     ) -> LeaseRefreshOutcome {
         match *self {
             Self::Refreshing {
+                last_refresh_at,
                 was_acquired,
                 release_on_complete,
             } => {
                 if is_shutting_down || release_on_complete || !is_active {
                     if was_acquired {
-                        *self = Self::Releasing;
+                        *self = Self::Releasing { last_refresh_at };
                         LeaseRefreshOutcome::ReleaseNow
                     } else {
-                        *self = Self::Unacquired { since: now };
+                        *self = Self::Unacquired { last_refresh_at };
                         LeaseRefreshOutcome::Settled
                     }
                 } else {
                     *self = Self::Backoff {
+                        last_refresh_at,
                         retry_at: now + retry_backoff,
                         was_acquired,
                     };
@@ -342,11 +388,19 @@ impl LeaseState {
     }
 
     /// Complete an in-flight `Provider::release_lease` call.
-    pub(crate) fn finish_release(&mut self, now: Instant) {
-        if matches!(self, Self::Releasing) {
-            *self = Self::Unacquired { since: now };
+    pub(crate) fn finish_release(&mut self) {
+        if let Self::Releasing { last_refresh_at } = *self {
+            *self = Self::Unacquired { last_refresh_at };
         }
     }
+}
+
+/// Pending reconfiguration recorded while an [`IdleStopState::Stopping`] RPC is in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleStopReconfig {
+    Unchanged,
+    Disarm,
+    Arm(Duration),
 }
 
 /// Outcome of a failed `Provider::stop_sandbox_on_idle` attempt.
@@ -370,7 +424,7 @@ pub(crate) enum IdleStopState {
     Stopping {
         timeout: Duration,
         prior_failures: u32,
-        reconfigured: Option<Option<Duration>>,
+        reconfigured: IdleStopReconfig,
     },
     Backoff {
         timeout: Duration,
@@ -395,7 +449,10 @@ impl IdleStopState {
     pub(crate) fn configure(&mut self, timeout: Option<Duration>) {
         match self {
             Self::Stopping { reconfigured, .. } => {
-                *reconfigured = Some(timeout);
+                *reconfigured = match timeout {
+                    Some(timeout) => IdleStopReconfig::Arm(timeout),
+                    None => IdleStopReconfig::Disarm,
+                };
             }
             Self::Disarmed | Self::Armed { .. } | Self::Backoff { .. } => {
                 *self = match timeout {
@@ -427,7 +484,7 @@ impl IdleStopState {
     pub(crate) fn on_shutdown(&mut self) {
         match self {
             Self::Stopping { reconfigured, .. } => {
-                *reconfigured = Some(None);
+                *reconfigured = IdleStopReconfig::Disarm;
             }
             Self::Disarmed | Self::Armed { .. } | Self::Backoff { .. } => {
                 *self = Self::Disarmed;
@@ -443,7 +500,7 @@ impl IdleStopState {
                 *self = Self::Stopping {
                     timeout,
                     prior_failures: 0,
-                    reconfigured: None,
+                    reconfigured: IdleStopReconfig::Unchanged,
                 };
                 true
             }
@@ -455,7 +512,7 @@ impl IdleStopState {
                 *self = Self::Stopping {
                     timeout,
                     prior_failures: failures,
-                    reconfigured: None,
+                    reconfigured: IdleStopReconfig::Unchanged,
                 };
                 true
             }
@@ -486,12 +543,16 @@ impl IdleStopState {
                     *self = Self::Disarmed;
                     return false;
                 }
-                if let Some(new_cfg) = reconfigured {
-                    *self = match new_cfg {
-                        Some(timeout) => Self::Armed { timeout },
-                        None => Self::Disarmed,
-                    };
-                    return false;
+                match reconfigured {
+                    IdleStopReconfig::Arm(timeout) => {
+                        *self = Self::Armed { timeout };
+                        return false;
+                    }
+                    IdleStopReconfig::Disarm => {
+                        *self = Self::Disarmed;
+                        return false;
+                    }
+                    IdleStopReconfig::Unchanged => {}
                 }
                 if is_active || idle_elapsed < timeout {
                     *self = Self::Armed { timeout };
@@ -511,7 +572,7 @@ impl IdleStopState {
         }
         *self = match *self {
             Self::Stopping {
-                reconfigured: Some(Some(timeout)),
+                reconfigured: IdleStopReconfig::Arm(timeout),
                 ..
             } => Self::Armed { timeout },
             _ => Self::Disarmed,
@@ -537,12 +598,16 @@ impl IdleStopState {
                     *self = Self::Disarmed;
                     return IdleStopFailureOutcome::Superseded;
                 }
-                if let Some(new_cfg) = reconfigured {
-                    *self = match new_cfg {
-                        Some(timeout) => Self::Armed { timeout },
-                        None => Self::Disarmed,
-                    };
-                    return IdleStopFailureOutcome::Superseded;
+                match reconfigured {
+                    IdleStopReconfig::Arm(timeout) => {
+                        *self = Self::Armed { timeout };
+                        return IdleStopFailureOutcome::Superseded;
+                    }
+                    IdleStopReconfig::Disarm => {
+                        *self = Self::Disarmed;
+                        return IdleStopFailureOutcome::Superseded;
+                    }
+                    IdleStopReconfig::Unchanged => {}
                 }
                 let failures = prior_failures.saturating_add(1);
                 if failures >= max_failures {
@@ -579,6 +644,7 @@ mod tests {
         let mut lease = LeaseState::new(t0);
         let interval = Duration::from_secs(60);
 
+        assert!(!lease.is_in_flight());
         assert!(!lease.begin_refresh_if_due(t0, interval, Some(Duration::from_secs(15)), || t0));
         assert!(lease.begin_refresh_if_due(
             t0 + Duration::from_secs(15),
@@ -586,40 +652,162 @@ mod tests {
             Some(Duration::from_secs(15)),
             || t0,
         ));
+        assert!(lease.is_in_flight());
         assert_eq!(
             lease,
             LeaseState::Refreshing {
+                last_refresh_at: t0,
                 was_acquired: false,
                 release_on_complete: false,
             }
         );
 
-        // Concurrent shutdown does NOT claim release while refresh is in flight.
-        assert!(!lease.on_shutdown(t0 + Duration::from_secs(16), true));
+        // Concurrent shutdown does NOT claim release while refresh is in flight, and instructs
+        // the caller to wait for the in-flight refresh + release handoff to drain.
+        assert_eq!(lease.on_shutdown(true), LeaseShutdownAction::WaitInFlight);
         assert_eq!(
             lease,
             LeaseState::Refreshing {
+                last_refresh_at: t0,
                 was_acquired: false,
                 release_on_complete: true,
             }
         );
 
         // Completing refresh hands off cleanly to `Releasing` exactly once.
+        let t_ok = t0 + Duration::from_secs(17);
         assert_eq!(
-            lease.finish_refresh_ok(t0 + Duration::from_secs(17), true, true),
+            lease.finish_refresh_ok(t_ok, true, true),
             LeaseRefreshOutcome::ReleaseNow
         );
-        assert_eq!(lease, LeaseState::Releasing);
+        assert!(lease.is_in_flight());
+        assert_eq!(
+            lease,
+            LeaseState::Releasing {
+                last_refresh_at: t_ok
+            }
+        );
 
-        // A second shutdown while releasing must not trigger a duplicate release.
-        assert!(!lease.on_shutdown(t0 + Duration::from_secs(18), true));
-        lease.finish_release(t0 + Duration::from_secs(19));
+        // A second shutdown while releasing must wait rather than trigger a duplicate release.
+        assert_eq!(lease.on_shutdown(true), LeaseShutdownAction::WaitInFlight);
+        lease.finish_release();
+        assert!(!lease.is_in_flight());
         assert_eq!(
             lease,
             LeaseState::Unacquired {
-                since: t0 + Duration::from_secs(19)
+                last_refresh_at: t_ok
             }
         );
+    }
+
+    #[test]
+    fn lease_state_preserves_refresh_clock_across_idle_release_for_immediate_refresh_providers() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(30);
+        let mut lease = LeaseState::new(t0);
+
+        // Boat/E2B (ADR-0016): `initial_lease_delay == None`.
+        // Refresh at t=30s (60s TTL, 30s interval).
+        assert!(!lease.begin_refresh_if_due(t0 + Duration::from_secs(29), interval, None, || t0));
+        assert!(lease.begin_refresh_if_due(t0 + Duration::from_secs(30), interval, None, || t0));
+        let t_refresh = t0 + Duration::from_secs(30);
+        assert_eq!(
+            lease.finish_refresh_ok(t_refresh, false, true),
+            LeaseRefreshOutcome::Settled
+        );
+        assert_eq!(
+            lease,
+            LeaseState::Acquired {
+                last_refresh_at: t_refresh
+            }
+        );
+
+        // Slot goes idle at t=60s (`release_lease` is a no-op on Boat/E2B and does NOT extend TTL).
+        assert!(lease.on_idle());
+        assert_eq!(
+            lease,
+            LeaseState::Releasing {
+                last_refresh_at: t_refresh
+            }
+        );
+        lease.finish_release();
+        assert_eq!(
+            lease,
+            LeaseState::Unacquired {
+                last_refresh_at: t_refresh
+            }
+        );
+
+        // Immediate Run 2 at t=60s must refresh immediately (30s elapsed since t=30s),
+        // rather than waiting another 30s until t=90s (past TTL archival).
+        let t_run2 = t0 + Duration::from_secs(60);
+        assert!(
+            lease.begin_refresh_if_due(t_run2, interval, None, || t_run2),
+            "initial_lease_delay=None Provider must refresh immediately when interval elapsed since last successful refresh"
+        );
+
+        // If that refresh fails and the slot goes idle before succeeding, `last_refresh_at`
+        // must still remain `t_refresh` so the next Run retries immediately.
+        assert_eq!(
+            lease.finish_refresh_err(
+                t_run2 + Duration::from_secs(1),
+                Duration::from_secs(15),
+                false,
+                false
+            ),
+            LeaseRefreshOutcome::Settled
+        );
+        assert_eq!(
+            lease,
+            LeaseState::Unacquired {
+                last_refresh_at: t_refresh
+            }
+        );
+        assert!(lease.begin_refresh_if_due(
+            t_run2 + Duration::from_secs(2),
+            interval,
+            None,
+            || t_run2 + Duration::from_secs(2),
+        ));
+    }
+
+    #[test]
+    fn lease_state_initial_delay_provider_still_waits_after_idle_release() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(60);
+        let initial_delay = Some(Duration::from_secs(15));
+        let mut lease = LeaseState::new(t0);
+
+        // Sprites (ADR-0020): `initial_lease_delay == Some(15s)`.
+        assert!(lease.begin_refresh_if_due(
+            t0 + Duration::from_secs(15),
+            interval,
+            initial_delay,
+            || t0,
+        ));
+        assert_eq!(
+            lease.finish_refresh_ok(t0 + Duration::from_secs(15), false, true),
+            LeaseRefreshOutcome::Settled
+        );
+        assert!(lease.on_idle());
+        lease.finish_release();
+
+        // New Run at t=100s (well past `interval` since last refresh at t=15s) must still wait
+        // `initial_delay` (15s) after its new `active_since`.
+        let t_run2 = t0 + Duration::from_secs(100);
+        assert!(!lease.begin_refresh_if_due(t_run2, interval, initial_delay, || t_run2));
+        assert!(!lease.begin_refresh_if_due(
+            t_run2 + Duration::from_secs(14),
+            interval,
+            initial_delay,
+            || t_run2,
+        ));
+        assert!(lease.begin_refresh_if_due(
+            t_run2 + Duration::from_secs(15),
+            interval,
+            initial_delay,
+            || t_run2,
+        ));
     }
 
     #[test]
