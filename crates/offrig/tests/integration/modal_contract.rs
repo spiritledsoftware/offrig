@@ -27,7 +27,7 @@ use offrig::config::{
 use offrig::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use offrig::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
 use offrig::provider::modal::client::{
-    ModalControlClient, TcrClient, TcrStdinMode, WorkerDuplexOutcome,
+    ModalControlClient, TcrClient, TcrStdinMode, TcrWorkerStream, WorkerDuplexOutcome,
 };
 use offrig::provider::modal::proto::{
     self, AppGetOrCreateRequest, AppGetOrCreateResponse, AuthTokenGetRequest, AuthTokenGetResponse,
@@ -3123,7 +3123,7 @@ async fn connect_mock_tcr_sink(
     server: &MockModalServer,
     token_id: &str,
     token_secret: &str,
-) -> (tokio::io::DuplexStream, String) {
+) -> (TcrWorkerStream, String) {
     let control = Arc::new(
         ModalControlClient::new(
             server.base_url.clone(),
@@ -3313,21 +3313,37 @@ async fn modal_tcr_stdin_replay_buffer_exhaustion_fails_deterministically() {
         connect_mock_tcr_sink(&server, "ak-tcr-exhaust", "as-tcr-exhaust").await;
 
     let payload = vec![0x5Au8; overflow_bytes];
-    let _ = duplex.write_all(&payload).await;
-    let _ = duplex.flush().await;
+    if let Err(err) = duplex.write_all(&payload).await {
+        assert!(
+            err.to_string().contains("STDIN_REPLAY_RING_BYTES"),
+            "write error must surface STDIN_REPLAY_RING_BYTES, got: {err}"
+        );
+    } else {
+        let _ = duplex.flush().await;
+    }
 
-    // Terminal ReplayBufferExhausted tears down the bridge cleanly without hanging or reopening.
+    // Terminal ReplayBufferExhausted tears down the bridge and surfaces the actionable
+    // STDIN_REPLAY_RING_BYTES error instead of silent EOF (`Ok(0)`).
     let mut read_buf = [0u8; 64];
-    let read_res = tokio::time::timeout(
+    let read_err = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         duplex.read(&mut read_buf),
     )
     .await
-    .expect("replay-buffer exhaustion must terminate bridge promptly");
-    assert_eq!(
-        read_res.unwrap(),
-        0,
-        "expected bridge read half closed on terminal stdin failure"
+    .expect("replay-buffer exhaustion must terminate bridge promptly")
+    .expect_err("expected terminal stdin error on bridge read, not silent EOF");
+    assert!(
+        read_err.to_string().contains("STDIN_REPLAY_RING_BYTES"),
+        "read error must surface STDIN_REPLAY_RING_BYTES, got: {read_err}"
+    );
+
+    let write_err = duplex
+        .write_all(b"post-exhaustion")
+        .await
+        .expect_err("expected terminal stdin error on subsequent write");
+    assert!(
+        write_err.to_string().contains("STDIN_REPLAY_RING_BYTES"),
+        "subsequent write error must surface STDIN_REPLAY_RING_BYTES, got: {write_err}"
     );
 
     let g = server.state.lock().unwrap();
