@@ -29,16 +29,16 @@ use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::modal::auth::parse_modal_gpu_config;
 use crate::provider::modal::catalog::{
     CATALOG_SCHEMA_VERSION, CacheReconcileAction, CachedLiveObservation, CatalogResources,
-    LiveModalObservation, MODAL_TAG_PREFIX, PersistedSandboxState, ReconciledSandbox,
-    ReconciledSandboxState, SandboxCatalogRecord, SecretScanDecision, SecretScanOutcome,
-    SnapshotErrorDecision, StopMode, StopProbeDecision, StopProbeOutcome, SupervisorProbeJson,
-    WorkerBootstrapState, build_live_sandbox_tags, decide_stop_from_probe,
-    decide_stop_from_secret_scan, decide_stop_from_snapshot_error, ephemeral_sandbox_id,
-    is_managed_live_sandbox, live_modal_sandbox_to_info, modal_arch_token, modal_base_snapshot_tag,
-    modal_deps_snapshot_tag, modal_saved_snapshot_tag, modal_state_volume_name, now_rfc3339,
-    parse_modal_arch_token, parse_modal_snapshot_tag_with_ts, persistent_sandbox_id,
-    qualify_image_delete_tag, reconcile_sandbox_state, sandbox_catalog_path, tags_to_map,
-    validate_modal_saved_snapshot_name,
+    LiveModalObservation, MODAL_TAG_PREFIX, PersistedSandboxState, PostSnapshotProbeDecision,
+    ReconciledSandbox, ReconciledSandboxState, SandboxCatalogRecord, SecretScanDecision,
+    SecretScanOutcome, SnapshotErrorDecision, StopMode, StopProbeDecision, StopProbeOutcome,
+    SupervisorProbeJson, WorkerBootstrapState, build_live_sandbox_tags, decide_post_snapshot_probe,
+    decide_stop_from_probe, decide_stop_from_secret_scan, decide_stop_from_snapshot_error,
+    ephemeral_sandbox_id, is_managed_live_sandbox, live_modal_sandbox_to_info, modal_arch_token,
+    modal_base_snapshot_tag, modal_deps_snapshot_tag, modal_saved_snapshot_tag,
+    modal_state_volume_name, now_rfc3339, parse_modal_arch_token, parse_modal_snapshot_tag_with_ts,
+    persistent_sandbox_id, qualify_image_delete_tag, reconcile_sandbox_state, sandbox_catalog_path,
+    tags_to_map, validate_modal_saved_snapshot_name,
 };
 use crate::provider::modal::client::{
     BuildImageReq, ModalControlClient, TcrClient, TcrStdinMode, WorkerDuplexOutcome, rand_hex,
@@ -234,7 +234,12 @@ struct SecretScanJson {
 }
 
 enum StopOutcome {
-    StoppedPersistent(Box<SandboxCatalogRecord>),
+    /// Actively stopped a running persistent Sandbox (including optional Layer-2 snapshot
+    /// capture and Modal `SandboxTerminate`).
+    StoppedActivePersistent(Box<SandboxCatalogRecord>),
+    /// Persistent Sandbox was already stopped or reconciled from an unattended exit without
+    /// actively stopping a live Modal Sandbox.
+    ReconciledStoppedPersistent(Box<SandboxCatalogRecord>),
     StoppedEphemeral,
     AbortedKeepRunning,
 }
@@ -1226,18 +1231,21 @@ impl ModalProvider {
         &self,
         logical_id: &str,
         prev_record: &SandboxCatalogRecord,
-        prev_live: CachedLiveSandbox,
+        prev_modal_id: &str,
+        prev_live: Option<CachedLiveSandbox>,
         uncommitted_layer2_image: Option<&str>,
         cause: ProviderError,
     ) -> ProviderError {
         let mut restored = prev_record.clone();
         restored.state = PersistedSandboxState::Running;
-        restored.modal_sandbox_id = Some(prev_live.modal_sandbox_id.clone());
+        restored.modal_sandbox_id = Some(prev_modal_id.to_string());
         let restore_res = self.write_catalog_record(&restored).await;
-        self.live_cache
-            .lock()
-            .await
-            .insert(logical_id.to_string(), prev_live);
+        if let Some(live) = prev_live {
+            self.live_cache
+                .lock()
+                .await
+                .insert(logical_id.to_string(), live);
+        }
         if let Some(img) = uncommitted_layer2_image {
             self.best_effort_delete_unreferenced_image(img).await;
         }
@@ -1302,17 +1310,44 @@ impl ModalProvider {
     }
 
     async fn stopped_or_not_found_error(&self, id: &SandboxId) -> ProviderError {
-        match self.read_catalog_record(&id.0).await {
-            Ok(Some(rec)) if rec.has_unattended_exit_drift() => ProviderError::Other(format!(
-                "Sandbox `{}` terminated unattended (now `stopped`); start it first",
-                rec.name
-            )),
-            Ok(Some(rec)) => ProviderError::Other(format!(
+        let catalog = match self.read_catalog_record(&id.0).await {
+            Ok(cat) => cat,
+            Err(err) => return err,
+        };
+        let reconciled = self
+            .reconcile_sandbox_with_observation(&id.0, catalog, LiveModalObservation::Absent)
+            .await;
+        match reconciled.state {
+            ReconciledSandboxState::UnattendedExit {
+                record,
+                exited_modal_id,
+                observed_status,
+            } => {
+                let name = record.name.clone();
+                if let Err(err) = self
+                    .reconcile_unattended_exit_record(
+                        record,
+                        exited_modal_id.as_deref(),
+                        observed_status.as_ref(),
+                        true,
+                    )
+                    .await
+                {
+                    return err;
+                }
+                ProviderError::Other(format!(
+                    "Sandbox `{name}` terminated unattended (now `stopped`); start it first"
+                ))
+            }
+            ReconciledSandboxState::Stopped { record }
+            | ReconciledSandboxState::ColdUnbootstrapped { record, .. }
+            | ReconciledSandboxState::Running { record, .. } => ProviderError::Other(format!(
                 "Sandbox `{}` is currently `{}`; start it first",
-                rec.name, rec.state
+                record.name, record.state
             )),
-            Ok(None) => ProviderError::SandboxNotFound(id.0.clone()),
-            Err(err) => err,
+            ReconciledSandboxState::NotFound | ReconciledSandboxState::LiveEphemeral { .. } => {
+                ProviderError::SandboxNotFound(id.0.clone())
+            }
         }
     }
 
@@ -1693,7 +1728,7 @@ impl ModalProvider {
                 }
             }
             ReconciledSandboxState::Stopped { record } => {
-                return Ok(StopOutcome::StoppedPersistent(Box::new(record)));
+                return Ok(StopOutcome::ReconciledStoppedPersistent(Box::new(record)));
             }
             ReconciledSandboxState::UnattendedExit {
                 record,
@@ -1708,7 +1743,7 @@ impl ModalProvider {
                         true,
                     )
                     .await?;
-                return Ok(StopOutcome::StoppedPersistent(Box::new(healed)));
+                return Ok(StopOutcome::ReconciledStoppedPersistent(Box::new(healed)));
             }
             ReconciledSandboxState::ColdUnbootstrapped {
                 record,
@@ -1722,86 +1757,131 @@ impl ModalProvider {
             } => (record, live_modal_id),
         };
 
-        let mut live = self
-            .ensure_live_session_for_record(id, &live_modal_id, &record)
-            .await?;
+        let mut active_modal_id = live_modal_id;
+        let mut live: Option<CachedLiveSandbox> = None;
 
-        // Probe supervisor authoritatively, re-reconciling once if a warm TCR handle went stale
-        // (e.g. unattended termination or concurrent restart from another process).
-        let probe = match self.probe_supervisor_for_stop(&live.tcr).await {
-            Ok(p) => p,
-            Err(err) if Self::should_retry_stale_live(&err) => {
-                self.live_cache.lock().await.remove(&id.0);
-                match self.reconcile_sandbox(id).await?.state {
-                    ReconciledSandboxState::UnattendedExit {
-                        record: rec,
-                        exited_modal_id,
-                        observed_status,
-                    } => {
-                        let healed = self
-                            .reconcile_unattended_exit_record(
-                                rec,
-                                exited_modal_id.as_deref(),
-                                observed_status.as_ref(),
-                                true,
-                            )
-                            .await?;
-                        return Ok(StopOutcome::StoppedPersistent(Box::new(healed)));
-                    }
-                    ReconciledSandboxState::Stopped { record: rec } => {
-                        return Ok(StopOutcome::StoppedPersistent(Box::new(rec)));
-                    }
-                    ReconciledSandboxState::NotFound => {
-                        return Err(ProviderError::SandboxNotFound(id.0.clone()));
-                    }
-                    ReconciledSandboxState::LiveEphemeral {
-                        live_modal_id: eph_id,
-                        ..
-                    } => match self.control.sandbox_terminate(&eph_id).await {
-                        Ok(()) => return Ok(StopOutcome::StoppedEphemeral),
-                        Err(st) if st.code() == Code::NotFound => {
-                            return Ok(StopOutcome::StoppedEphemeral);
-                        }
-                        Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
-                    },
-                    ReconciledSandboxState::ColdUnbootstrapped {
-                        record: rec,
-                        live_modal_id: refreshed_id,
-                        ..
-                    }
-                    | ReconciledSandboxState::Running {
-                        record: rec,
-                        live_modal_id: refreshed_id,
-                        ..
-                    } => {
-                        record = rec;
-                        live = self
-                            .ensure_live_session_for_record(id, &refreshed_id, &record)
-                            .await?;
-                        match self.probe_supervisor_for_stop(&live.tcr).await {
-                            Ok(p) => p,
-                            Err(retry_err) => match mode {
-                                StopMode::Explicit => return Err(retry_err),
-                                StopMode::AutomatedIdle => StopProbeOutcome::SupervisorUnreachable(
-                                    self.control.redact(&retry_err.to_string()),
-                                ),
+        // Attach TCR and probe supervisor authoritatively, re-reconciling once if a warm TCR
+        // handle went stale (e.g. unattended termination or concurrent restart). On
+        // `StopMode::AutomatedIdle`, any attach or probe error falls through as
+        // `SupervisorUnreachable` so we still persist a sticky warning and terminate compute to
+        // bound billing; on `StopMode::Explicit`, we fail closed and leave the Sandbox running.
+        let probe = match self
+            .ensure_live_session_for_record(id, &active_modal_id, &record)
+            .await
+        {
+            Ok(session) => {
+                live = Some(session);
+                match self
+                    .probe_supervisor_for_stop(&live.as_ref().expect("live session set").tcr)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) if Self::should_retry_stale_live(&err) => {
+                        self.live_cache.lock().await.remove(&id.0);
+                        live = None;
+                        match self.reconcile_sandbox(id).await?.state {
+                            ReconciledSandboxState::UnattendedExit {
+                                record: rec,
+                                exited_modal_id,
+                                observed_status,
+                            } => {
+                                let healed = self
+                                    .reconcile_unattended_exit_record(
+                                        rec,
+                                        exited_modal_id.as_deref(),
+                                        observed_status.as_ref(),
+                                        true,
+                                    )
+                                    .await?;
+                                return Ok(StopOutcome::ReconciledStoppedPersistent(Box::new(
+                                    healed,
+                                )));
+                            }
+                            ReconciledSandboxState::Stopped { record: rec } => {
+                                return Ok(StopOutcome::ReconciledStoppedPersistent(Box::new(rec)));
+                            }
+                            ReconciledSandboxState::NotFound => {
+                                return Err(ProviderError::SandboxNotFound(id.0.clone()));
+                            }
+                            ReconciledSandboxState::LiveEphemeral {
+                                live_modal_id: eph_id,
+                                ..
+                            } => match self.control.sandbox_terminate(&eph_id).await {
+                                Ok(()) => return Ok(StopOutcome::StoppedEphemeral),
+                                Err(st) if st.code() == Code::NotFound => {
+                                    return Ok(StopOutcome::StoppedEphemeral);
+                                }
+                                Err(st) => return Err(self.map_grpc_err("SandboxTerminate", st)),
                             },
+                            ReconciledSandboxState::ColdUnbootstrapped {
+                                record: rec,
+                                live_modal_id: refreshed_id,
+                                ..
+                            }
+                            | ReconciledSandboxState::Running {
+                                record: rec,
+                                live_modal_id: refreshed_id,
+                                ..
+                            } => {
+                                record = rec;
+                                active_modal_id = refreshed_id;
+                                match self
+                                    .ensure_live_session_for_record(id, &active_modal_id, &record)
+                                    .await
+                                {
+                                    Ok(refreshed_session) => {
+                                        live = Some(refreshed_session);
+                                        match self
+                                            .probe_supervisor_for_stop(
+                                                &live.as_ref().expect("live session set").tcr,
+                                            )
+                                            .await
+                                        {
+                                            Ok(p) => p,
+                                            Err(retry_err) => match mode {
+                                                StopMode::Explicit => return Err(retry_err),
+                                                StopMode::AutomatedIdle => {
+                                                    StopProbeOutcome::SupervisorUnreachable(
+                                                        self.control.redact(&retry_err.to_string()),
+                                                    )
+                                                }
+                                            },
+                                        }
+                                    }
+                                    Err(attach_err) => match mode {
+                                        StopMode::Explicit => return Err(attach_err),
+                                        StopMode::AutomatedIdle => {
+                                            StopProbeOutcome::SupervisorUnreachable(
+                                                self.control.redact(&attach_err.to_string()),
+                                            )
+                                        }
+                                    },
+                                }
+                            }
                         }
                     }
+                    Err(err) => match mode {
+                        StopMode::Explicit => return Err(err),
+                        StopMode::AutomatedIdle => StopProbeOutcome::SupervisorUnreachable(
+                            self.control.redact(&err.to_string()),
+                        ),
+                    },
                 }
             }
-            Err(err) => match mode {
-                StopMode::Explicit => return Err(err),
-                StopMode::AutomatedIdle => {
-                    StopProbeOutcome::SupervisorUnreachable(self.control.redact(&err.to_string()))
-                }
+            Err(attach_err) => match mode {
+                StopMode::Explicit => return Err(attach_err),
+                StopMode::AutomatedIdle => StopProbeOutcome::SupervisorUnreachable(
+                    self.control.redact(&attach_err.to_string()),
+                ),
             },
         };
 
-        if matches!(probe, StopProbeOutcome::Probed(_)) {
-            self.mark_cached_bootstrapped(&id.0, &live.modal_sandbox_id)
+        if matches!(probe, StopProbeOutcome::Probed(_))
+            && let Some(ref mut live_session) = live
+        {
+            self.mark_cached_bootstrapped(&id.0, &live_session.modal_sandbox_id)
                 .await;
-            live.bootstrap_state = WorkerBootstrapState::Bootstrapped;
+            live_session.bootstrap_state = WorkerBootstrapState::Bootstrapped;
         }
 
         let mut new_layer2_image: Option<String> = None;
@@ -1822,7 +1902,11 @@ impl ModalProvider {
                 warning_to_persist = Some(warn);
             }
             StopProbeDecision::ScanAndSnapshot { pre_probe } => {
-                let scan_outcome = match self.run_pre_snapshot_secret_scan(&live.tcr).await {
+                let live_session = live
+                    .as_ref()
+                    .expect("ScanAndSnapshot requires an attached live TCR session");
+                let scan_outcome = match self.run_pre_snapshot_secret_scan(&live_session.tcr).await
+                {
                     Ok(outcome) => outcome,
                     Err(err) => match mode {
                         StopMode::Explicit => return Err(err),
@@ -1840,7 +1924,7 @@ impl ModalProvider {
                         warning_to_persist = Some(warn);
                     }
                     SecretScanDecision::CaptureSnapshot => {
-                        match live
+                        match live_session
                             .tcr
                             .snapshot_filesystem(
                                 self.snapshot_ttl_seconds(),
@@ -1851,24 +1935,49 @@ impl ModalProvider {
                         {
                             Ok(snap_img) => {
                                 // Mid-snapshot activity re-check on automated idle stop (`ADR-0018`):
-                                // if a concurrent Run, tunnel, or supervisor restart happened while
-                                // snapshotting, discard the snapshot image and keep the Sandbox running.
-                                if mode == StopMode::AutomatedIdle
-                                    && let Ok(StopProbeOutcome::Probed(post_probe)) =
-                                        self.probe_supervisor_for_stop(&live.tcr).await
-                                    && post_probe.indicates_activity_since(&pre_probe)
-                                {
-                                    let _: Result<Empty, _> = self
-                                        .control
-                                        .unary(
-                                            "/modal.client.ModalClient/ImageDelete",
-                                            ImageDeleteRequest { image_id: snap_img },
-                                            None,
-                                        )
-                                        .await;
-                                    return Ok(StopOutcome::AbortedKeepRunning);
+                                // fail closed — only commit `snap_img` if the post-snapshot probe
+                                // affirmatively confirms no concurrent activity. On detected
+                                // activity, discard `snap_img` and keep running; on probe failure
+                                // or unreachable/cold supervisor, discard `snap_img` (preserving
+                                // the prior restore handle), record a sticky warning, and still
+                                // terminate compute to bound billing.
+                                if mode == StopMode::AutomatedIdle {
+                                    let post_probe = self
+                                        .probe_supervisor_for_stop(&live_session.tcr)
+                                        .await
+                                        .map_err(|err| self.control.redact(&err.to_string()));
+                                    match decide_post_snapshot_probe(&pre_probe, post_probe) {
+                                        PostSnapshotProbeDecision::CommitSnapshotAndTerminate => {
+                                            new_layer2_image = Some(snap_img);
+                                        }
+                                        PostSnapshotProbeDecision::DiscardSnapshotKeepRunning => {
+                                            let _: Result<Empty, _> = self
+                                                .control
+                                                .unary(
+                                                    "/modal.client.ModalClient/ImageDelete",
+                                                    ImageDeleteRequest { image_id: snap_img },
+                                                    None,
+                                                )
+                                                .await;
+                                            return Ok(StopOutcome::AbortedKeepRunning);
+                                        }
+                                        PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(
+                                            warn,
+                                        ) => {
+                                            let _: Result<Empty, _> = self
+                                                .control
+                                                .unary(
+                                                    "/modal.client.ModalClient/ImageDelete",
+                                                    ImageDeleteRequest { image_id: snap_img },
+                                                    None,
+                                                )
+                                                .await;
+                                            warning_to_persist = Some(warn);
+                                        }
+                                    }
+                                } else {
+                                    new_layer2_image = Some(snap_img);
                                 }
-                                new_layer2_image = Some(snap_img);
                             }
                             Err(snap_err) => {
                                 let redacted_detail = self.control.redact(&snap_err.to_string());
@@ -1911,7 +2020,7 @@ impl ModalProvider {
         }
 
         self.live_cache.lock().await.remove(&id.0);
-        match self.control.sandbox_terminate(&live.modal_sandbox_id).await {
+        match self.control.sandbox_terminate(&active_modal_id).await {
             Ok(()) => {}
             Err(st) if st.code() == Code::NotFound => {}
             Err(st) => {
@@ -1920,6 +2029,7 @@ impl ModalProvider {
                     .rollback_failed_stop(
                         &id.0,
                         &prev_record,
+                        &active_modal_id,
                         live,
                         new_layer2_image.as_deref(),
                         cause,
@@ -1932,7 +2042,7 @@ impl ModalProvider {
             self.best_effort_delete_unreferenced_image(&old_img).await;
         }
 
-        Ok(StopOutcome::StoppedPersistent(Box::new(record)))
+        Ok(StopOutcome::StoppedActivePersistent(Box::new(record)))
     }
 }
 
@@ -2762,7 +2872,16 @@ impl Provider for ModalProvider {
                 // catalog, or terminate failure. Previous `record.resources` remain persisted
                 // in `stopped_record` until the resized Sandbox is launched and committed.
                 let stopped_record = match self.stop_sandbox_inner(id, StopMode::Explicit).await? {
-                    StopOutcome::StoppedPersistent(rec) => *rec,
+                    StopOutcome::StoppedActivePersistent(rec) => *rec,
+                    StopOutcome::ReconciledStoppedPersistent(mut rec) => {
+                        // The Sandbox was already stopped or exited unattended between the initial
+                        // reconcile and `stop_sandbox_inner`: update resources on the stopped
+                        // catalog record without launching a resized Sandbox and without wiping
+                        // any sticky unattended-exit warning.
+                        rec.resources = rec.resources.merged_with(resources);
+                        self.write_catalog_record(&rec).await?;
+                        return Ok(rec.to_sandbox_info(false));
+                    }
                     StopOutcome::StoppedEphemeral | StopOutcome::AbortedKeepRunning => {
                         return Err(ProviderError::SandboxNotFound(id.0.clone()));
                     }

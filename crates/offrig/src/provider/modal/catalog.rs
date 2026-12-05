@@ -543,10 +543,10 @@ impl SandboxCatalogRecord {
         if let Some(img) = new_layer2_image {
             self.latest_image_id = img;
             self.is_private_layer2_image = true;
-            self.last_stop_warning = None;
         }
         self.state = PersistedSandboxState::Stopped;
         self.modal_sandbox_id = None;
+        self.last_stop_warning = None;
     }
 
     /// Transition catalog record to `Stopped` while recording a sticky stop warning
@@ -832,7 +832,17 @@ pub fn reconcile_sandbox_state(
             let state = match catalog {
                 None => ReconciledSandboxState::NotFound,
                 Some(record) if record.has_unattended_exit_drift() => {
-                    let exited_modal_id = terminated_id.or_else(|| record.modal_sandbox_id.clone());
+                    let (exited_modal_id, observed_status) = match (
+                        terminated_id,
+                        observed_status,
+                        record.modal_sandbox_id.as_deref(),
+                    ) {
+                        (Some(term_id), status, None) => (Some(term_id), status),
+                        (Some(term_id), status, Some(rec_mid)) if rec_mid == term_id => {
+                            (Some(term_id), status)
+                        }
+                        _ => (record.modal_sandbox_id.clone(), None),
+                    };
                     ReconciledSandboxState::UnattendedExit {
                         record,
                         exited_modal_id,
@@ -995,6 +1005,52 @@ pub fn decide_stop_from_snapshot_error(mode: StopMode, detail: &str) -> Snapshot
              terminated Sandbox to bound billing"
             ))
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostSnapshotProbeDecision {
+    /// Post-snapshot probe confirmed no concurrent activity; commit snapshot and terminate.
+    CommitSnapshotAndTerminate,
+    /// Post-snapshot probe detected concurrent Run, tunnel, or supervisor restart; discard
+    /// snapshot and keep the Sandbox running.
+    DiscardSnapshotKeepRunning,
+    /// Post-snapshot probe could not verify absence of activity (`Err`, `SupervisorUnreachable`,
+    /// or unexpected `ColdNeverBootstrapped`); discard snapshot, preserve prior restore handle,
+    /// persist sticky warning, and terminate compute to bound billing.
+    DiscardSnapshotTerminateWithWarning(String),
+}
+
+pub fn decide_post_snapshot_probe(
+    pre_probe: &SupervisorProbeJson,
+    post_probe: Result<StopProbeOutcome, String>,
+) -> PostSnapshotProbeDecision {
+    match post_probe {
+        Ok(StopProbeOutcome::Probed(post)) => {
+            if post.indicates_activity_since(pre_probe) {
+                PostSnapshotProbeDecision::DiscardSnapshotKeepRunning
+            } else {
+                PostSnapshotProbeDecision::CommitSnapshotAndTerminate
+            }
+        }
+        Ok(StopProbeOutcome::SupervisorUnreachable(reason)) => {
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(format!(
+                "discarded idle auto-snapshot because post-snapshot activity verification failed \
+                 ({reason}); terminated Sandbox to bound billing"
+            ))
+        }
+        Ok(StopProbeOutcome::ColdNeverBootstrapped) => {
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(
+                "discarded idle auto-snapshot because post-snapshot activity verification failed \
+                 (supervisor unexpectedly reported cold/unbootstrapped); terminated Sandbox to \
+                 bound billing"
+                    .to_string(),
+            )
+        }
+        Err(reason) => PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(format!(
+            "discarded idle auto-snapshot because post-snapshot activity verification failed \
+             ({reason}); terminated Sandbox to bound billing"
+        )),
     }
 }
 
@@ -1330,6 +1386,19 @@ mod tests {
         rec.mark_running("sb-3".into());
         assert!(rec.last_stop_warning.is_none());
 
+        // Clean cold/unchanged stop (`new_layer2_image = None`) must still clear any prior
+        // sticky stop warning while preserving the existing restore image.
+        rec.last_stop_warning = Some("stale warning from earlier run".into());
+        let prev_img = rec.latest_image_id.clone();
+        rec.mark_stopped_clean(None);
+        assert_eq!(rec.state, PersistedSandboxState::Stopped);
+        assert!(rec.modal_sandbox_id.is_none());
+        assert!(
+            rec.last_stop_warning.is_none(),
+            "mark_stopped_clean(None) must clear prior last_stop_warning"
+        );
+        assert_eq!(rec.latest_image_id, prev_img);
+
         // Unknown persisted state fails deserialization deterministically.
         let corrupt = json.replace(r#""state":"running""#, r#""state":"bogus""#);
         assert!(serde_json::from_str::<SandboxCatalogRecord>(&corrupt).is_err());
@@ -1455,6 +1524,44 @@ mod tests {
                 observed_status: Some(ref st),
                 ..
             } if mid == "sb-oom" && st == &term_status
+        ));
+
+        // 8. UnattendedExit does NOT attribute a mismatched earlier Sandbox's Terminated ID/status.
+        let rec_newer = sample_catalog_record(PersistedSandboxState::Running, Some("sb-current"));
+        let r = reconcile_sandbox_state(
+            Some(rec_newer),
+            LiveModalObservation::Terminated {
+                modal_sandbox_id: "sb-older".into(),
+                status: Some(term_status.clone()),
+            },
+            None,
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::UnattendedExit {
+                exited_modal_id: Some(ref mid),
+                observed_status: None,
+                ..
+            } if mid == "sb-current"
+        ));
+
+        // 9. UnattendedExit attributes Terminated ID/status when record.modal_sandbox_id is absent.
+        let rec_no_mid = sample_catalog_record(PersistedSandboxState::Running, None);
+        let r = reconcile_sandbox_state(
+            Some(rec_no_mid),
+            LiveModalObservation::Terminated {
+                modal_sandbox_id: "sb-unknown-run".into(),
+                status: Some(term_status.clone()),
+            },
+            None,
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::UnattendedExit {
+                exited_modal_id: Some(ref mid),
+                observed_status: Some(ref st),
+                ..
+            } if mid == "sb-unknown-run" && st == &term_status
         ));
     }
 
@@ -1587,6 +1694,48 @@ mod tests {
             decide_stop_from_snapshot_error(StopMode::AutomatedIdle, "timeout"),
             SnapshotErrorDecision::SkipSnapshotTerminateWithWarning(w)
                 if w.contains("snapshot") && w.contains("bound billing")
+        ));
+
+        // Post-snapshot activity verification fails closed on unreachable/cold/Err while
+        // still terminating to bound billing, commits only when quiet, and keeps running on activity.
+        assert_eq!(
+            decide_post_snapshot_probe(
+                &pre,
+                Ok(StopProbeOutcome::Probed(SupervisorProbeJson {
+                    phase_elapsed_ms: 65_000,
+                    ..pre
+                }))
+            ),
+            PostSnapshotProbeDecision::CommitSnapshotAndTerminate
+        );
+        assert_eq!(
+            decide_post_snapshot_probe(
+                &pre,
+                Ok(StopProbeOutcome::Probed(SupervisorProbeJson {
+                    active_runs: 1,
+                    phase_elapsed_ms: 65_000,
+                    ..pre
+                }))
+            ),
+            PostSnapshotProbeDecision::DiscardSnapshotKeepRunning
+        );
+        assert!(matches!(
+            decide_post_snapshot_probe(
+                &pre,
+                Ok(StopProbeOutcome::SupervisorUnreachable("exit 1".into()))
+            ),
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(w)
+                if w.contains("post-snapshot") && w.contains("bound billing")
+        ));
+        assert!(matches!(
+            decide_post_snapshot_probe(&pre, Ok(StopProbeOutcome::ColdNeverBootstrapped)),
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(w)
+                if w.contains("post-snapshot") && w.contains("bound billing")
+        ));
+        assert!(matches!(
+            decide_post_snapshot_probe(&pre, Err("transport timeout".into())),
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(w)
+                if w.contains("post-snapshot") && w.contains("bound billing")
         ));
     }
 }
