@@ -8,9 +8,12 @@ import { RegistryDO } from "../src/registry-do.js";
 import {
   SandboxDO,
   StderrRingBuffer,
+  assertValidSandboxDoTransition,
   buildMarkerKillScript,
   computeAlarmDecision,
+  hasMidSnapshotActivity,
   sliceChunks64k,
+  type SandboxDoState,
   type WebSocketLike,
   type WebSocketPairFactory,
 } from "../src/sandbox-do.js";
@@ -1693,5 +1696,903 @@ describe("workerd runtime compatibility", () => {
     await Promise.all(entry.waitUntils);
     expect(server.closedWith?.code).toBe(1011);
     expect(server.closedWith?.reason).toContain("worker exited (42)");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Explicit SandboxDO role & container lifecycle state machine (Issue #81)
+// ---------------------------------------------------------------------------
+
+describe("SandboxDO explicit role & container lifecycle state machine", () => {
+  const mkProbe = (over: Partial<SupervisorProbeJson> = {}): SupervisorProbeJson => ({
+    pid: 10,
+    started_marker_ns: 1000,
+    dind_ready: false,
+    dind_failed: null,
+    runtime_dir: "/run/offrig",
+    lifecycle_state: "idle",
+    phase_elapsed_ms: 130_000,
+    active_runs: 0,
+    forward_tunnels: 0,
+    reverse_tunnels: 0,
+    had_run_since_boot: true,
+    idle_minutes: 2,
+    hold_cap_minutes: 60,
+    ...over,
+  });
+
+  const seedRunningSandbox = (
+    h: TestHarness,
+    id: string,
+    overrides: Partial<{
+      latest_cf_snapshot_id: string | null;
+      idle_minutes: number;
+      hold_cap_minutes: number;
+      state: "created" | "running" | "stopped";
+    }> = {},
+  ) => {
+    h.registry.createSandbox({
+      id,
+      name: `offrig-${id}`,
+      kind: "sandbox",
+      state: overrides.state ?? "stopped",
+      env_hash: "env-sm",
+      lock_hash: "lock-sm",
+      worktree_hash: `wt-${id}`,
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      idle_minutes: overrides.idle_minutes ?? 2,
+      hold_cap_minutes: overrides.hold_cap_minutes ?? 60,
+      source_snapshot_id: "snap-base",
+      latest_cf_snapshot_id: overrides.latest_cf_snapshot_id ?? null,
+    });
+    return h.getOrCreateSandbox(id);
+  };
+
+  it("enforces explicit roles (image_probe, base_builder, sandbox) and rejects illegal state transitions", async () => {
+    const h = createHarness();
+
+    // 1. Image probe DO binds `role: "image_probe", phase: "ready"` and rejects other roles with 409.
+    const probeRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/probe", {
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(probeRes.status).toBe(200);
+    const probeEntry = h.sandboxes.get("__image_probe__")!;
+    expect(await probeEntry.doObj.getDoState()).toEqual({
+      role: "image_probe",
+      phase: "ready",
+    });
+
+    const probeBuildConflict = await probeEntry.doObj.fetch(
+      new Request("https://sandbox.internal/internal/build-base", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          snapshot_id: "snap-conflict",
+          env_hash: "env1",
+          packages: [],
+          mise_files: [],
+          setup: "echo hi",
+          resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+        }),
+      }),
+    );
+    expect(probeBuildConflict.status).toBe(409);
+
+    const probeStartConflict = await probeEntry.doObj.fetch(
+      new Request("https://sandbox.internal/internal/start?sandbox_id=sb-other", {
+        method: "POST",
+      }),
+    );
+    expect(probeStartConflict.status).toBe(409);
+    // Stray alarm on image_probe is a clean no-op.
+    await probeEntry.state.storage.setAlarm(Date.now() + 10);
+    await probeEntry.doObj.alarm();
+    expect(await probeEntry.state.storage.getAlarm()).toBeNull();
+
+    // 2. Sandbox DO transitions explicitly: booting -> startup_grace -> supervised -> stopping -> stopped
+    //    and rejects cross-role / mismatched sandbox_id requests with 409.
+    const sbEntry = seedRunningSandbox(h, "sb-roles");
+    const observedPhases: string[] = [];
+    sbEntry.container.setExecHandler(async (cmd) => {
+      const st = await sbEntry.doObj.getDoState();
+      if (st) {
+        observedPhases.push(`${st.role}:${st.phase}`);
+      }
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: false })) };
+      }
+      return { exitCode: 0 };
+    });
+
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-roles/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+    expect(observedPhases).toContain("sandbox:booting");
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("startup_grace");
+
+    // Cross-role image-digest and build-base rejected with 409 on a sandbox DO.
+    expect(
+      (await sbEntry.doObj.fetch(new Request("https://sandbox.internal/internal/image-digest")))
+        .status,
+    ).toBe(409);
+    expect(
+      (
+        await sbEntry.doObj.fetch(
+          new Request("https://sandbox.internal/internal/start?sandbox_id=sb-wrong", {
+            method: "POST",
+          }),
+        )
+      ).status,
+    ).toBe(409);
+
+    // Starting supervisor transitions startup_grace -> supervised.
+    const supRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-roles/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off", idle_minutes: 2, hold_cap_minutes: 60 }),
+      }),
+      h.env,
+    );
+    expect(supRes.status).toBe(200);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+
+    // Explicit stop transitions supervised -> stopping -> stopped.
+    const stopRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-roles/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(stopRes.status).toBe(200);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("stopped");
+
+    // 3. Pure transition validator rejects illegal transitions.
+    const stoppedState: SandboxDoState = {
+      role: "sandbox",
+      sandbox_id: "sb-x",
+      phase: "stopped",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      stopped_at_ms: 1,
+    };
+    const supervisedState: SandboxDoState = {
+      role: "sandbox",
+      sandbox_id: "sb-x",
+      phase: "supervised",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1,
+      supervised_at_ms: 2,
+    };
+    expect(() => assertValidSandboxDoTransition(stoppedState, supervisedState)).toThrow(
+      /invalid/i,
+    );
+    expect(() =>
+      assertValidSandboxDoTransition(
+        { role: "image_probe", phase: "ready" },
+        stoppedState,
+      ),
+    ).toThrow(/role/i);
+  });
+
+  it("retains pending Base Snapshot build metadata mid-build and recovers cleanly after DO eviction", async () => {
+    const h = createHarness();
+
+    // Queue a CuratedDerived build.
+    const res = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "evict-test-env-01",
+          mode: "curated_derived",
+          setup: "echo long-running-setup",
+        }),
+      }),
+      h.env,
+    );
+    expect(res.status).toBe(202);
+    const pending = (await res.json()) as SnapshotRecord;
+    const builder = h.sandboxes.get(`builder-${pending.id}`)!;
+
+    // Immediately after POST /internal/build-base: persisted as `base_builder` / `queued`.
+    const queuedState = await builder.doObj.getDoState();
+    expect(queuedState?.role).toBe("base_builder");
+    expect(queuedState?.phase).toBe("queued");
+
+    // Pause build mid-`setup` to inspect persisted storage AND simulate DO eviction!
+    let resolveStalledExec!: (val: { exitCode: number }) => void;
+    let setupStartedResolve!: () => void;
+    const setupStarted = new Promise<void>((r) => {
+      setupStartedResolve = r;
+    });
+
+    builder.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "/bin/sh" && cmd[1] === "-eu") {
+        setupStartedResolve();
+        return await new Promise<{ exitCode: number }>((resolve) => {
+          resolveStalledExec = resolve;
+        });
+      }
+      return { exitCode: 0 };
+    });
+
+    // Start alarm on instance 1 (do NOT await yet — it's stalled mid-setup!).
+    const liveAlarmPromise = builder.doObj.alarm();
+    await setupStarted;
+
+    // CRITICAL AC 2: Pending build metadata MUST still be persisted while building!
+    const midBuildState = await builder.doObj.getDoState();
+    expect(midBuildState?.role).toBe("base_builder");
+    expect(midBuildState?.phase).toBe("building");
+    if (midBuildState?.role === "base_builder") {
+      expect(midBuildState.job.snapshot_id).toBe(pending.id);
+      expect(midBuildState.job.setup).toBe("echo long-running-setup");
+    }
+    // Watchdog alarm must be armed while building.
+    expect(await builder.state.storage.getAlarm()).not.toBeNull();
+
+    // Watchdog alarm firing on the SAME live instance must re-arm without aborting the build!
+    await builder.doObj.alarm();
+    expect(h.registry.getSnapshot(pending.id)?.status).toBe("building");
+    expect(builder.container.running).toBe(true);
+
+    // Now simulate DO eviction: construct a brand-new SandboxDO instance over the SAME storage & container!
+    const recoveredDo = new SandboxDO(builder.state, h.env, { now: () => Date.now() });
+    await recoveredDo.alarm();
+
+    // Eviction recovery MUST destroy the orphaned container, fail the snapshot cleanly in RegistryDO,
+    // transition DO state to terminal `failed`, and clear the alarm!
+    expect(builder.container.running).toBe(false);
+    expect(builder.container.destroyCount).toBe(1);
+    const failedSnap = h.registry.getSnapshot(pending.id)!;
+    expect(failedSnap.status).toBe("failed");
+    expect(failedSnap.error_message).toMatch(/evict/i);
+    const recoveredState = await recoveredDo.getDoState();
+    expect(recoveredState?.role).toBe("base_builder");
+    expect(recoveredState?.phase).toBe("failed");
+    expect(await builder.state.storage.getAlarm()).toBeNull();
+
+    // Unblock the abandoned first instance's promise cleanly so Vitest exits without hanging.
+    resolveStalledExec({ exitCode: 0 });
+    await liveAlarmPromise.catch(() => undefined);
+
+    // Case 2: Eviction right AFTER RegistryDO was already marked `ready` must NOT clobber `ready`!
+    const res2 = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "evict-test-env-02",
+          mode: "curated_derived",
+          setup: "echo fast",
+        }),
+      }),
+      h.env,
+    );
+    const pending2 = (await res2.json()) as SnapshotRecord;
+    const builder2 = h.sandboxes.get(`builder-${pending2.id}`)!;
+    // Simulate persisted `building` state when RegistryDO already committed `ready`.
+    await builder2.state.storage.put("sandbox_do_state", {
+      role: "base_builder",
+      phase: "building",
+      job: {
+        snapshot_id: pending2.id,
+        env_hash: "evict-test-env-02",
+        packages: [],
+        mise_files: [],
+        setup: "echo fast",
+        resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      },
+      queued_at_ms: 1000,
+      started_at_ms: 1010,
+    });
+    h.registry.updateSnapshotStatus(pending2.id, "ready", {
+      cf_snapshot_id: "cf-already-committed",
+      size_bytes: 2048,
+      error_message: null,
+    });
+    const recoveredDo2 = new SandboxDO(builder2.state, h.env, { now: () => Date.now() });
+    await recoveredDo2.alarm();
+    expect(h.registry.getSnapshot(pending2.id)?.status).toBe("ready");
+    expect(h.registry.getSnapshot(pending2.id)?.cf_snapshot_id).toBe("cf-already-committed");
+    expect((await recoveredDo2.getDoState())?.phase).toBe("completed");
+  });
+
+  it("distinguishes startup-grace from crashed-supervisor across alarm, explicit stop, and live resize", async () => {
+    const t0 = Date.parse("2026-12-01T02:00:00.000Z");
+    const h = createHarness({ initialNowMs: t0 });
+
+    // Start a Sandbox and promote it to `supervised` via POST /supervisor.
+    const sbEntry = seedRunningSandbox(h, "sb-crash-sup", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-crash-sup/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("startup_grace");
+
+    const supRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-crash-sup/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off", idle_minutes: 2, hold_cap_minutes: 60 }),
+      }),
+      h.env,
+    );
+    expect(supRes.status).toBe(200);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+
+    // Simulate supervisor crash: probe-supervisor fails (exit 1)!
+    sbEntry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 1, stderr: "connection refused" };
+      }
+      return { exitCode: 1, stderr: "supervisor crashed" };
+    });
+
+    // 1. Explicit stop MUST fail closed with HTTP 422 and keep the Container running!
+    const stopRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-crash-sup/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(stopRes.status).toBe(422);
+    expect(sbEntry.container.running).toBe(true);
+    expect(sbEntry.container.destroyCount).toBe(0);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+
+    // 2. Live resize MUST fail closed with HTTP 422 and keep the Container running!
+    const rszRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-crash-sup/resize", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ cpu: 4 }),
+      }),
+      h.env,
+    );
+    expect(rszRes.status).toBe(422);
+    expect(sbEntry.container.running).toBe(true);
+    expect(sbEntry.container.destroyCount).toBe(0);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+
+    // 3. Automated idle alarm on crashed supervisor (even at t0 + 5s, NOT waiting for startup grace!)
+    //    MUST fail closed on snapshot, STILL destroy Container to bound billing, preserve prior
+    //    `latest_cf_snapshot_id`, and record sticky `last_stop_warning`!
+    h.setNow(t0 + 5_000);
+    await sbEntry.doObj.alarm();
+    expect(sbEntry.container.running).toBe(false);
+    expect(sbEntry.container.destroyCount).toBe(1);
+    expect(sbEntry.container.snapshots).toHaveLength(0);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("stopped");
+    const rec = h.registry.getSandbox("sb-crash-sup")!;
+    expect(rec.state).toBe("stopped");
+    expect(rec.latest_cf_snapshot_id).toBe("cf-snap-prior");
+    expect(rec.last_stop_warning).toContain("supervisor probe unavailable");
+  });
+
+  it("enforces fail-closed secret-scan on explicit stop while keeping container running on leak/timeout/snapshot failure", async () => {
+    const h = createHarness();
+    const sbEntry = seedRunningSandbox(h, "sb-exp-stop", {
+      latest_cf_snapshot_id: "cf-snap-old",
+    });
+
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp-stop/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp-stop/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+
+    // Leak (exit 10) on explicit stop -> 422, container stays running, no snapshot, prior handle intact!
+    sbEntry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 10,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [{ path: "/workspace/.env", secret_name: "OPENAI_API_KEY" }],
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    const leakStop = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp-stop/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(leakStop.status).toBe(422);
+    const leakBody = (await leakStop.json()) as {
+      error: string;
+      message: string;
+      sandbox_still_running: boolean;
+    };
+    expect(leakBody.error).toBe("stop_blocked_secret_scan");
+    expect(leakBody.sandbox_still_running).toBe(true);
+    expect(leakBody.message).toContain("/workspace/.env (OPENAI_API_KEY)");
+    expect(sbEntry.container.running).toBe(true);
+    expect(sbEntry.container.destroyCount).toBe(0);
+    expect(sbEntry.container.snapshots).toHaveLength(0);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+    expect(h.registry.getSandbox("sb-exp-stop")?.latest_cf_snapshot_id).toBe("cf-snap-old");
+
+    // Scan timeout (exit 11) on explicit stop -> 422 with limit/config hint, container stays running!
+    sbEntry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return {
+          exitCode: 11,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [],
+            error: "timeout",
+            message:
+              "secret_scan_timeout exceeded after 30s (configure via OFFRIG_SECRET_SCAN_TIMEOUT_SECS or --timeout-secs)",
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    const timeoutStop = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp-stop/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(timeoutStop.status).toBe(422);
+    const timeoutBody = (await timeoutStop.json()) as {
+      error: string;
+      message: string;
+      sandbox_still_running: boolean;
+    };
+    expect(timeoutBody.error).toBe("stop_blocked_secret_scan");
+    expect(timeoutBody.sandbox_still_running).toBe(true);
+    expect(timeoutBody.message).toContain("secret_scan_timeout");
+    expect(timeoutBody.message).toContain("OFFRIG_SECRET_SCAN_TIMEOUT_SECS");
+    expect(sbEntry.container.running).toBe(true);
+    expect(sbEntry.container.destroyCount).toBe(0);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+
+    // Snapshot error on explicit stop -> 422, container stays running!
+    sbEntry.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    sbEntry.container.snapshotError = new Error("transient snapshot error");
+    const snapFailStop = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp-stop/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(snapFailStop.status).toBe(422);
+    expect(sbEntry.container.running).toBe(true);
+    expect(sbEntry.container.destroyCount).toBe(0);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("supervised");
+
+    // Clean explicit stop -> snapshots, destroys, updates latest_cf_snapshot_id, transitions to stopped.
+    sbEntry.container.snapshotError = null;
+    const okStop = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-exp-stop/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(okStop.status).toBe(200);
+    expect(sbEntry.container.running).toBe(false);
+    expect(sbEntry.container.destroyCount).toBe(1);
+    expect((await sbEntry.doObj.getDoState())?.phase).toBe("stopped");
+    expect(h.registry.getSandbox("sb-exp-stop")?.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(h.registry.getSandbox("sb-exp-stop")?.last_stop_warning).toBeNull();
+  });
+
+  it("reconciles mid-snapshot activity aborts cleanly for idle and Hold cap stops without discarding or corrupting restore handles", async () => {
+    const h = createHarness();
+
+    // Pure detector sanity check: Hold cap with SAME expired tunnel does NOT falsely abort!
+    const expiredTunnelBefore = mkProbe({
+      lifecycle_state: "tunnel_held",
+      forward_tunnels: 1,
+      phase_elapsed_ms: 60 * 60_000 + 20_000,
+    });
+    const expiredTunnelAfter = mkProbe({
+      lifecycle_state: "tunnel_held",
+      forward_tunnels: 1,
+      phase_elapsed_ms: 60 * 60_000 + 23_000,
+    });
+    expect(
+      hasMidSnapshotActivity("hold_cap_expired", expiredTunnelBefore, expiredTunnelAfter, 2, 60)
+        .aborted,
+    ).toBe(false);
+
+    // Case 1: Idle stop + new Run arrives mid-snapshot + post-snapshot scan CLEAN:
+    // keeps container running, transitions stopping -> supervised, re-arms alarm, AND reconciles
+    // the clean snapshot handle into RegistryDO while keeping state = "running"!
+    const midClean = seedRunningSandbox(h, "sb-mid-clean", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-mid-clean/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-mid-clean/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+    let probes1 = 0;
+    let scans1 = 0;
+    midClean.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        probes1++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            probes1 === 1
+              ? mkProbe({ had_run_since_boot: true, active_runs: 0 })
+              : mkProbe({ had_run_since_boot: true, lifecycle_state: "run_held", active_runs: 1 }),
+          ),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        scans1++;
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    await midClean.doObj.alarm();
+    expect(midClean.container.running).toBe(true);
+    expect(midClean.container.destroyCount).toBe(0);
+    expect(scans1).toBe(2);
+    expect((await midClean.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await midClean.state.storage.getAlarm()).not.toBeNull();
+    const midCleanRec = h.registry.getSandbox("sb-mid-clean")!;
+    expect(midCleanRec.state).toBe("running");
+    expect(midCleanRec.latest_cf_snapshot_id).toBe("cf-snap-1");
+    expect(midCleanRec.last_stop_warning).toBeNull();
+
+    // Case 2: Idle stop + new Run arrives mid-snapshot + post-snapshot scan detects LEAK (exit 10):
+    // fails closed on the mid-Run snapshot -> MUST preserve prior `cf-snap-prior` intact!
+    const midLeak = seedRunningSandbox(h, "sb-mid-leak", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-mid-leak/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-mid-leak/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+    let probes2 = 0;
+    let scans2 = 0;
+    midLeak.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        probes2++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            probes2 === 1
+              ? mkProbe({ had_run_since_boot: true, active_runs: 0 })
+              : mkProbe({ had_run_since_boot: true, lifecycle_state: "run_held", active_runs: 1 }),
+          ),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        scans2++;
+        if (scans2 === 1) {
+          return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+        }
+        return {
+          exitCode: 10,
+          stdout: JSON.stringify({
+            clean: false,
+            matches: [{ path: "/workspace/.env", secret_name: "NEW_SECRET" }],
+          }),
+        };
+      }
+      return { exitCode: 0 };
+    });
+    await midLeak.doObj.alarm();
+    expect(midLeak.container.running).toBe(true);
+    expect(midLeak.container.destroyCount).toBe(0);
+    expect((await midLeak.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await midLeak.state.storage.getAlarm()).not.toBeNull();
+    const midLeakRec = h.registry.getSandbox("sb-mid-leak")!;
+    expect(midLeakRec.state).toBe("running");
+    expect(midLeakRec.latest_cf_snapshot_id).toBe("cf-snap-prior");
+
+    // Case 3: Hold-cap stop with NO new Run/tunnel (same expired tunnel still open) MUST complete stop!
+    const holdComplete = seedRunningSandbox(h, "sb-hold-complete");
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-hold-complete/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-hold-complete/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+    let holdProbes = 0;
+    holdComplete.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        holdProbes++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            holdProbes === 1 ? expiredTunnelBefore : expiredTunnelAfter,
+          ),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    await holdComplete.doObj.alarm();
+    expect(holdComplete.container.running).toBe(false);
+    expect(holdComplete.container.destroyCount).toBe(1);
+    expect((await holdComplete.doObj.getDoState())?.phase).toBe("stopped");
+    const holdCompleteRec = h.registry.getSandbox("sb-hold-complete")!;
+    expect(holdCompleteRec.state).toBe("stopped");
+    expect(holdCompleteRec.latest_cf_snapshot_id).toBe("cf-snap-1");
+
+    // Case 4: Hold-cap stop where a new Run arrives mid-snapshot MUST abort, re-arm, and reconcile!
+    const holdAbort = seedRunningSandbox(h, "sb-hold-abort");
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-hold-abort/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-hold-abort/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+    let holdAbortProbes = 0;
+    holdAbort.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        holdAbortProbes++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            holdAbortProbes === 1
+              ? expiredTunnelBefore
+              : mkProbe({ lifecycle_state: "run_held", active_runs: 1, forward_tunnels: 1 }),
+          ),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    await holdAbort.doObj.alarm();
+    expect(holdAbort.container.running).toBe(true);
+    expect(holdAbort.container.destroyCount).toBe(0);
+    expect((await holdAbort.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await holdAbort.state.storage.getAlarm()).not.toBeNull();
+    const holdAbortRec = h.registry.getSandbox("sb-hold-abort")!;
+    expect(holdAbortRec.state).toBe("running");
+    expect(holdAbortRec.latest_cf_snapshot_id).toBe("cf-snap-1");
+
+    // Case 5: Eviction recovery while in `stopping` with verified captured snapshot finishes stop cleanly!
+    const evictedStop = seedRunningSandbox(h, "sb-evict-stop", { state: "running" });
+    evictedStop.container.running = true;
+    await evictedStop.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-evict-stop",
+      phase: "stopping",
+      reason: "idle_timeout",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+      was_supervised: true,
+      supervised_at_ms: 2000,
+      stopping_since_ms: 3000,
+      captured_cf_snapshot_id: "cf-snap-committed-before-evict",
+      snapshot_verified: true,
+    });
+    const recoveredStopDo = new SandboxDO(evictedStop.state, h.env, { now: () => Date.now() });
+    await recoveredStopDo.alarm();
+    expect(evictedStop.container.running).toBe(false);
+    expect(evictedStop.container.destroyCount).toBe(1);
+    expect((await recoveredStopDo.getDoState())?.phase).toBe("stopped");
+    const evictedStopRec = h.registry.getSandbox("sb-evict-stop")!;
+    expect(evictedStopRec.state).toBe("stopped");
+    expect(evictedStopRec.latest_cf_snapshot_id).toBe("cf-snap-committed-before-evict");
+
+    // Case 6: Idle stop + ONLY a new tunnel arrives mid-snapshot -> aborts cleanly without re-scanning,
+    // reconciles clean snapshot handle + state = "running" in RegistryDO, and re-arms alarm!
+    const midTunnel = seedRunningSandbox(h, "sb-mid-tunnel", {
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-mid-tunnel/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-mid-tunnel/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+    let tunnelProbes = 0;
+    let tunnelScans = 0;
+    midTunnel.container.setExecHandler(async (cmd) => {
+      if (cmd[1] === "probe-supervisor") {
+        tunnelProbes++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            tunnelProbes === 1
+              ? mkProbe({ had_run_since_boot: true, active_runs: 0, forward_tunnels: 0 })
+              : mkProbe({
+                  had_run_since_boot: true,
+                  lifecycle_state: "tunnel_held",
+                  active_runs: 0,
+                  forward_tunnels: 1,
+                  phase_elapsed_ms: 131_000,
+                }),
+          ),
+        };
+      }
+      if (cmd[1] === "secret-scan") {
+        tunnelScans++;
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    await midTunnel.doObj.alarm();
+    expect(midTunnel.container.running).toBe(true);
+    expect(midTunnel.container.destroyCount).toBe(0);
+    expect(tunnelScans).toBe(1);
+    expect((await midTunnel.doObj.getDoState())?.phase).toBe("supervised");
+    expect(await midTunnel.state.storage.getAlarm()).not.toBeNull();
+    const midTunnelRec = h.registry.getSandbox("sb-mid-tunnel")!;
+    expect(midTunnelRec.state).toBe("running");
+    expect(midTunnelRec.latest_cf_snapshot_id).toBe("cf-snap-1");
+
+    // Case 7: Eviction recovery while in `stopping` BEFORE snapshot verification while container is
+    // still running resumes `supervised` and re-arms alarm without corrupting prior restore handle!
+    const evictedUnverified = seedRunningSandbox(h, "sb-evict-unverified", {
+      state: "running",
+      latest_cf_snapshot_id: "cf-snap-prior",
+    });
+    evictedUnverified.container.running = true;
+    await evictedUnverified.state.storage.put("sandbox_do_state", {
+      role: "sandbox",
+      sandbox_id: "sb-evict-unverified",
+      phase: "stopping",
+      reason: "idle_timeout",
+      idle_minutes: 2,
+      hold_cap_minutes: 60,
+      started_at_ms: 1000,
+      was_supervised: true,
+      supervised_at_ms: 2000,
+      stopping_since_ms: 3000,
+      captured_cf_snapshot_id: "cf-snap-unverified",
+      snapshot_verified: false,
+    });
+    const recoveredUnverifiedDo = new SandboxDO(evictedUnverified.state, h.env, {
+      now: () => Date.now(),
+    });
+    await recoveredUnverifiedDo.alarm();
+    expect(evictedUnverified.container.running).toBe(true);
+    expect(evictedUnverified.container.destroyCount).toBe(0);
+    expect((await recoveredUnverifiedDo.getDoState())?.phase).toBe("supervised");
+    expect(await evictedUnverified.state.storage.getAlarm()).not.toBeNull();
+    expect(h.registry.getSandbox("sb-evict-unverified")?.latest_cf_snapshot_id).toBe(
+      "cf-snap-prior",
+    );
   });
 });
