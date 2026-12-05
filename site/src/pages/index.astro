@@ -7,17 +7,19 @@ import "../styles/tokens.css";
 const agentPrompt =
   "Read https://offrig.dev/llms.txt and set up offrig on this machine: install via https://offrig.dev/install.sh (or Homebrew), run `offrig doctor`, ask which Provider I want for my default Rig and configure it, offer `offrig init`, `offrig skill install`, and `offrig mcp`, then verify with a test Run.";
 
-const agentPromptTokens = agentPrompt
+type PromptToken = { text: string; kind: "text" | "code" | "url" };
+
+const agentPromptTokens: PromptToken[] = agentPrompt
   .split(/(https:\/\/\S+?(?=[,):]?(?:\s|$))|`[^`]+`)/g)
   .filter(Boolean)
   .map((part) => {
     if (part.startsWith("`") && part.endsWith("`")) {
-      return { text: part.slice(1, -1), code: true, url: false };
+      return { text: part.slice(1, -1), kind: "code" };
     }
     if (part.startsWith("https://")) {
-      return { text: part, code: true, url: true };
+      return { text: part, kind: "url" };
     }
-    return { text: part, code: false, url: false };
+    return { text: part, kind: "text" };
   });
 
 const providers = [
@@ -930,125 +932,7 @@ const providers = [
         margin-bottom: 1rem;
       }
 
-      /* ─── Section 6: Agent Setup Prompt Plate ─── */
-      .section-links {
-        display: flex;
-        align-items: center;
-        gap: 1.35rem;
-        flex-wrap: wrap;
-        margin-top: 0.85rem;
-      }
-
-      .section-links .section-link {
-        margin-top: 0;
-      }
-
-      .prompt-shell {
-        border: 1px solid var(--riso-rule);
-        border-radius: 6px;
-        background: var(--riso-surface);
-        overflow: hidden;
-      }
-
-      .prompt-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 1rem;
-        padding: 0.72rem 1.25rem;
-        border-bottom: 1px solid var(--riso-rule);
-        background: var(--riso-surface-alt);
-        flex-wrap: wrap;
-      }
-
-      .prompt-meta {
-        font-size: 0.86rem;
-        color: var(--riso-ink-muted);
-      }
-
-      .prompt-meta code {
-        font-family: var(--font-mono);
-        font-size: 0.82rem;
-        color: var(--riso-ink);
-      }
-
-      .prompt-copy-btn {
-        appearance: none;
-        border: 1px solid var(--riso-rule);
-        background: var(--riso-surface);
-        color: var(--riso-ink);
-        border-radius: 5px;
-        padding: 0.42rem 0.78rem;
-        font-family: var(--font-sans);
-        font-size: 0.84rem;
-        font-weight: 600;
-        display: inline-flex;
-        align-items: center;
-        gap: 0.45rem;
-        cursor: pointer;
-        transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-      }
-
-      .prompt-copy-btn:hover {
-        background: var(--riso-cobalt-soft);
-        border-color: var(--riso-cobalt);
-        color: var(--riso-cobalt);
-      }
-
-      .prompt-copy-btn[data-copied="true"] {
-        background: var(--riso-cobalt-bar);
-        border-color: var(--riso-cobalt-bar);
-        color: var(--riso-chalk);
-      }
-
-      .prompt-copy-btn svg {
-        width: 15px;
-        height: 15px;
-        flex-shrink: 0;
-      }
-
-      .prompt-copy-btn .icon-check {
-        display: none;
-      }
-
-      .prompt-copy-btn[data-copied="true"] .icon-clip {
-        display: none;
-      }
-
-      .prompt-copy-btn[data-copied="true"] .icon-check {
-        display: block;
-      }
-
-      .prompt-body {
-        padding: 1.5rem;
-      }
-
-      .prompt-text {
-        font-family: var(--font-sans);
-        font-size: 1.02rem;
-        line-height: 1.68;
-        color: var(--riso-ink);
-        max-width: 72ch;
-      }
-
-      .prompt-text code {
-        font-family: var(--font-mono);
-        font-size: 0.88em;
-        background: var(--riso-surface-alt);
-        border: 1px solid var(--riso-rule);
-        border-radius: 4px;
-        padding: 0.08em 0.36em;
-        white-space: nowrap;
-      }
-
-      .prompt-text code.is-url {
-        white-space: normal;
-        overflow-wrap: anywhere;
-        box-decoration-break: clone;
-        -webkit-box-decoration-break: clone;
-      }
-
-      /* ─── Section 7: Closing Install Band & Footer ─── */
+      /* ─── Section 6: Closing Install Band & Footer ─── */
       .close-band {
         border-top: 1px solid var(--riso-rule);
         background: var(--riso-cobalt-field);
@@ -1315,11 +1199,6 @@ const providers = [
           font-size: 0.8rem;
         }
 
-        .prompt-copy-btn {
-          min-height: 44px;
-          padding: 0.5rem 0.9rem;
-        }
-
         .r-quickstart-cta {
           margin-top: 0;
           padding: 1.1rem 1.25rem 0;
@@ -1378,14 +1257,6 @@ const providers = [
         .strata-forks {
           grid-template-columns: 1fr;
         }
-
-        .prompt-bar {
-          padding: 0.72rem 1rem;
-        }
-
-        .prompt-body {
-          padding: 1.15rem 1rem;
-        }
       }
 
 
@@ -1436,7 +1307,7 @@ const providers = [
                 tabindex="0"
                 data-method="agent"
                 data-mode="prompt"
-                data-cmd={agentPrompt}
+                data-copy={agentPrompt}
               >Agent prompt</button>
               <span class="tab-sep" aria-hidden="true">·</span>
               <button
@@ -1449,7 +1320,7 @@ const providers = [
                 tabindex="-1"
                 data-method="curl"
                 data-mode="command"
-                data-cmd="curl -fsSL https://offrig.dev/install.sh | bash"
+                data-copy="curl -fsSL https://offrig.dev/install.sh | bash"
               >install.sh</button>
               <span class="tab-sep" aria-hidden="true">·</span>
               <button
@@ -1462,7 +1333,7 @@ const providers = [
                 tabindex="-1"
                 data-method="homebrew"
                 data-mode="command"
-                data-cmd="brew install spiritledsoftware/tap/offrig"
+                data-copy="brew install spiritledsoftware/tap/offrig"
               >Homebrew</button>
               <span class="tab-sep" aria-hidden="true">·</span>
               <button
@@ -1475,7 +1346,7 @@ const providers = [
                 tabindex="-1"
                 data-method="cargo"
                 data-mode="command"
-                data-cmd="cargo install --locked offrig"
+                data-copy="cargo install --locked offrig"
               >Cargo</button>
             </div>
 
@@ -1492,10 +1363,10 @@ const providers = [
                 </span>
                 <p class="install-prompt-text" id="install-prompt-display">
                   {agentPromptTokens.map((token) =>
-                    token.code ? (
-                      <code class={token.url ? "is-url" : undefined}>{token.text}</code>
-                    ) : (
+                    token.kind === "text" ? (
                       token.text
+                    ) : (
+                      <code class={token.kind === "url" ? "is-url" : undefined}>{token.text}</code>
                     ),
                   )}
                 </p>
@@ -1746,64 +1617,7 @@ const providers = [
         </div>
       </section>
 
-      <!-- Section 6: Agent Setup Prompt -->
-      <section class="plate-section" id="agent-setup">
-        <div class="plate-inner">
-          <div class="section-head">
-            <h2>Let your coding agent set up offrig.</h2>
-            <div>
-              <p class="section-lead">
-                Paste one prompt into Claude Code, Codex, Cursor, or any coding agent. It reads{" "}
-                <code>/llms.txt</code>, installs <code>offrig</code> with bundled Linux{" "}
-                <code>offrigd</code> <strong>Worker</strong> sidecars, checks your workstation, and
-                configures your chosen <strong>Rig</strong>.
-              </p>
-              <div class="section-links">
-                <a href="/docs/guides/coding-agents/" class="section-link">Coding agent guide →</a>
-                <a href="/llms.txt" class="section-link">Read /llms.txt →</a>
-              </div>
-            </div>
-          </div>
-
-          <div class="prompt-shell">
-            <div class="prompt-bar">
-              <span class="prompt-meta">
-                Paste into your coding agent · references <code>offrig.dev/llms.txt</code>
-              </span>
-              <button
-                type="button"
-                class="prompt-copy-btn"
-                id="copy-agent-prompt"
-                data-copy={agentPrompt}
-                aria-label="Copy agent setup prompt"
-              >
-                <svg class="icon-clip" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="6" y="4" width="10" height="12" rx="1.6" />
-                  <path d="M8.5 4V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1" />
-                  <path d="M6 7H4.8A1.3 1.3 0 0 0 3.5 8.3v8.4A1.3 1.3 0 0 0 4.8 18h7.4a1.3 1.3 0 0 0 1.3-1.3V16" />
-                </svg>
-                <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4.5 10.5 8.2 14.2 15.5 6.5" />
-                </svg>
-                <span class="prompt-copy-label">Copy prompt</span>
-              </button>
-            </div>
-            <div class="prompt-body">
-              <p class="prompt-text" id="agent-prompt-text">
-                {agentPromptTokens.map((token) =>
-                  token.code ? (
-                    <code class={token.url ? "is-url" : undefined}>{token.text}</code>
-                  ) : (
-                    token.text
-                  ),
-                )}
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Section 7: Closing Install Band -->
+      <!-- Section 6: Closing Install Band -->
       <section class="close-band" aria-label="Install offrig">
         <div class="close-grid">
           <h2>Keep your laptop cool.<br />Keep your Worktree local.</h2>
@@ -1836,7 +1650,11 @@ const providers = [
     </footer>
 
     <script>
-      import { trackInstallCommandCopied, type InstallMethod } from "../lib/telemetry";
+      import {
+        trackInstallCommandCopied,
+        type InstallLocation,
+        type InstallMethod,
+      } from "../lib/telemetry";
 
       // Theme switcher synced with Starlight's localStorage key
       const themeBtn = document.getElementById("theme-toggle");
@@ -1859,9 +1677,9 @@ const providers = [
           t.setAttribute("aria-selected", active ? "true" : "false");
           t.tabIndex = active ? 0 : -1;
         });
-        const cmd = tab.getAttribute("data-cmd");
+        const payload = tab.getAttribute("data-copy");
         const mode = tab.getAttribute("data-mode") ?? "command";
-        if (mode === "command" && cmd && cmdEl) cmdEl.textContent = cmd;
+        if (mode === "command" && payload && cmdEl) cmdEl.textContent = payload;
         if (installPanel) {
           installPanel.setAttribute("data-mode", mode);
           if (tab.id) installPanel.setAttribute("aria-labelledby", tab.id);
@@ -1912,58 +1730,74 @@ const providers = [
         }
       }
 
-      let heroCopyTimer: number | undefined;
-      copyBtn?.addEventListener("click", async () => {
-        const activeTab = document.querySelector<HTMLButtonElement>(
-          '.install-tab[aria-selected="true"]',
-        );
-        const text =
-          activeTab?.getAttribute("data-cmd")?.trim() ?? cmdEl?.textContent?.trim() ?? "";
-        if (!text) return;
-        await copyText(text);
-        const activeMethod = (activeTab?.getAttribute("data-method") ?? "agent") as InstallMethod;
-        trackInstallCommandCopied(activeMethod, "hero");
-        copyBtn.setAttribute("data-copied", "true");
-        announceCopy(
-          activeMethod === "agent" ? "Agent prompt copied to clipboard." : "Install command copied to clipboard.",
-        );
-        window.clearTimeout(heroCopyTimer);
-        heroCopyTimer = window.setTimeout(() => copyBtn.removeAttribute("data-copied"), 1600);
-      });
+      function wireCopyAction(
+        button: HTMLElement | null,
+        getPayload: () => {
+          text: string;
+          method: InstallMethod;
+          location: InstallLocation;
+          announcement: string;
+        },
+        onCopied: () => () => void,
+      ) {
+        let timer: number | undefined;
+        let reset: (() => void) | undefined;
+        button?.addEventListener("click", async () => {
+          const { text, method, location, announcement } = getPayload();
+          if (!text) return;
+          await copyText(text);
+          trackInstallCommandCopied(method, location);
+          announceCopy(announcement);
+          window.clearTimeout(timer);
+          reset?.();
+          reset = onCopied();
+          timer = window.setTimeout(() => {
+            reset?.();
+            reset = undefined;
+          }, 1600);
+        });
+      }
 
-      let agentCopyTimer: number | undefined;
-      const agentCopyBtn = document.getElementById("copy-agent-prompt");
-      const agentCopyLabel = agentCopyBtn?.querySelector(".prompt-copy-label");
-      agentCopyBtn?.addEventListener("click", async () => {
-        const text = agentCopyBtn.getAttribute("data-copy")?.trim() ?? "";
-        if (!text) return;
-        await copyText(text);
-        trackInstallCommandCopied("agent", "agent_section");
-        agentCopyBtn.setAttribute("data-copied", "true");
-        if (agentCopyLabel) agentCopyLabel.textContent = "Copied";
-        announceCopy("Agent setup prompt copied to clipboard.");
-        window.clearTimeout(agentCopyTimer);
-        agentCopyTimer = window.setTimeout(() => {
-          agentCopyBtn.removeAttribute("data-copied");
-          if (agentCopyLabel) agentCopyLabel.textContent = "Copy prompt";
-        }, 1600);
-      });
+      wireCopyAction(
+        copyBtn,
+        () => {
+          const activeTab = document.querySelector<HTMLButtonElement>(
+            '.install-tab[aria-selected="true"]',
+          );
+          const method = (activeTab?.getAttribute("data-method") ?? "agent") as InstallMethod;
+          return {
+            text: activeTab?.getAttribute("data-copy")?.trim() ?? cmdEl?.textContent?.trim() ?? "",
+            method,
+            location: "hero",
+            announcement:
+              method === "agent"
+                ? "Agent prompt copied to clipboard."
+                : "Install command copied to clipboard.",
+          };
+        },
+        () => {
+          copyBtn?.setAttribute("data-copied", "true");
+          return () => copyBtn?.removeAttribute("data-copied");
+        },
+      );
 
-      let closeCopyTimer: number | undefined;
       const closeCopyBtn = document.getElementById("close-copy");
       const closeCmdEl = document.getElementById("close-cmd-text");
-      closeCopyBtn?.addEventListener("click", async () => {
-        const text = closeCmdEl?.textContent?.trim() ?? "";
-        if (!text) return;
-        await copyText(text);
-        trackInstallCommandCopied("curl", "footer");
-        closeCopyBtn.textContent = "Copied";
-        announceCopy("Install command copied to clipboard.");
-        window.clearTimeout(closeCopyTimer);
-        closeCopyTimer = window.setTimeout(() => {
-          closeCopyBtn.textContent = "Copy";
-        }, 1600);
-      });
+      wireCopyAction(
+        closeCopyBtn,
+        () => ({
+          text: closeCmdEl?.textContent?.trim() ?? "",
+          method: "curl",
+          location: "footer",
+          announcement: "Install command copied to clipboard.",
+        }),
+        () => {
+          if (closeCopyBtn) closeCopyBtn.textContent = "Copied";
+          return () => {
+            if (closeCopyBtn) closeCopyBtn.textContent = "Copy";
+          };
+        },
+      );
 
       // Guarded Write-back interactive trace toggle
       const traceTabs = document.querySelectorAll(".trace-tab");
