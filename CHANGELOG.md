@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0](https://github.com/spiritledsoftware/offrig/compare/v0.8.0...v0.9.0) (2026-12-05)
+
+
+### Features
+
+* **site:** add copyable agent setup prompt as default install method ([#100](https://github.com/spiritledsoftware/offrig/issues/100)) ([aa8cfb2](https://github.com/spiritledsoftware/offrig/commit/aa8cfb234ae072f7d841a92606daffa10c79f404))
+* **site:** host install-offrig skill and point hero prompt to it ([#101](https://github.com/spiritledsoftware/offrig/issues/101)) ([997c0a9](https://github.com/spiritledsoftware/offrig/commit/997c0a93ca5a5438f9e5c69089ecbe889e2ce59e))
+
+
+### Documentation
+
+* **marketing:** add product marketing context and expand launch copy ([2bfe368](https://github.com/spiritledsoftware/offrig/commit/2bfe36854372a604c97169d145614f5176aa1a54))
+
 ## [0.8.0](https://github.com/spiritledsoftware/offrig/compare/v0.7.1...v0.8.0) (2026-12-05)
 
 
