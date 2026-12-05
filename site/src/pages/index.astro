@@ -5,7 +5,7 @@ import "../styles/fonts.css";
 import "../styles/tokens.css";
 
 const agentPrompt =
-  "Read https://offrig.dev/llms.txt and set up offrig on this machine: install via https://offrig.dev/install.sh (or Homebrew), run `offrig doctor`, ask which Provider I want for my default Rig and configure it, offer `offrig init`, `offrig skill install`, and `offrig mcp`, then verify with a test Run.";
+  "Follow the instructions at https://offrig.dev/install-offrig/SKILL.md to install and set up offrig.";
 
 type PromptToken = { text: string; kind: "text" | "code" | "url" };
 
@@ -1358,9 +1358,7 @@ const providers = [
               data-mode="prompt"
             >
               <div class="install-prompt-wrap">
-                <span class="install-prompt-hint">
-                  Paste into your coding agent · reads{" "}<code>offrig.dev/llms.txt</code>
-                </span>
+                <span class="install-prompt-hint">Paste into your coding agent</span>
                 <p class="install-prompt-text" id="install-prompt-display">
                   {agentPromptTokens.map((token) =>
                     token.kind === "text" ? (
