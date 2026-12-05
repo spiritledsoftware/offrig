@@ -5,6 +5,7 @@ pub mod client;
 pub mod ipc;
 pub mod pool;
 pub mod server;
+mod slot_state;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};

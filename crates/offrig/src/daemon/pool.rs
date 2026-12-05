@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,9 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::config::RigConfig;
 use crate::daemon::ipc::PooledSessionStatus;
+use crate::daemon::slot_state::{
+    IdleStopFailureOutcome, IdleStopState, LeaseRefreshOutcome, LeaseState, SessionState,
+};
 use crate::error::OffrigError;
 use crate::git_cred::DaemonGitCredentialBridge;
 use crate::provider::{
@@ -247,17 +250,12 @@ impl ProviderFactory for StaticProviderFactory {
 const CLIENT_IDLE_STOP_MAX_FAILURES: u32 = 5;
 const DEFAULT_CLIENT_IDLE_UNIT: Duration = Duration::from_secs(60);
 const DEFAULT_CLIENT_IDLE_BACKOFF_BASE: Duration = Duration::from_secs(15);
+const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SlotInner {
-    session: Option<Arc<WorkerSession>>,
-    remote_manifest_digest: Option<[u8; 32]>,
-    remote_git_digest: Option<[u8; 32]>,
-    last_lease_refresh_at: Instant,
-    lease_backoff_until: Option<Instant>,
-    client_idle_stop_timeout: Option<Duration>,
-    idle_stop_failures: u32,
-    idle_stop_backoff_until: Option<Instant>,
-    lease_acquired: bool,
+    session: SessionState,
+    lease: LeaseState,
+    idle_stop: IdleStopState,
 }
 
 /// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
@@ -274,14 +272,10 @@ pub struct PooledSlot {
     sync_gate: Mutex<()>,
     active_runs: AtomicUsize,
     active_since: StdMutex<Option<Instant>>,
-    last_activity_at: Arc<StdMutex<Instant>>,
+    last_activity_at: StdMutex<Instant>,
     last_used_at: StdMutex<Instant>,
-    lease_refresh_in_flight: Arc<AtomicBool>,
-    lease_release_in_flight: Arc<AtomicBool>,
-    is_shut_down: Arc<AtomicBool>,
-    last_lease_warn: Arc<StdMutex<Option<Instant>>>,
-    idle_stop_in_flight: Arc<AtomicBool>,
-    idle_stop_done: Arc<Notify>,
+    last_lease_warn: StdMutex<Option<Instant>>,
+    idle_stop_done: Notify,
     inner: Mutex<SlotInner>,
 }
 
@@ -306,24 +300,14 @@ impl PooledSlot {
             sync_gate: Mutex::new(()),
             active_runs: AtomicUsize::new(0),
             active_since: StdMutex::new(None),
-            last_activity_at: Arc::new(StdMutex::new(now)),
+            last_activity_at: StdMutex::new(now),
             last_used_at: StdMutex::new(now),
-            lease_refresh_in_flight: Arc::new(AtomicBool::new(false)),
-            lease_release_in_flight: Arc::new(AtomicBool::new(false)),
-            is_shut_down: Arc::new(AtomicBool::new(false)),
-            last_lease_warn: Arc::new(StdMutex::new(None)),
-            idle_stop_in_flight: Arc::new(AtomicBool::new(false)),
-            idle_stop_done: Arc::new(Notify::new()),
+            last_lease_warn: StdMutex::new(None),
+            idle_stop_done: Notify::new(),
             inner: Mutex::new(SlotInner {
-                session: None,
-                remote_manifest_digest: None,
-                remote_git_digest: None,
-                last_lease_refresh_at: now,
-                lease_backoff_until: None,
-                client_idle_stop_timeout: None,
-                idle_stop_failures: 0,
-                idle_stop_backoff_until: None,
-                lease_acquired: false,
+                session: SessionState::Disconnected,
+                lease: LeaseState::new(now),
+                idle_stop: IdleStopState::Disarmed,
             }),
         }
     }
@@ -348,31 +332,31 @@ impl PooledSlot {
         self.touch_activity_now();
         self.touch_last_used();
         let mut guard = self.inner.lock().await;
-        guard.client_idle_stop_timeout = timeout;
-        guard.idle_stop_failures = 0;
-        guard.idle_stop_backoff_until = None;
+        guard.idle_stop.configure(timeout);
     }
 
-    /// Return `true` when this slot has an armed client-idle-stop timer or an in-flight stop.
+    /// Return `true` when this slot has an armed client-idle-stop timer, backoff, or in-flight stop.
     pub async fn has_armed_client_idle_stop(&self) -> bool {
-        if self.idle_stop_in_flight.load(Ordering::Acquire) {
-            return true;
-        }
         let guard = self.inner.lock().await;
-        guard.client_idle_stop_timeout.is_some()
+        guard.idle_stop.is_armed_or_active()
     }
 
     async fn wait_idle_stop_if_in_flight(&self) {
-        while self.idle_stop_in_flight.load(Ordering::Acquire) {
+        loop {
             let notified = self.idle_stop_done.notified();
-            if !self.idle_stop_in_flight.load(Ordering::Acquire) {
-                break;
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let guard = self.inner.lock().await;
+                if !guard.idle_stop.is_stopping() {
+                    return;
+                }
             }
             notified.await;
         }
     }
 
-    fn effective_idle_elapsed_with_guard(&self, _guard: &SlotInner) -> Duration {
+    fn effective_idle_elapsed(&self) -> Duration {
         let act_elapsed = self
             .last_activity_at
             .lock()
@@ -412,7 +396,7 @@ impl PooledSlot {
     /// Return an existing live pooled `WorkerSession` without establishing a new connection.
     pub async fn try_get_warm_session(&self) -> Option<Arc<WorkerSession>> {
         let guard = self.inner.lock().await;
-        if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
+        if let Some(session) = guard.session.live_session() {
             self.touch_last_used();
             return Some(session);
         }
@@ -428,9 +412,15 @@ impl PooledSlot {
     ) -> Result<(Arc<WorkerSession>, bool), OffrigError> {
         {
             let guard = self.inner.lock().await;
-            if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
+            if let Some(session) = guard.session.live_session() {
                 self.touch_last_used();
                 return Ok((session, true));
+            }
+            if guard.session.is_shutting_down() {
+                return Err(OffrigError::Sync(format!(
+                    "pooled Sandbox slot `{}` is shutting down",
+                    self.sandbox_id
+                )));
             }
         }
 
@@ -438,13 +428,16 @@ impl PooledSlot {
         // Double-check after acquiring connect_lock in case a peer just connected.
         let stale_old = {
             let mut guard = self.inner.lock().await;
-            if let Some(session) = guard.session.as_ref().filter(|s| !s.is_closed()).cloned() {
+            if let Some(session) = guard.session.live_session() {
                 self.touch_last_used();
                 return Ok((session, true));
             }
-            guard.remote_manifest_digest = None;
-            guard.remote_git_digest = None;
-            guard.session.take()
+            guard.session.disconnect().map_err(|()| {
+                OffrigError::Sync(format!(
+                    "pooled Sandbox slot `{}` is shutting down",
+                    self.sandbox_id
+                ))
+            })?
         };
         if let Some(old) = stale_old {
             let _ = old.shutdown().await;
@@ -455,12 +448,21 @@ impl PooledSlot {
         let session =
             connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
                 .await?;
-        let manifest_digest = session.server_hello().manifest_digest;
-        let git_digest = session.server_hello().git_manifest_digest;
-        let mut guard = self.inner.lock().await;
-        guard.session = Some(Arc::clone(&session));
-        guard.remote_manifest_digest = manifest_digest;
-        guard.remote_git_digest = git_digest;
+        let install_res = {
+            let mut guard = self.inner.lock().await;
+            let res = guard.session.install_connected(Arc::clone(&session));
+            if res.is_ok() {
+                guard.idle_stop.reset_backoff_on_activity();
+            }
+            res
+        };
+        if let Err(orphan) = install_res {
+            let _ = orphan.shutdown().await;
+            return Err(OffrigError::Sync(format!(
+                "pooled Sandbox slot `{}` shut down while connecting",
+                self.sandbox_id
+            )));
+        }
         self.touch_last_used();
         Ok((session, false))
     }
@@ -477,16 +479,23 @@ impl PooledSlot {
             let mut guard = self.inner.lock().await;
             if let Some(cur) = guard
                 .session
-                .as_ref()
-                .filter(|c| !Arc::ptr_eq(c, failed_session) && !c.is_closed())
-                .cloned()
+                .live_session()
+                .filter(|c| !Arc::ptr_eq(c, failed_session))
             {
                 self.touch_last_used();
                 return Ok(cur);
             }
-            guard.remote_manifest_digest = None;
-            guard.remote_git_digest = None;
-            guard.session.take()
+            match guard.session.disconnect() {
+                Ok(old) => old,
+                Err(()) => {
+                    drop(guard);
+                    let _ = failed_session.shutdown().await;
+                    return Err(OffrigError::Sync(format!(
+                        "pooled Sandbox slot `{}` is shutting down",
+                        self.sandbox_id
+                    )));
+                }
+            }
         };
         if let Some(old) = old {
             let _ = old.shutdown().await;
@@ -501,31 +510,42 @@ impl PooledSlot {
         let session =
             connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
                 .await?;
-        let manifest_digest = session.server_hello().manifest_digest;
-        let git_digest = session.server_hello().git_manifest_digest;
-        let mut guard = self.inner.lock().await;
-        guard.session = Some(Arc::clone(&session));
-        guard.remote_manifest_digest = manifest_digest;
-        guard.remote_git_digest = git_digest;
+        let install_res = {
+            let mut guard = self.inner.lock().await;
+            let res = guard.session.install_connected(Arc::clone(&session));
+            if res.is_ok() {
+                guard.idle_stop.reset_backoff_on_activity();
+            }
+            res
+        };
+        if let Err(orphan) = install_res {
+            let _ = orphan.shutdown().await;
+            return Err(OffrigError::Sync(format!(
+                "pooled Sandbox slot `{}` shut down while reconnecting",
+                self.sandbox_id
+            )));
+        }
         self.touch_last_used();
         Ok(session)
     }
 
     pub async fn known_remote_digests(&self) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
         let guard = self.inner.lock().await;
-        (guard.remote_manifest_digest, guard.remote_git_digest)
+        guard.session.known_digests()
     }
 
     pub async fn set_remote_manifest_digest(&self, digest: Option<[u8; 32]>) {
         let mut guard = self.inner.lock().await;
-        guard.remote_manifest_digest = digest;
-        self.touch_last_used();
+        if guard.session.set_manifest_digest(digest) {
+            self.touch_last_used();
+        }
     }
 
     pub async fn set_remote_git_digest(&self, digest: Option<[u8; 32]>) {
         let mut guard = self.inner.lock().await;
-        guard.remote_git_digest = digest;
-        self.touch_last_used();
+        if guard.session.set_git_digest(digest) {
+            self.touch_last_used();
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -533,16 +553,13 @@ impl PooledSlot {
     }
 
     pub async fn shutdown_with_provider(&self, provider: Option<&dyn Provider>) {
-        self.is_shut_down.store(true, Ordering::Release);
         let (old, should_release_lease) = {
             let mut guard = self.inner.lock().await;
-            guard.remote_manifest_digest = None;
-            guard.remote_git_digest = None;
+            let old = guard.session.begin_shutdown();
             *self.active_since.lock().expect("active_since mutex") = None;
-            let release =
-                guard.lease_acquired || self.lease_refresh_in_flight.load(Ordering::Acquire);
-            guard.lease_acquired = false;
-            (guard.session.take(), release)
+            guard.idle_stop.on_shutdown();
+            let release = guard.lease.on_shutdown(Instant::now(), provider.is_some());
+            (old, release)
         };
         // Shut down the WorkerSession BEFORE acquiring `bind_gate` in `drop_sandbox_tunnels`
         // so any in-flight tunnel RPC on a wedged session aborts immediately and cannot re-insert
@@ -551,17 +568,12 @@ impl PooledSlot {
             let _ = session.shutdown().await;
         }
         self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
-        if should_release_lease
-            && let Some(prov) = provider
-            && self
-                .lease_release_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
+        if should_release_lease && let Some(prov) = provider {
             let sandbox_id = SandboxId(self.sandbox_id.clone());
             let _ =
-                tokio::time::timeout(Duration::from_secs(5), prov.release_lease(&sandbox_id)).await;
-            self.lease_release_in_flight.store(false, Ordering::Release);
+                tokio::time::timeout(LEASE_RELEASE_TIMEOUT, prov.release_lease(&sandbox_id)).await;
+            let mut guard = self.inner.lock().await;
+            guard.lease.finish_release(Instant::now());
         }
     }
 
@@ -571,7 +583,7 @@ impl PooledSlot {
             rig: self.rig.clone(),
             sandbox_id: self.sandbox_id.clone(),
             worktree_hash: self.worktree_hash.clone(),
-            connected: guard.session.as_ref().is_some_and(|s| !s.is_closed()),
+            connected: guard.session.is_connected(),
             active_runs: self.active_runs(),
             idle_secs: self.idle_elapsed().as_secs(),
         }
@@ -581,14 +593,11 @@ impl PooledSlot {
         if self.active_runs() > 0 || self.active_tunnels() > 0 {
             return false;
         }
-        if self.idle_stop_in_flight.load(Ordering::Acquire) {
-            return false;
-        }
         let guard = self.inner.lock().await;
-        if guard.client_idle_stop_timeout.is_some() {
+        if guard.idle_stop.is_armed_or_active() {
             return false;
         }
-        self.effective_idle_elapsed_with_guard(&guard) >= ttl
+        self.effective_idle_elapsed() >= ttl
     }
 }
 
@@ -742,6 +751,8 @@ impl DaemonPool {
             if slot.active_runs() > 0 || slot.active_tunnels() > 0 {
                 // Keep idle countdown anchored to when the last tunnel/Run actually closed.
                 slot.touch_activity_now();
+                let mut guard = slot.inner.lock().await;
+                guard.idle_stop.reset_backoff_on_activity();
                 continue;
             }
             let Some(provider) = providers
@@ -751,34 +762,24 @@ impl DaemonPool {
                 // Defensive cleanup: if the provider entry was somehow cleared while a slot
                 // still had an armed idle timer, disarm it so it cannot pin DaemonServer alive.
                 let mut guard = slot.inner.lock().await;
-                guard.client_idle_stop_timeout = None;
+                guard.idle_stop.disarm_if_not_stopping();
                 continue;
             };
             if !provider.uses_client_idle_stop() {
                 continue;
             }
-            let due_ttl = {
-                let guard = slot.inner.lock().await;
-                match guard.client_idle_stop_timeout {
-                    Some(ttl)
-                        if slot.effective_idle_elapsed_with_guard(&guard) >= ttl
-                            && guard
-                                .idle_stop_backoff_until
-                                .is_none_or(|until| Instant::now() >= until) =>
-                    {
-                        Some(ttl)
-                    }
-                    _ => None,
+            let started_stop = {
+                let mut guard = slot.inner.lock().await;
+                if guard.session.is_shutting_down() {
+                    guard.idle_stop.disarm_if_not_stopping();
+                    false
+                } else {
+                    guard
+                        .idle_stop
+                        .begin_stop_if_due(slot.effective_idle_elapsed(), Instant::now())
                 }
             };
-            let Some(ttl) = due_ttl else {
-                continue;
-            };
-            if slot
-                .idle_stop_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            if !started_stop {
                 continue;
             }
 
@@ -792,18 +793,36 @@ impl DaemonPool {
                     slot_clone.sandbox_id.clone(),
                 );
 
-                // Serialize against concurrent `get_or_connect` while closing the warm stream.
+                // Serialize against concurrent `get_or_connect` while disconnecting the warm stream.
+                // Crucially, this transitions `SessionState` to `Disconnected` (NOT `ShuttingDown`)
+                // so a transient `stop_sandbox_on_idle` error leaves the slot healthy and reusable.
                 let still_idle = {
                     let _conn_guard = slot_clone.connect_lock.lock().await;
-                    let still_due = {
-                        let guard = slot_clone.inner.lock().await;
-                        slot_clone.active_runs() == 0
-                            && slot_clone.active_tunnels() == 0
-                            && guard.client_idle_stop_timeout.is_some()
-                            && slot_clone.effective_idle_elapsed_with_guard(&guard) >= ttl
+                    let (still_due, old_session) = {
+                        let mut guard = slot_clone.inner.lock().await;
+                        let is_active =
+                            slot_clone.active_runs() > 0 || slot_clone.active_tunnels() > 0;
+                        let is_shutting_down = guard.session.is_shutting_down();
+                        let due = guard.idle_stop.confirm_still_due_while_stopping(
+                            slot_clone.effective_idle_elapsed(),
+                            is_active,
+                            is_shutting_down,
+                        );
+                        if due {
+                            let old = guard.session.disconnect().ok().flatten();
+                            (true, old)
+                        } else {
+                            (false, None)
+                        }
                     };
                     if still_due {
-                        slot_clone.shutdown().await;
+                        if let Some(session) = old_session {
+                            let _ = session.shutdown().await;
+                        }
+                        slot_clone
+                            .tunnels
+                            .drop_sandbox_tunnels(&slot_clone.sandbox_key())
+                            .await;
                     }
                     still_due
                 };
@@ -811,50 +830,66 @@ impl DaemonPool {
                 if still_idle {
                     match provider.stop_sandbox_on_idle(&sandbox_id).await {
                         Ok(()) | Err(crate::provider::ProviderError::SandboxNotFound(_)) => {
-                            let mut map = slots_map.lock().await;
-                            if let Some(current) = map.get(&slot_key)
-                                && Arc::ptr_eq(current, &slot_clone)
-                                && slot_clone.active_runs() == 0
-                                && slot_clone.active_tunnels() == 0
+                            let removed = {
+                                let mut map = slots_map.lock().await;
+                                if let Some(current) = map.get(&slot_key)
+                                    && Arc::ptr_eq(current, &slot_clone)
+                                    && slot_clone.active_runs() == 0
+                                    && slot_clone.active_tunnels() == 0
+                                {
+                                    map.remove(&slot_key);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
                             {
-                                map.remove(&slot_key);
+                                let mut inner = slot_clone.inner.lock().await;
+                                inner.idle_stop.finish_succeeded(removed);
                             }
-                            let mut inner = slot_clone.inner.lock().await;
-                            inner.client_idle_stop_timeout = None;
-                            inner.idle_stop_failures = 0;
-                            inner.idle_stop_backoff_until = None;
+                            if removed {
+                                slot_clone
+                                    .shutdown_with_provider(Some(provider.as_ref()))
+                                    .await;
+                            }
                         }
                         Err(err) => {
-                            let mut inner = slot_clone.inner.lock().await;
-                            inner.idle_stop_failures = inner.idle_stop_failures.saturating_add(1);
-                            let failures = inner.idle_stop_failures;
-                            if failures >= CLIENT_IDLE_STOP_MAX_FAILURES {
-                                eprintln!(
-                                    "offrig: warning: client idle-stop for Sandbox `{}` failed {failures} \
-                                     consecutive times ({err}); disarming Local daemon timer (in-Sandbox \
-                                     supervisor safety net remains active)",
-                                    sandbox_id.0
-                                );
-                                inner.client_idle_stop_timeout = None;
-                                inner.idle_stop_backoff_until = None;
-                            } else {
-                                let shift = failures.saturating_sub(1).min(3);
-                                let delay =
-                                    backoff_base.saturating_mul(1u32 << shift).min(backoff_cap);
-                                inner.idle_stop_backoff_until = Some(Instant::now() + delay);
-                                eprintln!(
-                                    "offrig: warning: client idle-stop for Sandbox `{}` failed \
-                                     (attempt {failures}/{CLIENT_IDLE_STOP_MAX_FAILURES}): {err}",
-                                    sandbox_id.0
-                                );
+                            let outcome = {
+                                let mut inner = slot_clone.inner.lock().await;
+                                let is_shutting_down = inner.session.is_shutting_down();
+                                inner.idle_stop.finish_failed(
+                                    Instant::now(),
+                                    backoff_base,
+                                    backoff_cap,
+                                    CLIENT_IDLE_STOP_MAX_FAILURES,
+                                    is_shutting_down,
+                                )
+                            };
+                            match outcome {
+                                IdleStopFailureOutcome::Disarmed { failures } => {
+                                    eprintln!(
+                                        "offrig: warning: client idle-stop for Sandbox `{}` failed {failures} \
+                                         consecutive times ({err}); disarming Local daemon timer (in-Sandbox \
+                                         supervisor safety net remains active)",
+                                        sandbox_id.0
+                                    );
+                                }
+                                IdleStopFailureOutcome::BackedOff {
+                                    failures,
+                                    max_failures,
+                                } => {
+                                    eprintln!(
+                                        "offrig: warning: client idle-stop for Sandbox `{}` failed \
+                                         (attempt {failures}/{max_failures}): {err}",
+                                        sandbox_id.0
+                                    );
+                                }
+                                IdleStopFailureOutcome::Superseded => {}
                             }
                         }
                     }
                 }
 
-                slot_clone
-                    .idle_stop_in_flight
-                    .store(false, Ordering::Release);
                 slot_clone.idle_stop_done.notify_waiters();
             });
         }
@@ -910,101 +945,94 @@ impl DaemonPool {
                         *active = None;
                     }
                 }
-                let mut guard = slot.inner.lock().await;
-                let has_lease = guard.lease_acquired;
-                if has_lease
-                    && slot
-                        .lease_release_in_flight
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    guard.lease_acquired = false;
-                    drop(guard);
+                let should_release = {
+                    let mut guard = slot.inner.lock().await;
+                    guard.lease.on_idle(Instant::now())
+                };
+                if should_release {
                     let slot_clone = Arc::clone(&slot);
                     tokio::spawn(async move {
                         let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
                         let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
+                            LEASE_RELEASE_TIMEOUT,
                             provider.release_lease(&sandbox_id),
                         )
                         .await;
-                        slot_clone
-                            .lease_release_in_flight
-                            .store(false, Ordering::Release);
+                        let mut guard = slot_clone.inner.lock().await;
+                        guard.lease.finish_release(Instant::now());
                     });
                 }
                 continue;
             }
 
             let initial_delay = provider.initial_lease_delay();
-            let due = {
-                let guard = slot.inner.lock().await;
-                let now = Instant::now();
-                let backoff_clear = guard.lease_backoff_until.is_none_or(|until| now >= until);
-                if !backoff_clear {
+            let started_refresh = {
+                let mut guard = slot.inner.lock().await;
+                if guard.session.is_shutting_down() {
                     false
-                } else if let Some(delay) = initial_delay
-                    && !guard.lease_acquired
-                {
-                    let started = {
-                        let mut active = slot.active_since.lock().expect("active_since mutex");
-                        *active.get_or_insert(now)
-                    };
-                    started.elapsed() >= delay
                 } else {
-                    guard.last_lease_refresh_at.elapsed() >= interval
+                    let now = Instant::now();
+                    guard
+                        .lease
+                        .begin_refresh_if_due(now, interval, initial_delay, || {
+                            let mut active = slot.active_since.lock().expect("active_since mutex");
+                            *active.get_or_insert(now)
+                        })
                 }
             };
-            if !due {
+            if !started_refresh {
                 continue;
             }
-            if slot
-                .lease_refresh_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                continue;
-            }
+
             let slot_clone = Arc::clone(&slot);
             let retry_backoff = interval.min(Duration::from_secs(15));
             tokio::spawn(async move {
                 let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
-                match provider.refresh_lease(&sandbox_id).await {
-                    Ok(()) => {
-                        if slot_clone.is_shut_down.load(Ordering::Acquire) {
-                            // Slot was shut down while refresh was in flight; release immediately
-                            // so a late-completing hold cannot leak.
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                provider.release_lease(&sandbox_id),
-                            )
-                            .await;
-                        } else {
-                            let mut guard = slot_clone.inner.lock().await;
-                            guard.last_lease_refresh_at = Instant::now();
-                            guard.lease_backoff_until = None;
-                            guard.lease_acquired = true;
-                        }
+                let res = provider.refresh_lease(&sandbox_id).await;
+                let (outcome, err_to_warn) = {
+                    let mut guard = slot_clone.inner.lock().await;
+                    let now = Instant::now();
+                    let is_shutting_down = guard.session.is_shutting_down();
+                    let still_active =
+                        slot_clone.active_runs() > 0 || slot_clone.active_tunnels() > 0;
+                    match res {
+                        Ok(()) => (
+                            guard
+                                .lease
+                                .finish_refresh_ok(now, is_shutting_down, still_active),
+                            None,
+                        ),
+                        Err(err) => (
+                            guard.lease.finish_refresh_err(
+                                now,
+                                retry_backoff,
+                                is_shutting_down,
+                                still_active,
+                            ),
+                            Some(err),
+                        ),
                     }
-                    Err(err) => {
-                        {
-                            let mut guard = slot_clone.inner.lock().await;
-                            guard.lease_backoff_until = Some(Instant::now() + retry_backoff);
-                        }
-                        let mut warn_guard =
-                            slot_clone.last_lease_warn.lock().expect("lease warn mutex");
-                        if warn_guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                            eprintln!(
-                                "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
-                                sandbox_id.0
-                            );
-                            *warn_guard = Some(Instant::now());
-                        }
+                };
+                if let Some(err) = err_to_warn {
+                    let mut warn_guard =
+                        slot_clone.last_lease_warn.lock().expect("lease warn mutex");
+                    if warn_guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                        eprintln!(
+                            "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
+                            sandbox_id.0
+                        );
+                        *warn_guard = Some(Instant::now());
                     }
                 }
-                slot_clone
-                    .lease_refresh_in_flight
-                    .store(false, Ordering::Release);
+                if outcome == LeaseRefreshOutcome::ReleaseNow {
+                    let _ = tokio::time::timeout(
+                        LEASE_RELEASE_TIMEOUT,
+                        provider.release_lease(&sandbox_id),
+                    )
+                    .await;
+                    let mut guard = slot_clone.inner.lock().await;
+                    guard.lease.finish_release(Instant::now());
+                }
             });
         }
     }
@@ -1386,4 +1414,802 @@ pub async fn connect_worker_session_with_handler(
     )
     .await?;
     Ok(Arc::new(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use offrig_protocol::{
+        RunComplete, RunResponder, RunStart, RunStdinReader, ServerHello, WorkerHandler,
+        WorkerServer,
+    };
+
+    use crate::provider::{
+        BaseSnapshotSpec, BoxedStream, CreateSandboxReq, ProviderError, ResourceSpec,
+        RigCapabilities, SandboxFilter, SandboxInfo, SnapshotFilter, SnapshotId, SnapshotInfo,
+        SnapshotMeta, SnapshotRef,
+    };
+
+    struct TestWorkerHandler {
+        manifest_digest: Option<[u8; 32]>,
+        git_manifest_digest: Option<[u8; 32]>,
+    }
+
+    impl WorkerHandler for TestWorkerHandler {
+        fn server_hello(&self) -> ServerHello {
+            ServerHello {
+                protocol_version: PROTOCOL_VERSION,
+                worker_version: "0.1.0-test".to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                pid: 1,
+                manifest_digest: self.manifest_digest,
+                started_marker_ns: 0,
+                applied_lock_hash: None,
+                git_manifest_digest: self.git_manifest_digest,
+            }
+        }
+
+        fn handle_run(
+            &self,
+            _req: RunStart,
+            _stdin: RunStdinReader,
+            responder: RunResponder,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let _ = responder
+                    .finish(RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    })
+                    .await;
+            })
+        }
+    }
+
+    struct LeaseScript {
+        started: Arc<Notify>,
+        gate: Arc<Notify>,
+        result: Result<(), String>,
+    }
+
+    type HelloDigests = (Option<[u8; 32]>, Option<[u8; 32]>);
+
+    #[derive(Default)]
+    struct MockPoolProviderState {
+        next_hellos: VecDeque<HelloDigests>,
+        open_stream_count: usize,
+        start_sandbox_count: usize,
+        lease_refresh_interval: Option<Duration>,
+        initial_lease_delay: Option<Duration>,
+        refresh_scripts: VecDeque<LeaseScript>,
+        refresh_lease_count: usize,
+        release_lease_count: usize,
+        release_done: Option<Arc<Notify>>,
+        uses_client_idle_stop: bool,
+        idle_stop_results: VecDeque<Result<(), String>>,
+        idle_stop_count: usize,
+        idle_stop_done: Option<Arc<Notify>>,
+    }
+
+    struct MockPoolProvider {
+        state: StdMutex<MockPoolProviderState>,
+    }
+
+    impl MockPoolProvider {
+        fn new() -> Self {
+            Self {
+                state: StdMutex::new(MockPoolProviderState::default()),
+            }
+        }
+
+        fn with_lease_timings(
+            self,
+            refresh_interval: Option<Duration>,
+            initial_delay: Option<Duration>,
+        ) -> Self {
+            let mut st = self.state.lock().expect("mock provider mutex");
+            st.lease_refresh_interval = refresh_interval;
+            st.initial_lease_delay = initial_delay;
+            drop(st);
+            self
+        }
+
+        fn with_client_idle_stop(self, enabled: bool) -> Self {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .uses_client_idle_stop = enabled;
+            self
+        }
+
+        fn push_idle_stop_result(&self, res: Result<(), String>) {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .idle_stop_results
+                .push_back(res);
+        }
+
+        fn set_idle_stop_notify(&self, notify: Arc<Notify>) {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .idle_stop_done = Some(notify);
+        }
+
+        fn idle_stop_count(&self) -> usize {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .idle_stop_count
+        }
+
+        fn push_hello(&self, manifest: Option<[u8; 32]>, git: Option<[u8; 32]>) {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .next_hellos
+                .push_back((manifest, git));
+        }
+
+        fn push_gated_refresh(&self, result: Result<(), String>) -> (Arc<Notify>, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            let gate = Arc::new(Notify::new());
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .refresh_scripts
+                .push_back(LeaseScript {
+                    started: Arc::clone(&started),
+                    gate: Arc::clone(&gate),
+                    result,
+                });
+            (started, gate)
+        }
+
+        fn set_release_notify(&self, notify: Arc<Notify>) {
+            self.state.lock().expect("mock provider mutex").release_done = Some(notify);
+        }
+
+        fn open_stream_count(&self) -> usize {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .open_stream_count
+        }
+
+        fn refresh_lease_count(&self) -> usize {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .refresh_lease_count
+        }
+
+        fn release_lease_count(&self) -> usize {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .release_lease_count
+        }
+    }
+
+    #[async_trait]
+    impl Provider for MockPoolProvider {
+        async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "probe".into(),
+            })
+        }
+
+        async fn lookup_base_snapshot(
+            &self,
+            _spec: &BaseSnapshotSpec,
+        ) -> Result<Option<SnapshotRef>, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "mock".into(),
+            })
+        }
+
+        async fn ensure_base_snapshot(
+            &self,
+            _spec: &BaseSnapshotSpec,
+        ) -> Result<SnapshotRef, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "mock".into(),
+            })
+        }
+
+        async fn capture_snapshot(
+            &self,
+            _sandbox_id: &SandboxId,
+            _meta: &SnapshotMeta,
+        ) -> Result<SnapshotRef, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "mock".into(),
+            })
+        }
+
+        async fn list_snapshots(
+            &self,
+            _filter: &SnapshotFilter,
+        ) -> Result<Vec<SnapshotInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete_snapshot(&self, _id: &SnapshotId) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn create_sandbox(
+            &self,
+            _req: &CreateSandboxReq,
+        ) -> Result<SandboxInfo, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "mock".into(),
+            })
+        }
+
+        async fn start_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .start_sandbox_count += 1;
+            Ok(())
+        }
+
+        async fn stop_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn delete_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn resize_sandbox(
+            &self,
+            _id: &SandboxId,
+            _resources: &ResourceSpec,
+        ) -> Result<SandboxInfo, ProviderError> {
+            Err(ProviderError::Unsupported {
+                provider: "mock",
+                operation: "mock".into(),
+            })
+        }
+
+        async fn list_sandboxes(
+            &self,
+            _filter: &SandboxFilter,
+        ) -> Result<Vec<SandboxInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn open_worker_stream(&self, _id: &SandboxId) -> Result<BoxedStream, ProviderError> {
+            let (manifest_digest, git_manifest_digest) = {
+                let mut st = self.state.lock().expect("mock provider mutex");
+                st.open_stream_count += 1;
+                st.next_hellos.pop_front().unwrap_or((None, None))
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let handler = Arc::new(TestWorkerHandler {
+                manifest_digest,
+                git_manifest_digest,
+            });
+            tokio::spawn(async move {
+                let _ = WorkerServer::serve(server_io, handler, ProtocolLimits::default()).await;
+            });
+            Ok(Box::pin(client_io))
+        }
+
+        fn lease_refresh_interval(&self) -> Option<Duration> {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .lease_refresh_interval
+        }
+
+        fn initial_lease_delay(&self) -> Option<Duration> {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .initial_lease_delay
+        }
+
+        async fn refresh_lease(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            let script = {
+                let mut st = self.state.lock().expect("mock provider mutex");
+                st.refresh_lease_count += 1;
+                st.refresh_scripts.pop_front()
+            };
+            if let Some(script) = script {
+                script.started.notify_waiters();
+                script.gate.notified().await;
+                return script.result.map_err(ProviderError::Transport);
+            }
+            Ok(())
+        }
+
+        async fn release_lease(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            let notify = {
+                let mut st = self.state.lock().expect("mock provider mutex");
+                st.release_lease_count += 1;
+                st.release_done.clone()
+            };
+            if let Some(n) = notify {
+                n.notify_waiters();
+            }
+            Ok(())
+        }
+
+        fn uses_client_idle_stop(&self) -> bool {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .uses_client_idle_stop
+        }
+
+        async fn stop_sandbox_on_idle(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            let (res, notify) = {
+                let mut st = self.state.lock().expect("mock provider mutex");
+                st.idle_stop_count += 1;
+                let res = st.idle_stop_results.pop_front().unwrap_or(Ok(()));
+                (res, st.idle_stop_done.clone())
+            };
+            if let Some(n) = notify {
+                n.notify_waiters();
+            }
+            res.map_err(ProviderError::Transport)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_digests_cannot_outlive_session_and_reset_across_reconnect() {
+        let pool = DaemonPool::new(4);
+        let provider = Arc::new(MockPoolProvider::new());
+        let sb_id = SandboxId("sb-digests".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-1", &sb_id.0, "wt-1")
+            .await;
+
+        let stale_manifest = [0x11u8; 32];
+        let stale_git = [0x22u8; 32];
+
+        // Setting digests while disconnected must not persist them.
+        slot.set_remote_manifest_digest(Some(stale_manifest)).await;
+        slot.set_remote_git_digest(Some(stale_git)).await;
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (None, None),
+            "disconnected slot must not retain cached digests"
+        );
+
+        // Initial connect seeds digests from ServerHello.
+        let hello1_manifest = [0x33u8; 32];
+        let hello1_git = [0x44u8; 32];
+        provider.push_hello(Some(hello1_manifest), Some(hello1_git));
+        let (sess1, reused) = slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .unwrap();
+        assert!(!reused);
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (Some(hello1_manifest), Some(hello1_git))
+        );
+
+        // Connected slot accepts digest updates.
+        let updated_manifest = [0x55u8; 32];
+        let updated_git = [0x66u8; 32];
+        slot.set_remote_manifest_digest(Some(updated_manifest))
+            .await;
+        slot.set_remote_git_digest(Some(updated_git)).await;
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (Some(updated_manifest), Some(updated_git))
+        );
+
+        // Reconnect replaces the session and resets cached digests to the new ServerHello.
+        let hello2_manifest = [0x77u8; 32];
+        provider.push_hello(Some(hello2_manifest), None);
+        let sess2 = slot
+            .reconnect_after_transport_error(provider.as_ref(), &sb_id, &sess1)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&sess1, &sess2));
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (Some(hello2_manifest), None),
+            "reconnect must reset cached digests to the new session's ServerHello"
+        );
+
+        // Closing the active session externally invalidates its cached digests immediately.
+        let _ = sess2.shutdown().await;
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (None, None),
+            "closed session must not expose stale digests"
+        );
+        slot.set_remote_manifest_digest(Some(stale_manifest)).await;
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (None, None),
+            "closed session must ignore digest updates"
+        );
+
+        // Permanent shutdown refuses future connects and keeps digests empty.
+        slot.shutdown().await;
+        slot.set_remote_manifest_digest(Some(stale_manifest)).await;
+        assert_eq!(slot.known_remote_digests().await, (None, None));
+        let err = slot.get_or_connect(provider.as_ref(), &sb_id).await;
+        assert!(
+            err.is_err(),
+            "shutting-down slot must refuse new WorkerSession connections"
+        );
+        assert_eq!(provider.open_stream_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_lease_refresh_during_shutdown_releases_exactly_once_on_success() {
+        let pool = DaemonPool::new(4);
+        let provider = Arc::new(MockPoolProvider::new().with_lease_timings(
+            Some(Duration::from_millis(20)),
+            Some(Duration::from_millis(1)),
+        ));
+        let release_done = Arc::new(Notify::new());
+        provider.set_release_notify(Arc::clone(&release_done));
+        let (refresh_started, refresh_gate) = provider.push_gated_refresh(Ok(()));
+
+        pool.register_rig_provider(
+            "test",
+            "fp-lease",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-lease-race".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-lease", &sb_id.0, "wt-lease")
+            .await;
+
+        let _run = pool.begin_run(Some(Arc::clone(&slot)));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let started_fut = refresh_started.notified();
+        tokio::pin!(started_fut);
+        started_fut.as_mut().enable();
+        pool.refresh_active_leases().await;
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("refresh_lease should start");
+
+        // Invalidate/shut down the slot while refresh_lease is in flight.
+        pool.invalidate_sandbox("test", Some(&sb_id.0), None).await;
+        assert_eq!(
+            provider.release_lease_count(),
+            0,
+            "shutdown must hand off release to in-flight refresh rather than issuing a premature/duplicate release"
+        );
+
+        // Allow the in-flight refresh to complete successfully; it must release exactly once.
+        let released_fut = release_done.notified();
+        tokio::pin!(released_fut);
+        released_fut.as_mut().enable();
+        refresh_gate.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), released_fut)
+            .await
+            .expect("late-completing refresh after shutdown must release the lease");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            provider.release_lease_count(),
+            1,
+            "concurrent shutdown + refresh must call release_lease exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_failed_initial_lease_refresh_during_shutdown_skips_release() {
+        let pool = DaemonPool::new(4);
+        let provider = Arc::new(MockPoolProvider::new().with_lease_timings(
+            Some(Duration::from_millis(20)),
+            Some(Duration::from_millis(1)),
+        ));
+        let (refresh_started, refresh_gate) =
+            provider.push_gated_refresh(Err("transient timeout".to_string()));
+
+        pool.register_rig_provider(
+            "test",
+            "fp-lease",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-lease-fail-init".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-lease", &sb_id.0, "wt-lease")
+            .await;
+
+        let _run = pool.begin_run(Some(Arc::clone(&slot)));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let started_fut = refresh_started.notified();
+        tokio::pin!(started_fut);
+        started_fut.as_mut().enable();
+        pool.refresh_active_leases().await;
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("refresh_lease should start");
+
+        pool.invalidate_sandbox("test", Some(&sb_id.0), None).await;
+        refresh_gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(provider.refresh_lease_count(), 1);
+        assert_eq!(
+            provider.release_lease_count(),
+            0,
+            "failed initial refresh during shutdown must not call release_lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_failed_renewal_lease_refresh_during_shutdown_releases_prior_lease_once() {
+        let pool = DaemonPool::new(4);
+        let provider = Arc::new(MockPoolProvider::new().with_lease_timings(
+            Some(Duration::from_millis(15)),
+            Some(Duration::from_millis(1)),
+        ));
+        let release_done = Arc::new(Notify::new());
+        provider.set_release_notify(Arc::clone(&release_done));
+
+        pool.register_rig_provider(
+            "test",
+            "fp-lease",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-lease-fail-renew".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-lease", &sb_id.0, "wt-lease")
+            .await;
+
+        let _run = pool.begin_run(Some(Arc::clone(&slot)));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // First refresh acquires the lease cleanly.
+        pool.refresh_active_leases().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while provider.refresh_lease_count() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(provider.refresh_lease_count(), 1);
+
+        // Second refresh (renewal) is gated and will fail transiently.
+        let (renew_started, renew_gate) =
+            provider.push_gated_refresh(Err("transient renewal error".to_string()));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let started_fut = renew_started.notified();
+        tokio::pin!(started_fut);
+        started_fut.as_mut().enable();
+        pool.refresh_active_leases().await;
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("renewal refresh_lease should start");
+
+        // Shut down while renewal is in flight; when renewal fails, prior lease must still be released once.
+        pool.invalidate_sandbox("test", Some(&sb_id.0), None).await;
+        let released_fut = release_done.notified();
+        tokio::pin!(released_fut);
+        released_fut.as_mut().enable();
+        renew_gate.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), released_fut)
+            .await
+            .expect(
+                "prior acquired lease must be released once after failed renewal during shutdown",
+            );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(provider.release_lease_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_idle_stop_failure_enters_backoff_and_remains_reusable_for_immediate_run() {
+        let pool = DaemonPool::new(4);
+        pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(80));
+        let provider = Arc::new(
+            MockPoolProvider::new()
+                .with_client_idle_stop(true)
+                .with_lease_timings(
+                    Some(Duration::from_millis(20)),
+                    Some(Duration::from_millis(1)),
+                ),
+        );
+        let idle_stop_done = Arc::new(Notify::new());
+        provider.set_idle_stop_notify(Arc::clone(&idle_stop_done));
+        let release_done = Arc::new(Notify::new());
+        provider.set_release_notify(Arc::clone(&release_done));
+
+        let m1 = [0xA1u8; 32];
+        let g1 = [0xB1u8; 32];
+        let m2 = [0xA2u8; 32];
+        provider.push_hello(Some(m1), Some(g1));
+        provider.push_hello(Some(m2), None);
+        provider.push_idle_stop_result(Err("transient 503".to_string()));
+        provider.push_idle_stop_result(Ok(()));
+
+        pool.register_rig_provider(
+            "test",
+            "fp-idle",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-idle-reuse".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-idle", &sb_id.0, "wt-idle")
+            .await;
+        slot.configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        let (_sess1, reused1) = slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .unwrap();
+        assert!(!reused1);
+        assert_eq!(slot.known_remote_digests().await, (Some(m1), Some(g1)));
+
+        // Wait for idle timeout and trigger a transient idle-stop failure.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stop_fut = idle_stop_done.notified();
+        tokio::pin!(stop_fut);
+        stop_fut.as_mut().enable();
+        pool.drive_client_idle_stops().await;
+        tokio::time::timeout(Duration::from_secs(2), stop_fut)
+            .await
+            .expect("first idle stop attempt should run");
+        slot.wait_idle_stop_if_in_flight().await;
+
+        assert_eq!(provider.idle_stop_count(), 1);
+        assert!(
+            pool.has_armed_client_idle_stops().await,
+            "transient failure must transition into Backoff (still armed)"
+        );
+        assert_eq!(
+            pool.snapshot_status().await.0.len(),
+            1,
+            "slot must remain in pool after transient idle-stop failure"
+        );
+        assert_eq!(
+            slot.known_remote_digests().await,
+            (None, None),
+            "disconnecting for idle stop must clear cached digests"
+        );
+
+        // Driving idle stops again before backoff elapses must not retry prematurely.
+        pool.drive_client_idle_stops().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(provider.idle_stop_count(), 1);
+
+        // A new Run arrives immediately before the next retry and reuses the same slot!
+        pool.wait_idle_stops_for_worktree("test", "wt-idle").await;
+        let reused_slot = pool
+            .get_or_create_slot("test", "fp-idle", &sb_id.0, "wt-idle")
+            .await;
+        assert!(Arc::ptr_eq(&slot, &reused_slot));
+        reused_slot
+            .configure_client_idle_stop(Some(Duration::from_millis(15)))
+            .await;
+        let run = pool.begin_run(Some(Arc::clone(&reused_slot)));
+
+        let (_sess2, reused2) = reused_slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .expect("slot must remain reusable after transient idle-stop failure");
+        assert!(!reused2);
+        assert_eq!(
+            reused_slot.known_remote_digests().await,
+            (Some(m2), None),
+            "reused slot must seed fresh ServerHello digests"
+        );
+
+        // Lease acquisition on the reused slot must succeed and NOT release while Run is active.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pool.refresh_active_leases().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while provider.refresh_lease_count() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(provider.refresh_lease_count(), 1);
+        assert_eq!(
+            provider.release_lease_count(),
+            0,
+            "reused slot must not be marked shut down and must hold its lease while active"
+        );
+
+        // Finishing the Run releases the lease cleanly on the next idle tick.
+        drop(run);
+        let released_fut = release_done.notified();
+        tokio::pin!(released_fut);
+        released_fut.as_mut().enable();
+        pool.refresh_active_leases().await;
+        tokio::time::timeout(Duration::from_secs(2), released_fut)
+            .await
+            .expect("lease should release once reused Run completes");
+        assert_eq!(provider.release_lease_count(), 1);
+
+        // Subsequent idle stop succeeds and evicts the slot.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let stop2_fut = idle_stop_done.notified();
+        tokio::pin!(stop2_fut);
+        stop2_fut.as_mut().enable();
+        pool.drive_client_idle_stops().await;
+        tokio::time::timeout(Duration::from_secs(2), stop2_fut)
+            .await
+            .expect("second idle stop attempt should run");
+        reused_slot.wait_idle_stop_if_in_flight().await;
+        assert_eq!(provider.idle_stop_count(), 2);
+        assert!(!pool.has_armed_client_idle_stops().await);
+        assert!(pool.snapshot_status().await.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_stop_backoff_disarms_at_retry_ceiling_and_slot_stays_reusable_before_eviction() {
+        let pool = DaemonPool::new(4);
+        pool.set_client_idle_test_timings(Duration::from_millis(5), Duration::from_millis(2));
+        let provider = Arc::new(MockPoolProvider::new().with_client_idle_stop(true));
+        let idle_stop_done = Arc::new(Notify::new());
+        provider.set_idle_stop_notify(Arc::clone(&idle_stop_done));
+        for i in 0..6 {
+            provider.push_idle_stop_result(Err(format!("transient failure #{i}")));
+        }
+
+        pool.register_rig_provider(
+            "test",
+            "fp-ceil",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-idle-ceil".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-ceil", &sb_id.0, "wt-ceil")
+            .await;
+        slot.configure_client_idle_stop(Some(Duration::from_millis(5)))
+            .await;
+        let _ = slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pool.has_armed_client_idle_stops().await {
+            assert!(
+                Instant::now() < deadline,
+                "idle stop should disarm after hitting retry ceiling"
+            );
+            pool.drive_client_idle_stops().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        slot.wait_idle_stop_if_in_flight().await;
+        assert_eq!(
+            provider.idle_stop_count(),
+            CLIENT_IDLE_STOP_MAX_FAILURES as usize
+        );
+
+        // Before idle eviction removes the disarmed slot, a new Run can still reuse and re-arm it.
+        slot.configure_client_idle_stop(Some(Duration::from_millis(50)))
+            .await;
+        assert!(pool.has_armed_client_idle_stops().await);
+        let (_sess, reused) = slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .expect("disarmed slot must still accept new Runs before eviction");
+        assert!(!reused);
+    }
 }
