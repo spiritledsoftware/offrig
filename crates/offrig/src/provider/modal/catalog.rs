@@ -10,6 +10,7 @@
 //!   (`<= 169` bytes <= Modal's 10-tag / 512-byte cap) with zero Volume I/O.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -436,6 +437,47 @@ impl CatalogResources {
             disk_mib: None,
         }
     }
+
+    pub fn merged_with(&self, override_spec: &ResourceSpec) -> Self {
+        Self {
+            cpu: override_spec.cpu.or(self.cpu),
+            memory_mib: override_spec.memory_mib.or(self.memory_mib),
+        }
+    }
+}
+
+/// Persisted Sandbox lifecycle state serialized into Volume v2 `sandboxes/<id>.json`
+/// (`schema_version = 1`, wire-compatible snake_case strings `"created"`, `"running"`, `"stopped"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedSandboxState {
+    Created,
+    Running,
+    Stopped,
+}
+
+impl PersistedSandboxState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub const fn to_sandbox_state(self) -> SandboxState {
+        match self {
+            Self::Created => SandboxState::Created,
+            Self::Running => SandboxState::Running,
+            Self::Stopped => SandboxState::Stopped,
+        }
+    }
+}
+
+impl fmt::Display for PersistedSandboxState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,7 +485,7 @@ pub struct SandboxCatalogRecord {
     pub schema_version: u32,
     pub id: String,
     pub name: String,
-    pub state: String,
+    pub state: PersistedSandboxState,
     #[serde(default)]
     pub modal_sandbox_id: Option<String>,
     #[serde(default)]
@@ -487,6 +529,67 @@ pub struct SandboxCatalogRecord {
 }
 
 impl SandboxCatalogRecord {
+    /// Transition catalog record to `Running` bound to `modal_sandbox_id`, clearing any
+    /// prior sticky stop warning (`ADR-0018`).
+    pub fn mark_running(&mut self, modal_sandbox_id: String) {
+        self.state = PersistedSandboxState::Running;
+        self.modal_sandbox_id = Some(modal_sandbox_id);
+        self.last_stop_warning = None;
+    }
+
+    /// Transition catalog record to cleanly `Stopped`, optionally advancing the private
+    /// Layer-2 restore image and clearing any prior sticky stop warning.
+    pub fn mark_stopped_clean(&mut self, new_layer2_image: Option<String>) {
+        if let Some(img) = new_layer2_image {
+            self.latest_image_id = img;
+            self.is_private_layer2_image = true;
+        }
+        self.state = PersistedSandboxState::Stopped;
+        self.modal_sandbox_id = None;
+        self.last_stop_warning = None;
+    }
+
+    /// Transition catalog record to `Stopped` while recording a sticky stop warning
+    /// (for example automated idle stop skipping snapshot on leak/timeout/error).
+    pub fn mark_stopped_with_warning(&mut self, warning: String) {
+        self.state = PersistedSandboxState::Stopped;
+        self.modal_sandbox_id = None;
+        self.last_stop_warning = Some(warning);
+    }
+
+    /// Reconcile an unattended termination into `Stopped` with an actionable sticky
+    /// `dev.offrig.last_stop_warning` derived from Modal's `SandboxStatus`.
+    pub fn mark_unattended_exit(&mut self, status: Option<&SandboxStatus>) {
+        self.mark_stopped_with_warning(describe_unattended_termination(status));
+    }
+
+    /// True when Modal reports a live Sandbox `live_modal_id` that contradicts this record's
+    /// persisted state or recorded `modal_sandbox_id`.
+    pub fn has_live_catalog_drift(&self, live_modal_id: &str) -> bool {
+        self.state != PersistedSandboxState::Running
+            || self.modal_sandbox_id.as_deref() != Some(live_modal_id)
+    }
+
+    /// True when Modal reports no live Sandbox, yet this catalog record still claims active
+    /// or attached compute (unattended-exit drift).
+    pub fn has_unattended_exit_drift(&self) -> bool {
+        self.state != PersistedSandboxState::Stopped || self.modal_sandbox_id.is_some()
+    }
+
+    /// Return the previous private Layer-2 image eligible for best-effort GC when superseded
+    /// by `replacement` (or when the Sandbox is deleted with `replacement = None`).
+    pub fn superseded_private_layer2_image(&self, replacement: Option<&str>) -> Option<String> {
+        if self.is_private_layer2_image
+            && !self.latest_image_id.is_empty()
+            && self.latest_image_id != self.source_snapshot_id
+            && replacement != Some(self.latest_image_id.as_str())
+        {
+            Some(self.latest_image_id.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn to_sandbox_info(&self, live_running: bool) -> SandboxInfo {
         let mut labels = BTreeMap::new();
         labels.insert("dev.offrig.managed".into(), "true".into());
@@ -503,11 +606,7 @@ impl SandboxCatalogRecord {
         let state = if live_running {
             SandboxState::Running
         } else {
-            match self.state.as_str() {
-                "running" => SandboxState::Running,
-                "created" => SandboxState::Created,
-                _ => SandboxState::Stopped,
-            }
+            self.state.to_sandbox_state()
         };
         SandboxInfo {
             id: SandboxId(self.id.clone()),
@@ -528,6 +627,430 @@ impl SandboxCatalogRecord {
             docker_mode: DockerMode::from_label(&self.docker_mode).unwrap_or(DockerMode::Off),
             labels,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit Sandbox reconciliation & Worker bootstrap / stop policy state model
+// ---------------------------------------------------------------------------
+
+/// Local observation of the cold Worker/supervisor bootstrap handoff (`ADR-0018` #2).
+///
+/// Modal Sandboxes boot into the entrypoint wait loop (`/run/offrig/exec-supervisor.sh`
+/// absent). Because another CLI process or laptop may bootstrap the same Sandbox remotely,
+/// stop-time supervisor probing (`exit 43` vs `probe-supervisor --json`) remains authoritative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerBootstrapState {
+    /// Freshly created/started by this process; Worker/supervisor handoff has not yet completed.
+    ColdUnbootstrapped,
+    /// `open_worker_stream` verified or completed `offrigd supervisor` handoff.
+    Bootstrapped,
+    /// Discovered live on Modal without a local launch/bootstrap observation.
+    Unknown,
+}
+
+/// Live Modal V2 (CPU) / V1 (GPU) control-plane observation for one logical Sandbox ID.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveModalObservation {
+    /// Modal reports no live non-terminal Sandbox for this logical ID.
+    Absent,
+    /// Modal returned a terminal Sandbox entry (including its termination status when available).
+    Terminated {
+        modal_sandbox_id: String,
+        status: Option<SandboxStatus>,
+    },
+    /// Modal reports a live, non-terminal Sandbox under this logical ID.
+    Running {
+        modal_sandbox_id: String,
+        info: Option<Box<ModalSandboxInfo>>,
+    },
+}
+
+impl LiveModalObservation {
+    pub fn from_modal_info(info: Option<ModalSandboxInfo>) -> Self {
+        match info {
+            None => Self::Absent,
+            Some(sb) => {
+                if sb.status.as_ref().is_some_and(|st| st.is_terminal) {
+                    Self::Terminated {
+                        modal_sandbox_id: sb.id,
+                        status: sb.status,
+                    }
+                } else {
+                    Self::Running {
+                        modal_sandbox_id: sb.id.clone(),
+                        info: Some(Box::new(sb)),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn from_live_id(live_modal_id: Option<String>) -> Self {
+        match live_modal_id {
+            Some(modal_sandbox_id) => Self::Running {
+                modal_sandbox_id,
+                info: None,
+            },
+            None => Self::Absent,
+        }
+    }
+}
+
+/// Snapshot of the local `live_cache` entry for reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedLiveObservation {
+    pub modal_sandbox_id: String,
+    pub bootstrap_state: WorkerBootstrapState,
+}
+
+/// Deterministic `live_cache` synchronization action emitted by [`reconcile_sandbox_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheReconcileAction {
+    Keep,
+    Evict,
+}
+
+/// Explicit reconciled Sandbox state across Volume v2 catalog, live Modal V1/V2 compute,
+/// and local `live_cache`, consumed uniformly by `start`, `stop`, `stop_on_idle`, `resize`,
+/// `list`, and `delete` (`ADR-0018`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReconciledSandboxState {
+    /// Neither Volume v2 catalog nor live Modal compute contains this Sandbox.
+    NotFound,
+    /// Persistent Sandbox is live on Modal and locally tracked as awaiting cold
+    /// Worker/supervisor bootstrap handoff.
+    ColdUnbootstrapped {
+        record: SandboxCatalogRecord,
+        live_modal_id: String,
+        catalog_drift: bool,
+    },
+    /// Persistent Sandbox is live on Modal (bootstrapped or externally attached).
+    Running {
+        record: SandboxCatalogRecord,
+        live_modal_id: String,
+        bootstrap_state: WorkerBootstrapState,
+        catalog_drift: bool,
+    },
+    /// Persistent Sandbox is cleanly stopped in both Volume v2 catalog and Modal.
+    Stopped { record: SandboxCatalogRecord },
+    /// Persistent Sandbox catalog still indicates active/attached compute, but Modal reports
+    /// it absent or terminal (unattended exit drift).
+    UnattendedExit {
+        record: SandboxCatalogRecord,
+        exited_modal_id: Option<String>,
+        observed_status: Option<SandboxStatus>,
+    },
+    /// Live ephemeral (`Isolated` / `Builder`) or uncataloged managed Modal Sandbox.
+    LiveEphemeral {
+        live_modal_id: String,
+        info: Option<Box<ModalSandboxInfo>>,
+    },
+}
+
+/// Result of reconciling one Sandbox across Volume v2 catalog, live Modal compute, and local cache.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconciledSandbox {
+    pub state: ReconciledSandboxState,
+    pub cache_action: CacheReconcileAction,
+    /// When `cache_action == CacheReconcileAction::Evict`, preserves the stale cached
+    /// `modal_sandbox_id` so `delete_sandbox` can still defensively terminate it.
+    pub evicted_modal_id: Option<String>,
+}
+
+/// Pure reconciliation combining Volume v2 `SandboxCatalogRecord`, authoritative live Modal
+/// V1/V2 observation, and local `live_cache` observation into one [`ReconciledSandbox`].
+pub fn reconcile_sandbox_state(
+    catalog: Option<SandboxCatalogRecord>,
+    live: LiveModalObservation,
+    cached: Option<&CachedLiveObservation>,
+) -> ReconciledSandbox {
+    match live {
+        LiveModalObservation::Running {
+            modal_sandbox_id,
+            info,
+        } => {
+            let (cache_action, evicted_modal_id, bootstrap_state) = match cached {
+                Some(c) if c.modal_sandbox_id == modal_sandbox_id => {
+                    (CacheReconcileAction::Keep, None, c.bootstrap_state)
+                }
+                Some(c) => (
+                    CacheReconcileAction::Evict,
+                    Some(c.modal_sandbox_id.clone()),
+                    WorkerBootstrapState::Unknown,
+                ),
+                None => (
+                    CacheReconcileAction::Keep,
+                    None,
+                    WorkerBootstrapState::Unknown,
+                ),
+            };
+            let state = match catalog {
+                Some(record) => {
+                    let catalog_drift = record.has_live_catalog_drift(&modal_sandbox_id);
+                    if bootstrap_state == WorkerBootstrapState::ColdUnbootstrapped {
+                        ReconciledSandboxState::ColdUnbootstrapped {
+                            record,
+                            live_modal_id: modal_sandbox_id,
+                            catalog_drift,
+                        }
+                    } else {
+                        ReconciledSandboxState::Running {
+                            record,
+                            live_modal_id: modal_sandbox_id,
+                            bootstrap_state,
+                            catalog_drift,
+                        }
+                    }
+                }
+                None => ReconciledSandboxState::LiveEphemeral {
+                    live_modal_id: modal_sandbox_id,
+                    info,
+                },
+            };
+            ReconciledSandbox {
+                state,
+                cache_action,
+                evicted_modal_id,
+            }
+        }
+        LiveModalObservation::Absent | LiveModalObservation::Terminated { .. } => {
+            let (cache_action, evicted_modal_id) = match cached {
+                Some(c) => (
+                    CacheReconcileAction::Evict,
+                    Some(c.modal_sandbox_id.clone()),
+                ),
+                None => (CacheReconcileAction::Keep, None),
+            };
+            let (terminated_id, observed_status) = match live {
+                LiveModalObservation::Terminated {
+                    modal_sandbox_id,
+                    status,
+                } => (Some(modal_sandbox_id), status),
+                LiveModalObservation::Absent | LiveModalObservation::Running { .. } => (None, None),
+            };
+            let state = match catalog {
+                None => ReconciledSandboxState::NotFound,
+                Some(record) if record.has_unattended_exit_drift() => {
+                    let (exited_modal_id, observed_status) = match (
+                        terminated_id,
+                        observed_status,
+                        record.modal_sandbox_id.as_deref(),
+                    ) {
+                        (Some(term_id), status, None) => (Some(term_id), status),
+                        (Some(term_id), status, Some(rec_mid)) if rec_mid == term_id => {
+                            (Some(term_id), status)
+                        }
+                        _ => (record.modal_sandbox_id.clone(), None),
+                    };
+                    ReconciledSandboxState::UnattendedExit {
+                        record,
+                        exited_modal_id,
+                        observed_status,
+                    }
+                }
+                Some(record) => ReconciledSandboxState::Stopped { record },
+            };
+            ReconciledSandbox {
+                state,
+                cache_action,
+                evicted_modal_id,
+            }
+        }
+    }
+}
+
+/// JSON model returned by `offrigd probe-supervisor --json` (`crates/offrigd/src/supervisor.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SupervisorProbeJson {
+    #[serde(default)]
+    pub started_marker_ns: i64,
+    #[serde(default)]
+    pub phase_elapsed_ms: u64,
+    #[serde(default)]
+    pub active_runs: usize,
+    #[serde(default)]
+    pub forward_tunnels: usize,
+    #[serde(default)]
+    pub reverse_tunnels: usize,
+    #[serde(default)]
+    pub had_run_since_boot: bool,
+}
+
+impl SupervisorProbeJson {
+    pub fn has_active_holds(&self) -> bool {
+        self.active_runs > 0 || self.forward_tunnels > 0 || self.reverse_tunnels > 0
+    }
+
+    /// True if a concurrent Run, tunnel, or supervisor restart occurred between `pre_probe`
+    /// and this post-snapshot probe (`ADR-0018`).
+    pub fn indicates_activity_since(&self, pre_probe: &Self) -> bool {
+        self.has_active_holds()
+            || self.started_marker_ns != pre_probe.started_marker_ns
+            || self.phase_elapsed_ms < pre_probe.phase_elapsed_ms
+    }
+}
+
+/// Stop orchestration policy distinguishing explicit user stop / live resize from
+/// client-orchestrated idle stop (`ADR-0018`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopMode {
+    /// Explicit `offrig sandbox stop` or live `resize_sandbox`: fail closed on supervisor
+    /// probe, secret-scan, or snapshot failure, keeping the running Sandbox alive.
+    Explicit,
+    /// Client-orchestrated `stop_sandbox_on_idle`: abort on active holds or mid-snapshot
+    /// activity; fail closed on snapshot capture, record sticky `dev.offrig.last_stop_warning`,
+    /// and still terminate compute to bound billing.
+    AutomatedIdle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopProbeOutcome {
+    ColdNeverBootstrapped,
+    Probed(SupervisorProbeJson),
+    SupervisorUnreachable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretScanOutcome {
+    Clean,
+    Blocked(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopProbeDecision {
+    /// Never bootstrapped or no Run since boot: skip scan & snapshot, terminate cleanly.
+    TerminateWithoutSnapshot,
+    /// Automated idle stop saw active holds: abort stop and keep Sandbox running.
+    AbortKeepRunning,
+    /// Supervisor confirmed `had_run_since_boot`: run pre-snapshot secret-scan + snapshot.
+    ScanAndSnapshot { pre_probe: SupervisorProbeJson },
+    /// Automated idle stop could not verify supervisor: skip snapshot, record warning, terminate.
+    TerminateWithWarning(String),
+    /// Explicit stop could not verify supervisor: fail closed and keep Sandbox running.
+    FailClosedKeepRunning(String),
+}
+
+pub fn decide_stop_from_probe(
+    mode: StopMode,
+    sandbox_name: &str,
+    probe: StopProbeOutcome,
+) -> StopProbeDecision {
+    match probe {
+        StopProbeOutcome::ColdNeverBootstrapped => StopProbeDecision::TerminateWithoutSnapshot,
+        StopProbeOutcome::SupervisorUnreachable(reason) => match mode {
+            StopMode::Explicit => StopProbeDecision::FailClosedKeepRunning(format!(
+                "aborting stop of Sandbox `{sandbox_name}` (kept running): {reason}"
+            )),
+            StopMode::AutomatedIdle => StopProbeDecision::TerminateWithWarning(format!(
+                "skipped idle auto-snapshot because supervisor could not be verified ({reason}); \
+                 terminated Sandbox to bound billing"
+            )),
+        },
+        StopProbeOutcome::Probed(pre_probe) => {
+            if mode == StopMode::AutomatedIdle && pre_probe.has_active_holds() {
+                StopProbeDecision::AbortKeepRunning
+            } else if pre_probe.had_run_since_boot {
+                StopProbeDecision::ScanAndSnapshot { pre_probe }
+            } else {
+                StopProbeDecision::TerminateWithoutSnapshot
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretScanDecision {
+    CaptureSnapshot,
+    /// Automated idle stop: skip snapshot, persist sticky warning, terminate compute.
+    SkipSnapshotTerminateWithWarning(String),
+    /// Explicit stop / live resize: fail closed and keep Sandbox running.
+    FailClosedKeepRunning(String),
+}
+
+pub fn decide_stop_from_secret_scan(
+    mode: StopMode,
+    sandbox_name: &str,
+    outcome: SecretScanOutcome,
+) -> SecretScanDecision {
+    match outcome {
+        SecretScanOutcome::Clean => SecretScanDecision::CaptureSnapshot,
+        SecretScanOutcome::Blocked(reason) => match mode {
+            StopMode::Explicit => SecretScanDecision::FailClosedKeepRunning(format!(
+                "refusing to snapshot/stop Sandbox `{sandbox_name}` (Sandbox left running): {reason}"
+            )),
+            StopMode::AutomatedIdle => {
+                SecretScanDecision::SkipSnapshotTerminateWithWarning(format!(
+                    "skipped idle auto-snapshot ({reason}); terminated Sandbox to bound billing"
+                ))
+            }
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotErrorDecision {
+    /// Automated idle stop: fail closed on snapshot capture, persist sticky warning, terminate.
+    SkipSnapshotTerminateWithWarning(String),
+    /// Explicit stop / live resize: propagate error and keep Sandbox running.
+    FailClosedKeepRunning,
+}
+
+pub fn decide_stop_from_snapshot_error(mode: StopMode, detail: &str) -> SnapshotErrorDecision {
+    match mode {
+        StopMode::Explicit => SnapshotErrorDecision::FailClosedKeepRunning,
+        StopMode::AutomatedIdle => {
+            SnapshotErrorDecision::SkipSnapshotTerminateWithWarning(format!(
+                "skipped idle auto-snapshot because filesystem snapshot failed ({detail}); \
+             terminated Sandbox to bound billing"
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostSnapshotProbeDecision {
+    /// Post-snapshot probe confirmed no concurrent activity; commit snapshot and terminate.
+    CommitSnapshotAndTerminate,
+    /// Post-snapshot probe detected concurrent Run, tunnel, or supervisor restart; discard
+    /// snapshot and keep the Sandbox running.
+    DiscardSnapshotKeepRunning,
+    /// Post-snapshot probe could not verify absence of activity (`Err`, `SupervisorUnreachable`,
+    /// or unexpected `ColdNeverBootstrapped`); discard snapshot, preserve prior restore handle,
+    /// persist sticky warning, and terminate compute to bound billing.
+    DiscardSnapshotTerminateWithWarning(String),
+}
+
+pub fn decide_post_snapshot_probe(
+    pre_probe: &SupervisorProbeJson,
+    post_probe: Result<StopProbeOutcome, String>,
+) -> PostSnapshotProbeDecision {
+    match post_probe {
+        Ok(StopProbeOutcome::Probed(post)) => {
+            if post.indicates_activity_since(pre_probe) {
+                PostSnapshotProbeDecision::DiscardSnapshotKeepRunning
+            } else {
+                PostSnapshotProbeDecision::CommitSnapshotAndTerminate
+            }
+        }
+        Ok(StopProbeOutcome::SupervisorUnreachable(reason)) => {
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(format!(
+                "discarded idle auto-snapshot because post-snapshot activity verification failed \
+                 ({reason}); terminated Sandbox to bound billing"
+            ))
+        }
+        Ok(StopProbeOutcome::ColdNeverBootstrapped) => {
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(
+                "discarded idle auto-snapshot because post-snapshot activity verification failed \
+                 (supervisor unexpectedly reported cold/unbootstrapped); terminated Sandbox to \
+                 bound billing"
+                    .to_string(),
+            )
+        }
+        Err(reason) => PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(format!(
+            "discarded idle auto-snapshot because post-snapshot activity verification failed \
+             ({reason}); terminated Sandbox to bound billing"
+        )),
     }
 }
 
@@ -778,5 +1301,441 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.created_at.as_deref(), Some("2023-11-14T22:13:20Z"));
+    }
+
+    fn sample_catalog_record(
+        state: PersistedSandboxState,
+        modal_sandbox_id: Option<&str>,
+    ) -> SandboxCatalogRecord {
+        SandboxCatalogRecord {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            id: "offrig-sb-0123456789ab".into(),
+            name: "offrig-sb-0123456789ab".into(),
+            state,
+            modal_sandbox_id: modal_sandbox_id.map(str::to_string),
+            env_hash: "env123456789".into(),
+            lock_hash: "lock12345678".into(),
+            applied_lock_hash: None,
+            worktree_hash: "0123456789abcdef".into(),
+            worktree_path: Some("/repo/wt".into()),
+            repo_id: Some("github-acme-app".into()),
+            repo_slug: Some("acme-app".into()),
+            source_snapshot_id: "im-base-1".into(),
+            source_snapshot_tag: "offrig-base:amd64-env123456789".into(),
+            latest_image_id: "im-base-1".into(),
+            is_private_layer2_image: false,
+            arch: "amd64".into(),
+            runtime: "gvisor".into(),
+            docker_mode: "off".into(),
+            resources: CatalogResources {
+                cpu: Some(2),
+                memory_mib: Some(2048),
+            },
+            idle_minutes: 5,
+            hold_cap_minutes: 60,
+            created_at: Some("2026-01-01T00:00:00Z".into()),
+            last_stop_warning: None,
+        }
+    }
+
+    #[test]
+    fn persisted_sandbox_state_serializes_wire_compatible_strings_and_transitions_cleanly() {
+        let mut rec = sample_catalog_record(PersistedSandboxState::Running, Some("sb-1"));
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains(r#""state":"running""#), "json={json}");
+        let roundtrip: SandboxCatalogRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, rec);
+
+        // Clean stop advances Layer-2 image and tracks superseded private images for GC.
+        rec.mark_stopped_clean(Some("im-l2-a".into()));
+        assert_eq!(rec.state, PersistedSandboxState::Stopped);
+        assert!(rec.modal_sandbox_id.is_none());
+        assert!(rec.is_private_layer2_image);
+        assert_eq!(rec.latest_image_id, "im-l2-a");
+        assert_eq!(
+            rec.superseded_private_layer2_image(Some("im-l2-b")),
+            Some("im-l2-a".into())
+        );
+        assert_eq!(rec.superseded_private_layer2_image(Some("im-l2-a")), None);
+
+        // Unattended exit records sticky warning; subsequent mark_running clears it.
+        rec.mark_running("sb-2".into());
+        assert_eq!(rec.state, PersistedSandboxState::Running);
+        assert_eq!(rec.modal_sandbox_id.as_deref(), Some("sb-2"));
+        assert!(rec.last_stop_warning.is_none());
+
+        let status = SandboxStatus {
+            state: 3,
+            state_str: "terminated".into(),
+            termination_reason: TERMINATION_REASON_PREEMPTED,
+            termination_reason_str: String::new(),
+            exit_code: Some(137),
+            message: None,
+            is_terminal: true,
+            is_running: false,
+        };
+        rec.mark_unattended_exit(Some(&status));
+        assert_eq!(rec.state, PersistedSandboxState::Stopped);
+        assert!(rec.modal_sandbox_id.is_none());
+        assert!(
+            rec.last_stop_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("preempted"))
+        );
+
+        rec.mark_running("sb-3".into());
+        assert!(rec.last_stop_warning.is_none());
+
+        // Clean cold/unchanged stop (`new_layer2_image = None`) must still clear any prior
+        // sticky stop warning while preserving the existing restore image.
+        rec.last_stop_warning = Some("stale warning from earlier run".into());
+        let prev_img = rec.latest_image_id.clone();
+        rec.mark_stopped_clean(None);
+        assert_eq!(rec.state, PersistedSandboxState::Stopped);
+        assert!(rec.modal_sandbox_id.is_none());
+        assert!(
+            rec.last_stop_warning.is_none(),
+            "mark_stopped_clean(None) must clear prior last_stop_warning"
+        );
+        assert_eq!(rec.latest_image_id, prev_img);
+
+        // Unknown persisted state fails deserialization deterministically.
+        let corrupt = json.replace(r#""state":"running""#, r#""state":"bogus""#);
+        assert!(serde_json::from_str::<SandboxCatalogRecord>(&corrupt).is_err());
+    }
+
+    #[test]
+    fn reconcile_sandbox_state_covers_full_catalog_live_and_cache_matrix() {
+        // 1. NotFound with stale cache evicts cache and preserves evicted ID.
+        let stale_cache = CachedLiveObservation {
+            modal_sandbox_id: "sb-stale".into(),
+            bootstrap_state: WorkerBootstrapState::Bootstrapped,
+        };
+        let r = reconcile_sandbox_state(None, LiveModalObservation::Absent, Some(&stale_cache));
+        assert_eq!(r.state, ReconciledSandboxState::NotFound);
+        assert_eq!(r.cache_action, CacheReconcileAction::Evict);
+        assert_eq!(r.evicted_modal_id.as_deref(), Some("sb-stale"));
+
+        // 2. LiveEphemeral with mismatching cache evicts stale cache entry.
+        let r = reconcile_sandbox_state(
+            None,
+            LiveModalObservation::Running {
+                modal_sandbox_id: "sb-iso-new".into(),
+                info: None,
+            },
+            Some(&stale_cache),
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::LiveEphemeral { ref live_modal_id, .. }
+                if live_modal_id == "sb-iso-new"
+        ));
+        assert_eq!(r.cache_action, CacheReconcileAction::Evict);
+        assert_eq!(r.evicted_modal_id.as_deref(), Some("sb-stale"));
+
+        // 3. ColdUnbootstrapped when local cache matches live ID in ColdUnbootstrapped state.
+        let rec_running = sample_catalog_record(PersistedSandboxState::Running, Some("sb-cold"));
+        let cold_cache = CachedLiveObservation {
+            modal_sandbox_id: "sb-cold".into(),
+            bootstrap_state: WorkerBootstrapState::ColdUnbootstrapped,
+        };
+        let r = reconcile_sandbox_state(
+            Some(rec_running.clone()),
+            LiveModalObservation::from_live_id(Some("sb-cold".into())),
+            Some(&cold_cache),
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::ColdUnbootstrapped {
+                ref live_modal_id,
+                catalog_drift: false,
+                ..
+            } if live_modal_id == "sb-cold"
+        ));
+        assert_eq!(r.cache_action, CacheReconcileAction::Keep);
+
+        // 4. Running with catalog drift (catalog says Stopped while Modal has live Sandbox).
+        let rec_stopped = sample_catalog_record(PersistedSandboxState::Stopped, None);
+        let r = reconcile_sandbox_state(
+            Some(rec_stopped.clone()),
+            LiveModalObservation::from_live_id(Some("sb-live-9".into())),
+            None,
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::Running {
+                ref live_modal_id,
+                bootstrap_state: WorkerBootstrapState::Unknown,
+                catalog_drift: true,
+                ..
+            } if live_modal_id == "sb-live-9"
+        ));
+        assert_eq!(r.cache_action, CacheReconcileAction::Keep);
+
+        // 5. Cleanly Stopped (catalog Stopped + modal_sandbox_id None, Modal Absent).
+        let r = reconcile_sandbox_state(
+            Some(rec_stopped),
+            LiveModalObservation::Absent,
+            Some(&stale_cache),
+        );
+        assert!(matches!(r.state, ReconciledSandboxState::Stopped { .. }));
+        assert_eq!(r.cache_action, CacheReconcileAction::Evict);
+
+        // 6. UnattendedExit when catalog still says Running but Modal reports Absent.
+        let r = reconcile_sandbox_state(
+            Some(rec_running),
+            LiveModalObservation::Absent,
+            Some(&cold_cache),
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::UnattendedExit {
+                exited_modal_id: Some(ref mid),
+                observed_status: None,
+                ..
+            } if mid == "sb-cold"
+        ));
+        assert_eq!(r.cache_action, CacheReconcileAction::Evict);
+
+        // 7. UnattendedExit preserves terminal SandboxStatus when observed via SandboxList.
+        let term_status = SandboxStatus {
+            state: 3,
+            state_str: "terminated".into(),
+            termination_reason: TERMINATION_REASON_MEMORY_LIMIT,
+            termination_reason_str: String::new(),
+            exit_code: Some(137),
+            message: None,
+            is_terminal: true,
+            is_running: false,
+        };
+        let rec_drift = sample_catalog_record(PersistedSandboxState::Running, Some("sb-oom"));
+        let r = reconcile_sandbox_state(
+            Some(rec_drift),
+            LiveModalObservation::Terminated {
+                modal_sandbox_id: "sb-oom".into(),
+                status: Some(term_status.clone()),
+            },
+            None,
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::UnattendedExit {
+                exited_modal_id: Some(ref mid),
+                observed_status: Some(ref st),
+                ..
+            } if mid == "sb-oom" && st == &term_status
+        ));
+
+        // 8. UnattendedExit does NOT attribute a mismatched earlier Sandbox's Terminated ID/status.
+        let rec_newer = sample_catalog_record(PersistedSandboxState::Running, Some("sb-current"));
+        let r = reconcile_sandbox_state(
+            Some(rec_newer),
+            LiveModalObservation::Terminated {
+                modal_sandbox_id: "sb-older".into(),
+                status: Some(term_status.clone()),
+            },
+            None,
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::UnattendedExit {
+                exited_modal_id: Some(ref mid),
+                observed_status: None,
+                ..
+            } if mid == "sb-current"
+        ));
+
+        // 9. UnattendedExit attributes Terminated ID/status when record.modal_sandbox_id is absent.
+        let rec_no_mid = sample_catalog_record(PersistedSandboxState::Running, None);
+        let r = reconcile_sandbox_state(
+            Some(rec_no_mid),
+            LiveModalObservation::Terminated {
+                modal_sandbox_id: "sb-unknown-run".into(),
+                status: Some(term_status.clone()),
+            },
+            None,
+        );
+        assert!(matches!(
+            r.state,
+            ReconciledSandboxState::UnattendedExit {
+                exited_modal_id: Some(ref mid),
+                observed_status: Some(ref st),
+                ..
+            } if mid == "sb-unknown-run" && st == &term_status
+        ));
+    }
+
+    #[test]
+    fn stop_policy_decisions_enforce_explicit_fail_closed_and_idle_billing_bound() {
+        // Cold never-bootstrapped skips scan/snapshot for both explicit and idle stop.
+        assert_eq!(
+            decide_stop_from_probe(
+                StopMode::Explicit,
+                "sb-1",
+                StopProbeOutcome::ColdNeverBootstrapped
+            ),
+            StopProbeDecision::TerminateWithoutSnapshot
+        );
+        assert_eq!(
+            decide_stop_from_probe(
+                StopMode::AutomatedIdle,
+                "sb-1",
+                StopProbeOutcome::ColdNeverBootstrapped
+            ),
+            StopProbeDecision::TerminateWithoutSnapshot
+        );
+
+        // Supervisor unreachable: explicit fails closed, automated idle records warning + terminates.
+        assert!(matches!(
+            decide_stop_from_probe(
+                StopMode::Explicit,
+                "sb-1",
+                StopProbeOutcome::SupervisorUnreachable("sock missing".into())
+            ),
+            StopProbeDecision::FailClosedKeepRunning(msg) if msg.contains("kept running")
+        ));
+        assert!(matches!(
+            decide_stop_from_probe(
+                StopMode::AutomatedIdle,
+                "sb-1",
+                StopProbeOutcome::SupervisorUnreachable("sock missing".into())
+            ),
+            StopProbeDecision::TerminateWithWarning(warn) if warn.contains("bound billing")
+        ));
+
+        // Active holds abort automated idle stop but explicit stop proceeds to scan/snapshot.
+        let busy_probe = SupervisorProbeJson {
+            started_marker_ns: 100,
+            phase_elapsed_ms: 5000,
+            active_runs: 1,
+            forward_tunnels: 0,
+            reverse_tunnels: 0,
+            had_run_since_boot: true,
+        };
+        assert_eq!(
+            decide_stop_from_probe(
+                StopMode::AutomatedIdle,
+                "sb-1",
+                StopProbeOutcome::Probed(busy_probe.clone())
+            ),
+            StopProbeDecision::AbortKeepRunning
+        );
+        assert!(matches!(
+            decide_stop_from_probe(
+                StopMode::Explicit,
+                "sb-1",
+                StopProbeOutcome::Probed(busy_probe)
+            ),
+            StopProbeDecision::ScanAndSnapshot { .. }
+        ));
+
+        // Mid-snapshot activity detection: active holds, marker change, or phase_elapsed reset.
+        let pre = SupervisorProbeJson {
+            started_marker_ns: 1000,
+            phase_elapsed_ms: 60_000,
+            active_runs: 0,
+            forward_tunnels: 0,
+            reverse_tunnels: 0,
+            had_run_since_boot: true,
+        };
+        assert!(
+            !SupervisorProbeJson {
+                phase_elapsed_ms: 65_000,
+                ..pre
+            }
+            .indicates_activity_since(&pre)
+        );
+        assert!(
+            SupervisorProbeJson {
+                phase_elapsed_ms: 100,
+                ..pre
+            }
+            .indicates_activity_since(&pre)
+        );
+        assert!(
+            SupervisorProbeJson {
+                started_marker_ns: 2000,
+                phase_elapsed_ms: 65_000,
+                ..pre
+            }
+            .indicates_activity_since(&pre)
+        );
+        assert!(
+            SupervisorProbeJson {
+                forward_tunnels: 1,
+                phase_elapsed_ms: 65_000,
+                ..pre
+            }
+            .indicates_activity_since(&pre)
+        );
+
+        // Secret-scan blocked & snapshot error: explicit fails closed, automated idle bounds billing.
+        assert!(matches!(
+            decide_stop_from_secret_scan(
+                StopMode::Explicit,
+                "sb-1",
+                SecretScanOutcome::Blocked("leaked .env".into())
+            ),
+            SecretScanDecision::FailClosedKeepRunning(msg) if msg.contains("left running")
+        ));
+        assert!(matches!(
+            decide_stop_from_secret_scan(
+                StopMode::AutomatedIdle,
+                "sb-1",
+                SecretScanOutcome::Blocked("leaked .env".into())
+            ),
+            SecretScanDecision::SkipSnapshotTerminateWithWarning(w) if w.contains("bound billing")
+        ));
+        assert_eq!(
+            decide_stop_from_snapshot_error(StopMode::Explicit, "timeout"),
+            SnapshotErrorDecision::FailClosedKeepRunning
+        );
+        assert!(matches!(
+            decide_stop_from_snapshot_error(StopMode::AutomatedIdle, "timeout"),
+            SnapshotErrorDecision::SkipSnapshotTerminateWithWarning(w)
+                if w.contains("snapshot") && w.contains("bound billing")
+        ));
+
+        // Post-snapshot activity verification fails closed on unreachable/cold/Err while
+        // still terminating to bound billing, commits only when quiet, and keeps running on activity.
+        assert_eq!(
+            decide_post_snapshot_probe(
+                &pre,
+                Ok(StopProbeOutcome::Probed(SupervisorProbeJson {
+                    phase_elapsed_ms: 65_000,
+                    ..pre
+                }))
+            ),
+            PostSnapshotProbeDecision::CommitSnapshotAndTerminate
+        );
+        assert_eq!(
+            decide_post_snapshot_probe(
+                &pre,
+                Ok(StopProbeOutcome::Probed(SupervisorProbeJson {
+                    active_runs: 1,
+                    phase_elapsed_ms: 65_000,
+                    ..pre
+                }))
+            ),
+            PostSnapshotProbeDecision::DiscardSnapshotKeepRunning
+        );
+        assert!(matches!(
+            decide_post_snapshot_probe(
+                &pre,
+                Ok(StopProbeOutcome::SupervisorUnreachable("exit 1".into()))
+            ),
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(w)
+                if w.contains("post-snapshot") && w.contains("bound billing")
+        ));
+        assert!(matches!(
+            decide_post_snapshot_probe(&pre, Ok(StopProbeOutcome::ColdNeverBootstrapped)),
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(w)
+                if w.contains("post-snapshot") && w.contains("bound billing")
+        ));
+        assert!(matches!(
+            decide_post_snapshot_probe(&pre, Err("transport timeout".into())),
+            PostSnapshotProbeDecision::DiscardSnapshotTerminateWithWarning(w)
+                if w.contains("post-snapshot") && w.contains("bound billing")
+        ));
     }
 }

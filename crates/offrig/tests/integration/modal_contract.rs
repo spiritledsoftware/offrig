@@ -341,6 +341,7 @@ struct MockModalState {
     snapshot_requests: Vec<TaskSnapshotFilesystemRequest>,
     image_name_deletes: Vec<String>,
     stdin_status_calls: usize,
+    secret_scan_calls: usize,
 
     // Stored cloud resources
     apps: HashMap<String, String>,
@@ -355,11 +356,22 @@ struct MockModalState {
     // Scenario injection knobs
     reject_already_exists_remaining: usize,
     fail_blob_get_once: bool,
+    fail_volume_put_once: bool,
+    arm_volume_put_failure_on_next_v2_create: bool,
+    fail_wait_until_ready_once: bool,
+    fail_snapshot_filesystem_once: bool,
+    fail_v2_create_on_milli_cpu: Option<u32>,
     fail_sandbox_terminate_once: bool,
+    fail_get_command_router_access: bool,
     secret_scan_leak: Option<String>,
     secret_scan_raw_override: Option<(i32, Vec<u8>)>,
     simulate_active_holds: usize,
     simulate_mid_snapshot_activity: bool,
+    simulate_mid_snapshot_restart: bool,
+    simulate_supervisor_unreachable: bool,
+    simulate_post_snapshot_probe_unreachable: bool,
+    simulate_post_snapshot_probe_rpc_err: bool,
+    kill_sandbox_unattended_on_next_probe: Option<i32>,
     inject_stdin_idle_deadline_after: Option<usize>,
     inject_stdin_partial_ack_drop: Option<(usize, usize)>,
     inject_stdin_stall_drop_after_bytes: Option<usize>,
@@ -427,6 +439,7 @@ impl MockModalServer {
             snapshot_requests: Vec::new(),
             image_name_deletes: Vec::new(),
             stdin_status_calls: 0,
+            secret_scan_calls: 0,
             apps: HashMap::new(),
             volumes: HashMap::new(),
             volume_files: HashMap::new(),
@@ -440,11 +453,22 @@ impl MockModalServer {
             next_id: 1,
             reject_already_exists_remaining: 0,
             fail_blob_get_once: false,
+            fail_volume_put_once: false,
+            arm_volume_put_failure_on_next_v2_create: false,
+            fail_wait_until_ready_once: false,
+            fail_snapshot_filesystem_once: false,
+            fail_v2_create_on_milli_cpu: None,
             fail_sandbox_terminate_once: false,
+            fail_get_command_router_access: false,
             secret_scan_leak: None,
             secret_scan_raw_override: None,
             simulate_active_holds: 0,
             simulate_mid_snapshot_activity: false,
+            simulate_mid_snapshot_restart: false,
+            simulate_supervisor_unreachable: false,
+            simulate_post_snapshot_probe_unreachable: false,
+            simulate_post_snapshot_probe_rpc_err: false,
+            kill_sandbox_unattended_on_next_probe: None,
             inject_stdin_idle_deadline_after: None,
             inject_stdin_partial_ack_drop: None,
             inject_stdin_stall_drop_after_bytes: None,
@@ -764,28 +788,40 @@ async fn handle_grpc_request(
         }
         "/modal.client.ModalClient/VolumePutFiles2" => {
             let req: VolumePutFiles2Request = decode_first_grpc_frame(&raw_body).unwrap();
-            let missing_blocks = {
-                let g = state.lock().unwrap();
-                let mut missing = Vec::new();
-                for (f_idx, f) in req.files.iter().enumerate() {
-                    let needs_put = g.volume_files.get(&f.path).is_none_or(|existing| {
-                        let existing_hash = Sha256::digest(existing).to_vec();
-                        f.blocks.first().map(|b| &b.contents_sha256) != Some(&existing_hash)
-                    });
-                    if needs_put {
-                        missing.push(VolumeMissingBlock {
-                            file_index: f_idx as u64,
-                            block_index: 0,
-                            put_url: format!(
-                                "{}/blob/{}?X-Amz-Signature=SUPER_SECRET_PUT_SIG",
-                                g.blob_url, f.path
-                            ),
+            let outcome: Result<Vec<VolumeMissingBlock>, &'static str> = {
+                let mut g = state.lock().unwrap();
+                if g.fail_volume_put_once {
+                    g.fail_volume_put_once = false;
+                    Err("injected VolumePutFiles2 failure")
+                } else {
+                    let mut missing = Vec::new();
+                    for (f_idx, f) in req.files.iter().enumerate() {
+                        let needs_put = g.volume_files.get(&f.path).is_none_or(|existing| {
+                            let existing_hash = Sha256::digest(existing).to_vec();
+                            f.blocks.first().map(|b| &b.contents_sha256) != Some(&existing_hash)
                         });
+                        if needs_put {
+                            missing.push(VolumeMissingBlock {
+                                file_index: f_idx as u64,
+                                block_index: 0,
+                                put_url: format!(
+                                    "{}/blob/{}?X-Amz-Signature=SUPER_SECRET_PUT_SIG",
+                                    g.blob_url, f.path
+                                ),
+                            });
+                        }
                     }
+                    Ok(missing)
                 }
-                missing
             };
-            let _ = send_grpc_ok(&mut respond, &VolumePutFiles2Response { missing_blocks });
+            match outcome {
+                Ok(missing_blocks) => {
+                    let _ = send_grpc_ok(&mut respond, &VolumePutFiles2Response { missing_blocks });
+                }
+                Err(msg) => {
+                    let _ = send_grpc_err(&mut respond, 13, msg);
+                }
+            }
         }
         "/modal.client.ModalClient/VolumeGetFile2" => {
             let req: VolumeGetFile2Request = decode_first_grpc_frame(&raw_body).unwrap();
@@ -966,7 +1002,10 @@ async fn handle_grpc_request(
                     Err((6, "sandbox name already exists"))
                 } else {
                     let def = req.definition.unwrap_or_default();
-                    if !def.image_id.is_empty() && !g.images.contains_key(&def.image_id) {
+                    let req_milli_cpu = def.resources.as_ref().map(|r| r.milli_cpu).unwrap_or(0);
+                    if g.fail_v2_create_on_milli_cpu == Some(req_milli_cpu) {
+                        Err((8, "injected capacity error for requested CPU size"))
+                    } else if !def.image_id.is_empty() && !g.images.contains_key(&def.image_id) {
                         Err((5, "image not found"))
                     } else {
                         let sb_id = g.next_v2_sandbox_id();
@@ -1011,6 +1050,10 @@ async fn handle_grpc_request(
                                 snapshot_counter: 0,
                             },
                         );
+                        if g.arm_volume_put_failure_on_next_v2_create {
+                            g.arm_volume_put_failure_on_next_v2_create = false;
+                            g.fail_volume_put_once = true;
+                        }
                         Ok(SandboxCreateV2Response {
                             sandbox_id: sb_id,
                             task_id,
@@ -1151,30 +1194,46 @@ async fn handle_grpc_request(
         "/modal.client.ModalClient/SandboxGetCommandRouterAccess" => {
             let _req: SandboxGetCommandRouterAccessRequest =
                 decode_first_grpc_frame(&raw_body).unwrap();
-            let (jwt, url) = {
+            let (fail, jwt, url) = {
                 let g = state.lock().unwrap();
-                (g.active_jwt.clone(), g.base_url.clone())
+                (
+                    g.fail_get_command_router_access,
+                    g.active_jwt.clone(),
+                    g.base_url.clone(),
+                )
             };
-            let _ = send_grpc_ok(
-                &mut respond,
-                &SandboxGetCommandRouterAccessResponse {
-                    jwt,
-                    url,
-                    worker_ipv4_address: "127.0.0.1".into(),
-                },
-            );
+            if fail {
+                let _ = send_grpc_err(&mut respond, 14, "injected command router access failure");
+            } else {
+                let _ = send_grpc_ok(
+                    &mut respond,
+                    &SandboxGetCommandRouterAccessResponse {
+                        jwt,
+                        url,
+                        worker_ipv4_address: "127.0.0.1".into(),
+                    },
+                );
+            }
         }
         "/modal.client.ModalClient/TaskGetCommandRouterAccess" => {
             let _req: TaskGetCommandRouterAccessRequest =
                 decode_first_grpc_frame(&raw_body).unwrap();
-            let (jwt, url) = {
+            let (fail, jwt, url) = {
                 let g = state.lock().unwrap();
-                (g.active_jwt.clone(), g.base_url.clone())
+                (
+                    g.fail_get_command_router_access,
+                    g.active_jwt.clone(),
+                    g.base_url.clone(),
+                )
             };
-            let _ = send_grpc_ok(
-                &mut respond,
-                &TaskGetCommandRouterAccessResponse { jwt, url },
-            );
+            if fail {
+                let _ = send_grpc_err(&mut respond, 14, "injected command router access failure");
+            } else {
+                let _ = send_grpc_ok(
+                    &mut respond,
+                    &TaskGetCommandRouterAccessResponse { jwt, url },
+                );
+            }
         }
         "/modal.client.ModalClient/SandboxGetStatus" => {
             let req: SandboxGetStatusRequest = decode_first_grpc_frame(&raw_body).unwrap();
@@ -1237,26 +1296,63 @@ async fn handle_grpc_request(
         }
         "/modal.task_command_router.TaskCommandRouter/SandboxWaitUntilReady" => {
             let _req: SandboxWaitUntilReadyTcrRequest = decode_first_grpc_frame(&raw_body).unwrap();
-            let _ = send_grpc_ok(
-                &mut respond,
-                &SandboxWaitUntilReadyTcrResponse {
-                    ready_at: 1_700_000_000.0,
-                },
-            );
+            let fail_once = {
+                let mut g = state.lock().unwrap();
+                if g.fail_wait_until_ready_once {
+                    g.fail_wait_until_ready_once = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail_once {
+                let _ = send_grpc_err(&mut respond, 14, "injected SandboxWaitUntilReady failure");
+            } else {
+                let _ = send_grpc_ok(
+                    &mut respond,
+                    &SandboxWaitUntilReadyTcrResponse {
+                        ready_at: 1_700_000_000.0,
+                    },
+                );
+            }
         }
         "/modal.task_command_router.TaskCommandRouter/TaskSnapshotFilesystem" => {
             let req: TaskSnapshotFilesystemRequest = decode_first_grpc_frame(&raw_body).unwrap();
-            let image_id = {
+            let outcome: Result<String, (i32, &'static str)> = {
                 let mut g = state.lock().unwrap();
-                g.snapshot_requests.push(req.clone());
-                let id = g.next_id("im-snap");
-                g.images.insert(id.clone(), "snapshot".into());
-                if let Some(sb) = g.sandboxes.values_mut().find(|s| s.task_id == req.task_id) {
-                    sb.snapshot_counter += 1;
+                let target_stopped = g
+                    .sandboxes
+                    .values()
+                    .find(|s| s.task_id == req.task_id)
+                    .is_none_or(|s| !s.running);
+                if target_stopped {
+                    Err((5, "sandbox task is no longer running"))
+                } else {
+                    g.snapshot_requests.push(req.clone());
+                    if g.fail_snapshot_filesystem_once {
+                        g.fail_snapshot_filesystem_once = false;
+                        Err((13, "injected TaskSnapshotFilesystem failure"))
+                    } else {
+                        let id = g.next_id("im-snap");
+                        g.images.insert(id.clone(), "snapshot".into());
+                        if let Some(sb) =
+                            g.sandboxes.values_mut().find(|s| s.task_id == req.task_id)
+                        {
+                            sb.snapshot_counter += 1;
+                        }
+                        Ok(id)
+                    }
                 }
-                id
             };
-            let _ = send_grpc_ok(&mut respond, &TaskSnapshotFilesystemResponse { image_id });
+            match outcome {
+                Ok(image_id) => {
+                    let _ =
+                        send_grpc_ok(&mut respond, &TaskSnapshotFilesystemResponse { image_id });
+                }
+                Err((code, msg)) => {
+                    let _ = send_grpc_err(&mut respond, code, msg);
+                }
+            }
         }
         "/modal.task_command_router.TaskCommandRouter/TaskExecStart" => {
             let req: TaskExecStartRequest = decode_first_grpc_frame(&raw_body).unwrap();
@@ -1390,6 +1486,7 @@ async fn handle_tcr_exec_start(
                 .cloned();
             match sb {
                 None => Err("task not found"),
+                Some(sb) if !sb.running => Err("sandbox task is no longer running"),
                 Some(sb) if !sb.bootstrapped => {
                     g.execs.insert(
                         req.exec_id.clone(),
@@ -1533,22 +1630,53 @@ async fn handle_tcr_exec_start(
             return;
         }
         let (stdout, exit_code) = if cmd_str.contains("probe-supervisor") {
+            if let Some(reason) = g.kill_sandbox_unattended_on_next_probe.take() {
+                if let Some(sb) = g.sandboxes.values_mut().find(|s| s.task_id == req.task_id) {
+                    sb.running = false;
+                    sb.termination_reason = reason;
+                }
+                drop(g);
+                let _ = send_grpc_err(respond, 5, "sandbox task is no longer running");
+                return;
+            }
+            if g.simulate_post_snapshot_probe_rpc_err
+                && g.sandboxes
+                    .values()
+                    .find(|s| s.task_id == req.task_id)
+                    .is_some_and(|s| s.snapshot_counter > 0)
+            {
+                drop(g);
+                let _ = send_grpc_err(respond, 14, "injected post-snapshot probe transport error");
+                return;
+            }
             let mut out = String::new();
             let mut code = if cmd_str.contains("exit 43") { 43 } else { 1 };
             let active_holds = g.simulate_active_holds;
             let mid_activity = g.simulate_mid_snapshot_activity;
+            let mid_restart = g.simulate_mid_snapshot_restart;
+            let sup_unreachable = g.simulate_supervisor_unreachable;
+            let post_snap_unreachable = g.simulate_post_snapshot_probe_unreachable;
             if let Some(sb) = g.sandboxes.values_mut().find(|s| s.task_id == req.task_id)
                 && sb.bootstrapped
             {
-                let phase_ms = if mid_activity && sb.snapshot_counter > 0 {
-                    100u64
+                if sup_unreachable || (post_snap_unreachable && sb.snapshot_counter > 0) {
+                    code = 1;
                 } else {
-                    60_000u64
-                };
-                out = format!(
-                    r#"{{"started_marker_ns":1700000000,"phase_elapsed_ms":{phase_ms},"active_runs":{active_holds},"forward_tunnels":0,"reverse_tunnels":0,"had_run_since_boot":true}}"#
-                );
-                code = 0;
+                    let started_ns = if mid_restart && sb.snapshot_counter > 0 {
+                        1_700_000_999i64
+                    } else {
+                        1_700_000_000i64
+                    };
+                    let phase_ms = if mid_activity && sb.snapshot_counter > 0 {
+                        100u64
+                    } else {
+                        60_000u64
+                    };
+                    out = format!(
+                        r#"{{"started_marker_ns":{started_ns},"phase_elapsed_ms":{phase_ms},"active_runs":{active_holds},"forward_tunnels":0,"reverse_tunnels":0,"had_run_since_boot":true}}"#
+                    );
+                    code = 0;
+                }
             }
             (out.into_bytes(), code)
         } else if cmd_str.contains("--fingerprint") {
@@ -1559,6 +1687,7 @@ async fn handle_tcr_exec_start(
                 .is_some_and(|s| s.bootstrapped);
             (Vec::new(), if bootstrapped { 0 } else { 1 })
         } else if cmd_str.contains("secret-scan") {
+            g.secret_scan_calls += 1;
             if let Some((code, ref raw)) = g.secret_scan_raw_override {
                 (raw.clone(), code)
             } else if let Some(ref leak_path) = g.secret_scan_leak {
@@ -3426,4 +3555,1102 @@ async fn modal_tcr_stdin_clean_eof_teardown_from_active_and_idle_closed() {
     assert_eq!(exec.stdin_stream_opens, vec![0, idle_payload.len() as u64]);
     assert_eq!(exec.stdin_end_frames, 1);
     assert_eq!(exec.stdin_received, idle_payload);
+}
+
+#[tokio::test]
+async fn modal_unattended_exit_reconciles_uniformly_across_lifecycle_operations() {
+    let tmp = TempDir::new("unattended-reconcile");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-uexit", "as-uexit").await;
+    server.state.lock().unwrap().cold_bootstrap_enabled = false;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "u111222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let make_req = |wt: &str| CreateSandboxReq {
+        kind: SandboxKind::Sandbox,
+        snapshot: base.clone(),
+        worktree_hash: wt.into(),
+        worktree_path: format!("/repo/{wt}"),
+        repo_id: "github-acme-uexit".into(),
+        repo_slug: "acme-uexit".into(),
+        lock_hash: "lock111122223333".into(),
+        resources: ResourceSpec {
+            cpu: Some(2),
+            memory_mib: Some(2048),
+            disk_mib: None,
+        },
+        docker_mode: DockerMode::Off,
+        allow_host_docker: false,
+        quiet_warnings: false,
+        runtime_policy: None,
+    };
+
+    // 1. Unattended exit observed directly by `resize_sandbox` (no intervening list)
+    //    must reconcile catalog to Stopped, persist sticky unattended-exit warning,
+    //    and apply the requested resource update cleanly.
+    let sb_resize = prov
+        .create_sandbox(&make_req("aaaa1111bbbb2222"))
+        .await
+        .unwrap();
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g
+            .sandboxes
+            .values_mut()
+            .find(|s| s.name == sb_resize.id.0 && s.running)
+            .unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_MEMORY_LIMIT;
+    }
+    let resized = prov
+        .resize_sandbox(
+            &sb_resize.id,
+            &ResourceSpec {
+                cpu: Some(4),
+                memory_mib: Some(4096),
+                disk_mib: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resized.state, SandboxState::Stopped);
+    assert_eq!(resized.resources.cpu, Some(4));
+    assert_eq!(resized.resources.memory_mib, Some(4096));
+    assert!(
+        resized
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("OOM") || w.contains("memory")),
+        "resize on unattended-exited Sandbox must preserve sticky OOM warning: {:?}",
+        resized.labels
+    );
+
+    // 2. Unattended exit observed directly by `start_sandbox` whose launch fails
+    //    (expired/missing image) must heal the dead catalog record from `running` to
+    //    `stopped` with the sticky unattended-exit warning so catalog stays consistent.
+    let sb_start_fail = prov
+        .create_sandbox(&make_req("cccc3333dddd4444"))
+        .await
+        .unwrap();
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g
+            .sandboxes
+            .values_mut()
+            .find(|s| s.name == sb_start_fail.id.0 && s.running)
+            .unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_PREEMPTED;
+    }
+    let saved_img = server.state.lock().unwrap().images.remove(&base.id.0);
+    let start_err = prov.start_sandbox(&sb_start_fail.id).await.unwrap_err();
+    assert!(
+        start_err.to_string().contains("offrig sandbox reset"),
+        "expected reset hint: {start_err}"
+    );
+    // Inspect persisted catalog JSON directly (before calling list_sandboxes!) to prove
+    // `start_sandbox` itself healed the catalog instead of leaving `state: "running"`.
+    {
+        let g = server.state.lock().unwrap();
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb_start_fail.id.0))
+            .expect("catalog file exists");
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            json["state"], "stopped",
+            "failed start after unattended exit must heal catalog to stopped: {json}"
+        );
+        assert!(
+            json["modal_sandbox_id"].is_null(),
+            "dead modal_sandbox_id must be cleared: {json}"
+        );
+        assert!(
+            json["last_stop_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("preempted")),
+            "expected preempted sticky warning: {json}"
+        );
+    }
+    if let Some(status) = saved_img {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .images
+            .insert(base.id.0, status);
+    }
+
+    // 3. Explicit `stop_sandbox` on an unattended-exited Sandbox reconciles idempotently.
+    prov.start_sandbox(&sb_start_fail.id).await.unwrap();
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g
+            .sandboxes
+            .values_mut()
+            .find(|s| s.name == sb_start_fail.id.0 && s.running)
+            .unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_TIMEOUT;
+    }
+    prov.stop_sandbox(&sb_start_fail.id).await.unwrap();
+    let listed = prov
+        .list_sandboxes(&SandboxFilter {
+            worktree_hash: Some("cccc3333dddd4444".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, SandboxState::Stopped);
+    assert!(
+        listed[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("24-hour")),
+        "expected 24-hour timeout sticky warning: {:?}",
+        listed[0].labels
+    );
+
+    // 4. `delete_sandbox` cleans up unattended-exited catalog record cleanly.
+    prov.delete_sandbox(&sb_resize.id).await.unwrap();
+    prov.delete_sandbox(&sb_start_fail.id).await.unwrap();
+    assert!(
+        prov.list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn modal_cold_never_bootstrapped_stop_and_idle_stop_skip_scan_and_snapshot() {
+    let tmp = TempDir::new("cold-stop");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-cold", "as-cold").await;
+    // Cold bootstrap enabled: fresh Sandboxes start unbootstrapped (no exec-supervisor.sh).
+    server.state.lock().unwrap().cold_bootstrap_enabled = true;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "c111222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "cold111122223333".into(),
+            worktree_path: "/repo/cold-wt".into(),
+            repo_id: "github-acme-cold".into(),
+            repo_slug: "acme-cold".into(),
+            lock_hash: "lockcold11112222".into(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: false,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // Even with a simulated secret leak configured, cold-never-bootstrapped automated idle
+    // stop must skip both secret-scan and snapshot, terminate cleanly, and emit NO warning.
+    server.state.lock().unwrap().secret_scan_leak = Some(".env.should_not_scan".into());
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.secret_scan_calls, 0,
+            "cold idle stop must skip secret-scan"
+        );
+        assert!(
+            g.snapshot_requests.is_empty(),
+            "cold idle stop must skip snapshot"
+        );
+    }
+    let after_idle = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_idle[0].state, SandboxState::Stopped);
+    assert!(
+        !after_idle[0].labels.contains_key(LBL_LAST_STOP_WARNING),
+        "cold stop must not record a sticky warning: {:?}",
+        after_idle[0].labels
+    );
+
+    // Restart -> still cold-never-bootstrapped -> explicit `stop_sandbox` also skips scan/snapshot.
+    prov.start_sandbox(&sb.id).await.unwrap();
+    prov.stop_sandbox(&sb.id).await.unwrap();
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.secret_scan_calls, 0,
+            "cold explicit stop must skip secret-scan"
+        );
+        assert!(
+            g.snapshot_requests.is_empty(),
+            "cold explicit stop must skip snapshot"
+        );
+    }
+
+    // Restart -> perform cold Worker/supervisor bootstrap handoff via `open_worker_stream` ->
+    // now stop MUST run secret-scan (blocking fail-closed on leak) and snapshot when clean!
+    prov.start_sandbox(&sb.id).await.unwrap();
+    let stream = prov.open_worker_stream(&sb.id).await.unwrap();
+    drop(stream);
+
+    let leak_err = prov.stop_sandbox(&sb.id).await.unwrap_err();
+    assert!(
+        leak_err.to_string().contains("SecretScan"),
+        "post-bootstrap stop must run secret-scan: {leak_err}"
+    );
+    assert!(server.state.lock().unwrap().secret_scan_calls >= 1);
+
+    server.state.lock().unwrap().secret_scan_leak = None;
+    prov.stop_sandbox(&sb.id).await.unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().snapshot_requests.len(),
+        1,
+        "post-bootstrap clean stop must capture Layer-2 snapshot"
+    );
+}
+
+#[tokio::test]
+async fn modal_mid_snapshot_activity_abort_and_idle_snapshot_failure_bounds_billing() {
+    let tmp = TempDir::new("idle-snapshot-fail");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-midsnap", "as-midsnap").await;
+    server.state.lock().unwrap().cold_bootstrap_enabled = false;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "m111222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "mid1111222233334".into(),
+            worktree_path: "/repo/mid-wt".into(),
+            repo_id: "github-acme-mid".into(),
+            repo_slug: "acme-mid".into(),
+            lock_hash: "lockmid111122223".into(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: false,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Mid-snapshot supervisor restart (`started_marker_ns` changed during snapshot)
+    //    must discard the newly captured image and leave the Sandbox running!
+    server.state.lock().unwrap().simulate_mid_snapshot_restart = true;
+    let imgs_before = server.state.lock().unwrap().images.len();
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().images.len(),
+        imgs_before,
+        "discarded mid-snapshot image must be deleted on supervisor restart"
+    );
+    assert_eq!(
+        prov.list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()[0]
+            .state,
+        SandboxState::Running
+    );
+    server.state.lock().unwrap().simulate_mid_snapshot_restart = false;
+
+    // 2. Active holds (`active_runs > 0`) before snapshot abort automated idle stop cleanly
+    //    without even running secret-scan or snapshot.
+    server.state.lock().unwrap().simulate_active_holds = 1;
+    let scans_before = server.state.lock().unwrap().secret_scan_calls;
+    let snaps_before = server.state.lock().unwrap().snapshot_requests.len();
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    assert_eq!(server.state.lock().unwrap().secret_scan_calls, scans_before);
+    assert_eq!(
+        server.state.lock().unwrap().snapshot_requests.len(),
+        snaps_before
+    );
+    server.state.lock().unwrap().simulate_active_holds = 0;
+
+    // 3. Snapshot capture failure on EXPLICIT stop fails closed and keeps Sandbox running!
+    server.state.lock().unwrap().fail_snapshot_filesystem_once = true;
+    let explicit_err = prov.stop_sandbox(&sb.id).await.unwrap_err();
+    assert!(
+        explicit_err.to_string().contains("TaskSnapshotFilesystem"),
+        "expected snapshot error on explicit stop: {explicit_err}"
+    );
+    assert_eq!(
+        prov.list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()[0]
+            .state,
+        SandboxState::Running,
+        "explicit stop must keep Sandbox running when snapshot fails"
+    );
+
+    // 4. Snapshot capture failure on AUTOMATED IDLE stop fails closed on snapshot capture,
+    //    records sticky `dev.offrig.last_stop_warning`, and STILL terminates compute!
+    server.state.lock().unwrap().fail_snapshot_filesystem_once = true;
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    let after_idle_fail = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        after_idle_fail[0].state,
+        SandboxState::Stopped,
+        "automated idle stop must terminate compute on snapshot failure to bound billing"
+    );
+    assert!(
+        after_idle_fail[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("snapshot") && w.contains("bound billing")),
+        "expected sticky stop warning on idle snapshot failure: {:?}",
+        after_idle_fail[0].labels
+    );
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .values()
+            .all(|s| !s.running),
+        "no running Modal Sandbox may remain after idle stop snapshot failure"
+    );
+}
+
+#[tokio::test]
+async fn modal_mid_flight_failures_and_live_resize_execute_deterministic_rollback() {
+    let tmp = TempDir::new("rollback");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-rb", "as-rb").await;
+    server.state.lock().unwrap().cold_bootstrap_enabled = false;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "r111222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let create_req = CreateSandboxReq {
+        kind: SandboxKind::Sandbox,
+        snapshot: base.clone(),
+        worktree_hash: "rb11112222333344".into(),
+        worktree_path: "/repo/rb-wt".into(),
+        repo_id: "github-acme-rb".into(),
+        repo_slug: "acme-rb".into(),
+        lock_hash: "lockrb1111222233".into(),
+        resources: ResourceSpec {
+            cpu: Some(2),
+            memory_mib: Some(2048),
+            disk_mib: None,
+        },
+        docker_mode: DockerMode::Off,
+        allow_host_docker: false,
+        quiet_warnings: false,
+        runtime_policy: None,
+    };
+
+    // 1. Post-create `SandboxWaitUntilReady` failure inside `launch_modal_sandbox`
+    //    must terminate the newly created Modal Sandbox (zero running orphans).
+    server.state.lock().unwrap().fail_wait_until_ready_once = true;
+    assert!(prov.create_sandbox(&create_req).await.is_err());
+    {
+        let g = server.state.lock().unwrap();
+        assert!(
+            g.sandboxes.values().all(|s| !s.running),
+            "post-create SandboxWaitUntilReady failure must not leave an orphaned running Sandbox"
+        );
+        assert!(
+            g.volume_files.is_empty(),
+            "failed create must not persist catalog record"
+        );
+    }
+
+    // 2. `create_sandbox` Volume catalog write failure terminates newly created Sandbox.
+    server.state.lock().unwrap().fail_volume_put_once = true;
+    assert!(prov.create_sandbox(&create_req).await.is_err());
+    {
+        let g = server.state.lock().unwrap();
+        assert!(
+            g.sandboxes.values().all(|s| !s.running),
+            "create_sandbox catalog PUT failure must terminate newly created Sandbox"
+        );
+        assert!(g.volume_files.is_empty());
+    }
+
+    // Create cleanly now (cpu=2, memory_mib=2048).
+    let sb = prov.create_sandbox(&create_req).await.unwrap();
+    let initial_modal_id = sb.labels["dev.offrig.modal.sandbox_id"].clone();
+
+    // 3. `stop_sandbox` `SandboxTerminate` failure after catalog write rolls back catalog
+    //    to `running` pointing to the still-running Sandbox and cleans up the uncommitted
+    //    Layer-2 snapshot image!
+    let imgs_before_failed_stop = server.state.lock().unwrap().images.len();
+    server.state.lock().unwrap().fail_sandbox_terminate_once = true;
+    assert!(prov.stop_sandbox(&sb.id).await.is_err());
+    {
+        let g = server.state.lock().unwrap();
+        assert!(
+            g.sandboxes[&initial_modal_id].running,
+            "Sandbox must still be running after failed terminate"
+        );
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb.id.0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            json["state"], "running",
+            "failed SandboxTerminate must roll back catalog to running: {json}"
+        );
+        assert_eq!(
+            json["modal_sandbox_id"].as_str(),
+            Some(initial_modal_id.as_str()),
+            "failed SandboxTerminate must restore modal_sandbox_id: {json}"
+        );
+        assert_eq!(
+            g.images.len(),
+            imgs_before_failed_stop,
+            "uncommitted Layer-2 snapshot from rolled-back stop must be deleted"
+        );
+    }
+
+    // 4. Clean stop + `start_sandbox` catalog PUT failure terminates newly launched Sandbox
+    //    and leaves catalog cleanly `stopped`.
+    prov.stop_sandbox(&sb.id).await.unwrap();
+    server.state.lock().unwrap().fail_volume_put_once = true;
+    assert!(prov.start_sandbox(&sb.id).await.is_err());
+    {
+        let g = server.state.lock().unwrap();
+        assert!(
+            g.sandboxes.values().all(|s| !s.running),
+            "start_sandbox catalog PUT failure must terminate newly created Sandbox"
+        );
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb.id.0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(json["state"], "stopped");
+        assert!(json["modal_sandbox_id"].is_null());
+    }
+
+    // Start cleanly so Sandbox is running with cpu=2, memory_mib=2048.
+    prov.start_sandbox(&sb.id).await.unwrap();
+
+    // 5. Live `resize_sandbox` rollback when launching with new resources (`cpu=8` -> 8000 mCPU)
+    //    fails: MUST relaunch Sandbox with previous resources (`cpu=2, memory_mib=2048`) from the
+    //    captured Layer-2 snapshot and keep catalog + live compute consistent!
+    server.state.lock().unwrap().fail_v2_create_on_milli_cpu = Some(8000);
+    let resize_err = prov
+        .resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: Some(8),
+                memory_mib: Some(8192),
+                disk_mib: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        resize_err.to_string().contains("rolled back"),
+        "expected rollback diagnostic in error: {resize_err}"
+    );
+    server.state.lock().unwrap().fail_v2_create_on_milli_cpu = None;
+
+    let after_rollback = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_rollback.len(), 1);
+    assert_eq!(
+        after_rollback[0].state,
+        SandboxState::Running,
+        "live resize rollback must restore running Sandbox"
+    );
+    assert_eq!(
+        after_rollback[0].resources.cpu,
+        Some(2),
+        "live resize rollback must preserve previous CPU"
+    );
+    assert_eq!(
+        after_rollback[0].resources.memory_mib,
+        Some(2048),
+        "live resize rollback must preserve previous memory_mib"
+    );
+    {
+        let g = server.state.lock().unwrap();
+        let running_sbs: Vec<_> = g.sandboxes.values().filter(|s| s.running).collect();
+        assert_eq!(
+            running_sbs.len(),
+            1,
+            "exactly 1 live Sandbox must exist after resize rollback"
+        );
+        assert_eq!(running_sbs[0].milli_cpu, 2000);
+        assert_eq!(running_sbs[0].memory_mb, 2048);
+    }
+
+    // 6. Live `resize_sandbox` snapshot failure fails closed keeping original Sandbox running.
+    server.state.lock().unwrap().fail_snapshot_filesystem_once = true;
+    let pre_resize_id = after_rollback[0].labels["dev.offrig.modal.sandbox_id"].clone();
+    assert!(
+        prov.resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: Some(4),
+                memory_mib: Some(4096),
+                disk_mib: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+    let after_snap_fail = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_snap_fail[0].state, SandboxState::Running);
+    assert_eq!(
+        after_snap_fail[0].labels["dev.offrig.modal.sandbox_id"], pre_resize_id,
+        "snapshot failure during live resize must leave original Sandbox running untouched"
+    );
+    assert_eq!(after_snap_fail[0].resources.cpu, Some(2));
+
+    // 7. Live `resize_sandbox` post-launch catalog PUT failure (armed to trigger right after
+    //    the resized `SandboxCreateV2` succeeds) must terminate the newly launched resized
+    //    Sandbox (zero running orphans) and leave catalog cleanly `stopped` with previous
+    //    resources (`cpu=2, memory_mib=2048`) and the freshly captured Layer-2 snapshot intact!
+    let pre_put_fail_img = after_snap_fail[0].image_id.clone().unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .arm_volume_put_failure_on_next_v2_create = true;
+    assert!(
+        prov.resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: Some(4),
+                memory_mib: Some(4096),
+                disk_mib: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+    {
+        let g = server.state.lock().unwrap();
+        assert!(
+            g.sandboxes.values().all(|s| !s.running),
+            "post-launch resize catalog PUT failure must terminate newly launched resized Sandbox"
+        );
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb.id.0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(json["state"], "stopped");
+        assert!(json["modal_sandbox_id"].is_null());
+        assert_eq!(
+            json["resources"]["cpu"], 2,
+            "failed resize catalog commit must keep previous CPU in stopped catalog: {json}"
+        );
+        assert_eq!(
+            json["resources"]["memory_mib"], 2048,
+            "failed resize catalog commit must keep previous memory_mib in stopped catalog: {json}"
+        );
+        assert_ne!(
+            json["latest_image_id"].as_str(),
+            Some(pre_put_fail_img.as_str()),
+            "freshly captured Layer-2 snapshot from pre-resize stop must be preserved: {json}"
+        );
+    }
+
+    // 8. Supervisor unreachable on running Sandbox: explicit stop fails closed keeping Sandbox
+    //    alive, while automated idle stop records sticky warning and terminates to bound billing.
+    prov.start_sandbox(&sb.id).await.unwrap();
+    server.state.lock().unwrap().simulate_supervisor_unreachable = true;
+    assert!(prov.stop_sandbox(&sb.id).await.is_err());
+    assert_eq!(
+        prov.list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()[0]
+            .state,
+        SandboxState::Running,
+        "explicit stop must keep Sandbox running when supervisor is unreachable"
+    );
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    server.state.lock().unwrap().simulate_supervisor_unreachable = false;
+    let after_sup_unreach = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_sup_unreach[0].state, SandboxState::Stopped);
+    assert!(
+        after_sup_unreach[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("supervisor") && w.contains("bound billing")),
+        "expected sticky supervisor-unreachable warning: {:?}",
+        after_sup_unreach[0].labels
+    );
+}
+
+#[tokio::test]
+async fn modal_idle_post_snapshot_probe_failure_and_tcr_attach_failure_fail_closed_and_bound_billing()
+ {
+    let tmp = TempDir::new("idle-failclosed");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-fc", "as-fc").await;
+    server.state.lock().unwrap().cold_bootstrap_enabled = false;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf.clone());
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "fc11222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "fc11112222333344".into(),
+            worktree_path: "/repo/fc-wt".into(),
+            repo_id: "github-acme-fc".into(),
+            repo_slug: "acme-fc".into(),
+            lock_hash: "lockfc1111222233".into(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: false,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // Establish a clean Layer-2 restore image first via an explicit stop + restart.
+    prov.stop_sandbox(&sb.id).await.unwrap();
+    let prior_layer2_img = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap()[0]
+        .image_id
+        .clone()
+        .unwrap();
+    prov.start_sandbox(&sb.id).await.unwrap();
+
+    // 1a. Post-snapshot probe returns `SupervisorUnreachable` on automated idle stop:
+    //     MUST discard/delete the unverified snapshot image, preserve `prior_layer2_img`,
+    //     write sticky `dev.offrig.last_stop_warning`, and terminate compute to bound billing!
+    server
+        .state
+        .lock()
+        .unwrap()
+        .simulate_post_snapshot_probe_unreachable = true;
+    let imgs_before = server.state.lock().unwrap().images.len();
+    let snaps_before = server.state.lock().unwrap().snapshot_requests.len();
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .simulate_post_snapshot_probe_unreachable = false;
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.snapshot_requests.len(),
+            snaps_before + 1,
+            "snapshot must have been taken before post-snapshot re-check failed"
+        );
+        assert_eq!(
+            g.images.len(),
+            imgs_before,
+            "unverified post-snapshot image must be deleted"
+        );
+        assert!(
+            g.images.contains_key(&prior_layer2_img),
+            "prior Layer-2 restore handle must be preserved"
+        );
+        assert!(
+            g.sandboxes.values().all(|s| !s.running),
+            "compute must be terminated to bound billing"
+        );
+    }
+    let after_unreach = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_unreach[0].state, SandboxState::Stopped);
+    assert_eq!(
+        after_unreach[0].image_id.as_deref(),
+        Some(prior_layer2_img.as_str()),
+        "catalog must keep prior Layer-2 restore handle when post-snapshot probe is unreachable"
+    );
+    assert!(
+        after_unreach[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("post-snapshot") && w.contains("bound billing")),
+        "expected post-snapshot verification warning: {:?}",
+        after_unreach[0].labels
+    );
+
+    // 1b. Post-snapshot probe returns gRPC transport `Err` on automated idle stop:
+    //     same fail-closed + billing-bound behavior!
+    prov.start_sandbox(&sb.id).await.unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .simulate_post_snapshot_probe_rpc_err = true;
+    let imgs_before = server.state.lock().unwrap().images.len();
+    let snaps_before = server.state.lock().unwrap().snapshot_requests.len();
+    prov.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .simulate_post_snapshot_probe_rpc_err = false;
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(g.snapshot_requests.len(), snaps_before + 1);
+        assert_eq!(
+            g.images.len(),
+            imgs_before,
+            "unverified post-snapshot image must be deleted on probe Err"
+        );
+        assert!(g.sandboxes.values().all(|s| !s.running));
+    }
+    let after_rpc_err = prov
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_rpc_err[0].state, SandboxState::Stopped);
+    assert_eq!(
+        after_rpc_err[0].image_id.as_deref(),
+        Some(prior_layer2_img.as_str())
+    );
+    assert!(
+        after_rpc_err[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("post-snapshot") && w.contains("bound billing")),
+        "expected post-snapshot probe Err warning: {:?}",
+        after_rpc_err[0].labels
+    );
+
+    // 2. TCR attach (`ensure_live_session_for_record`) failure from a fresh provider with cold
+    //    `live_cache`: explicit stop fails closed keeping Sandbox alive, while automated idle
+    //    stop skips snapshot, records sticky warning, and terminates compute to bound billing!
+    prov.start_sandbox(&sb.id).await.unwrap();
+    let prov_cold = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+    server.state.lock().unwrap().fail_get_command_router_access = true;
+
+    let explicit_attach_err = prov_cold.stop_sandbox(&sb.id).await.unwrap_err();
+    assert!(
+        explicit_attach_err
+            .to_string()
+            .contains("get_command_router_access"),
+        "explicit stop must propagate TCR attach error: {explicit_attach_err}"
+    );
+    assert_eq!(
+        prov_cold
+            .list_sandboxes(&SandboxFilter::default())
+            .await
+            .unwrap()[0]
+            .state,
+        SandboxState::Running,
+        "explicit stop must keep Sandbox running when TCR attach fails"
+    );
+
+    let snaps_before = server.state.lock().unwrap().snapshot_requests.len();
+    prov_cold.stop_sandbox_on_idle(&sb.id).await.unwrap();
+    server.state.lock().unwrap().fail_get_command_router_access = false;
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.snapshot_requests.len(),
+            snaps_before,
+            "automated idle stop must skip snapshot when TCR attach fails"
+        );
+        assert!(
+            g.sandboxes.values().all(|s| !s.running),
+            "automated idle stop must terminate compute when TCR attach fails"
+        );
+    }
+    let after_attach_fail = prov_cold
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(after_attach_fail[0].state, SandboxState::Stopped);
+    assert!(
+        after_attach_fail[0]
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("supervisor") && w.contains("bound billing")),
+        "expected sticky warning after idle TCR attach failure: {:?}",
+        after_attach_fail[0].labels
+    );
+}
+
+#[tokio::test]
+async fn modal_live_resize_mid_stop_unattended_exit_and_stream_or_capture_reconcile_catalog() {
+    let tmp = TempDir::new("resize-and-drift");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-rd", "as-rd").await;
+    server.state.lock().unwrap().cold_bootstrap_enabled = false;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf.clone());
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "rd11222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base.clone(),
+            worktree_hash: "rd11112222333344".into(),
+            worktree_path: "/repo/rd-wt".into(),
+            repo_id: "github-acme-rd".into(),
+            repo_slug: "acme-rd".into(),
+            lock_hash: "lockrd1111222233".into(),
+            resources: ResourceSpec {
+                cpu: Some(2),
+                memory_mib: Some(2048),
+                disk_mib: None,
+            },
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: false,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Live `resize_sandbox` encountering `UnattendedExit` mid-stop (between initial
+    //    `reconcile_sandbox` and `probe_supervisor_for_stop` inside `stop_sandbox_inner`):
+    //    MUST NOT launch a new resized Sandbox, MUST preserve the unattended-exit sticky
+    //    warning, and MUST persist the updated resources on the stopped catalog record!
+    let creates_before = server.state.lock().unwrap().v2_creates.len();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .kill_sandbox_unattended_on_next_probe = Some(proto::TERMINATION_REASON_MEMORY_LIMIT);
+    let resized = prov
+        .resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: Some(4),
+                memory_mib: Some(4096),
+                disk_mib: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resized.state,
+        SandboxState::Stopped,
+        "mid-resize UnattendedExit must leave Sandbox Stopped, not launch a resized one"
+    );
+    assert_eq!(resized.resources.cpu, Some(4));
+    assert_eq!(resized.resources.memory_mib, Some(4096));
+    assert!(
+        resized
+            .labels
+            .get(LBL_LAST_STOP_WARNING)
+            .is_some_and(|w| w.contains("memory limit") || w.contains("OOM")),
+        "mid-resize UnattendedExit must preserve sticky OOM warning: {:?}",
+        resized.labels
+    );
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.v2_creates.len(),
+            creates_before,
+            "mid-resize UnattendedExit must NOT launch a new resized Sandbox"
+        );
+        assert!(g.sandboxes.values().all(|s| !s.running));
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb.id.0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(json["state"], "stopped");
+        assert!(json["modal_sandbox_id"].is_null());
+        assert_eq!(json["resources"]["cpu"], 4);
+        assert_eq!(json["resources"]["memory_mib"], 4096);
+        assert!(
+            json["last_stop_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("memory limit") || w.contains("OOM")),
+            "catalog must retain unattended-exit warning: {json}"
+        );
+    }
+
+    // 2. `open_worker_stream` encountering unattended-exit drift (warm `live_cache`) MUST
+    //    persist `Stopped` + cleared `modal_sandbox_id` + sticky warning to the Volume catalog
+    //    BEFORE returning the `(now 'stopped')` error!
+    prov.start_sandbox(&sb.id).await.unwrap();
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g.sandboxes.values_mut().find(|s| s.running).unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_IDLE_TIMEOUT;
+    }
+    let stream_err = match prov.open_worker_stream(&sb.id).await {
+        Ok(_) => panic!("expected open_worker_stream to fail on unattended exit"),
+        Err(err) => err,
+    };
+    assert!(
+        stream_err.to_string().contains("terminated unattended")
+            && stream_err.to_string().contains("now `stopped`"),
+        "unexpected open_worker_stream error: {stream_err}"
+    );
+    {
+        let g = server.state.lock().unwrap();
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb.id.0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            json["state"], "stopped",
+            "open_worker_stream must persist Stopped to Volume catalog on unattended exit: {json}"
+        );
+        assert!(json["modal_sandbox_id"].is_null());
+        assert!(
+            json["last_stop_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("idle_timeout")),
+            "open_worker_stream must persist unattended-exit warning: {json}"
+        );
+    }
+
+    // 3. `capture_snapshot` encountering unattended-exit drift (both warm cache and cold cache
+    //    via a separate provider) MUST persist `Stopped` + sticky warning to the Volume catalog
+    //    BEFORE returning the `(now 'stopped')` error!
+    prov.start_sandbox(&sb.id).await.unwrap();
+    {
+        let mut g = server.state.lock().unwrap();
+        let live = g.sandboxes.values_mut().find(|s| s.running).unwrap();
+        live.running = false;
+        live.termination_reason = proto::TERMINATION_REASON_PREEMPTED;
+    }
+    let prov_cold = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+    let snap_meta = SnapshotMeta {
+        kind: SnapshotKind::Saved,
+        name: Some("unattended-check".into()),
+        env_hash: base.env_hash.clone(),
+        lock_hash: Some("lockrd1111222233".into()),
+        repo: Some("github-acme-rd".into()),
+        arch: TargetArch::X86_64,
+        source_sandbox: Some(sb.id.0.clone()),
+    };
+    let capture_err = prov_cold
+        .capture_snapshot(&sb.id, &snap_meta)
+        .await
+        .unwrap_err();
+    assert!(
+        capture_err.to_string().contains("terminated unattended")
+            && capture_err.to_string().contains("now `stopped`"),
+        "unexpected capture_snapshot error: {capture_err}"
+    );
+    {
+        let g = server.state.lock().unwrap();
+        let raw = g
+            .volume_files
+            .get(&format!("sandboxes/{}.json", sb.id.0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            json["state"], "stopped",
+            "capture_snapshot must persist Stopped to Volume catalog on unattended exit: {json}"
+        );
+        assert!(json["modal_sandbox_id"].is_null());
+        assert!(
+            json["last_stop_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("preempted")),
+            "capture_snapshot must persist unattended-exit warning: {json}"
+        );
+    }
 }
