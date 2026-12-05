@@ -50,6 +50,38 @@ assert.ok(
   indexHtml.includes("Offload compute."),
   "Landing page hero must include primary headline",
 );
+const agentTabMatch = indexHtml.match(/<button\b[^>]*\bid="tab-agent"[^>]*>/);
+assert.ok(agentTabMatch, "Landing page hero must include #tab-agent button");
+assert.ok(
+  agentTabMatch[0].includes('aria-selected="true"') &&
+    agentTabMatch[0].includes('data-method="agent"') &&
+    agentTabMatch[0].includes('data-mode="prompt"'),
+  "Landing page hero must make Agent prompt the default selected install tab",
+);
+const installPanelMatch = indexHtml.match(/<div\b[^>]*\bid="install-panel"[^>]*>/);
+assert.ok(installPanelMatch, "Landing page hero must include #install-panel");
+assert.ok(
+  installPanelMatch[0].includes('aria-labelledby="tab-agent"') &&
+    installPanelMatch[0].includes('data-mode="prompt"'),
+  "Landing page hero #install-panel must default to prompt mode linked to #tab-agent",
+);
+const tabAgentPos = indexHtml.indexOf('id="tab-agent"');
+const tabCurlPos = indexHtml.indexOf('id="tab-curl"');
+const tabHomebrewPos = indexHtml.indexOf('id="tab-homebrew"');
+const tabCargoPos = indexHtml.indexOf('id="tab-cargo"');
+assert.ok(
+  tabAgentPos > 0 &&
+    tabAgentPos < tabCurlPos &&
+    tabCurlPos < tabHomebrewPos &&
+    tabHomebrewPos < tabCargoPos,
+  "Landing page hero tabs must order Agent prompt first ahead of install.sh, Homebrew, and Cargo",
+);
+assert.ok(
+  indexHtml.includes("https://offrig.dev/llms.txt") &&
+    indexHtml.includes("brew install spiritledsoftware/tap/offrig") &&
+    indexHtml.includes("cargo install --locked offrig"),
+  "Landing page hero must include the agent setup prompt plus Homebrew and Cargo install commands",
+);
 const indexText = indexHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 assert.ok(
   !/\b\d+\s+providers?\b/i.test(indexText),

@@ -162,8 +162,8 @@ This system is **strictly flat**. Depth is conveyed through material contrast (g
 ## Components
 
 ### Install Command Switcher
-- **Character:** Tactile single-line CLI control anchored directly under the hero headline.
-- **Structure:** Minimal text tabs (`install.sh` default, `Homebrew`, `Cargo`) with a `2px` bottom rule under the active tab, paired with a `6px`-rounded bordered `JetBrains Mono` command box (word-wrapped on narrow mobile screens so full commands stay readable without clipping) and inline copy icon button that flips to cobalt with a check state for `1.6s`.
+- **Character:** Tactile copyable setup control anchored directly under the hero headline.
+- **Structure:** Minimal text tabs (`Agent prompt` first and default, followed by `install.sh`, `Homebrew`, `Cargo`) with a `2px` bottom rule under the active tab, paired with a `6px`-rounded bordered panel (`Miranda Sans` prompt text with inline `JetBrains Mono` pills and a `"Paste into your coding agent"` hint when `Agent prompt` is selected; single-line `JetBrains Mono` command box for CLI tabs, word-wrapped on narrow mobile screens) and an inline copy icon button that flips to cobalt with a check state for `1.6s`.
 
 ### Provider Registry Table
 - **Character:** Scannable architectural ledger rather than equal-size feature cards.
