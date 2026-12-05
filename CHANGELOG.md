@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/spiritledsoftware/offrig/compare/v0.7.1...v0.8.0) (2026-12-05)
+
+
+### Features
+
+* **cloudflare:** model explicit SandboxDO role and lifecycle state machine ([#93](https://github.com/spiritledsoftware/offrig/issues/93)) ([7bff038](https://github.com/spiritledsoftware/offrig/commit/7bff03843c35e80ad4df08690fb6acc3e5b686cc))
+
+
+### Bug Fixes
+
+* **offrigd:** add explicit Hold-cap grace and DinD restart state machines ([#89](https://github.com/spiritledsoftware/offrig/issues/89)) ([0d47224](https://github.com/spiritledsoftware/offrig/commit/0d4722470fea33afb9309f1ec7d1a349dc20e93f))
+* **telemetry:** add lock-safe spool draining and explicit per-sink backoff state ([#88](https://github.com/spiritledsoftware/offrig/issues/88)) ([#95](https://github.com/spiritledsoftware/offrig/issues/95)) ([f3da55b](https://github.com/spiritledsoftware/offrig/commit/f3da55bf31aa1dff9c1eb378eaaefc6f1d44a35d))
+
 ## [0.7.1](https://github.com/spiritledsoftware/offrig/compare/v0.7.0...v0.7.1) (2026-12-04)
 
 
