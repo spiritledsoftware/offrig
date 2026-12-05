@@ -1525,7 +1525,6 @@ enum AcquiredSandbox {
         needs_incremental_deps: bool,
     },
     IsolatedEphemeral {
-        sandbox_id: SandboxId,
         sandbox: SandboxInfo,
         needs_incremental_deps: bool,
     },
@@ -1540,9 +1539,7 @@ enum IncrementalDepsDecision {
 
 impl AcquiredSandbox {
     fn isolated(sandbox: SandboxInfo, needs_incremental_deps: bool) -> Self {
-        let sandbox_id = sandbox.id.clone();
         Self::IsolatedEphemeral {
-            sandbox_id,
             sandbox,
             needs_incremental_deps,
         }
@@ -1557,10 +1554,7 @@ impl AcquiredSandbox {
     }
 
     fn sandbox_id(&self) -> &SandboxId {
-        match self {
-            Self::ReusedPersistent { sandbox } | Self::NewPersistent { sandbox, .. } => &sandbox.id,
-            Self::IsolatedEphemeral { sandbox_id, .. } => sandbox_id,
-        }
+        &self.sandbox().id
     }
 
     fn is_ephemeral(&self) -> bool {
@@ -1607,10 +1601,10 @@ impl AcquiredSandbox {
     async fn cleanup_ephemeral(self, provider: &dyn Provider) {
         match self {
             Self::ReusedPersistent { .. } | Self::NewPersistent { .. } => {}
-            Self::IsolatedEphemeral { sandbox_id, .. } => {
+            Self::IsolatedEphemeral { sandbox, .. } => {
                 let _ = tokio::time::timeout(
                     ISOLATED_CLEANUP_TIMEOUT,
-                    provider.delete_sandbox(&sandbox_id),
+                    provider.delete_sandbox(&sandbox.id),
                 )
                 .await;
             }
@@ -2867,8 +2861,11 @@ async fn perform_pre_run_setup(
 
     let sync_stats = match first_attempt {
         Ok(stats) => stats,
-        Err(err) if was_reused && is_reconnectable_transport_error(&err) => {
-            if let Some(ref s) = slot {
+        Err(err) => {
+            if was_reused
+                && is_reconnectable_transport_error(&err)
+                && let Some(ref s) = slot
+            {
                 session = run_phase_with_heartbeat(
                     &mut ExecutionProgressSink(sink),
                     ProgressPhase::BootstrapWorker,
@@ -2894,15 +2891,11 @@ async fn perform_pre_run_setup(
                 )
                 .await?
             } else {
-                let _ = session.shutdown().await;
+                if slot.is_none() {
+                    let _ = session.shutdown().await;
+                }
                 return Err(err);
             }
-        }
-        Err(err) => {
-            if slot.is_none() {
-                let _ = session.shutdown().await;
-            }
-            return Err(err);
         }
     };
 
@@ -4858,6 +4851,8 @@ mod tests {
     struct LifecycleWorkerHandler {
         behavior: MockRunBehavior,
         recorder: Arc<LifecycleRecorder>,
+        fail_configure_runtime: bool,
+        fail_writeback_plan: bool,
     }
 
     impl offrig_protocol::WorkerHandler for LifecycleWorkerHandler {
@@ -4884,7 +4879,17 @@ mod tests {
                     + '_,
             >,
         > {
-            Box::pin(async { Ok(()) })
+            let fail = self.fail_configure_runtime;
+            Box::pin(async move {
+                if fail {
+                    Err(offrig_protocol::ErrorFrame::new(
+                        offrig_protocol::ErrorCode::Internal,
+                        "configure_runtime failed in test",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
         }
 
         fn handle_reverse_forward_bind(
@@ -4931,10 +4936,18 @@ mod tests {
             >,
         > {
             self.recorder.record("writeback_plan");
-            Box::pin(async {
-                Ok(offrig_protocol::WritebackPlanResponse {
-                    changes: Vec::new(),
-                })
+            let fail = self.fail_writeback_plan;
+            Box::pin(async move {
+                if fail {
+                    Err(offrig_protocol::ErrorFrame::new(
+                        offrig_protocol::ErrorCode::Internal,
+                        "writeback plan failed in test",
+                    ))
+                } else {
+                    Ok(offrig_protocol::WritebackPlanResponse {
+                        changes: Vec::new(),
+                    })
+                }
             })
         }
 
@@ -5024,6 +5037,8 @@ mod tests {
         behavior: MockRunBehavior,
         recorder: Arc<LifecycleRecorder>,
         fail_start_sandbox: bool,
+        fail_configure_runtime: bool,
+        fail_writeback_plan: bool,
         deleted_sandboxes: std::sync::Mutex<Vec<SandboxId>>,
     }
 
@@ -5043,6 +5058,8 @@ mod tests {
                 behavior,
                 recorder,
                 fail_start_sandbox: false,
+                fail_configure_runtime: false,
+                fail_writeback_plan: false,
                 deleted_sandboxes: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -5164,6 +5181,8 @@ mod tests {
             let handler = Arc::new(LifecycleWorkerHandler {
                 behavior: self.behavior.clone(),
                 recorder: Arc::clone(&self.recorder),
+                fail_configure_runtime: self.fail_configure_runtime,
+                fail_writeback_plan: self.fail_writeback_plan,
             });
             tokio::spawn(async move {
                 let _ = offrig_protocol::WorkerServer::serve(
@@ -5909,5 +5928,82 @@ mod tests {
         pool.invalidate_sandbox("local", Some("sb-persist"), None)
             .await;
         recorder.wait_session_closed().await;
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_writeback_and_pre_run_setup_errors_shut_down_unpooled_session() {
+        // 1. Write-back failure after normal completion still shuts down unpooled session cleanly.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
+            let recorder = LifecycleRecorder::new();
+            let mut provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            provider.fail_writeback_plan = true;
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(matches!(err.error, OffrigError::Protocol(_)));
+            assert_eq!(
+                recorder.events(),
+                vec![
+                    "tunnel_acquired",
+                    "tunnel_released",
+                    "writeback_plan",
+                    "session_closed"
+                ]
+            );
+        }
+
+        // 2. Pre-run setup failure shuts down unpooled session cleanly and deletes `--isolated` Sandbox.
+        {
+            let tmp = TestTempDir::new();
+            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
+            let recorder = LifecycleRecorder::new();
+            let mut provider = LifecycleMockProvider::new(
+                &layout.worktree_hash,
+                MockRunBehavior::Complete {
+                    complete: RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    },
+                    live_oom_events: Vec::new(),
+                    stdout_chunks: Vec::new(),
+                },
+                Arc::clone(&recorder),
+            );
+            provider.fail_configure_runtime = true;
+            let (_tx, rx) = mpsc::channel(4);
+            let mut sink = RecordingSink::default();
+            let err = execute_run_core(&provider, None, req, rx, &mut sink)
+                .await
+                .unwrap_err();
+            recorder.wait_session_closed().await;
+            assert!(matches!(err.error, OffrigError::Protocol(_)));
+            assert_eq!(
+                provider.deleted(),
+                vec![SandboxId("sb-isolated".to_string())]
+            );
+            assert_eq!(recorder.events(), vec!["session_closed"]);
+        }
     }
 }
