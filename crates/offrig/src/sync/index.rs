@@ -769,6 +769,130 @@ enum SuppressedWritebackEntry {
     Deleted,
 }
 
+trait WorktreeWatcher: Send {
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()>;
+}
+
+impl WorktreeWatcher for RecommendedWatcher {
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
+        Watcher::watch(self, path, recursive_mode)
+    }
+}
+
+type WatcherFactory = Box<
+    dyn FnMut(
+            mpsc::SyncSender<notify::Result<Event>>,
+            Arc<AtomicBool>,
+        ) -> notify::Result<Box<dyn WorktreeWatcher>>
+        + Send,
+>;
+
+fn default_watcher_factory(
+    tx: mpsc::SyncSender<notify::Result<Event>>,
+    overflow: Arc<AtomicBool>,
+) -> notify::Result<Box<dyn WorktreeWatcher>> {
+    let watcher = notify::recommended_watcher(move |res| {
+        if let Err(TrySendError::Full(_)) = tx.try_send(res) {
+            overflow.store(true, Ordering::Release);
+        }
+    })?;
+    Ok(Box::new(watcher))
+}
+
+#[derive(Debug, Clone)]
+enum RescanState {
+    Clean(Arc<LocalManifest>),
+    RescanPending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DegradedWarningState {
+    Pending(String),
+    Emitted,
+}
+
+impl DegradedWarningState {
+    fn take_pending(&mut self) -> Option<String> {
+        match std::mem::replace(self, Self::Emitted) {
+            Self::Pending(warning) => Some(warning),
+            Self::Emitted => None,
+        }
+    }
+}
+
+/// Explicit operational state machine for a watched **Worktree** index.
+///
+/// Structurally enforces mode invariants at compile time:
+/// - `Uninitialized` owns no watcher handle, event channel, overflow flag, config key,
+///   cached manifest, rescan state, or degraded warning.
+/// - `Watching` always pairs its live watcher handle, bounded event channel, overflow flag,
+///   config key, and rescan state (plus per-directory watch set on non-macOS), and cannot
+///   hold a degraded warning. Within `Watching`, `RescanState::Clean` always owns a valid
+///   `Arc<LocalManifest>`, whereas `RescanState::RescanPending` never holds a stale manifest.
+/// - `DegradedPolling` holds no watcher handle, event channel, overflow flag, cached manifest,
+///   or rescan state, and owns the explicit one-shot warning state.
+enum WatcherMode {
+    Uninitialized,
+    Watching {
+        /// Held for its RAII lifetime on macOS (`FSEvents` recursive watch); also mutated
+        /// by `maybe_watch_new_dir` on non-macOS (`inotify` per-directory watches).
+        #[cfg_attr(target_os = "macos", allow(dead_code))]
+        watcher: Box<dyn WorktreeWatcher>,
+        event_rx: Receiver<notify::Result<Event>>,
+        overflow_rescan: Arc<AtomicBool>,
+        config_key: SyncConfigKey,
+        rescan_state: RescanState,
+        #[cfg(not(target_os = "macos"))]
+        watched_dirs: BTreeSet<PathBuf>,
+    },
+    DegradedPolling {
+        config_key: SyncConfigKey,
+        warning_state: DegradedWarningState,
+    },
+}
+
+impl WatcherMode {
+    fn is_degraded_polling(&self) -> bool {
+        matches!(self, Self::DegradedPolling { .. })
+    }
+
+    fn config_key(&self) -> Option<&SyncConfigKey> {
+        match self {
+            Self::Uninitialized => None,
+            Self::Watching { config_key, .. } | Self::DegradedPolling { config_key, .. } => {
+                Some(config_key)
+            }
+        }
+    }
+
+    fn mark_rescan_pending(&mut self) {
+        if let Self::Watching { rescan_state, .. } = self {
+            *rescan_state = RescanState::RescanPending;
+        }
+    }
+
+    fn take_degraded_warning(&mut self) -> Option<String> {
+        match self {
+            Self::DegradedPolling { warning_state, .. } => warning_state.take_pending(),
+            Self::Uninitialized | Self::Watching { .. } => None,
+        }
+    }
+}
+
+fn max_files_watch_warning() -> String {
+    "inotify watch limit reached (`MaxFilesWatch`); falling back to stat-cached polling for \
+     this Worktree (raise `fs.inotify.max_user_watches`)"
+        .to_string()
+}
+
+fn watch_error_warning(err: &notify::Error) -> String {
+    if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+        max_files_watch_warning()
+    } else {
+        format!("filesystem watcher unavailable ({err}); falling back to stat-cached polling")
+    }
+}
+
 struct WatchedState {
     worktree_root: PathBuf,
     worktree_hash: String,
@@ -776,17 +900,9 @@ struct WatchedState {
     git_dirs: Option<GitDirs>,
     hash_cache: WorktreeHashCache,
     git_tracked: GitTrackedCache,
-    config_key: Option<SyncConfigKey>,
     entries: BTreeMap<String, SyncEntryKind>,
-    cached_manifest: Option<Arc<LocalManifest>>,
-    watcher: Option<RecommendedWatcher>,
-    event_rx: Option<Receiver<notify::Result<Event>>>,
-    overflow_rescan: Arc<AtomicBool>,
-    needs_full_rescan: bool,
-    degraded_polling: bool,
-    degraded_warning_pending: Option<String>,
-    #[cfg(not(target_os = "macos"))]
-    watched_dirs: BTreeSet<PathBuf>,
+    mode: WatcherMode,
+    watcher_factory: WatcherFactory,
     writeback_suppressions: HashMap<String, (SuppressedWritebackEntry, Instant)>,
     last_used_at: Instant,
 }
@@ -813,6 +929,20 @@ pub struct WatchedWorktreeStatus {
 
 impl WatchedWorktreeIndex {
     pub fn new(worktree_root: PathBuf, worktree_hash: String, cache_path: Option<PathBuf>) -> Self {
+        Self::with_watcher_factory(
+            worktree_root,
+            worktree_hash,
+            cache_path,
+            Box::new(default_watcher_factory),
+        )
+    }
+
+    fn with_watcher_factory(
+        worktree_root: PathBuf,
+        worktree_hash: String,
+        cache_path: Option<PathBuf>,
+        watcher_factory: WatcherFactory,
+    ) -> Self {
         let hash_cache = cache_path
             .as_deref()
             .map(WorktreeHashCache::load)
@@ -825,17 +955,9 @@ impl WatchedWorktreeIndex {
             git_dirs,
             hash_cache,
             git_tracked: GitTrackedCache::default(),
-            config_key: None,
             entries: BTreeMap::new(),
-            cached_manifest: None,
-            watcher: None,
-            event_rx: None,
-            overflow_rescan: Arc::new(AtomicBool::new(false)),
-            needs_full_rescan: true,
-            degraded_polling: false,
-            degraded_warning_pending: None,
-            #[cfg(not(target_os = "macos"))]
-            watched_dirs: BTreeSet::new(),
+            mode: WatcherMode::Uninitialized,
+            watcher_factory,
             writeback_suppressions: HashMap::new(),
             last_used_at: Instant::now(),
         };
@@ -858,7 +980,7 @@ impl WatchedWorktreeIndex {
             worktree_root: guard.worktree_root.to_string_lossy().into_owned(),
             worktree_hash: guard.worktree_hash.clone(),
             files_indexed: guard.entries.len(),
-            degraded_polling: guard.degraded_polling,
+            degraded_polling: guard.mode.is_degraded_polling(),
             idle_secs: guard.last_used_at.elapsed().as_secs(),
         }
     }
@@ -872,34 +994,30 @@ impl WatchedWorktreeIndex {
     ) -> Result<(Arc<LocalManifest>, Vec<String>), OffrigError> {
         let mut guard = self.inner.lock().expect("index mutex");
         guard.last_used_at = Instant::now();
-        guard.ensure_watcher_started(remote_only);
 
         let key = SyncConfigKey {
             remote_only: remote_only.to_vec(),
             sync_include: sync_include.to_vec(),
         };
-        if guard.config_key.as_ref() != Some(&key) {
-            guard.config_key = Some(key);
-            guard.needs_full_rescan = true;
-        }
+        guard.reconcile_config_and_mode(key);
+        guard.drain_and_apply_events()?;
 
-        guard.drain_and_apply_events(remote_only, sync_include)?;
+        let manifest = match &guard.mode {
+            WatcherMode::Uninitialized => {
+                unreachable!("reconcile_config_and_mode always transitions out of Uninitialized")
+            }
+            WatcherMode::Watching {
+                rescan_state: RescanState::Clean(manifest),
+                ..
+            } => Arc::clone(manifest),
+            WatcherMode::Watching {
+                rescan_state: RescanState::RescanPending,
+                ..
+            }
+            | WatcherMode::DegradedPolling { .. } => guard.full_rescan()?,
+        };
 
-        let mut warnings = Vec::new();
-        if let Some(w) = guard.degraded_warning_pending.take() {
-            warnings.push(w);
-        }
-
-        if guard.degraded_polling || guard.needs_full_rescan || guard.cached_manifest.is_none() {
-            guard.full_rescan(remote_only, sync_include)?;
-        }
-
-        let manifest = Arc::clone(
-            guard
-                .cached_manifest
-                .as_ref()
-                .expect("manifest populated after rescan"),
-        );
+        let warnings = guard.mode.take_degraded_warning().into_iter().collect();
         Ok((manifest, warnings))
     }
 
@@ -929,10 +1047,9 @@ impl WatchedWorktreeIndex {
     /// Does NOT touch `last_used_at` so watcher chatter never resets idle TTL.
     pub fn coalesce_idle_events(&self) {
         let mut guard = self.inner.lock().expect("index mutex");
-        let Some(cfg) = guard.config_key.clone() else {
-            return;
-        };
-        let _ = guard.drain_and_apply_events(&cfg.remote_only, &cfg.sync_include);
+        if matches!(guard.mode, WatcherMode::Watching { .. }) {
+            let _ = guard.drain_and_apply_events();
+        }
     }
 }
 
@@ -1012,44 +1129,65 @@ impl<'a> WritebackIndexHook<'a> {
 }
 
 impl WatchedState {
-    fn ensure_watcher_started(&mut self, remote_only: &[String]) {
-        if self.watcher.is_some() || self.degraded_polling {
-            return;
-        }
-        let (tx, rx) = mpsc::sync_channel::<notify::Result<Event>>(WATCH_EVENT_CAPACITY);
-        let overflow = Arc::clone(&self.overflow_rescan);
-        let Ok(mut watcher) = notify::recommended_watcher(move |res| {
-            if let Err(TrySendError::Full(_)) = tx.try_send(res) {
-                overflow.store(true, Ordering::Release);
+    fn reconcile_config_and_mode(&mut self, key: SyncConfigKey) {
+        // Reconfiguring sync rules resets mode state cleanly: drop any prior watcher
+        // handle, event channel, watched_dirs, cached manifest, and degraded state before
+        // initializing the new configuration.
+        if self.mode.config_key() != Some(&key) {
+            if !matches!(self.mode, WatcherMode::Uninitialized) {
+                self.entries.clear();
             }
-        }) else {
-            self.enter_degraded_polling("failed to initialize filesystem watcher".to_string());
-            return;
+            self.mode = WatcherMode::Uninitialized;
+        }
+        if matches!(self.mode, WatcherMode::Uninitialized) {
+            self.start_watcher(key);
+        }
+    }
+
+    fn start_watcher(&mut self, key: SyncConfigKey) {
+        let (tx, rx) = mpsc::sync_channel::<notify::Result<Event>>(WATCH_EVENT_CAPACITY);
+        let overflow_rescan = Arc::new(AtomicBool::new(false));
+        let mut watcher = match (self.watcher_factory)(tx, Arc::clone(&overflow_rescan)) {
+            Ok(w) => w,
+            Err(err) => {
+                self.enter_degraded_polling(key, watch_error_warning(&err));
+                return;
+            }
         };
 
-        if let Err(err) = self.register_platform_watches(&mut watcher, remote_only) {
-            if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
-                self.enter_degraded_polling(
-                    "inotify watch limit reached (`MaxFilesWatch`); falling back to stat-cached \
-                     polling for this Worktree (raise `fs.inotify.max_user_watches`)"
-                        .to_string(),
-                );
-            } else {
-                self.enter_degraded_polling(format!(
-                    "filesystem watcher unavailable ({err}); falling back to stat-cached polling"
-                ));
-            }
+        #[cfg(target_os = "macos")]
+        if let Err(err) = self.register_platform_watches(watcher.as_mut(), &key.remote_only) {
+            drop(watcher);
+            self.enter_degraded_polling(key, watch_error_warning(&err));
             return;
         }
 
-        self.watcher = Some(watcher);
-        self.event_rx = Some(rx);
+        #[cfg(not(target_os = "macos"))]
+        let watched_dirs = match self.register_platform_watches(watcher.as_mut(), &key.remote_only)
+        {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                drop(watcher);
+                self.enter_degraded_polling(key, watch_error_warning(&err));
+                return;
+            }
+        };
+
+        self.mode = WatcherMode::Watching {
+            watcher,
+            event_rx: rx,
+            overflow_rescan,
+            config_key: key,
+            rescan_state: RescanState::RescanPending,
+            #[cfg(not(target_os = "macos"))]
+            watched_dirs,
+        };
     }
 
     #[cfg(target_os = "macos")]
     fn register_platform_watches(
-        &mut self,
-        watcher: &mut RecommendedWatcher,
+        &self,
+        watcher: &mut dyn WorktreeWatcher,
         _remote_only: &[String],
     ) -> notify::Result<()> {
         watcher.watch(&self.worktree_root, RecursiveMode::Recursive)?;
@@ -1068,16 +1206,17 @@ impl WatchedState {
 
     #[cfg(not(target_os = "macos"))]
     fn register_platform_watches(
-        &mut self,
-        watcher: &mut RecommendedWatcher,
+        &self,
+        watcher: &mut dyn WorktreeWatcher,
         remote_only: &[String],
-    ) -> notify::Result<()> {
+    ) -> notify::Result<BTreeSet<PathBuf>> {
+        let mut watched_dirs = BTreeSet::new();
         let rules =
             RemoteOnlyRules::new(remote_only).unwrap_or_else(|_| RemoteOnlyRules::builtin());
         let mut stack = vec![(self.worktree_root.clone(), String::new())];
         while let Some((dir_abs, dir_rel)) = stack.pop() {
             watcher.watch(&dir_abs, RecursiveMode::NonRecursive)?;
-            self.watched_dirs.insert(dir_abs.clone());
+            watched_dirs.insert(dir_abs.clone());
             let Ok(rd) = fs::read_dir(&dir_abs) else {
                 continue;
             };
@@ -1117,26 +1256,26 @@ impl WatchedState {
             let _ = watcher.watch(&dirs.git_dir, RecursiveMode::NonRecursive);
             let _ = watcher.watch(&dirs.common_dir, RecursiveMode::NonRecursive);
         }
-        Ok(())
+        Ok(watched_dirs)
     }
 
-    fn enter_degraded_polling(&mut self, warning: String) {
-        self.watcher = None;
-        self.event_rx = None;
-        self.degraded_polling = true;
-        self.needs_full_rescan = true;
-        self.degraded_warning_pending = Some(warning);
+    fn enter_degraded_polling(&mut self, config_key: SyncConfigKey, warning: String) {
+        self.mode = WatcherMode::DegradedPolling {
+            config_key,
+            warning_state: DegradedWarningState::Pending(warning),
+        };
     }
 
-    fn full_rescan(
-        &mut self,
-        remote_only: &[String],
-        sync_include: &[String],
-    ) -> Result<(), OffrigError> {
+    fn full_rescan(&mut self) -> Result<Arc<LocalManifest>, OffrigError> {
+        let cfg = self
+            .mode
+            .config_key()
+            .expect("full_rescan requires Watching or DegradedPolling mode")
+            .clone();
         let manifest = scan_worktree_with_cache(
             &self.worktree_root,
-            remote_only,
-            sync_include,
+            &cfg.remote_only,
+            &cfg.sync_include,
             &mut self.hash_cache,
             &mut self.git_tracked,
         )?;
@@ -1145,15 +1284,26 @@ impl WatchedState {
             .iter()
             .map(|e| (e.path.clone(), e.kind.clone()))
             .collect();
-        self.cached_manifest = Some(Arc::new(manifest));
-        self.needs_full_rescan = false;
+        let arc_manifest = Arc::new(manifest);
+        if let WatcherMode::Watching { rescan_state, .. } = &mut self.mode {
+            *rescan_state = RescanState::Clean(Arc::clone(&arc_manifest));
+        }
         if let Some(ref p) = self.cache_path.clone() {
             self.hash_cache.save_if_dirty(p);
         }
-        Ok(())
+        Ok(arc_manifest)
     }
 
     fn rebuild_cached_manifest(&mut self) {
+        if !matches!(
+            self.mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::Clean(_),
+                ..
+            }
+        ) {
+            return;
+        }
         let entries: Vec<SyncEntry> = self
             .entries
             .iter()
@@ -1163,40 +1313,90 @@ impl WatchedState {
             })
             .collect();
         let digest = compute_manifest_digest(&entries);
-        self.cached_manifest = Some(Arc::new(LocalManifest {
-            digest,
-            entries,
-            skipped_symlinks: Vec::new(),
-        }));
+        if let WatcherMode::Watching {
+            rescan_state: RescanState::Clean(manifest),
+            ..
+        } = &mut self.mode
+        {
+            *manifest = Arc::new(LocalManifest {
+                digest,
+                entries,
+                skipped_symlinks: Vec::new(),
+            });
+        }
     }
 
-    fn drain_and_apply_events(
-        &mut self,
-        remote_only: &[String],
-        sync_include: &[String],
-    ) -> Result<(), OffrigError> {
-        if self.overflow_rescan.swap(false, Ordering::AcqRel) {
-            self.needs_full_rescan = true;
-        }
-
+    fn drain_and_apply_events(&mut self) -> Result<(), OffrigError> {
         let now = Instant::now();
         self.writeback_suppressions.retain(|_, (_, exp)| *exp > now);
 
-        let mut drained = Vec::new();
-        if let Some(ref rx) = self.event_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(ev) => drained.push(ev),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        self.needs_full_rescan = true;
-                        break;
+        let (config_key, drained, disconnected, already_rescan_pending) = match &mut self.mode {
+            WatcherMode::Uninitialized | WatcherMode::DegradedPolling { .. } => return Ok(()),
+            WatcherMode::Watching {
+                event_rx,
+                overflow_rescan,
+                config_key,
+                rescan_state,
+                ..
+            } => {
+                if overflow_rescan.swap(false, Ordering::AcqRel) {
+                    *rescan_state = RescanState::RescanPending;
+                }
+
+                let mut drained = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match event_rx.try_recv() {
+                        Ok(ev) => drained.push(ev),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
                     }
                 }
+
+                (
+                    config_key.clone(),
+                    drained,
+                    disconnected,
+                    matches!(*rescan_state, RescanState::RescanPending),
+                )
+            }
+        };
+
+        // Handle fatal watcher errors first (even if a rescan was already pending) so
+        // `MaxFilesWatch` or a disconnected channel always degrades and drops the watcher.
+        for res in &drained {
+            if let Err(err) = res
+                && matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+            {
+                self.enter_degraded_polling(config_key, max_files_watch_warning());
+                return Ok(());
             }
         }
+        if disconnected {
+            self.enter_degraded_polling(
+                config_key,
+                "filesystem watcher event channel disconnected; falling back to stat-cached \
+                 polling for this Worktree"
+                    .to_string(),
+            );
+            return Ok(());
+        }
 
-        if drained.is_empty() || self.needs_full_rescan || self.degraded_polling {
+        if drained.is_empty() {
+            return Ok(());
+        }
+        if already_rescan_pending {
+            for res in &drained {
+                if let Ok(ev) = res
+                    && ev.paths.iter().any(|p| self.is_rescan_trigger_path(p))
+                {
+                    self.git_tracked.invalidate();
+                    break;
+                }
+            }
             return Ok(());
         }
 
@@ -1204,27 +1404,19 @@ impl WatchedState {
         for res in drained {
             let ev = match res {
                 Ok(e) => e,
-                Err(err) => {
-                    if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
-                        self.enter_degraded_polling(
-                            "inotify watch limit reached (`MaxFilesWatch`); falling back to \
-                             stat-cached polling (raise `fs.inotify.max_user_watches`)"
-                                .to_string(),
-                        );
-                    } else {
-                        self.needs_full_rescan = true;
-                    }
+                Err(_) => {
+                    self.mode.mark_rescan_pending();
                     return Ok(());
                 }
             };
             if ev.need_rescan() {
-                self.needs_full_rescan = true;
+                self.mode.mark_rescan_pending();
                 return Ok(());
             }
             for abs_path in ev.paths {
                 if self.is_rescan_trigger_path(&abs_path) {
                     self.git_tracked.invalidate();
-                    self.needs_full_rescan = true;
+                    self.mode.mark_rescan_pending();
                     return Ok(());
                 }
                 let Ok(rel) = abs_path.strip_prefix(&self.worktree_root) else {
@@ -1241,8 +1433,8 @@ impl WatchedState {
                 match fs::symlink_metadata(&abs_path) {
                     Ok(meta) if meta.file_type().is_dir() => {
                         #[cfg(not(target_os = "macos"))]
-                        self.maybe_watch_new_dir(&abs_path, &rel_posix, remote_only);
-                        self.needs_full_rescan = true;
+                        self.maybe_watch_new_dir(&abs_path, &rel_posix);
+                        self.mode.mark_rescan_pending();
                         return Ok(());
                     }
                     Ok(meta) if meta.file_type().is_file() => {
@@ -1271,7 +1463,7 @@ impl WatchedState {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         let prefix = format!("{rel_posix}/");
                         if self.entries.keys().any(|k| k.starts_with(&prefix)) {
-                            self.needs_full_rescan = true;
+                            self.mode.mark_rescan_pending();
                             return Ok(());
                         }
                         if let Some((SuppressedWritebackEntry::Deleted, exp)) =
@@ -1285,7 +1477,7 @@ impl WatchedState {
                     _ => {
                         let prefix = format!("{rel_posix}/");
                         if self.entries.keys().any(|k| k.starts_with(&prefix)) {
-                            self.needs_full_rescan = true;
+                            self.mode.mark_rescan_pending();
                             return Ok(());
                         }
                         dirty_paths.insert(rel_posix);
@@ -1299,9 +1491,9 @@ impl WatchedState {
         }
 
         // Incremental update for exact dirty file paths.
-        let ro_rules = RemoteOnlyRules::new(remote_only)
+        let ro_rules = RemoteOnlyRules::new(&config_key.remote_only)
             .map_err(|msg| OffrigError::Config(format!("invalid sync.remote_only rule: {msg}")))?;
-        let inc_rules = GlobRuleSet::new(sync_include)
+        let inc_rules = GlobRuleSet::new(&config_key.sync_include)
             .map_err(|msg| OffrigError::Config(format!("invalid sync.include rule: {msg}")))?;
         let mut ign_matcher = WorktreeIgnoreMatcher::new(&self.worktree_root);
         let tracked = self.git_tracked.tracked_files(&self.worktree_root).clone();
@@ -1380,29 +1572,669 @@ impl WatchedState {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn maybe_watch_new_dir(&mut self, abs_path: &Path, rel_posix: &str, remote_only: &[String]) {
-        if self.watched_dirs.contains(abs_path) || is_writeback_temp_path(rel_posix) {
+    fn maybe_watch_new_dir(&mut self, abs_path: &Path, rel_posix: &str) {
+        if is_writeback_temp_path(rel_posix) {
             return;
         }
-        let rules =
-            RemoteOnlyRules::new(remote_only).unwrap_or_else(|_| RemoteOnlyRules::builtin());
-        if rules.should_prune_dir(rel_posix) {
-            return;
-        }
-        if let Some(ref mut w) = self.watcher {
-            match w.watch(abs_path, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    self.watched_dirs.insert(abs_path.to_path_buf());
+        let degraded_config = match &mut self.mode {
+            WatcherMode::Watching {
+                watcher,
+                config_key,
+                watched_dirs,
+                ..
+            } => {
+                if watched_dirs.contains(abs_path) {
+                    return;
                 }
-                Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
-                    self.enter_degraded_polling(
-                        "inotify watch limit reached (`MaxFilesWatch`); falling back to \
-                         stat-cached polling (raise `fs.inotify.max_user_watches`)"
-                            .to_string(),
-                    );
+                let rules = RemoteOnlyRules::new(&config_key.remote_only)
+                    .unwrap_or_else(|_| RemoteOnlyRules::builtin());
+                if rules.should_prune_dir(rel_posix) {
+                    return;
                 }
-                Err(_) => {}
+                match watcher.watch(abs_path, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        watched_dirs.insert(abs_path.to_path_buf());
+                        None
+                    }
+                    Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
+                        Some(config_key.clone())
+                    }
+                    Err(_) => None,
+                }
             }
+            WatcherMode::Uninitialized | WatcherMode::DegradedPolling { .. } => None,
+        };
+        if let Some(config_key) = degraded_config {
+            self.enter_degraded_polling(config_key, max_files_watch_warning());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::EventKind;
+    use std::sync::atomic::AtomicUsize;
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "offrig-sync-index-test-{}-{}-{n}",
+                std::process::id(),
+                label
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test tempdir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct FakeWatcherHandle {
+        dropped: Arc<AtomicBool>,
+        watch_error: Option<notify::ErrorKind>,
+    }
+
+    impl WorktreeWatcher for FakeWatcherHandle {
+        fn watch(&mut self, _path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+            if let Some(kind) = self.watch_error.take() {
+                return Err(notify::Error::new(kind));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeWatcherHandle {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    struct FakeWatcherControl {
+        tx: Option<mpsc::SyncSender<notify::Result<Event>>>,
+        overflow: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl FakeWatcherControl {
+        fn send(
+            &self,
+            item: notify::Result<Event>,
+        ) -> Result<(), mpsc::SendError<notify::Result<Event>>> {
+            self.tx
+                .as_ref()
+                .expect("sender still held by test")
+                .send(item)
+        }
+
+        fn drop_sender(&mut self) {
+            self.tx.take();
+        }
+    }
+
+    enum FakeFactoryOutcome {
+        Ok,
+        WatchError(notify::ErrorKind),
+        FactoryError(notify::ErrorKind),
+    }
+
+    fn make_scripted_watcher_factory(
+        controls: Arc<Mutex<Vec<FakeWatcherControl>>>,
+        factory_calls: Arc<AtomicUsize>,
+        outcomes: Arc<Mutex<std::collections::VecDeque<FakeFactoryOutcome>>>,
+    ) -> WatcherFactory {
+        Box::new(move |tx, overflow| {
+            factory_calls.fetch_add(1, Ordering::AcqRel);
+            let outcome = outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(FakeFactoryOutcome::Ok);
+            match outcome {
+                FakeFactoryOutcome::FactoryError(kind) => Err(notify::Error::new(kind)),
+                FakeFactoryOutcome::WatchError(kind) => {
+                    let dropped = Arc::new(AtomicBool::new(false));
+                    controls.lock().unwrap().push(FakeWatcherControl {
+                        tx: Some(tx),
+                        overflow,
+                        dropped: Arc::clone(&dropped),
+                    });
+                    Ok(Box::new(FakeWatcherHandle {
+                        dropped,
+                        watch_error: Some(kind),
+                    }))
+                }
+                FakeFactoryOutcome::Ok => {
+                    let dropped = Arc::new(AtomicBool::new(false));
+                    controls.lock().unwrap().push(FakeWatcherControl {
+                        tx: Some(tx),
+                        overflow,
+                        dropped: Arc::clone(&dropped),
+                    });
+                    Ok(Box::new(FakeWatcherHandle {
+                        dropped,
+                        watch_error: None,
+                    }))
+                }
+            }
+        })
+    }
+
+    fn make_fake_watcher_factory(
+        controls: Arc<Mutex<Vec<FakeWatcherControl>>>,
+        factory_calls: Arc<AtomicUsize>,
+    ) -> WatcherFactory {
+        make_scripted_watcher_factory(
+            controls,
+            factory_calls,
+            Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        )
+    }
+
+    #[test]
+    fn uninitialized_mode_skips_idle_coalescing_and_reports_clean_status() {
+        let tmp = TestTempDir::new("uninit");
+        fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-uninit".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+
+        let before = idx.last_used_at();
+        idx.coalesce_idle_events();
+        assert_eq!(idx.last_used_at(), before);
+        assert_eq!(factory_calls.load(Ordering::Acquire), 0);
+
+        let st = idx.status();
+        assert!(!st.degraded_polling);
+        assert_eq!(st.files_indexed, 0);
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Uninitialized
+        ));
+    }
+
+    #[test]
+    fn watching_mode_fast_path_reuses_cached_manifest_and_handles_incremental_and_rescan_states() {
+        let tmp = TestTempDir::new("watching");
+        let file_a = tmp.path().join("a.txt");
+        fs::write(&file_a, b"v1").unwrap();
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-watching".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+
+        let (m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+        assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+        assert!(!idx.status().degraded_polling);
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::Clean(_),
+                ..
+            }
+        ));
+
+        // Unchanged fast path returns the exact same cached Arc<LocalManifest>.
+        let (m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w2.is_empty());
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        // Incremental edit via idle coalescing updates manifest without touching last_used_at.
+        let before_idle = idx.last_used_at();
+        fs::write(&file_a, b"v2-updated").unwrap();
+        let ev = Event::new(EventKind::Any).add_path(file_a.clone());
+        controls.lock().unwrap()[0].send(Ok(ev)).unwrap();
+        idx.coalesce_idle_events();
+        assert_eq!(idx.last_used_at(), before_idle);
+
+        let (m3, w3) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w3.is_empty());
+        assert!(!Arc::ptr_eq(&m2, &m3));
+        assert_ne!(m2.digest, m3.digest);
+
+        // Overflow flag triggers RescanPending while staying in Watching, then returns to Clean.
+        let file_b = tmp.path().join("b.txt");
+        fs::write(&file_b, b"new-file").unwrap();
+        controls.lock().unwrap()[0]
+            .overflow
+            .store(true, Ordering::Release);
+        idx.coalesce_idle_events();
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::RescanPending,
+                ..
+            }
+        ));
+
+        let (m4, w4) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w4.is_empty());
+        assert!(m4.entries.iter().any(|e| e.path == "b.txt"));
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::Clean(_),
+                ..
+            }
+        ));
+
+        // Generic (non-MaxFilesWatch) watcher error marks RescanPending without degrading.
+        controls.lock().unwrap()[0]
+            .send(Err(notify::Error::generic("transient watcher hiccup")))
+            .unwrap();
+        idx.coalesce_idle_events();
+        assert!(!idx.status().degraded_polling);
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::RescanPending,
+                ..
+            }
+        ));
+        let (_m5, w5) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w5.is_empty());
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::Clean(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn startup_watch_failure_drops_watcher_enters_degraded_polling_and_warns_once() {
+        let tmp = TestTempDir::new("startup-degraded");
+        let file_a = tmp.path().join("a.txt");
+        fs::write(&file_a, b"v1").unwrap();
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            FakeFactoryOutcome::WatchError(notify::ErrorKind::MaxFilesWatch),
+        ])));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-startup-degraded".to_string(),
+            None,
+            make_scripted_watcher_factory(
+                Arc::clone(&controls),
+                Arc::clone(&factory_calls),
+                Arc::clone(&outcomes),
+            ),
+        );
+
+        let (m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+        assert_eq!(m1.entries.len(), 1);
+        assert_eq!(w1.len(), 1);
+        assert!(w1[0].contains("MaxFilesWatch"));
+        assert!(w1[0].contains("fs.inotify.max_user_watches"));
+        assert!(idx.status().degraded_polling);
+        assert!(controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::DegradedPolling {
+                warning_state: DegradedWarningState::Emitted,
+                ..
+            }
+        ));
+
+        // Subsequent flush does not re-emit the warning, does not restart the watcher,
+        // and still rescans disk changes in DegradedPolling mode.
+        fs::write(&file_a, b"v2-polled").unwrap();
+        let (m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w2.is_empty());
+        assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+        assert_ne!(m1.digest, m2.digest);
+    }
+
+    #[test]
+    fn watching_to_degraded_polling_on_max_files_watch_drops_resources_and_warns_once() {
+        let tmp = TestTempDir::new("degrade-max-files");
+        let file_a = tmp.path().join("a.txt");
+        fs::write(&file_a, b"v1").unwrap();
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-degrade-max".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+
+        let (_m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+        assert!(!controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
+
+        // Mark overflow so RescanPending is active, then deliver MaxFilesWatch:
+        // fatal watcher error must still degrade and drop watcher resources cleanly.
+        {
+            let lock = controls.lock().unwrap();
+            lock[0].overflow.store(true, Ordering::Release);
+            lock[0]
+                .send(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)))
+                .unwrap();
+        }
+        idx.coalesce_idle_events();
+
+        // Watcher handle and event receiver are dropped immediately on transition, while
+        // the one-shot warning remains Pending until the next flush_and_manifest.
+        {
+            let lock = controls.lock().unwrap();
+            assert!(lock[0].dropped.load(Ordering::Acquire));
+            assert!(
+                lock[0].send(Ok(Event::new(EventKind::Any))).is_err(),
+                "event_rx must be dropped when entering DegradedPolling"
+            );
+        }
+        assert!(idx.status().degraded_polling);
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::DegradedPolling {
+                warning_state: DegradedWarningState::Pending(_),
+                ..
+            }
+        ));
+
+        // Idle coalescing in DegradedPolling does not consume the pending warning.
+        idx.coalesce_idle_events();
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::DegradedPolling {
+                warning_state: DegradedWarningState::Pending(_),
+                ..
+            }
+        ));
+
+        // Next manifest flush surfaces the warning once and marks it Emitted.
+        fs::write(tmp.path().join("b.txt"), b"added-after-degrade").unwrap();
+        let (m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert_eq!(w2.len(), 1);
+        assert!(w2[0].contains("MaxFilesWatch"));
+        assert!(w2[0].contains("fs.inotify.max_user_watches"));
+        assert!(m2.entries.iter().any(|e| e.path == "b.txt"));
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::DegradedPolling {
+                warning_state: DegradedWarningState::Emitted,
+                ..
+            }
+        ));
+
+        // Following flush emits no warning and continues polling.
+        fs::write(tmp.path().join("c.txt"), b"third").unwrap();
+        let (m3, w3) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w3.is_empty());
+        assert!(m3.entries.iter().any(|e| e.path == "c.txt"));
+    }
+
+    #[test]
+    fn watching_to_degraded_polling_on_channel_disconnect_drops_watcher_and_warns_once() {
+        let tmp = TestTempDir::new("degrade-disconnect");
+        fs::write(tmp.path().join("a.txt"), b"v1").unwrap();
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-disconnect".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+
+        let (_m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+
+        // Simulate watcher backend thread exiting and dropping its sender.
+        controls.lock().unwrap()[0].drop_sender();
+
+        let (_m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(idx.status().degraded_polling);
+        assert!(controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
+        assert_eq!(w2.len(), 1);
+        assert!(w2[0].contains("disconnected"));
+
+        let (_m3, w3) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w3.is_empty());
+        assert!(idx.status().degraded_polling);
+    }
+
+    #[test]
+    fn reconfiguring_sync_rules_resets_mode_state_cleanly() {
+        let tmp = TestTempDir::new("reconfigure");
+        fs::write(tmp.path().join("keep.txt"), b"keep").unwrap();
+        fs::create_dir_all(tmp.path().join("scratch")).unwrap();
+        fs::write(tmp.path().join("scratch/temp.txt"), b"temp").unwrap();
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            FakeFactoryOutcome::Ok,
+            FakeFactoryOutcome::FactoryError(notify::ErrorKind::Generic("unavailable".into())),
+            FakeFactoryOutcome::Ok,
+        ])));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-reconfig".to_string(),
+            None,
+            make_scripted_watcher_factory(
+                Arc::clone(&controls),
+                Arc::clone(&factory_calls),
+                Arc::clone(&outcomes),
+            ),
+        );
+
+        // 1. Initial config starts Watching (watcher #0).
+        let (m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+        assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+        assert!(m1.entries.iter().any(|e| e.path == "scratch/temp.txt"));
+        assert!(!controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
+
+        // 2. Reconfiguring drops watcher #0 cleanly and initializes the new config.
+        //    Factory fails here -> enters DegradedPolling with a fresh one-shot warning.
+        let remote_only = vec!["scratch/**".to_string()];
+        let (m2, w2) = idx.flush_and_manifest(&remote_only, &[]).unwrap();
+        assert_eq!(factory_calls.load(Ordering::Acquire), 2);
+        assert!(controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
+        assert!(idx.status().degraded_polling);
+        assert_eq!(w2.len(), 1);
+        assert!(!m2.entries.iter().any(|e| e.path == "scratch/temp.txt"));
+
+        // 3. Reconfiguring again resets out of DegradedPolling and recovers into Watching.
+        let sync_include = vec!["scratch/temp.txt".to_string()];
+        let (m3, w3) = idx.flush_and_manifest(&remote_only, &sync_include).unwrap();
+        assert_eq!(factory_calls.load(Ordering::Acquire), 3);
+        assert!(w3.is_empty());
+        assert!(!idx.status().degraded_polling);
+        assert!(m3.entries.iter().any(|e| e.path == "scratch/temp.txt"));
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Watching {
+                rescan_state: RescanState::Clean(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn writeback_echo_suppression_and_stat_cache_persistence_behave_identically_across_modes() {
+        let tmp = TestTempDir::new("wb-modes");
+        let cache_dir = TestTempDir::new("wb-modes-cache");
+        let cache_path = cache_dir.path().join("wt-wb.bin");
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-wb".to_string(),
+            Some(cache_path.clone()),
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+
+        // --- Mode 1: Uninitialized ---
+        let init_file = tmp.path().join("init.txt");
+        fs::write(&init_file, b"from-uninit-wb").unwrap();
+        let init_stat = FileStatTuple::from_metadata(&fs::symlink_metadata(&init_file).unwrap());
+        let init_hash = *blake3::hash(b"from-uninit-wb").as_bytes();
+        idx.with_writeback_lock(|hook| {
+            hook.record_file_written("init.txt", init_stat, init_hash, true);
+        });
+        assert!(matches!(
+            idx.inner.lock().unwrap().mode,
+            WatcherMode::Uninitialized
+        ));
+        let persisted_uninit = WorktreeHashCache::load(&cache_path);
+        assert!(matches!(
+            persisted_uninit.entries.get("init.txt"),
+            Some(CachedIndexEntry::File { stat, blake3 }) if *stat == init_stat && *blake3 == init_hash
+        ));
+
+        // Transition Uninitialized -> Watching(Clean).
+        let (m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+        assert!(m1.entries.iter().any(|e| e.path == "init.txt"));
+
+        // --- Mode 2: Watching ---
+        let wb_file = tmp.path().join("wb.txt");
+        fs::write(&wb_file, b"writeback-v1").unwrap();
+        let wb_stat = FileStatTuple::from_metadata(&fs::symlink_metadata(&wb_file).unwrap());
+        let wb_hash = *blake3::hash(b"writeback-v1").as_bytes();
+
+        let wb_link = tmp.path().join("wb_link");
+        std::os::unix::fs::symlink("wb.txt", &wb_link).unwrap();
+
+        fs::remove_file(&init_file).unwrap();
+
+        idx.with_writeback_lock(|hook| {
+            hook.record_file_written("wb.txt", wb_stat, wb_hash, true);
+            hook.record_symlink_written("wb_link", "wb.txt", true);
+            hook.record_deleted("init.txt", true);
+        });
+
+        let persisted_watching = WorktreeHashCache::load(&cache_path);
+        assert!(persisted_watching.entries.contains_key("wb.txt"));
+        assert!(matches!(
+            persisted_watching.entries.get("wb_link"),
+            Some(CachedIndexEntry::Symlink { target }) if target == "wb.txt"
+        ));
+        assert!(!persisted_watching.entries.contains_key("init.txt"));
+
+        // Flush captures the writeback-updated cached manifest.
+        let (m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w2.is_empty());
+        assert!(m2.entries.iter().any(|e| e.path == "wb.txt"));
+        assert!(m2.entries.iter().any(|e| e.path == "wb_link"));
+        assert!(!m2.entries.iter().any(|e| e.path == "init.txt"));
+
+        // Self-echo watcher events for file, symlink, and deletion must be suppressed,
+        // preserving the exact cached Arc<LocalManifest>.
+        {
+            let lock = controls.lock().unwrap();
+            lock[0]
+                .send(Ok(Event::new(EventKind::Any)
+                    .add_path(wb_file.clone())
+                    .add_path(wb_link.clone())
+                    .add_path(init_file.clone())))
+                .unwrap();
+        }
+        let (m3, w3) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w3.is_empty());
+        assert!(
+            Arc::ptr_eq(&m2, &m3),
+            "stat-matched writeback echo events must be suppressed without rebuilding manifest"
+        );
+
+        // A real subsequent edit (changed content/stat) must NOT be suppressed.
+        fs::write(&wb_file, b"user-edit-after-writeback").unwrap();
+        controls.lock().unwrap()[0]
+            .send(Ok(Event::new(EventKind::Any).add_path(wb_file.clone())))
+            .unwrap();
+        let (m4, w4) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w4.is_empty());
+        assert!(!Arc::ptr_eq(&m3, &m4));
+        assert_ne!(m3.digest, m4.digest);
+
+        // --- Mode 3: DegradedPolling ---
+        controls.lock().unwrap()[0]
+            .send(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)))
+            .unwrap();
+        let (_m_deg, w_deg) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert_eq!(w_deg.len(), 1);
+        assert!(idx.status().degraded_polling);
+
+        let deg_file = tmp.path().join("degraded.txt");
+        fs::write(&deg_file, b"degraded-wb").unwrap();
+        let deg_stat = FileStatTuple::from_metadata(&fs::symlink_metadata(&deg_file).unwrap());
+        let deg_hash = *blake3::hash(b"degraded-wb").as_bytes();
+        fs::remove_file(&wb_link).unwrap();
+
+        idx.with_writeback_lock(|hook| {
+            hook.record_file_written("degraded.txt", deg_stat, deg_hash, true);
+            hook.record_deleted("wb_link", true);
+        });
+
+        let persisted_degraded = WorktreeHashCache::load(&cache_path);
+        assert!(matches!(
+            persisted_degraded.entries.get("degraded.txt"),
+            Some(CachedIndexEntry::File { stat, blake3 }) if *stat == deg_stat && *blake3 == deg_hash
+        ));
+        assert!(!persisted_degraded.entries.contains_key("wb_link"));
+
+        let (m5, w5) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w5.is_empty());
+        assert!(m5.entries.iter().any(|e| {
+            e.path == "degraded.txt"
+                && matches!(e.kind, SyncEntryKind::File { blake3, .. } if blake3 == deg_hash)
+        }));
+        assert!(!m5.entries.iter().any(|e| e.path == "wb_link"));
+
+        // Reconfiguring back to Watching within the suppression TTL still suppresses
+        // the echo for `degraded.txt` recorded while in DegradedPolling.
+        let (m6, w6) = idx
+            .flush_and_manifest(&["unused-rule/**".to_string()], &[])
+            .unwrap();
+        assert!(w6.is_empty());
+        assert!(!idx.status().degraded_polling);
+        controls.lock().unwrap()[1]
+            .send(Ok(Event::new(EventKind::Any).add_path(deg_file.clone())))
+            .unwrap();
+        let (m7, w7) = idx
+            .flush_and_manifest(&["unused-rule/**".to_string()], &[])
+            .unwrap();
+        assert!(w7.is_empty());
+        assert!(
+            Arc::ptr_eq(&m6, &m7),
+            "writeback suppression recorded in DegradedPolling must still suppress echo after recovery"
+        );
     }
 }
