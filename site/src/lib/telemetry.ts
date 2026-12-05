@@ -1,5 +1,5 @@
-export type InstallMethod = "curl" | "homebrew" | "cargo";
-export type InstallLocation = "hero" | "footer";
+export type InstallMethod = "curl" | "homebrew" | "cargo" | "agent";
+export type InstallLocation = "hero" | "agent_section" | "footer";
 
 interface PrivacyNavigatorLike {
   globalPrivacyControl?: boolean;

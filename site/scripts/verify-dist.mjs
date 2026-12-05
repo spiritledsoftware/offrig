@@ -50,6 +50,14 @@ assert.ok(
   indexHtml.includes("Offload compute."),
   "Landing page hero must include primary headline",
 );
+assert.ok(
+  indexHtml.includes('id="tab-agent"') &&
+    indexHtml.includes('aria-labelledby="tab-agent"') &&
+    indexHtml.includes('data-mode="prompt"') &&
+    indexHtml.includes("https://offrig.dev/llms.txt") &&
+    indexHtml.includes('id="copy-agent-prompt"'),
+  "Landing page must default to the copyable agent setup prompt in the hero switcher and include the setup section",
+);
 const indexText = indexHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 assert.ok(
   !/\b\d+\s+providers?\b/i.test(indexText),
