@@ -2078,8 +2078,9 @@ export class SandboxDO {
     }
 
     // Supervised Sandbox with crashed/unreachable supervisor: fail closed and keep Container alive!
+    // Leave existing alarm policy untouched (do not arm an idle-stop timer on `idle_minutes === 0`
+    // Sandboxes, which would silently destroy the Container after a fail-closed explicit stop).
     if (!probe) {
-      await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
       throw new GatewayHttpError(
         422,
         "stop_blocked_supervisor_unavailable",
@@ -3383,8 +3384,12 @@ export class SandboxDO {
           phase: "stopped",
           stopped_at_ms: this.now(),
         });
+        await this.ctx.storage.deleteAlarm();
       }
-      const updated = await this.patchSandboxRecord(sandboxId, { resources: merged });
+      const updated = await this.patchSandboxRecord(sandboxId, {
+        resources: merged,
+        state: "stopped",
+      });
       return jsonResponse(updated, 200);
     }
 
