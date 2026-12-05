@@ -968,3 +968,127 @@ async fn secret_scan_cli_exit_codes_clean_leak_error_and_never_prints_values() {
     sup.kill().await.unwrap();
     let _ = sup.wait().await;
 }
+
+#[tokio::test]
+async fn pid1_hold_cap_grace_window_cancels_shutdown_when_new_run_starts() {
+    let tmp = TempDir::new("grace-cancel");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    let ws = scan_root.join("ws");
+    let state = scan_root.join("st");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    // PID-1 supervisor: hold_cap = 1 * 150ms = 150ms, idle = 4 * 150ms = 600ms.
+    // Once Hold cap expires, the supervisor enters the 500ms shutdown grace window.
+    let mut sup = spawn_supervisor(
+        &rt_dir,
+        &scan_root,
+        &["--idle-minutes", "4", "--hold-cap-minutes", "1"],
+        150,
+    )
+    .await;
+
+    let handler = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker, session) = spawn_worker_with_handler(&ws, &state, &rt_dir, handler).await;
+    session.set_forward_tunnel_count(1).await.unwrap();
+
+    // Wait for Hold cap to expire and enter the 500ms shutdown grace window.
+    let outcome = tokio::time::timeout(Duration::from_secs(3), session.await_hold_cap())
+        .await
+        .expect("AwaitHoldCap should resolve when Hold cap expires")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        HoldCapOutcome::Expired {
+            hold_cap_minutes: 1
+        }
+    );
+
+    // Immediately start a new Run inside the 500ms grace window that runs longer than
+    // the grace deadline (~800ms > 500ms). Pending shutdown MUST be cancelled!
+    let run = session
+        .start_run(RunStart {
+            run_id: 1,
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "sleep 0.8; echo survived-grace".into(),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+
+    // Midway past the original 500ms grace deadline, supervisor MUST still be alive in RunHeld.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        sup.try_wait().unwrap().is_none(),
+        "PID-1 supervisor must cancel Hold-cap shutdown grace when a new Run starts"
+    );
+
+    let out = run.wait_with_output().await.unwrap();
+    assert_eq!(out.complete.exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "survived-grace\n");
+
+    let _ = session.close().await;
+    let _ = worker.wait().await;
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+
+    // 2. Without a new Run during grace, PID-1 supervisor MUST still self-stop after the 500ms
+    //    grace deadline even though the worker tears down tunnels upon receiving HoldCapExpired.
+    let tmp2 = TempDir::new("grace-expire");
+    let rt_dir2 = tmp2.path.join("rt");
+    let scan_root2 = tmp2.path.join("root");
+    let ws2 = scan_root2.join("ws");
+    let state2 = scan_root2.join("st");
+    fs::create_dir_all(&ws2).unwrap();
+    fs::create_dir_all(&state2).unwrap();
+
+    // Long idle_minutes (60 * 150ms = 9s) proves shutdown is driven by HoldCapGrace (~500ms),
+    // not by resetting to Idle after tunnel teardown.
+    let mut sup2 = spawn_supervisor(
+        &rt_dir2,
+        &scan_root2,
+        &["--idle-minutes", "60", "--hold-cap-minutes", "1"],
+        150,
+    )
+    .await;
+
+    let handler2 = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker2, session2) =
+        spawn_worker_with_handler(&ws2, &state2, &rt_dir2, handler2).await;
+    session2.set_forward_tunnel_count(1).await.unwrap();
+
+    let outcome2 = tokio::time::timeout(Duration::from_secs(3), session2.await_hold_cap())
+        .await
+        .expect("AwaitHoldCap should resolve when Hold cap expires")
+        .unwrap();
+    assert_eq!(
+        outcome2,
+        HoldCapOutcome::Expired {
+            hold_cap_minutes: 1
+        }
+    );
+
+    let status2 = tokio::time::timeout(Duration::from_secs(3), sup2.wait())
+        .await
+        .expect("PID-1 supervisor must self-stop after Hold-cap grace expires without a new Run")
+        .unwrap();
+    assert!(status2.success());
+
+    let _ = session2.close().await;
+    let _ = worker2.wait().await;
+}

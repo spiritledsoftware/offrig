@@ -17,7 +17,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, broadcast, mpsc};
 
-use crate::memory_guard::{LinuxMemoryPlatform, MemoryGuard, MemoryGuardContext};
+use crate::memory_guard::{
+    LinuxMemoryPlatform, MemoryGuard, MemoryGuardContext, MemoryGuardPlatform,
+};
 use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
 use crate::supervisor_ipc::{
     SUPERVISOR_LOCK_NAME, SUPERVISOR_SOCK_NAME, SupervisorEnvelope, SupervisorFrame,
@@ -73,12 +75,13 @@ pub(crate) struct SupervisorConfig {
     pub initial_policy: RuntimePolicy,
 }
 
-/// 3-state autonomous lifecycle state machine (`ADR-0006`, `ADR-0014`).
+/// Autonomous lifecycle state machine (`ADR-0006`, `ADR-0014`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LifecyclePhase {
     Idle { since: Instant },
     RunHeld,
     TunnelHeld { since: Instant },
+    HoldCapGrace { since: Instant, deadline: Instant },
 }
 
 /// Action emitted by [`LifecycleTracker::evaluate`].
@@ -90,25 +93,37 @@ pub(crate) enum LifecycleAction {
         hold_cap_minutes: u64,
         shutdown_after_grace: bool,
     },
+    HoldCapSelfStop,
 }
 
-/// Pure, clock-injected 3-state lifecycle tracker for `Idle` / `RunHeld` / `TunnelHeld`.
+/// Pure, clock-injected lifecycle tracker for `Idle` / `RunHeld` / `TunnelHeld` / `HoldCapGrace`.
 #[derive(Debug, Clone)]
 pub(crate) struct LifecycleTracker {
     phase: LifecyclePhase,
     phase_since: Instant,
     background: bool,
     minute_unit: Duration,
+    hold_cap_grace: Duration,
     hold_cap_fired_for_phase: bool,
 }
 
 impl LifecycleTracker {
     pub(crate) fn new(now: Instant, background: bool, minute_unit: Duration) -> Self {
+        Self::with_grace(now, background, minute_unit, HOLD_CAP_SHUTDOWN_GRACE)
+    }
+
+    pub(crate) fn with_grace(
+        now: Instant,
+        background: bool,
+        minute_unit: Duration,
+        hold_cap_grace: Duration,
+    ) -> Self {
         Self {
             phase: LifecyclePhase::Idle { since: now },
             phase_since: now,
             background,
             minute_unit,
+            hold_cap_grace,
             hold_cap_fired_for_phase: false,
         }
     }
@@ -123,6 +138,7 @@ impl LifecycleTracker {
             LifecyclePhase::Idle { .. } => "idle",
             LifecyclePhase::RunHeld => "run_held",
             LifecyclePhase::TunnelHeld { .. } => "tunnel_held",
+            LifecyclePhase::HoldCapGrace { .. } => "hold_cap_grace",
         };
         let elapsed_ms = u64::try_from(now.saturating_duration_since(self.phase_since).as_millis())
             .unwrap_or(u64::MAX);
@@ -132,13 +148,18 @@ impl LifecycleTracker {
     /// Recompute phase whenever active Run count or total tunnel count changes.
     ///
     /// Note: warm idle `yamux` connections (0 Runs, 0 tunnels) keep `Idle` without resetting
-    /// the idle clock; `RunHeld -> TunnelHeld` starts a fresh **Hold cap** clock.
+    /// the idle clock; `RunHeld -> TunnelHeld` starts a fresh **Hold cap** clock; and a new
+    /// active Run during `HoldCapGrace` cancels pending shutdown and transitions to `RunHeld`,
+    /// whereas tunnel teardown alone during `HoldCapGrace` keeps the grace deadline active.
     pub(crate) fn update_counts(&mut self, now: Instant, active_runs: usize, total_tunnels: u64) {
         let next = if active_runs > 0 {
             if !matches!(self.phase, LifecyclePhase::RunHeld) {
+                self.hold_cap_fired_for_phase = false;
                 self.phase_since = now;
             }
             LifecyclePhase::RunHeld
+        } else if let LifecyclePhase::HoldCapGrace { since, deadline } = self.phase {
+            LifecyclePhase::HoldCapGrace { since, deadline }
         } else if total_tunnels > 0 {
             match self.phase {
                 LifecyclePhase::TunnelHeld { since } => LifecyclePhase::TunnelHeld { since },
@@ -147,6 +168,7 @@ impl LifecycleTracker {
                     self.phase_since = now;
                     LifecyclePhase::TunnelHeld { since: now }
                 }
+                LifecyclePhase::HoldCapGrace { .. } => unreachable!(),
             }
         } else {
             match self.phase {
@@ -156,12 +178,13 @@ impl LifecycleTracker {
                     self.phase_since = now;
                     LifecyclePhase::Idle { since: now }
                 }
+                LifecyclePhase::HoldCapGrace { .. } => unreachable!(),
             }
         };
         self.phase = next;
     }
 
-    /// Evaluate whether the current idle timer or **Hold cap** has expired.
+    /// Evaluate whether the current idle timer, **Hold cap**, or shutdown grace window has expired.
     pub(crate) fn evaluate(&mut self, now: Instant, policy: &RuntimePolicy) -> LifecycleAction {
         match self.phase {
             LifecyclePhase::RunHeld => LifecycleAction::None,
@@ -195,10 +218,27 @@ impl LifecycleTracker {
                     .saturating_mul(u32::try_from(effective_mins).unwrap_or(u32::MAX));
                 if now.duration_since(since) >= limit {
                     self.hold_cap_fired_for_phase = true;
+                    let shutdown_after_grace = !self.background;
+                    if shutdown_after_grace {
+                        self.phase_since = now;
+                        self.phase = LifecyclePhase::HoldCapGrace {
+                            since: now,
+                            deadline: now + self.hold_cap_grace,
+                        };
+                    }
                     LifecycleAction::HoldCapExpired {
                         hold_cap_minutes: effective_mins,
-                        shutdown_after_grace: !self.background,
+                        shutdown_after_grace,
                     }
+                } else {
+                    LifecycleAction::None
+                }
+            }
+            LifecyclePhase::HoldCapGrace { deadline, .. } => {
+                if self.background {
+                    LifecycleAction::None
+                } else if now >= deadline {
+                    LifecycleAction::HoldCapSelfStop
                 } else {
                     LifecycleAction::None
                 }
@@ -792,6 +832,49 @@ async fn handle_supervisor_secret_scan(
     }
 }
 
+/// Execute one memory-guard sampling and autonomous lifecycle tick.
+///
+/// Memory protection runs unconditionally on every tick — including during `HoldCapGrace` —
+/// and lifecycle evaluation determines whether the supervisor should initiate self-stop.
+fn step_guard_and_lifecycle<P: MemoryGuardPlatform>(
+    now: Instant,
+    platform: &P,
+    guard: &mut MemoryGuard,
+    state: &Arc<StdMutex<SharedState>>,
+    push_tx: &broadcast::Sender<SupervisorBroadcast>,
+) -> bool {
+    // 1. Evaluate memory guard outside the state lock (filesystem reads happen here).
+    let ctx = { state.lock().unwrap().memory_guard_context() };
+    let oom_events = guard.step(now, platform, &ctx);
+    if !oom_events.is_empty() {
+        let mut st = state.lock().unwrap();
+        for attr in oom_events {
+            st.record_oom_event(now, attr.worker_conn_id, attr.event.clone());
+            let _ = push_tx.send(SupervisorBroadcast::OomEvent {
+                target_conn_id: attr.worker_conn_id,
+                event: attr.event,
+            });
+        }
+    }
+
+    // 2. Evaluate autonomous Idle self-stop / Hold cap / Hold cap grace lifecycle.
+    let action = {
+        let mut st = state.lock().unwrap();
+        let policy = st.policy.clone();
+        st.lifecycle.evaluate(now, &policy)
+    };
+    match action {
+        LifecycleAction::None => false,
+        LifecycleAction::IdleSelfStop | LifecycleAction::HoldCapSelfStop => true,
+        LifecycleAction::HoldCapExpired {
+            hold_cap_minutes, ..
+        } => {
+            let _ = push_tx.send(SupervisorBroadcast::HoldCapExpired { hold_cap_minutes });
+            false
+        }
+    }
+}
+
 async fn run_guard_and_lifecycle_loop(
     state: Arc<StdMutex<SharedState>>,
     push_tx: broadcast::Sender<SupervisorBroadcast>,
@@ -801,55 +884,13 @@ async fn run_guard_and_lifecycle_loop(
     let mut guard = MemoryGuard::new();
     let mut tick = tokio::time::interval(MEMORY_GUARD_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut pending_shutdown_at: Option<Instant> = None;
 
     loop {
         tick.tick().await;
         let now = Instant::now();
-
-        if let Some(deadline) = pending_shutdown_at {
-            if now >= deadline {
-                shutdown_notify.notify_waiters();
-                break;
-            }
-            continue;
-        }
-
-        // 1. Evaluate memory guard outside the state lock (filesystem reads happen here).
-        let ctx = { state.lock().unwrap().memory_guard_context() };
-        let oom_events = guard.step(now, &platform, &ctx);
-        if !oom_events.is_empty() {
-            let mut st = state.lock().unwrap();
-            for attr in oom_events {
-                st.record_oom_event(now, attr.worker_conn_id, attr.event.clone());
-                let _ = push_tx.send(SupervisorBroadcast::OomEvent {
-                    target_conn_id: attr.worker_conn_id,
-                    event: attr.event,
-                });
-            }
-        }
-
-        // 2. Evaluate autonomous Idle self-stop / Hold cap lifecycle.
-        let action = {
-            let mut st = state.lock().unwrap();
-            let policy = st.policy.clone();
-            st.lifecycle.evaluate(now, &policy)
-        };
-        match action {
-            LifecycleAction::None => {}
-            LifecycleAction::IdleSelfStop => {
-                shutdown_notify.notify_waiters();
-                break;
-            }
-            LifecycleAction::HoldCapExpired {
-                hold_cap_minutes,
-                shutdown_after_grace,
-            } => {
-                let _ = push_tx.send(SupervisorBroadcast::HoldCapExpired { hold_cap_minutes });
-                if shutdown_after_grace {
-                    pending_shutdown_at = Some(now + HOLD_CAP_SHUTDOWN_GRACE);
-                }
-            }
+        if step_guard_and_lifecycle(now, &platform, &mut guard, &state, &push_tx) {
+            shutdown_notify.notify_waiters();
+            break;
         }
     }
 }
@@ -969,6 +1010,502 @@ async fn run_host_docker_loop(
     ExitCode::SUCCESS
 }
 
+/// Configuration parameters for the nested Docker (`dind`) supervision state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DindConfig {
+    pub boot_timeout: Duration,
+    pub restart_window: Duration,
+    pub max_restarts_in_window: usize,
+    pub backoff_base: Duration,
+}
+
+impl Default for DindConfig {
+    fn default() -> Self {
+        Self {
+            boot_timeout: DIND_BOOT_TIMEOUT,
+            restart_window: DIND_RESTART_WINDOW,
+            max_restarts_in_window: DIND_MAX_RESTARTS_IN_WINDOW,
+            backoff_base: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Explicit nested Docker (`dind`) lifecycle state machine (`ADR-0012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DindState {
+    /// Initial `dockerd` process spawned; waiting for `/_ping` and socket ownership/mode.
+    Booting { pid: u32, deadline: Instant },
+    /// `dockerd` is running, answered `/_ping`, and socket ownership/mode is configured.
+    Ready { pid: u32 },
+    /// Terminal failure during initial boot or post-crash respawn/socket setup.
+    Failed { reason: String },
+    /// `dockerd` crashed after becoming ready; waiting out exponential backoff before respawn.
+    BackoffRestarting { restart_at: Instant },
+    /// Respawned `dockerd` process running; waiting for `/_ping` and socket ownership/mode.
+    WaitingReadyAfterRestart { pid: u32, deadline: Instant },
+    /// Crash-restart budget exhausted within the rolling window; automatic restarts halted.
+    RestartBudgetExhausted { reason: String },
+}
+
+impl DindState {
+    pub(crate) fn dockerd_pid(&self) -> Option<u32> {
+        match *self {
+            Self::Booting { pid, .. }
+            | Self::Ready { pid }
+            | Self::WaitingReadyAfterRestart { pid, .. } => Some(pid),
+            Self::Failed { .. }
+            | Self::BackoffRestarting { .. }
+            | Self::RestartBudgetExhausted { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    pub(crate) fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed { reason } | Self::RestartBudgetExhausted { reason } => {
+                Some(reason.as_str())
+            }
+            Self::Booting { .. }
+            | Self::Ready { .. }
+            | Self::BackoffRestarting { .. }
+            | Self::WaitingReadyAfterRestart { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed { .. } | Self::RestartBudgetExhausted { .. }
+        )
+    }
+
+    pub(crate) fn needs_polling(&self) -> bool {
+        matches!(
+            self,
+            Self::Booting { .. }
+                | Self::BackoffRestarting { .. }
+                | Self::WaitingReadyAfterRestart { .. }
+        )
+    }
+}
+
+/// Pure, clock-injected nested Docker (`dind`) supervision state machine.
+#[derive(Debug, Clone)]
+pub(crate) struct DindStateMachine {
+    state: DindState,
+    config: DindConfig,
+    restart_times: VecDeque<Instant>,
+}
+
+impl DindStateMachine {
+    pub(crate) fn from_initial_spawn(
+        now: Instant,
+        config: DindConfig,
+        spawn_result: Result<u32, String>,
+    ) -> Self {
+        let state = match spawn_result {
+            Ok(pid) => DindState::Booting {
+                pid,
+                deadline: now + config.boot_timeout,
+            },
+            Err(err) => DindState::Failed {
+                reason: format!("failed spawning dockerd: {err}"),
+            },
+        };
+        Self {
+            state,
+            config,
+            restart_times: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn state(&self) -> &DindState {
+        &self.state
+    }
+
+    /// Handle a successful `/_ping` followed by socket ownership/mode configuration.
+    ///
+    /// Returns `Some(pid)` when socket setup failed and `dockerd` must be terminated.
+    pub(crate) fn on_ping_succeeded(&mut self, socket_setup: Result<(), String>) -> Option<u32> {
+        let pid = match self.state {
+            DindState::Booting { pid, .. } | DindState::WaitingReadyAfterRestart { pid, .. } => pid,
+            _ => return None,
+        };
+        match socket_setup {
+            Ok(()) => {
+                self.state = DindState::Ready { pid };
+                None
+            }
+            Err(reason) => {
+                self.state = DindState::Failed { reason };
+                Some(pid)
+            }
+        }
+    }
+
+    /// Check whether `Booting` or `WaitingReadyAfterRestart` has exceeded `dind_boot_timeout`.
+    ///
+    /// Returns `Some(pid)` when the deadline expired and `dockerd` must be terminated.
+    pub(crate) fn on_boot_timeout(
+        &mut self,
+        now: Instant,
+        listen_socket: &Path,
+        log_tail: &str,
+    ) -> Option<u32> {
+        let (pid, descriptor) = match self.state {
+            DindState::Booting { pid, deadline } if now >= deadline => (pid, "dockerd"),
+            DindState::WaitingReadyAfterRestart { pid, deadline } if now >= deadline => {
+                (pid, "restarted dockerd")
+            }
+            _ => return None,
+        };
+        let reason = format!(
+            "dind_boot_timeout exceeded after {}s waiting for {descriptor} at `{}` \
+             (inspect `{DEFAULT_DIND_LOG}` inside the Sandbox)\n{log_tail}",
+            self.config.boot_timeout.as_secs(),
+            listen_socket.display()
+        );
+        self.state = DindState::Failed { reason };
+        Some(pid)
+    }
+
+    /// Handle a reaped child PID; returns `true` when it matched the supervised `dockerd`.
+    pub(crate) fn on_dockerd_exited(
+        &mut self,
+        exited_pid: u32,
+        now: Instant,
+        log_tail: impl FnOnce() -> String,
+    ) -> bool {
+        match self.state {
+            DindState::Booting { pid, .. } if pid == exited_pid => {
+                let tail = log_tail();
+                self.state = DindState::Failed {
+                    reason: format!("dockerd exited before becoming ready:\n{tail}"),
+                };
+                true
+            }
+            DindState::Ready { pid } | DindState::WaitingReadyAfterRestart { pid, .. }
+                if pid == exited_pid =>
+            {
+                while let Some(&front) = self.restart_times.front() {
+                    if now.duration_since(front) > self.config.restart_window {
+                        self.restart_times.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if self.restart_times.len() < self.config.max_restarts_in_window {
+                    let shift = u32::try_from(self.restart_times.len())
+                        .unwrap_or(30)
+                        .min(30);
+                    let backoff = self.config.backoff_base.saturating_mul(1u32 << shift);
+                    self.restart_times.push_back(now);
+                    self.state = DindState::BackoffRestarting {
+                        restart_at: now + backoff,
+                    };
+                } else {
+                    let reason = format!(
+                        "dind_restart_budget exceeded ({} restarts in {}s); halting automatic dockerd restarts (run `offrig sandbox reset` to recover)",
+                        self.config.max_restarts_in_window,
+                        self.config.restart_window.as_secs()
+                    );
+                    self.state = DindState::RestartBudgetExhausted { reason };
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn should_spawn_restart(&self, now: Instant) -> bool {
+        matches!(self.state, DindState::BackoffRestarting { restart_at } if now >= restart_at)
+    }
+
+    pub(crate) fn on_restart_spawned(&mut self, now: Instant, spawn_result: Result<u32, String>) {
+        if !matches!(self.state, DindState::BackoffRestarting { .. }) {
+            return;
+        }
+        self.state = match spawn_result {
+            Ok(pid) => DindState::WaitingReadyAfterRestart {
+                pid,
+                deadline: now + self.config.boot_timeout,
+            },
+            Err(err) => DindState::Failed {
+                reason: format!("failed respawning dockerd after crash: {err}"),
+            },
+        };
+    }
+}
+
+trait DindOps {
+    fn prepare_initial_env(&mut self, listen_socket: &Path);
+    fn remove_stale_runtime_files(&mut self, listen_socket: &Path);
+    fn spawn_dockerd(&mut self, listen_socket: &Path, truncate_log: bool) -> Result<u32, String>;
+    async fn shutdown_dockerd(&mut self, pid: u32);
+    async fn ping_docker(&mut self, listen_socket: &Path) -> bool;
+    fn apply_socket_perms(
+        &mut self,
+        listen_socket: &Path,
+        socket_user: Option<&str>,
+    ) -> Result<(), String>;
+    fn read_log_tail(&self, max_bytes: usize) -> String;
+    fn append_log_line(&mut self, line: &str);
+}
+
+struct RealDindOps;
+
+impl DindOps for RealDindOps {
+    fn prepare_initial_env(&mut self, listen_socket: &Path) {
+        let _ = fs::remove_file(DEFAULT_DIND_PIDFILE);
+        let _ = fs::remove_file(listen_socket);
+        ensure_parent_dir(listen_socket);
+        ensure_parent_dir(Path::new(DEFAULT_DIND_LOG));
+        prepare_cgroup_v2_for_dind();
+    }
+
+    fn remove_stale_runtime_files(&mut self, listen_socket: &Path) {
+        let _ = fs::remove_file(DEFAULT_DIND_PIDFILE);
+        let _ = fs::remove_file(listen_socket);
+    }
+
+    fn spawn_dockerd(&mut self, listen_socket: &Path, truncate_log: bool) -> Result<u32, String> {
+        spawn_dockerd(listen_socket, truncate_log)
+    }
+
+    async fn shutdown_dockerd(&mut self, pid: u32) {
+        shutdown_dockerd(Some(pid)).await;
+    }
+
+    async fn ping_docker(&mut self, listen_socket: &Path) -> bool {
+        docker_unix_ping(listen_socket).await
+    }
+
+    fn apply_socket_perms(
+        &mut self,
+        listen_socket: &Path,
+        socket_user: Option<&str>,
+    ) -> Result<(), String> {
+        apply_socket_ownership_and_mode(listen_socket, socket_user)
+    }
+
+    fn read_log_tail(&self, max_bytes: usize) -> String {
+        read_file_tail(Path::new(DEFAULT_DIND_LOG), max_bytes)
+    }
+
+    fn append_log_line(&mut self, line: &str) {
+        if let Ok(mut log) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(DEFAULT_DIND_LOG)
+        {
+            use std::io::Write;
+            let _ = writeln!(log, "{line}");
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DindPaths {
+    listen_socket: PathBuf,
+    ready_file: PathBuf,
+    failed_file: PathBuf,
+    socket_user: Option<String>,
+}
+
+struct DindDriver<O: DindOps> {
+    machine: DindStateMachine,
+    ops: O,
+    paths: DindPaths,
+    state: Arc<StdMutex<SharedState>>,
+}
+
+impl<O: DindOps> DindDriver<O> {
+    fn start(
+        now: Instant,
+        config: DindConfig,
+        mut ops: O,
+        paths: DindPaths,
+        state: Arc<StdMutex<SharedState>>,
+    ) -> Self {
+        let _ = fs::remove_file(&paths.ready_file);
+        let _ = fs::remove_file(&paths.failed_file);
+        ensure_parent_dir(&paths.ready_file);
+        ensure_parent_dir(&paths.failed_file);
+        ops.prepare_initial_env(&paths.listen_socket);
+        let spawn_result = ops.spawn_dockerd(&paths.listen_socket, true);
+        let machine = DindStateMachine::from_initial_spawn(now, config, spawn_result);
+        let driver = Self {
+            machine,
+            ops,
+            paths,
+            state,
+        };
+        driver.sync_markers_and_state();
+        driver
+    }
+
+    #[cfg(test)]
+    fn state(&self) -> &DindState {
+        self.machine.state()
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.machine.state().is_terminal()
+    }
+
+    fn needs_polling(&self) -> bool {
+        self.machine.state().needs_polling()
+    }
+
+    fn sync_markers_and_state(&self) {
+        sync_dind_markers_and_state(
+            self.machine.state(),
+            &self.state,
+            &self.paths.ready_file,
+            &self.paths.failed_file,
+        );
+    }
+
+    async fn on_tick(&mut self, now: Instant) {
+        match self.machine.state() {
+            DindState::Booting { .. } | DindState::WaitingReadyAfterRestart { .. } => {
+                let was_restart = matches!(
+                    self.machine.state(),
+                    DindState::WaitingReadyAfterRestart { .. }
+                );
+                if self.ops.ping_docker(&self.paths.listen_socket).await {
+                    let perm_res = self.ops.apply_socket_perms(
+                        &self.paths.listen_socket,
+                        self.paths.socket_user.as_deref(),
+                    );
+                    if let Some(stop_pid) = self.machine.on_ping_succeeded(perm_res) {
+                        if was_restart && let Some(reason) = self.machine.state().failure_reason() {
+                            self.ops
+                                .append_log_line(&format!("offrigd supervisor: {reason}"));
+                        }
+                        self.ops.shutdown_dockerd(stop_pid).await;
+                        self.ops
+                            .remove_stale_runtime_files(&self.paths.listen_socket);
+                    }
+                    self.sync_markers_and_state();
+                } else {
+                    let deadline_expired = match self.machine.state() {
+                        DindState::Booting { deadline, .. }
+                        | DindState::WaitingReadyAfterRestart { deadline, .. } => now >= *deadline,
+                        _ => false,
+                    };
+                    if deadline_expired {
+                        let tail = self.ops.read_log_tail(2048);
+                        if let Some(stop_pid) =
+                            self.machine
+                                .on_boot_timeout(now, &self.paths.listen_socket, &tail)
+                        {
+                            if was_restart
+                                && let Some(reason) = self.machine.state().failure_reason()
+                            {
+                                self.ops
+                                    .append_log_line(&format!("offrigd supervisor: {reason}"));
+                            }
+                            self.ops.shutdown_dockerd(stop_pid).await;
+                            self.ops
+                                .remove_stale_runtime_files(&self.paths.listen_socket);
+                            self.sync_markers_and_state();
+                        }
+                    }
+                }
+            }
+            DindState::BackoffRestarting { .. } => {
+                if self.machine.should_spawn_restart(now) {
+                    self.ops
+                        .remove_stale_runtime_files(&self.paths.listen_socket);
+                    let spawn_res = self.ops.spawn_dockerd(&self.paths.listen_socket, false);
+                    self.machine.on_restart_spawned(now, spawn_res);
+                    if let DindState::Failed { reason } = self.machine.state() {
+                        self.ops
+                            .append_log_line(&format!("offrigd supervisor: {reason}"));
+                    }
+                    self.sync_markers_and_state();
+                }
+            }
+            DindState::Ready { .. }
+            | DindState::Failed { .. }
+            | DindState::RestartBudgetExhausted { .. } => {}
+        }
+    }
+
+    fn on_exited_pids(&mut self, exited: &[(u32, i32)], now: Instant) {
+        let Some(active_pid) = self.machine.state().dockerd_pid() else {
+            return;
+        };
+        if !exited.iter().any(|(pid, _)| *pid == active_pid) {
+            return;
+        }
+        let ops = &self.ops;
+        let changed = self
+            .machine
+            .on_dockerd_exited(active_pid, now, || ops.read_log_tail(2048));
+        if changed {
+            if let DindState::RestartBudgetExhausted { reason } = self.machine.state() {
+                self.ops
+                    .append_log_line(&format!("offrigd supervisor: {reason}"));
+            }
+            self.sync_markers_and_state();
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(pid) = self.machine.state().dockerd_pid() {
+            self.ops.shutdown_dockerd(pid).await;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.dockerd_pid = None;
+            st.dind_ready = false;
+        }
+        let _ = fs::remove_file(&self.paths.ready_file);
+        self.ops
+            .remove_stale_runtime_files(&self.paths.listen_socket);
+    }
+}
+
+fn sync_dind_markers_and_state(
+    dind_state: &DindState,
+    state: &Arc<StdMutex<SharedState>>,
+    ready_file: &Path,
+    failed_file: &Path,
+) {
+    {
+        let mut st = state.lock().unwrap();
+        st.dockerd_pid = dind_state.dockerd_pid();
+        st.dind_ready = dind_state.is_ready();
+        st.dind_failed = dind_state.failure_reason().map(str::to_owned);
+    }
+    match dind_state {
+        DindState::Ready { .. } => {
+            let _ = fs::remove_file(failed_file);
+            write_marker_file(ready_file, "ready\n");
+        }
+        DindState::Failed { reason } | DindState::RestartBudgetExhausted { reason } => {
+            let _ = fs::remove_file(ready_file);
+            let content = if reason.ends_with('\n') {
+                reason.clone()
+            } else {
+                format!("{reason}\n")
+            };
+            write_marker_file(failed_file, &content);
+        }
+        DindState::Booting { .. }
+        | DindState::BackoffRestarting { .. }
+        | DindState::WaitingReadyAfterRestart { .. } => {
+            let _ = fs::remove_file(ready_file);
+            let _ = fs::remove_file(failed_file);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_dind_loop(
     listen_socket: &Path,
@@ -981,156 +1518,38 @@ async fn run_dind_loop(
     sigint: &mut tokio::signal::unix::Signal,
     shutdown_notify: &Notify,
 ) -> ExitCode {
-    let _ = fs::remove_file(ready_file);
-    let _ = fs::remove_file(failed_file);
-    let _ = fs::remove_file(DEFAULT_DIND_PIDFILE);
-    let _ = fs::remove_file(listen_socket);
-    ensure_parent_dir(ready_file);
-    ensure_parent_dir(failed_file);
-    ensure_parent_dir(listen_socket);
-    ensure_parent_dir(Path::new(DEFAULT_DIND_LOG));
+    let mut driver = DindDriver::start(
+        Instant::now(),
+        DindConfig::default(),
+        RealDindOps,
+        DindPaths {
+            listen_socket: listen_socket.to_path_buf(),
+            ready_file: ready_file.to_path_buf(),
+            failed_file: failed_file.to_path_buf(),
+            socket_user: socket_user.map(str::to_owned),
+        },
+        Arc::clone(state),
+    );
 
-    prepare_cgroup_v2_for_dind();
+    if driver.is_terminal() {
+        return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
+    }
 
-    let mut dockerd_pid: Option<u32> = match spawn_dockerd(listen_socket, true) {
-        Ok(pid) => {
-            state.lock().unwrap().dockerd_pid = Some(pid);
-            Some(pid)
-        }
-        Err(err) => {
-            let msg = format!("failed spawning dockerd: {err}");
-            state.lock().unwrap().dind_failed = Some(msg.clone());
-            write_marker_file(failed_file, &format!("{msg}\n"));
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if driver.is_terminal() {
             return run_basic_loop(sigchld, sigterm, sigint, shutdown_notify).await;
         }
-    };
-
-    let boot_deadline = Instant::now() + DIND_BOOT_TIMEOUT;
-    let mut ping_tick = tokio::time::interval(Duration::from_millis(100));
-    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut initial_ready = false;
-
-    loop {
+        let should_poll = driver.needs_polling();
         tokio::select! {
-            _ = ping_tick.tick() => {
-                if docker_unix_ping(listen_socket).await {
-                    if let Err(err) = apply_socket_ownership_and_mode(listen_socket, socket_user) {
-                        state.lock().unwrap().dind_failed = Some(err.clone());
-                        write_marker_file(failed_file, &format!("{err}\n"));
-                    } else {
-                        state.lock().unwrap().dind_ready = true;
-                        write_marker_file(ready_file, "ready\n");
-                        initial_ready = true;
-                    }
-                    break;
-                }
-                if Instant::now() >= boot_deadline {
-                    let tail = read_file_tail(Path::new(DEFAULT_DIND_LOG), 2048);
-                    let msg = format!(
-                        "dind_boot_timeout exceeded after {}s waiting for dockerd at `{}` \
-                         (inspect `{DEFAULT_DIND_LOG}` inside the Sandbox)\n{tail}",
-                        DIND_BOOT_TIMEOUT.as_secs(),
-                        listen_socket.display()
-                    );
-                    state.lock().unwrap().dind_failed = Some(msg.clone());
-                    write_marker_file(failed_file, &msg);
-                    break;
-                }
+            _ = poll_tick.tick(), if should_poll => {
+                driver.on_tick(Instant::now()).await;
             }
             _ = sigchld.recv() => {
                 let exited = reap_zombies_with_pids();
-                if let Some(dpid) = dockerd_pid
-                    && exited.iter().any(|(pid, _)| *pid == dpid)
-                {
-                    dockerd_pid = None;
-                    state.lock().unwrap().dockerd_pid = None;
-                    let tail = read_file_tail(Path::new(DEFAULT_DIND_LOG), 2048);
-                    let msg = format!("dockerd exited before becoming ready:\n{tail}");
-                    state.lock().unwrap().dind_failed = Some(msg.clone());
-                    write_marker_file(failed_file, &msg);
-                    break;
-                }
-            }
-            _ = sigterm.recv() => {
-                shutdown_dockerd(dockerd_pid).await;
-                let _ = fs::remove_file(ready_file);
-                return ExitCode::SUCCESS;
-            }
-            _ = sigint.recv() => {
-                shutdown_dockerd(dockerd_pid).await;
-                let _ = fs::remove_file(ready_file);
-                return ExitCode::SUCCESS;
-            }
-            _ = shutdown_notify.notified() => {
-                shutdown_dockerd(dockerd_pid).await;
-                let _ = fs::remove_file(ready_file);
-                return ExitCode::SUCCESS;
-            }
-        }
-    }
-
-    let mut restart_times: VecDeque<Instant> = VecDeque::new();
-    let mut pending_restart: Option<Instant> = None;
-    let mut wait_ping_after_restart = false;
-    let mut monitor_tick = tokio::time::interval(Duration::from_millis(200));
-    monitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            _ = sigchld.recv() => {
-                let exited = reap_zombies_with_pids();
-                if let Some(dpid) = dockerd_pid
-                    && exited.iter().any(|(pid, _)| *pid == dpid)
-                {
-                    dockerd_pid = None;
-                    state.lock().unwrap().dockerd_pid = None;
-                    wait_ping_after_restart = false;
-                    if initial_ready {
-                        let now = Instant::now();
-                        while let Some(&front) = restart_times.front() {
-                            if now.duration_since(front) > DIND_RESTART_WINDOW {
-                                restart_times.pop_front();
-                            } else {
-                                break;
-                            }
-                        }
-                        if restart_times.len() < DIND_MAX_RESTARTS_IN_WINDOW {
-                            let backoff_secs = 1u64 << restart_times.len();
-                            restart_times.push_back(now);
-                            pending_restart = Some(now + Duration::from_secs(backoff_secs));
-                        } else if let Ok(mut log) = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(DEFAULT_DIND_LOG)
-                        {
-                            use std::io::Write;
-                            let _ = writeln!(
-                                log,
-                                "offrigd supervisor: dind_restart_budget exceeded ({} restarts in {}s); halting automatic dockerd restarts (run `offrig sandbox reset` to recover)",
-                                DIND_MAX_RESTARTS_IN_WINDOW,
-                                DIND_RESTART_WINDOW.as_secs()
-                            );
-                        }
-                    }
-                }
-            }
-            _ = monitor_tick.tick() => {
-                if let Some(when) = pending_restart
-                    && Instant::now() >= when
-                {
-                    pending_restart = None;
-                    let _ = fs::remove_file(DEFAULT_DIND_PIDFILE);
-                    let _ = fs::remove_file(listen_socket);
-                    if let Ok(pid) = spawn_dockerd(listen_socket, false) {
-                        dockerd_pid = Some(pid);
-                        state.lock().unwrap().dockerd_pid = Some(pid);
-                        wait_ping_after_restart = true;
-                    }
-                }
-                if wait_ping_after_restart && docker_unix_ping(listen_socket).await {
-                    let _ = apply_socket_ownership_and_mode(listen_socket, socket_user);
-                    wait_ping_after_restart = false;
-                }
+                driver.on_exited_pids(&exited, Instant::now());
             }
             _ = sigterm.recv() => {
                 break;
@@ -1144,9 +1563,7 @@ async fn run_dind_loop(
         }
     }
 
-    shutdown_dockerd(dockerd_pid).await;
-    let _ = fs::remove_file(ready_file);
-    let _ = fs::remove_file(listen_socket);
+    driver.shutdown().await;
     reap_zombies();
     ExitCode::SUCCESS
 }
@@ -1507,7 +1924,10 @@ async fn shutdown_dockerd(dockerd_pid: Option<u32>) {
     let Some(pid) = Pid::from_raw(pid_i32) else {
         return;
     };
-    let _ = kill_process(pid, Signal::TERM);
+    if matches!(kill_process(pid, Signal::TERM), Err(Errno::SRCH)) {
+        reap_zombies();
+        return;
+    }
 
     let deadline = Instant::now() + DIND_SHUTDOWN_GRACE;
     while Instant::now() < deadline {
@@ -1518,6 +1938,14 @@ async fn shutdown_dockerd(dockerd_pid: Option<u32>) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = kill_process(pid, Signal::KILL);
+    let kill_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < kill_deadline {
+        let exited = reap_zombies_with_pids();
+        if exited.iter().any(|(p, _)| *p == raw_pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     reap_zombies();
 }
 
@@ -1914,5 +2342,871 @@ staff:x:50:
 
         let _ = proxy_task.await;
         upstream_task.abort();
+    }
+
+    fn make_test_shared_state(
+        now: Instant,
+        policy: RuntimePolicy,
+        background: bool,
+        minute_unit: Duration,
+        grace: Duration,
+        runtime_dir: PathBuf,
+    ) -> Arc<StdMutex<SharedState>> {
+        Arc::new(StdMutex::new(SharedState {
+            policy,
+            lifecycle: LifecycleTracker::with_grace(now, background, minute_unit, grace),
+            workers: HashMap::new(),
+            active_runs: HashMap::new(),
+            had_run_since_boot: false,
+            secrets: SecretRegistry::new(),
+            oom_buffer: VecDeque::new(),
+            dockerd_pid: None,
+            dind_ready: false,
+            dind_failed: None,
+            runtime_dir: runtime_dir.clone(),
+            scan_root: runtime_dir,
+            started_ctime: (0, 0),
+            started_marker_ns: 0,
+        }))
+    }
+
+    struct FakeMemoryPlatform {
+        samples_taken: StdMutex<usize>,
+        signals_sent: StdMutex<Vec<(u32, Signal)>>,
+        sample: StdMutex<Option<crate::memory_guard::MemorySample>>,
+        procs: StdMutex<Vec<crate::memory_guard::ProcInfo>>,
+    }
+
+    impl FakeMemoryPlatform {
+        fn new(
+            sample: Option<crate::memory_guard::MemorySample>,
+            procs: Vec<crate::memory_guard::ProcInfo>,
+        ) -> Self {
+            Self {
+                samples_taken: StdMutex::new(0),
+                signals_sent: StdMutex::new(Vec::new()),
+                sample: StdMutex::new(sample),
+                procs: StdMutex::new(procs),
+            }
+        }
+
+        fn sample_count(&self) -> usize {
+            *self.samples_taken.lock().unwrap()
+        }
+
+        fn signals(&self) -> Vec<(u32, Signal)> {
+            self.signals_sent.lock().unwrap().clone()
+        }
+    }
+
+    impl MemoryGuardPlatform for FakeMemoryPlatform {
+        fn read_memory_usage(&self) -> Option<crate::memory_guard::MemorySample> {
+            *self.samples_taken.lock().unwrap() += 1;
+            *self.sample.lock().unwrap()
+        }
+
+        fn list_processes(&self) -> Vec<crate::memory_guard::ProcInfo> {
+            self.procs.lock().unwrap().clone()
+        }
+
+        fn send_signal(&self, pid: u32, signal: Signal) -> Result<(), Errno> {
+            self.signals_sent.lock().unwrap().push((pid, signal));
+            Ok(())
+        }
+
+        fn current_time_rfc3339(&self) -> String {
+            "2026-01-01T00:00:00Z".to_string()
+        }
+    }
+
+    #[test]
+    fn lifecycle_hold_cap_grace_cancels_on_new_run_and_survives_tunnel_teardown() {
+        let t0 = Instant::now();
+        let minute = Duration::from_secs(60);
+        let grace = Duration::from_millis(500);
+        let policy = RuntimePolicy {
+            idle_minutes: 10,
+            hold_cap_minutes: 5,
+            memory_guard: MemoryGuardConfig::default(),
+        };
+
+        // 1. Tunnel teardown during grace does NOT reset to Idle; grace expires into HoldCapSelfStop.
+        let mut lc = LifecycleTracker::with_grace(t0, false, minute, grace);
+        lc.update_counts(t0, 0, 1);
+        let t_exp = t0 + Duration::from_secs(300);
+        assert_eq!(
+            lc.evaluate(t_exp, &policy),
+            LifecycleAction::HoldCapExpired {
+                hold_cap_minutes: 5,
+                shutdown_after_grace: true,
+            }
+        );
+        assert_eq!(
+            lc.phase(),
+            LifecyclePhase::HoldCapGrace {
+                since: t_exp,
+                deadline: t_exp + grace,
+            }
+        );
+        assert_eq!(
+            lc.status_snapshot(t_exp + Duration::from_millis(120)),
+            ("hold_cap_grace", 120)
+        );
+
+        // Worker drops tunnels in response to HoldCapExpired -> still in HoldCapGrace.
+        lc.update_counts(t_exp + Duration::from_millis(100), 0, 0);
+        assert_eq!(
+            lc.phase(),
+            LifecyclePhase::HoldCapGrace {
+                since: t_exp,
+                deadline: t_exp + grace,
+            }
+        );
+        assert_eq!(
+            lc.evaluate(t_exp + Duration::from_millis(499), &policy),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            lc.evaluate(t_exp + grace, &policy),
+            LifecycleAction::HoldCapSelfStop
+        );
+
+        // 2. A new Run arriving before the grace deadline cancels shutdown and transitions to RunHeld.
+        let mut lc2 = LifecycleTracker::with_grace(t0, false, minute, grace);
+        lc2.update_counts(t0, 0, 1);
+        assert_eq!(
+            lc2.evaluate(t_exp, &policy),
+            LifecycleAction::HoldCapExpired {
+                hold_cap_minutes: 5,
+                shutdown_after_grace: true,
+            }
+        );
+        lc2.update_counts(t_exp + Duration::from_millis(100), 0, 0);
+        lc2.update_counts(t_exp + Duration::from_millis(250), 1, 0);
+        assert_eq!(lc2.phase(), LifecyclePhase::RunHeld);
+        assert_eq!(
+            lc2.evaluate(t_exp + Duration::from_secs(10), &policy),
+            LifecycleAction::None
+        );
+
+        // After the Run finishes with no tunnels, a fresh Idle clock starts (no stale shutdown).
+        let t_done = t_exp + Duration::from_secs(10);
+        lc2.update_counts(t_done, 0, 0);
+        assert_eq!(lc2.phase(), LifecyclePhase::Idle { since: t_done });
+        assert_eq!(
+            lc2.evaluate(t_done + Duration::from_secs(599), &policy),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            lc2.evaluate(t_done + Duration::from_secs(600), &policy),
+            LifecycleAction::IdleSelfStop
+        );
+    }
+
+    #[test]
+    fn memory_guard_continues_sampling_during_hold_cap_grace() {
+        let tmp = ShortTempDir::new("mem-grace");
+        let t0 = Instant::now();
+        let minute = Duration::from_secs(60);
+        let grace = Duration::from_millis(500);
+        let policy = RuntimePolicy {
+            idle_minutes: 10,
+            hold_cap_minutes: 1,
+            memory_guard: MemoryGuardConfig::default(),
+        };
+        let state = make_test_shared_state(t0, policy, false, minute, grace, tmp.path.clone());
+        {
+            let mut st = state.lock().unwrap();
+            st.workers.insert(
+                1,
+                WorkerLease {
+                    worker_pid: Some(100),
+                    forward_tunnels: 1,
+                    reverse_tunnels: 0,
+                },
+            );
+            st.recompute_lifecycle(t0);
+        }
+
+        let (push_tx, mut push_rx) = broadcast::channel::<SupervisorBroadcast>(16);
+        let mut guard = MemoryGuard::new();
+        let offender = crate::memory_guard::ProcInfo {
+            pid: 9999,
+            ppid: 100,
+            pgid: 9999,
+            sid: 9999,
+            comm: "hog".to_string(),
+            rss_bytes: 900 * 1024 * 1024,
+            is_zombie: false,
+            is_kthread: false,
+        };
+        let platform = FakeMemoryPlatform::new(
+            Some(crate::memory_guard::MemorySample {
+                used_bytes: 500 * 1024 * 1024,
+                limit_bytes: 1024 * 1024 * 1024,
+            }),
+            vec![offender],
+        );
+
+        // Tick 1: Hold cap expires -> broadcasts HoldCapExpired and enters HoldCapGrace.
+        let t_exp = t0 + Duration::from_secs(60);
+        assert!(!step_guard_and_lifecycle(
+            t_exp, &platform, &mut guard, &state, &push_tx
+        ));
+        assert_eq!(platform.sample_count(), 1);
+        assert!(matches!(
+            push_rx.try_recv(),
+            Ok(SupervisorBroadcast::HoldCapExpired {
+                hold_cap_minutes: 1
+            })
+        ));
+        assert_eq!(
+            state.lock().unwrap().lifecycle.phase(),
+            LifecyclePhase::HoldCapGrace {
+                since: t_exp,
+                deadline: t_exp + grace,
+            }
+        );
+
+        // Raise memory usage above the 90% soft threshold while inside HoldCapGrace.
+        *platform.sample.lock().unwrap() = Some(crate::memory_guard::MemorySample {
+            used_bytes: 950 * 1024 * 1024,
+            limit_bytes: 1024 * 1024 * 1024,
+        });
+
+        // Tick 2 (mid-grace): MemoryGuard MUST still sample and intervene!
+        let t_mid = t_exp + Duration::from_millis(250);
+        assert!(!step_guard_and_lifecycle(
+            t_mid, &platform, &mut guard, &state, &push_tx
+        ));
+        assert_eq!(platform.sample_count(), 2);
+        assert_eq!(platform.signals(), vec![(9999, Signal::TERM)]);
+        assert!(matches!(
+            push_rx.try_recv(),
+            Ok(SupervisorBroadcast::OomEvent { .. })
+        ));
+        assert_eq!(state.lock().unwrap().oom_buffer.len(), 1);
+
+        // Tick 3 (at grace deadline, with no new Run): still samples memory guard and signals stop.
+        let t_end = t_exp + grace;
+        assert!(step_guard_and_lifecycle(
+            t_end, &platform, &mut guard, &state, &push_tx
+        ));
+        assert_eq!(platform.sample_count(), 3);
+    }
+
+    struct FakeDindOps {
+        spawn_queue: VecDeque<Result<u32, String>>,
+        ping_results: VecDeque<bool>,
+        default_ping: bool,
+        perm_results: VecDeque<Result<(), String>>,
+        log_tail: String,
+        spawned_calls: Vec<bool>,
+        shutdown_pids: Vec<u32>,
+        removed_runtime_files: usize,
+        log_lines: Vec<String>,
+    }
+
+    impl FakeDindOps {
+        fn new() -> Self {
+            Self {
+                spawn_queue: VecDeque::new(),
+                ping_results: VecDeque::new(),
+                default_ping: false,
+                perm_results: VecDeque::new(),
+                log_tail: "dockerd test log tail".to_string(),
+                spawned_calls: Vec::new(),
+                shutdown_pids: Vec::new(),
+                removed_runtime_files: 0,
+                log_lines: Vec::new(),
+            }
+        }
+    }
+
+    impl DindOps for FakeDindOps {
+        fn prepare_initial_env(&mut self, listen_socket: &Path) {
+            let _ = fs::remove_file(listen_socket);
+            ensure_parent_dir(listen_socket);
+        }
+
+        fn remove_stale_runtime_files(&mut self, listen_socket: &Path) {
+            self.removed_runtime_files += 1;
+            let _ = fs::remove_file(listen_socket);
+        }
+
+        fn spawn_dockerd(
+            &mut self,
+            _listen_socket: &Path,
+            truncate_log: bool,
+        ) -> Result<u32, String> {
+            self.spawned_calls.push(truncate_log);
+            self.spawn_queue
+                .pop_front()
+                .unwrap_or_else(|| Err("no scripted spawn result".to_string()))
+        }
+
+        async fn shutdown_dockerd(&mut self, pid: u32) {
+            self.shutdown_pids.push(pid);
+        }
+
+        async fn ping_docker(&mut self, _listen_socket: &Path) -> bool {
+            self.ping_results.pop_front().unwrap_or(self.default_ping)
+        }
+
+        fn apply_socket_perms(
+            &mut self,
+            _listen_socket: &Path,
+            _socket_user: Option<&str>,
+        ) -> Result<(), String> {
+            self.perm_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn read_log_tail(&self, _max_bytes: usize) -> String {
+            self.log_tail.clone()
+        }
+
+        fn append_log_line(&mut self, line: &str) {
+            self.log_lines.push(line.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn dind_initial_boot_timeout_and_socket_perm_failure_stop_dockerd_without_restart() {
+        let cfg = DindConfig {
+            boot_timeout: Duration::from_secs(10),
+            restart_window: Duration::from_secs(60),
+            max_restarts_in_window: 3,
+            backoff_base: Duration::from_secs(1),
+        };
+        let t0 = Instant::now();
+
+        // Case A: Initial boot timeout terminates dockerd, records failure, and stays terminal.
+        {
+            let tmp = ShortTempDir::new("dind-boot-timeout");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(4242));
+            ops.default_ping = false;
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock.clone(),
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: Some("ubuntu".to_string()),
+                },
+                Arc::clone(&state),
+            );
+            assert_eq!(
+                driver.state(),
+                &DindState::Booting {
+                    pid: 4242,
+                    deadline: t0 + cfg.boot_timeout,
+                }
+            );
+            assert!(!driver.is_terminal());
+            assert_eq!(state.lock().unwrap().dockerd_pid, Some(4242));
+            assert!(!state.lock().unwrap().dind_ready);
+
+            // Before deadline: stays Booting, does not stop dockerd.
+            driver.on_tick(t0 + Duration::from_secs(5)).await;
+            assert!(matches!(
+                driver.state(),
+                DindState::Booting { pid: 4242, .. }
+            ));
+            assert!(driver.ops.shutdown_pids.is_empty());
+
+            // At deadline: stops dockerd, removes socket, records Failed, never restarts.
+            driver.on_tick(t0 + Duration::from_secs(10)).await;
+            assert_eq!(driver.ops.shutdown_pids, vec![4242]);
+            assert!(driver.is_terminal());
+            assert!(matches!(driver.state(), DindState::Failed { .. }));
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.dockerd_pid, None);
+                assert!(!st.dind_ready);
+                assert!(
+                    st.dind_failed
+                        .as_deref()
+                        .is_some_and(|m| m.contains("dind_boot_timeout"))
+                );
+            }
+            assert!(!ready.exists());
+            assert!(failed.exists());
+            assert!(
+                fs::read_to_string(&failed)
+                    .unwrap()
+                    .contains("dind_boot_timeout")
+            );
+
+            // Subsequent exits/ticks must NOT enter crash-restart loop.
+            driver.on_exited_pids(&[(4242, 1)], t0 + Duration::from_secs(11));
+            driver.on_tick(t0 + Duration::from_secs(20)).await;
+            assert_eq!(driver.ops.spawned_calls.len(), 1);
+            assert!(matches!(driver.state(), DindState::Failed { .. }));
+        }
+
+        // Case B: Initial socket ownership/mode failure stops dockerd, records failure, and stays terminal.
+        {
+            let tmp = ShortTempDir::new("dind-sock-perm");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(4343));
+            ops.ping_results.push_back(true);
+            ops.perm_results
+                .push_back(Err("failed chowning docker.sock: EPERM".to_string()));
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock.clone(),
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: Some("ubuntu".to_string()),
+                },
+                Arc::clone(&state),
+            );
+            fs::write(&sock, "dummy-sock").unwrap();
+
+            driver.on_tick(t0 + Duration::from_secs(1)).await;
+            assert_eq!(driver.ops.shutdown_pids, vec![4343]);
+            assert!(!sock.exists());
+            assert!(driver.is_terminal());
+            assert_eq!(
+                driver.state(),
+                &DindState::Failed {
+                    reason: "failed chowning docker.sock: EPERM".to_string(),
+                }
+            );
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.dockerd_pid, None);
+                assert!(!st.dind_ready);
+                assert_eq!(
+                    st.dind_failed.as_deref(),
+                    Some("failed chowning docker.sock: EPERM")
+                );
+            }
+            assert!(!ready.exists());
+            assert!(failed.exists());
+            assert!(
+                fs::read_to_string(&failed)
+                    .unwrap()
+                    .contains("failed chowning docker.sock: EPERM")
+            );
+            assert_eq!(driver.ops.spawned_calls.len(), 1);
+        }
+
+        // Case C: Premature dockerd exit during initial boot records Failed and stays terminal.
+        {
+            let tmp = ShortTempDir::new("dind-boot-exit");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(4444));
+            ops.log_tail = "fatal: failed to start daemon".to_string();
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock,
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: None,
+                },
+                Arc::clone(&state),
+            );
+            driver.on_exited_pids(&[(4444, 1)], t0 + Duration::from_secs(1));
+            assert!(driver.is_terminal());
+            assert!(matches!(driver.state(), DindState::Failed { .. }));
+            assert!(!state.lock().unwrap().dind_ready);
+            assert!(!ready.exists());
+            assert!(failed.exists());
+            assert!(
+                fs::read_to_string(&failed)
+                    .unwrap()
+                    .contains("dockerd exited before becoming ready")
+            );
+            driver.on_tick(t0 + Duration::from_secs(20)).await;
+            assert_eq!(driver.ops.spawned_calls.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn dind_post_ready_crash_respawn_failure_and_restart_budget_exhaustion_clear_readiness() {
+        let cfg = DindConfig {
+            boot_timeout: Duration::from_secs(10),
+            restart_window: Duration::from_secs(60),
+            max_restarts_in_window: 3,
+            backoff_base: Duration::from_secs(1),
+        };
+        let t0 = Instant::now();
+
+        // Case A: Crash -> BackoffRestarting -> WaitingReadyAfterRestart -> Ready (x3), then 4th crash exhausts budget.
+        {
+            let tmp = ShortTempDir::new("dind-budget");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(100));
+            ops.spawn_queue.push_back(Ok(101));
+            ops.spawn_queue.push_back(Ok(102));
+            ops.spawn_queue.push_back(Ok(103));
+            ops.default_ping = true;
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock.clone(),
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: None,
+                },
+                Arc::clone(&state),
+            );
+            driver.on_tick(t0 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 100 });
+            assert!(state.lock().unwrap().dind_ready);
+            assert!(ready.exists());
+            assert!(!failed.exists());
+
+            // Crash 1 (backoff = 1s): immediately clears readiness and ready_file!
+            let t_c1 = t0 + Duration::from_secs(2);
+            driver.on_exited_pids(&[(100, 137)], t_c1);
+            assert_eq!(
+                driver.state(),
+                &DindState::BackoffRestarting {
+                    restart_at: t_c1 + Duration::from_secs(1),
+                }
+            );
+            assert!(!state.lock().unwrap().dind_ready);
+            assert_eq!(state.lock().unwrap().dockerd_pid, None);
+            assert!(!ready.exists());
+            assert!(!failed.exists());
+
+            // Before backoff expires: no respawn yet.
+            driver.on_tick(t_c1 + Duration::from_millis(500)).await;
+            assert!(matches!(
+                driver.state(),
+                DindState::BackoffRestarting { .. }
+            ));
+
+            // At backoff deadline: respawns pid 101 -> WaitingReadyAfterRestart.
+            let t_r1 = t_c1 + Duration::from_secs(1);
+            driver.on_tick(t_r1).await;
+            assert_eq!(
+                driver.state(),
+                &DindState::WaitingReadyAfterRestart {
+                    pid: 101,
+                    deadline: t_r1 + cfg.boot_timeout,
+                }
+            );
+            assert!(!state.lock().unwrap().dind_ready);
+            assert!(!ready.exists());
+
+            // Ping succeeds -> Ready { pid: 101 }, ready_file restored.
+            driver.on_tick(t_r1 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 101 });
+            assert!(state.lock().unwrap().dind_ready);
+            assert!(ready.exists());
+
+            // Crash 2 (backoff = 2s) -> pid 102 -> Ready.
+            let t_c2 = t_r1 + Duration::from_secs(1);
+            driver.on_exited_pids(&[(101, 1)], t_c2);
+            assert_eq!(
+                driver.state(),
+                &DindState::BackoffRestarting {
+                    restart_at: t_c2 + Duration::from_secs(2),
+                }
+            );
+            let t_r2 = t_c2 + Duration::from_secs(2);
+            driver.on_tick(t_r2).await;
+            assert!(matches!(
+                driver.state(),
+                DindState::WaitingReadyAfterRestart { pid: 102, .. }
+            ));
+            driver.on_tick(t_r2 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 102 });
+
+            // Crash 3 (backoff = 4s) -> pid 103 -> Ready.
+            let t_c3 = t_r2 + Duration::from_secs(1);
+            driver.on_exited_pids(&[(102, 1)], t_c3);
+            assert_eq!(
+                driver.state(),
+                &DindState::BackoffRestarting {
+                    restart_at: t_c3 + Duration::from_secs(4),
+                }
+            );
+            let t_r3 = t_c3 + Duration::from_secs(4);
+            driver.on_tick(t_r3).await;
+            assert!(matches!(
+                driver.state(),
+                DindState::WaitingReadyAfterRestart { pid: 103, .. }
+            ));
+            driver.on_tick(t_r3 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 103 });
+            assert!(state.lock().unwrap().dind_ready);
+            assert!(ready.exists());
+
+            // Crash 4 (within 60s window): RestartBudgetExhausted -> clears readiness and writes failed marker!
+            let t_c4 = t_r3 + Duration::from_secs(1);
+            driver.on_exited_pids(&[(103, 1)], t_c4);
+            assert!(matches!(
+                driver.state(),
+                DindState::RestartBudgetExhausted { .. }
+            ));
+            assert!(driver.is_terminal());
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.dockerd_pid, None);
+                assert!(!st.dind_ready);
+                assert!(
+                    st.dind_failed
+                        .as_deref()
+                        .is_some_and(|m| m.contains("dind_restart_budget"))
+                );
+            }
+            assert!(!ready.exists());
+            assert!(failed.exists());
+            assert!(
+                fs::read_to_string(&failed)
+                    .unwrap()
+                    .contains("dind_restart_budget")
+            );
+            assert!(
+                driver
+                    .ops
+                    .log_lines
+                    .iter()
+                    .any(|l| l.contains("dind_restart_budget"))
+            );
+
+            // Further ticks must not spawn any more dockerd instances.
+            driver.on_tick(t_c4 + Duration::from_secs(10)).await;
+            assert_eq!(driver.ops.spawned_calls, vec![true, false, false, false]);
+        }
+
+        // Case B: Post-ready crash whose respawn fails clears readiness and records Failed.
+        {
+            let tmp = ShortTempDir::new("dind-respawn-fail");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(200));
+            ops.spawn_queue
+                .push_back(Err("ENOENT: dockerd missing".to_string()));
+            ops.default_ping = true;
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock.clone(),
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: None,
+                },
+                Arc::clone(&state),
+            );
+            driver.on_tick(t0 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 200 });
+            assert!(ready.exists());
+
+            let t_c1 = t0 + Duration::from_secs(2);
+            driver.on_exited_pids(&[(200, 1)], t_c1);
+            assert!(!ready.exists());
+            assert!(!state.lock().unwrap().dind_ready);
+
+            driver.on_tick(t_c1 + Duration::from_secs(1)).await;
+            assert!(matches!(driver.state(), DindState::Failed { .. }));
+            assert!(driver.is_terminal());
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.dockerd_pid, None);
+                assert!(!st.dind_ready);
+                assert!(
+                    st.dind_failed
+                        .as_deref()
+                        .is_some_and(|m| m.contains("failed respawning dockerd after crash"))
+                );
+            }
+            assert!(!ready.exists());
+            assert!(failed.exists());
+            assert!(
+                fs::read_to_string(&failed)
+                    .unwrap()
+                    .contains("failed respawning dockerd after crash")
+            );
+        }
+
+        // Case C: Post-restart socket ownership/mode failure stops respawned dockerd and records Failed.
+        {
+            let tmp = ShortTempDir::new("dind-restart-perm");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(300));
+            ops.spawn_queue.push_back(Ok(301));
+            ops.default_ping = true;
+            ops.perm_results.push_back(Ok(()));
+            ops.perm_results
+                .push_back(Err("failed chmod on docker.sock after restart".to_string()));
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock,
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: Some("ubuntu".to_string()),
+                },
+                Arc::clone(&state),
+            );
+            driver.on_tick(t0 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 300 });
+
+            let t_c1 = t0 + Duration::from_secs(2);
+            driver.on_exited_pids(&[(300, 1)], t_c1);
+            driver.on_tick(t_c1 + Duration::from_secs(1)).await;
+            assert!(matches!(
+                driver.state(),
+                DindState::WaitingReadyAfterRestart { pid: 301, .. }
+            ));
+
+            driver
+                .on_tick(t_c1 + Duration::from_secs(1) + Duration::from_millis(100))
+                .await;
+            assert_eq!(driver.ops.shutdown_pids, vec![301]);
+            assert!(driver.is_terminal());
+            assert!(matches!(driver.state(), DindState::Failed { .. }));
+            assert!(!state.lock().unwrap().dind_ready);
+            assert!(!ready.exists());
+            assert!(failed.exists());
+        }
+
+        // Case D: Post-restart boot timeout stops respawned dockerd and records Failed.
+        {
+            let tmp = ShortTempDir::new("dind-restart-timeout");
+            let sock = tmp.path.join("docker.sock");
+            let ready = tmp.path.join("dind.ready");
+            let failed = tmp.path.join("dind.failed");
+            let state = make_test_shared_state(
+                t0,
+                default_supervisor_policy(0, 60),
+                false,
+                Duration::from_secs(60),
+                HOLD_CAP_SHUTDOWN_GRACE,
+                tmp.path.clone(),
+            );
+            let mut ops = FakeDindOps::new();
+            ops.spawn_queue.push_back(Ok(400));
+            ops.spawn_queue.push_back(Ok(401));
+            ops.ping_results.push_back(true);
+            ops.default_ping = false;
+
+            let mut driver = DindDriver::start(
+                t0,
+                cfg,
+                ops,
+                DindPaths {
+                    listen_socket: sock,
+                    ready_file: ready.clone(),
+                    failed_file: failed.clone(),
+                    socket_user: None,
+                },
+                Arc::clone(&state),
+            );
+            driver.on_tick(t0 + Duration::from_millis(100)).await;
+            assert_eq!(driver.state(), &DindState::Ready { pid: 400 });
+
+            let t_c1 = t0 + Duration::from_secs(2);
+            driver.on_exited_pids(&[(400, 1)], t_c1);
+            let t_r1 = t_c1 + Duration::from_secs(1);
+            driver.on_tick(t_r1).await;
+            assert!(matches!(
+                driver.state(),
+                DindState::WaitingReadyAfterRestart { pid: 401, .. }
+            ));
+
+            driver.on_tick(t_r1 + cfg.boot_timeout).await;
+            assert_eq!(driver.ops.shutdown_pids, vec![401]);
+            assert!(driver.is_terminal());
+            assert!(matches!(driver.state(), DindState::Failed { .. }));
+            assert!(!state.lock().unwrap().dind_ready);
+            assert!(!ready.exists());
+            assert!(
+                fs::read_to_string(&failed)
+                    .unwrap()
+                    .contains("dind_boot_timeout")
+            );
+        }
     }
 }
