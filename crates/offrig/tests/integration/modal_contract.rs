@@ -26,7 +26,9 @@ use offrig::config::{
 };
 use offrig::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use offrig::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
-use offrig::provider::modal::client::TcrStdinMode;
+use offrig::provider::modal::client::{
+    ModalControlClient, TcrClient, TcrStdinMode, WorkerDuplexOutcome,
+};
 use offrig::provider::modal::proto::{
     self, AppGetOrCreateRequest, AppGetOrCreateResponse, AuthTokenGetRequest, AuthTokenGetResponse,
     ClientHelloResponse, CommandRouterAccess, Empty, EnvironmentGetOrCreateRequest,
@@ -306,9 +308,18 @@ struct MockExecSession {
     stdin_bytes_written: u64,
     stdin_closed: bool,
     stdout_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    _stdout_keepalive: Option<mpsc::UnboundedSender<Vec<u8>>>,
     wait_rx: Option<oneshot::Receiver<i32>>,
     drop_stdin_after_writes: Option<usize>,
+    partial_ack_drop: Option<(usize, usize)>,
+    stall_ack_and_drop_after_bytes: Option<usize>,
+    stdin_stalled_wire_bytes: usize,
     stdin_writes_seen: usize,
+    stdin_received: Vec<u8>,
+    stdin_stream_opens: Vec<u64>,
+    stdin_end_frames: usize,
+    idle_close_pending: bool,
+    stdin_idle_notify: Arc<tokio::sync::Notify>,
 }
 
 struct MockModalState {
@@ -350,6 +361,9 @@ struct MockModalState {
     simulate_active_holds: usize,
     simulate_mid_snapshot_activity: bool,
     inject_stdin_idle_deadline_after: Option<usize>,
+    inject_stdin_partial_ack_drop: Option<(usize, usize)>,
+    inject_stdin_stall_drop_after_bytes: Option<usize>,
+    last_sink_exec_id: Option<String>,
     cold_bootstrap_enabled: bool,
 }
 
@@ -432,6 +446,9 @@ impl MockModalServer {
             simulate_active_holds: 0,
             simulate_mid_snapshot_activity: false,
             inject_stdin_idle_deadline_after: None,
+            inject_stdin_partial_ack_drop: None,
+            inject_stdin_stall_drop_after_bytes: None,
+            last_sink_exec_id: None,
             cold_bootstrap_enabled: true,
         }));
 
@@ -1326,6 +1343,43 @@ async fn handle_tcr_exec_start(
 ) {
     let cmd_str = req.command_args.join(" ");
 
+    if req.command_args.first().map(String::as_str) == Some("__mock_tcr_stdin_sink__") {
+        let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let _ = stdout_tx.send(b"OFFRIG_STREAM_GO\n".to_vec());
+        let mut g = state.lock().unwrap();
+        let drop_after = g.inject_stdin_idle_deadline_after.take();
+        let partial_ack_drop = g.inject_stdin_partial_ack_drop.take();
+        let stall_drop = g.inject_stdin_stall_drop_after_bytes.take();
+        g.last_sink_exec_id = Some(req.exec_id.clone());
+        g.execs.insert(
+            req.exec_id.clone(),
+            MockExecSession {
+                stdout_chunks: Vec::new(),
+                exit_code: 0,
+                is_worker_stream: true,
+                stdin_tx: None,
+                stdin_bytes_written: 0,
+                stdin_closed: false,
+                stdout_rx: Some(stdout_rx),
+                _stdout_keepalive: Some(stdout_tx),
+                wait_rx: None,
+                drop_stdin_after_writes: drop_after,
+                partial_ack_drop,
+                stall_ack_and_drop_after_bytes: stall_drop,
+                stdin_stalled_wire_bytes: 0,
+                stdin_writes_seen: 0,
+                stdin_received: Vec::new(),
+                stdin_stream_opens: Vec::new(),
+                stdin_end_frames: 0,
+                idle_close_pending: false,
+                stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+        drop(g);
+        let _ = send_grpc_ok(respond, &TaskExecStartResponse {});
+        return;
+    }
+
     if cmd_str.contains("OFFRIG_STREAM_GO") {
         let maybe_spawn = {
             let mut g = state.lock().unwrap();
@@ -1347,9 +1401,18 @@ async fn handle_tcr_exec_start(
                             stdin_bytes_written: 0,
                             stdin_closed: true,
                             stdout_rx: None,
+                            _stdout_keepalive: None,
                             wait_rx: None,
                             drop_stdin_after_writes: None,
+                            partial_ack_drop: None,
+                            stall_ack_and_drop_after_bytes: None,
+                            stdin_stalled_wire_bytes: 0,
                             stdin_writes_seen: 0,
+                            stdin_received: Vec::new(),
+                            stdin_stream_opens: Vec::new(),
+                            stdin_end_frames: 0,
+                            idle_close_pending: false,
+                            stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
                         },
                     );
                     Ok(None)
@@ -1436,9 +1499,18 @@ async fn handle_tcr_exec_start(
                         stdin_bytes_written: 0,
                         stdin_closed: false,
                         stdout_rx: Some(stdout_rx),
+                        _stdout_keepalive: None,
                         wait_rx: Some(wait_rx),
                         drop_stdin_after_writes: drop_after,
+                        partial_ack_drop: None,
+                        stall_ack_and_drop_after_bytes: None,
+                        stdin_stalled_wire_bytes: 0,
                         stdin_writes_seen: 0,
+                        stdin_received: Vec::new(),
+                        stdin_stream_opens: Vec::new(),
+                        stdin_end_frames: 0,
+                        idle_close_pending: false,
+                        stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
                     },
                 );
                 let _ = send_grpc_ok(respond, &TaskExecStartResponse {});
@@ -1522,9 +1594,18 @@ async fn handle_tcr_exec_start(
                 stdin_bytes_written: 0,
                 stdin_closed: true,
                 stdout_rx: None,
+                _stdout_keepalive: None,
                 wait_rx: None,
                 drop_stdin_after_writes: None,
+                partial_ack_drop: None,
+                stall_ack_and_drop_after_bytes: None,
+                stdin_stalled_wire_bytes: 0,
                 stdin_writes_seen: 0,
+                stdin_received: Vec::new(),
+                stdin_stream_opens: Vec::new(),
+                stdin_end_frames: 0,
+                idle_close_pending: false,
+                stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
             },
         );
     }
@@ -1593,9 +1674,34 @@ async fn handle_tcr_stdin_stream(
 ) {
     let mut buf = BytesMut::new();
     let mut exec_id: Option<String> = None;
+    let mut idle_notify: Option<Arc<tokio::sync::Notify>> = None;
     let mut inject_deadline = false;
 
-    while let Some(Ok(chunk)) = body.data().await {
+    loop {
+        let next_chunk = if let Some(ref notify) = idle_notify {
+            tokio::select! {
+                chunk = body.data() => chunk,
+                () = notify.notified() => {
+                    if let Some(ref eid) = exec_id {
+                        let mut g = state.lock().unwrap();
+                        if let Some(exec) = g.execs.get_mut(eid)
+                            && exec.idle_close_pending
+                        {
+                            exec.idle_close_pending = false;
+                            inject_deadline = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            body.data().await
+        };
+
+        let Some(Ok(chunk)) = next_chunk else {
+            break;
+        };
         let _ = body.flow_control().release_capacity(chunk.len());
         buf.extend_from_slice(&chunk);
         while buf.len() >= 5 {
@@ -1609,6 +1715,11 @@ async fn handle_tcr_stdin_stream(
             };
             match msg.payload {
                 Some(proto::StdinStreamPayload::Start(start)) => {
+                    let mut g = state.lock().unwrap();
+                    if let Some(exec) = g.execs.get_mut(&start.exec_id) {
+                        exec.stdin_stream_opens.push(start.offset);
+                        idle_notify = Some(Arc::clone(&exec.stdin_idle_notify));
+                    }
                     exec_id = Some(start.exec_id);
                 }
                 Some(proto::StdinStreamPayload::Data(data)) => {
@@ -1616,6 +1727,28 @@ async fn handle_tcr_stdin_stream(
                         let mut g = state.lock().unwrap();
                         if let Some(exec) = g.execs.get_mut(eid) {
                             exec.stdin_writes_seen += 1;
+                            if let Some((target_write, prefix_bytes)) = exec.partial_ack_drop
+                                && exec.stdin_writes_seen == target_write
+                            {
+                                exec.partial_ack_drop = None;
+                                let take = prefix_bytes.min(data.len());
+                                if let Some(ref tx) = exec.stdin_tx {
+                                    let _ = tx.send(data[..take].to_vec());
+                                }
+                                exec.stdin_received.extend_from_slice(&data[..take]);
+                                exec.stdin_bytes_written += take as u64;
+                                inject_deadline = true;
+                                break;
+                            }
+                            if let Some(threshold) = exec.stall_ack_and_drop_after_bytes {
+                                exec.stdin_stalled_wire_bytes += data.len();
+                                if exec.stdin_stalled_wire_bytes >= threshold {
+                                    exec.stall_ack_and_drop_after_bytes = None;
+                                    inject_deadline = true;
+                                    break;
+                                }
+                                continue;
+                            }
                             if let Some(limit) = exec.drop_stdin_after_writes
                                 && exec.stdin_writes_seen == limit
                             {
@@ -1626,6 +1759,7 @@ async fn handle_tcr_stdin_stream(
                             if let Some(ref tx) = exec.stdin_tx {
                                 let _ = tx.send(data.clone());
                             }
+                            exec.stdin_received.extend_from_slice(&data);
                             exec.stdin_bytes_written += data.len() as u64;
                         }
                     }
@@ -1634,6 +1768,7 @@ async fn handle_tcr_stdin_stream(
                     if let Some(ref eid) = exec_id {
                         let mut g = state.lock().unwrap();
                         if let Some(exec) = g.execs.get_mut(eid) {
+                            exec.stdin_end_frames += 1;
                             exec.stdin_closed = true;
                             exec.stdin_tx = None;
                         }
@@ -2982,4 +3117,297 @@ async fn modal_provider_conformance_suite() {
         &fixture,
     )
     .await;
+}
+
+async fn connect_mock_tcr_sink(
+    server: &MockModalServer,
+    token_id: &str,
+    token_secret: &str,
+) -> (tokio::io::DuplexStream, String) {
+    let control = Arc::new(
+        ModalControlClient::new(
+            server.base_url.clone(),
+            SecretValue::new(token_id.to_string()),
+            SecretValue::new(token_secret.to_string()),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+    let jwt = server.state.lock().unwrap().active_jwt.clone();
+    let tcr = TcrClient::connect(
+        &server.base_url,
+        jwt,
+        "sb-tcr-stdin-test".to_string(),
+        "ta-tcr-stdin-test".to_string(),
+        control,
+    )
+    .await
+    .unwrap();
+    let duplex = match tcr
+        .open_worker_duplex(
+            vec!["__mock_tcr_stdin_sink__".to_string()],
+            b"OFFRIG_STREAM_GO\n",
+            TcrStdinMode::Stream,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+    {
+        WorkerDuplexOutcome::Ready(stream) => stream,
+        WorkerDuplexOutcome::ExitedBeforeReady { exit_code, stderr } => {
+            panic!("mock TCR stdin sink exited before ready ({exit_code}): {stderr}");
+        }
+    };
+    let exec_id = server
+        .state
+        .lock()
+        .unwrap()
+        .last_sink_exec_id
+        .clone()
+        .expect("sink exec_id recorded");
+    (duplex, exec_id)
+}
+
+async fn wait_for_mock_state<F>(state: &Arc<Mutex<MockModalState>>, label: &str, mut pred: F)
+where
+    F: FnMut(&MockModalState) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if pred(&state.lock().unwrap()) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for mock Modal state: {label}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn modal_tcr_stdin_idle_close_lazy_reopen_delivers_new_bytes_once_in_order() {
+    let tmp = TempDir::new("tcr-idle-reopen");
+    let server = MockModalServer::start(&tmp.path, "ak-tcr-idle", "as-tcr-idle").await;
+    let (mut duplex, exec_id) = connect_mock_tcr_sink(&server, "ak-tcr-idle", "as-tcr-idle").await;
+
+    let first = b"alpha-first-frame|";
+    duplex.write_all(first).await.unwrap();
+    duplex.flush().await.unwrap();
+    wait_for_mock_state(&server.state, "first frame received", |g| {
+        g.execs
+            .get(&exec_id)
+            .is_some_and(|e| e.stdin_bytes_written == first.len() as u64)
+    })
+    .await;
+
+    // Simulate Modal's 120-second idle `DeadlineExceeded` while no writes are in flight.
+    {
+        let mut g = server.state.lock().unwrap();
+        let exec = g.execs.get_mut(&exec_id).unwrap();
+        assert_eq!(exec.stdin_stream_opens, vec![0]);
+        exec.idle_close_pending = true;
+        exec.stdin_idle_notify.notify_one();
+    }
+
+    // Client queries TaskExecStdinStatus and stays IdleClosed without eagerly reopening.
+    wait_for_mock_state(&server.state, "idle-close status check", |g| {
+        g.stdin_status_calls == 1
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    {
+        let g = server.state.lock().unwrap();
+        let exec = g.execs.get(&exec_id).unwrap();
+        assert_eq!(
+            exec.stdin_stream_opens,
+            vec![0],
+            "stream must stay IdleClosed without eagerly reopening while idle"
+        );
+    }
+
+    // New local bytes arriving while IdleClosed lazily reopen at offset 18 and deliver once.
+    let second = b"beta-after-idle-close";
+    duplex.write_all(second).await.unwrap();
+    duplex.flush().await.unwrap();
+    let expected: Vec<u8> = [first.as_slice(), second.as_slice()].concat();
+    wait_for_mock_state(&server.state, "post-idle frame received", |g| {
+        g.execs
+            .get(&exec_id)
+            .is_some_and(|e| e.stdin_received.len() == expected.len())
+    })
+    .await;
+
+    {
+        let g = server.state.lock().unwrap();
+        let exec = g.execs.get(&exec_id).unwrap();
+        assert_eq!(g.stdin_status_calls, 2);
+        assert_eq!(exec.stdin_stream_opens, vec![0, first.len() as u64]);
+        assert_eq!(exec.stdin_received, expected);
+    }
+
+    duplex.shutdown().await.unwrap();
+    wait_for_mock_state(&server.state, "clean EOF after lazy reopen", |g| {
+        g.execs.get(&exec_id).is_some_and(|e| e.stdin_closed)
+    })
+    .await;
+    let g = server.state.lock().unwrap();
+    let exec = g.execs.get(&exec_id).unwrap();
+    assert_eq!(exec.stdin_end_frames, 1);
+    assert_eq!(exec.stdin_received, expected);
+}
+
+#[tokio::test]
+async fn modal_tcr_stdin_mid_stream_drop_performs_exact_partial_replay() {
+    let tmp = TempDir::new("tcr-partial-replay");
+    let server = MockModalServer::start(&tmp.path, "ak-tcr-partial", "as-tcr-partial").await;
+    // Accept only the first 73 bytes of write #1, then drop with DeadlineExceeded.
+    server.state.lock().unwrap().inject_stdin_partial_ack_drop = Some((1, 73));
+
+    let (mut duplex, exec_id) =
+        connect_mock_tcr_sink(&server, "ak-tcr-partial", "as-tcr-partial").await;
+
+    let payload: Vec<u8> = (0u8..=255).collect();
+    duplex.write_all(&payload).await.unwrap();
+    duplex.flush().await.unwrap();
+
+    wait_for_mock_state(&server.state, "partial replay completed", |g| {
+        g.execs
+            .get(&exec_id)
+            .is_some_and(|e| e.stdin_received.len() == payload.len())
+    })
+    .await;
+
+    {
+        let g = server.state.lock().unwrap();
+        let exec = g.execs.get(&exec_id).unwrap();
+        assert!(g.stdin_status_calls >= 1);
+        assert_eq!(exec.stdin_stream_opens, vec![0, 73]);
+        assert_eq!(exec.stdin_received, payload);
+    }
+
+    duplex.shutdown().await.unwrap();
+    wait_for_mock_state(&server.state, "clean EOF after partial replay", |g| {
+        g.execs.get(&exec_id).is_some_and(|e| e.stdin_closed)
+    })
+    .await;
+    assert_eq!(
+        server.state.lock().unwrap().execs[&exec_id].stdin_end_frames,
+        1
+    );
+}
+
+#[tokio::test]
+async fn modal_tcr_stdin_replay_buffer_exhaustion_fails_deterministically() {
+    let tmp = TempDir::new("tcr-replay-exhausted");
+    let server = MockModalServer::start(&tmp.path, "ak-tcr-exhaust", "as-tcr-exhaust").await;
+    // Exceed the 1 MiB replay ring (1 MiB + 128 KiB) while server reports offset 0, then drop.
+    let overflow_bytes = 1024 * 1024 + 128 * 1024;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .inject_stdin_stall_drop_after_bytes = Some(overflow_bytes);
+
+    let (mut duplex, exec_id) =
+        connect_mock_tcr_sink(&server, "ak-tcr-exhaust", "as-tcr-exhaust").await;
+
+    let payload = vec![0x5Au8; overflow_bytes];
+    let _ = duplex.write_all(&payload).await;
+    let _ = duplex.flush().await;
+
+    // Terminal ReplayBufferExhausted tears down the bridge cleanly without hanging or reopening.
+    let mut read_buf = [0u8; 64];
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        duplex.read(&mut read_buf),
+    )
+    .await
+    .expect("replay-buffer exhaustion must terminate bridge promptly");
+    assert_eq!(
+        read_res.unwrap(),
+        0,
+        "expected bridge read half closed on terminal stdin failure"
+    );
+
+    let g = server.state.lock().unwrap();
+    let exec = g.execs.get(&exec_id).unwrap();
+    assert_eq!(g.stdin_status_calls, 1);
+    assert_eq!(
+        exec.stdin_stream_opens,
+        vec![0],
+        "must not reopen stream when server offset is behind replay_base"
+    );
+}
+
+#[tokio::test]
+async fn modal_tcr_stdin_clean_eof_teardown_from_active_and_idle_closed() {
+    let tmp = TempDir::new("tcr-clean-eof");
+    let server = MockModalServer::start(&tmp.path, "ak-tcr-eof", "as-tcr-eof").await;
+
+    // 1. Clean EOF directly from Active state sends End on the open stream without reopening.
+    let (mut active_duplex, active_exec_id) =
+        connect_mock_tcr_sink(&server, "ak-tcr-eof", "as-tcr-eof").await;
+    let active_payload = b"active-eof-payload";
+    active_duplex.write_all(active_payload).await.unwrap();
+    active_duplex.flush().await.unwrap();
+    wait_for_mock_state(&server.state, "active payload written", |g| {
+        g.execs
+            .get(&active_exec_id)
+            .is_some_and(|e| e.stdin_bytes_written == active_payload.len() as u64)
+    })
+    .await;
+    active_duplex.shutdown().await.unwrap();
+    wait_for_mock_state(&server.state, "active EOF closed", |g| {
+        g.execs.get(&active_exec_id).is_some_and(|e| e.stdin_closed)
+    })
+    .await;
+    {
+        let g = server.state.lock().unwrap();
+        let exec = g.execs.get(&active_exec_id).unwrap();
+        assert_eq!(g.stdin_status_calls, 0);
+        assert_eq!(exec.stdin_stream_opens, vec![0]);
+        assert_eq!(exec.stdin_end_frames, 1);
+        assert_eq!(exec.stdin_received, active_payload);
+    }
+
+    // 2. Clean EOF while IdleClosed queries status, reopens at exact offset, and sends End.
+    let (mut idle_duplex, idle_exec_id) =
+        connect_mock_tcr_sink(&server, "ak-tcr-eof", "as-tcr-eof").await;
+    let idle_payload = b"idle-eof-payload";
+    idle_duplex.write_all(idle_payload).await.unwrap();
+    idle_duplex.flush().await.unwrap();
+    wait_for_mock_state(&server.state, "idle payload written", |g| {
+        g.execs
+            .get(&idle_exec_id)
+            .is_some_and(|e| e.stdin_bytes_written == idle_payload.len() as u64)
+    })
+    .await;
+    {
+        let mut g = server.state.lock().unwrap();
+        let exec = g.execs.get_mut(&idle_exec_id).unwrap();
+        exec.idle_close_pending = true;
+        exec.stdin_idle_notify.notify_one();
+    }
+    wait_for_mock_state(&server.state, "idle EOF stream entered IdleClosed", |g| {
+        g.stdin_status_calls == 1
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        server.state.lock().unwrap().execs[&idle_exec_id].stdin_stream_opens,
+        vec![0]
+    );
+
+    idle_duplex.shutdown().await.unwrap();
+    wait_for_mock_state(&server.state, "idle EOF closed", |g| {
+        g.execs.get(&idle_exec_id).is_some_and(|e| e.stdin_closed)
+    })
+    .await;
+    let g = server.state.lock().unwrap();
+    let exec = g.execs.get(&idle_exec_id).unwrap();
+    assert_eq!(g.stdin_status_calls, 2);
+    assert_eq!(exec.stdin_stream_opens, vec![0, idle_payload.len() as u64]);
+    assert_eq!(exec.stdin_end_frames, 1);
+    assert_eq!(exec.stdin_received, idle_payload);
 }

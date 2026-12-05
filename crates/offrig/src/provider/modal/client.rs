@@ -1751,7 +1751,7 @@ impl TcrClient {
                 let tcr_in = self.clone();
                 let eid_in = exec_id.clone();
                 tokio::spawn(async move {
-                    drive_tcr_stdin(tcr_in, eid_in, bridge_reader, stdin_mode).await;
+                    let _ = drive_tcr_stdin(tcr_in, eid_in, bridge_reader, stdin_mode).await;
                     out_handle.abort();
                     err_handle.abort();
                 });
@@ -1868,6 +1868,800 @@ async fn read_stdio_to_end(tcr: &TcrClient, exec_id: &str, fd: i32) -> Result<Ve
     }
 }
 
+/// Deterministic errors returned by [`ReplayRing`] and [`TcrStdinMachine`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum TcrStdinError {
+    #[error(
+        "Modal TCR stdin replay buffer exhausted: server offset {server_offset} is behind \
+         replay window [{replay_base}..{sent_offset}] \
+         (limit: STDIN_REPLAY_RING_BYTES = {ring_capacity_bytes} bytes, hardcoded constant)"
+    )]
+    ReplayBufferExhausted {
+        server_offset: u64,
+        replay_base: u64,
+        sent_offset: u64,
+        ring_capacity_bytes: usize,
+    },
+
+    #[error(
+        "Modal TCR stdin server offset {server_offset} exceeds client sent_offset {sent_offset}"
+    )]
+    ServerOffsetAhead {
+        server_offset: u64,
+        sent_offset: u64,
+    },
+
+    #[error("Modal TCR stdin server offset regressed from {last_observed} to {server_offset}")]
+    ServerOffsetRegressed {
+        server_offset: u64,
+        last_observed: u64,
+    },
+
+    #[error(
+        "Modal TCR stdin exceeded consecutive replay drop limit: {drops} drops without \
+         server offset progress at offset {server_offset}/{sent_offset} \
+         (limit: MAX_RETRY_ATTEMPTS = {max_drops}, hardcoded constant)"
+    )]
+    ReplayDropLimitExceeded {
+        drops: u32,
+        max_drops: u32,
+        server_offset: u64,
+        sent_offset: u64,
+    },
+
+    #[error(
+        "Modal TCR stdin closed remotely at offset {server_offset} while client sent_offset is {sent_offset}"
+    )]
+    RemoteClosed {
+        server_offset: u64,
+        sent_offset: u64,
+    },
+
+    #[error("Modal TCR stdin status query failed: {message}")]
+    StatusQueryFailed { message: String },
+
+    #[error("Modal TCR stdin stream open failed at offset {offset}: {message}")]
+    StreamOpenFailed { offset: u64, message: String },
+
+    #[error("Modal TCR stdin local bridge read failed: {message}")]
+    LocalReadFailed { message: String },
+
+    #[error(
+        "Modal TCR stdin offset overflow while appending {chunk_len} bytes at offset {sent_offset}"
+    )]
+    OffsetOverflow { sent_offset: u64, chunk_len: usize },
+
+    #[error("Modal TCR stdin invalid transition: event `{event}` in state `{state}`")]
+    InvalidTransition {
+        state: &'static str,
+        event: &'static str,
+    },
+}
+
+/// Result of reconciling a server-reported `TaskExecStdinStatus.num_bytes_written` offset
+/// against [`ReplayRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServerOffsetSync {
+    pub(crate) server_offset: u64,
+    pub(crate) unacked_bytes: u64,
+    pub(crate) progressed: bool,
+}
+
+/// Bounded sliding replay buffer encapsulating TCR stdin offset invariants:
+///
+/// - `replay_base + buf.len() as u64 == sent_offset`
+/// - `buf.len() <= capacity`
+/// - `last_observed_server_offset <= sent_offset`
+#[derive(Debug, Clone)]
+pub(crate) struct ReplayRing {
+    capacity: usize,
+    sent_offset: u64,
+    replay_base: u64,
+    last_observed_server_offset: u64,
+    buf: VecDeque<u8>,
+}
+
+impl ReplayRing {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            sent_offset: 0,
+            replay_base: 0,
+            last_observed_server_offset: 0,
+            buf: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn sent_offset(&self) -> u64 {
+        self.sent_offset
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_base(&self) -> u64 {
+        self.replay_base
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), TcrStdinError> {
+        let len_u64 = bytes.len() as u64;
+        let new_sent =
+            self.sent_offset
+                .checked_add(len_u64)
+                .ok_or(TcrStdinError::OffsetOverflow {
+                    sent_offset: self.sent_offset,
+                    chunk_len: bytes.len(),
+                })?;
+
+        if self.capacity == 0 {
+            self.sent_offset = new_sent;
+            self.replay_base = new_sent;
+            return Ok(());
+        }
+
+        if bytes.len() >= self.capacity {
+            self.buf.clear();
+            let keep_from = bytes.len() - self.capacity;
+            self.buf.extend(&bytes[keep_from..]);
+            self.sent_offset = new_sent;
+            self.replay_base = new_sent - (self.buf.len() as u64);
+        } else {
+            let excess = (self.buf.len() + bytes.len()).saturating_sub(self.capacity);
+            if excess > 0 {
+                self.buf.drain(..excess);
+                self.replay_base += excess as u64;
+            }
+            self.buf.extend(bytes);
+            self.sent_offset = new_sent;
+        }
+        debug_assert_eq!(self.replay_base + (self.buf.len() as u64), self.sent_offset);
+        Ok(())
+    }
+
+    /// Validate that `server_offset` is monotonic and does not exceed `sent_offset`.
+    fn validate_server_bounds(&self, server_offset: u64) -> Result<(), TcrStdinError> {
+        if server_offset > self.sent_offset {
+            return Err(TcrStdinError::ServerOffsetAhead {
+                server_offset,
+                sent_offset: self.sent_offset,
+            });
+        }
+        if server_offset < self.last_observed_server_offset {
+            return Err(TcrStdinError::ServerOffsetRegressed {
+                server_offset,
+                last_observed: self.last_observed_server_offset,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reconcile a server-reported offset against the sliding replay window and update
+    /// `last_observed_server_offset`.
+    pub(crate) fn reconcile_server_offset(
+        &mut self,
+        server_offset: u64,
+    ) -> Result<ServerOffsetSync, TcrStdinError> {
+        self.validate_server_bounds(server_offset)?;
+        if server_offset < self.replay_base {
+            return Err(TcrStdinError::ReplayBufferExhausted {
+                server_offset,
+                replay_base: self.replay_base,
+                sent_offset: self.sent_offset,
+                ring_capacity_bytes: self.capacity,
+            });
+        }
+        let progressed = server_offset > self.last_observed_server_offset;
+        self.last_observed_server_offset = server_offset;
+        Ok(ServerOffsetSync {
+            server_offset,
+            unacked_bytes: self.sent_offset - server_offset,
+            progressed,
+        })
+    }
+
+    /// Extract unacknowledged bytes `[server_offset..sent_offset]` in chunks of `chunk_size`.
+    pub(crate) fn replay_chunks_from(
+        &self,
+        server_offset: u64,
+        chunk_size: usize,
+    ) -> Result<Vec<Vec<u8>>, TcrStdinError> {
+        if server_offset > self.sent_offset {
+            return Err(TcrStdinError::ServerOffsetAhead {
+                server_offset,
+                sent_offset: self.sent_offset,
+            });
+        }
+        if server_offset < self.replay_base {
+            return Err(TcrStdinError::ReplayBufferExhausted {
+                server_offset,
+                replay_base: self.replay_base,
+                sent_offset: self.sent_offset,
+                ring_capacity_bytes: self.capacity,
+            });
+        }
+        let skip = (server_offset - self.replay_base) as usize;
+        if skip >= self.buf.len() {
+            return Ok(Vec::new());
+        }
+        let tail: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
+        let step = chunk_size.max(1);
+        Ok(tail.chunks(step).map(<[u8]>::to_vec).collect())
+    }
+}
+
+/// Server-reported stdin progress from `TaskExecStdinStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StdinStatusSnapshot {
+    pub(crate) num_bytes_written: u64,
+    pub(crate) closed: bool,
+}
+
+/// Why [`TcrStdinMachine`] entered [`TcrStdinState::Recovering`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryReason {
+    /// Active stream completed (for example Modal's 120s idle `DeadlineExceeded` or a drop).
+    StreamEnded,
+    /// Writing a frame on the active stream failed.
+    WriteFailed,
+    /// New local bytes arrived while `IdleClosed`.
+    IdleWakeup,
+}
+
+/// Sub-phase within [`TcrStdinState::Recovering`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryPhase {
+    AwaitingStatus,
+    Replaying { server_offset: u64 },
+}
+
+/// Sub-phase within [`TcrStdinState::Finishing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinishingPhase {
+    ClosingActive,
+    AwaitingStatus {
+        force_refresh: bool,
+    },
+    ReplayingAndClosing {
+        server_offset: u64,
+        force_refresh: bool,
+    },
+}
+
+/// Explicit lifecycle state of Modal's lazy-reopening TCR stdin stream (`ADR-0018`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TcrStdinState {
+    Active,
+    IdleClosed {
+        force_refresh: bool,
+    },
+    Recovering {
+        reason: RecoveryReason,
+        force_refresh: bool,
+        phase: RecoveryPhase,
+    },
+    Finishing {
+        phase: FinishingPhase,
+    },
+    Closed,
+    Failed(TcrStdinError),
+}
+
+/// Failure details from closing an active stream with `End`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveEofError {
+    pub(crate) force_refresh: bool,
+}
+
+/// Failure details from opening a stdin stream and replaying buffered tail bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReopenError {
+    OpenFailed {
+        resumable: bool,
+        force_refresh: bool,
+        message: String,
+    },
+    ReplaySendFailed {
+        force_refresh: bool,
+    },
+}
+
+/// Next I/O action emitted by [`TcrStdinMachine`] for [`drive_tcr_stdin_stream`] to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TcrStdinAction {
+    AwaitIo,
+    SendData(Vec<u8>),
+    QueryStatus,
+    ReopenAndReplay {
+        offset: u64,
+        force_refresh: bool,
+        backoff: Option<Duration>,
+        replay_chunks: Vec<Vec<u8>>,
+    },
+    CloseActiveWithEnd,
+    ReopenReplayAndEnd {
+        offset: u64,
+        force_refresh: bool,
+        backoff: Option<Duration>,
+        replay_chunks: Vec<Vec<u8>>,
+    },
+    StopClean,
+    StopFailed(TcrStdinError),
+}
+
+/// Pure, deterministic state machine encapsulating Modal TCR stdin lazy-reopen, replay-ring
+/// offsets, consecutive drop ceiling, clean EOF teardown, and terminal failure (`ADR-0018`).
+pub(crate) struct TcrStdinMachine {
+    state: TcrStdinState,
+    ring: ReplayRing,
+    consecutive_replay_drops: u32,
+    max_consecutive_replay_drops: u32,
+    chunk_size: usize,
+}
+
+impl TcrStdinMachine {
+    pub(crate) fn new_active() -> Self {
+        Self::with_limits(
+            true,
+            false,
+            STDIN_REPLAY_RING_BYTES,
+            MAX_RETRY_ATTEMPTS,
+            STDIN_READ_CHUNK_BYTES,
+        )
+    }
+
+    pub(crate) fn new_idle_closed(force_refresh: bool) -> Self {
+        Self::with_limits(
+            false,
+            force_refresh,
+            STDIN_REPLAY_RING_BYTES,
+            MAX_RETRY_ATTEMPTS,
+            STDIN_READ_CHUNK_BYTES,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        initial_active: bool,
+        initial_force_refresh: bool,
+        replay_capacity: usize,
+        max_consecutive_replay_drops: u32,
+        chunk_size: usize,
+    ) -> Self {
+        let state = if initial_active {
+            TcrStdinState::Active
+        } else {
+            TcrStdinState::IdleClosed {
+                force_refresh: initial_force_refresh,
+            }
+        };
+        Self {
+            state,
+            ring: ReplayRing::with_capacity(replay_capacity),
+            consecutive_replay_drops: 0,
+            max_consecutive_replay_drops,
+            chunk_size: chunk_size.max(1),
+        }
+    }
+
+    pub(crate) fn state(&self) -> &TcrStdinState {
+        &self.state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sent_offset(&self) -> u64 {
+        self.ring.sent_offset()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consecutive_replay_drops(&self) -> u32 {
+        self.consecutive_replay_drops
+    }
+
+    fn state_name(&self) -> &'static str {
+        match self.state {
+            TcrStdinState::Active => "Active",
+            TcrStdinState::IdleClosed { .. } => "IdleClosed",
+            TcrStdinState::Recovering { .. } => "Recovering",
+            TcrStdinState::Finishing { .. } => "Finishing",
+            TcrStdinState::Closed => "Closed",
+            TcrStdinState::Failed(_) => "Failed",
+        }
+    }
+
+    fn fail(&mut self, err: TcrStdinError) -> TcrStdinAction {
+        self.state = TcrStdinState::Failed(err.clone());
+        TcrStdinAction::StopFailed(err)
+    }
+
+    fn backoff_for_drops(&self) -> Option<Duration> {
+        (self.consecutive_replay_drops > 1)
+            .then(|| Duration::from_millis(100 * u64::from(self.consecutive_replay_drops)))
+    }
+
+    /// Handle new local bytes read from the `DuplexStream` bridge.
+    pub(crate) fn on_local_bytes(&mut self, bytes: &[u8]) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Closed => return TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => return TcrStdinAction::StopFailed(err.clone()),
+            _ => {}
+        }
+        if bytes.is_empty() {
+            return match self.state {
+                TcrStdinState::Active | TcrStdinState::IdleClosed { .. } => TcrStdinAction::AwaitIo,
+                _ => self.fail(TcrStdinError::InvalidTransition {
+                    state: self.state_name(),
+                    event: "on_local_bytes",
+                }),
+            };
+        }
+
+        match self.state {
+            TcrStdinState::Active => {
+                self.consecutive_replay_drops = 0;
+                if let Err(err) = self.ring.append(bytes) {
+                    return self.fail(err);
+                }
+                TcrStdinAction::SendData(bytes.to_vec())
+            }
+            TcrStdinState::IdleClosed { force_refresh } => {
+                self.consecutive_replay_drops = 0;
+                if let Err(err) = self.ring.append(bytes) {
+                    return self.fail(err);
+                }
+                self.state = TcrStdinState::Recovering {
+                    reason: RecoveryReason::IdleWakeup,
+                    force_refresh,
+                    phase: RecoveryPhase::AwaitingStatus,
+                };
+                TcrStdinAction::QueryStatus
+            }
+            TcrStdinState::Recovering { .. }
+            | TcrStdinState::Finishing { .. }
+            | TcrStdinState::Closed
+            | TcrStdinState::Failed(_) => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_local_bytes",
+            }),
+        }
+    }
+
+    /// Handle clean EOF on the local `DuplexStream` bridge.
+    pub(crate) fn on_local_eof(&mut self) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Active => {
+                self.state = TcrStdinState::Finishing {
+                    phase: FinishingPhase::ClosingActive,
+                };
+                TcrStdinAction::CloseActiveWithEnd
+            }
+            TcrStdinState::IdleClosed { force_refresh } => {
+                self.state = TcrStdinState::Finishing {
+                    phase: FinishingPhase::AwaitingStatus { force_refresh },
+                };
+                TcrStdinAction::QueryStatus
+            }
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            TcrStdinState::Recovering { .. } | TcrStdinState::Finishing { .. } => {
+                self.fail(TcrStdinError::InvalidTransition {
+                    state: self.state_name(),
+                    event: "on_local_eof",
+                })
+            }
+        }
+    }
+
+    /// Handle an I/O error reading from the local `DuplexStream` bridge.
+    pub(crate) fn on_local_read_error(&mut self, message: String) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            _ => self.fail(TcrStdinError::LocalReadFailed { message }),
+        }
+    }
+
+    /// Handle completion or error of the active `TaskExecStdinWriteStream` RPC handle.
+    pub(crate) fn on_active_stream_ended(&mut self, force_refresh: bool) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Active => {
+                self.state = TcrStdinState::Recovering {
+                    reason: RecoveryReason::StreamEnded,
+                    force_refresh,
+                    phase: RecoveryPhase::AwaitingStatus,
+                };
+                TcrStdinAction::QueryStatus
+            }
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            TcrStdinState::IdleClosed { .. }
+            | TcrStdinState::Recovering { .. }
+            | TcrStdinState::Finishing { .. } => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_active_stream_ended",
+            }),
+        }
+    }
+
+    /// Handle failure sending a `Data` frame onto the active stream's mpsc channel.
+    pub(crate) fn on_write_failed(&mut self, force_refresh: bool) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Active => {
+                self.state = TcrStdinState::Recovering {
+                    reason: RecoveryReason::WriteFailed,
+                    force_refresh,
+                    phase: RecoveryPhase::AwaitingStatus,
+                };
+                TcrStdinAction::QueryStatus
+            }
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            TcrStdinState::IdleClosed { .. }
+            | TcrStdinState::Recovering { .. }
+            | TcrStdinState::Finishing { .. } => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_write_failed",
+            }),
+        }
+    }
+
+    /// Handle the result of a `TaskExecStdinStatus` RPC query.
+    pub(crate) fn on_status(&mut self, res: Result<StdinStatusSnapshot, String>) -> TcrStdinAction {
+        match self.state.clone() {
+            TcrStdinState::Recovering {
+                reason,
+                force_refresh,
+                phase: RecoveryPhase::AwaitingStatus,
+            } => {
+                let status = match res {
+                    Ok(st) => st,
+                    Err(message) => {
+                        return self.fail(TcrStdinError::StatusQueryFailed { message });
+                    }
+                };
+                if let Err(err) = self.ring.validate_server_bounds(status.num_bytes_written) {
+                    return self.fail(err);
+                }
+                if status.closed {
+                    return self.fail(TcrStdinError::RemoteClosed {
+                        server_offset: status.num_bytes_written,
+                        sent_offset: self.ring.sent_offset(),
+                    });
+                }
+                let sync = match self.ring.reconcile_server_offset(status.num_bytes_written) {
+                    Ok(s) => s,
+                    Err(err) => return self.fail(err),
+                };
+                if sync.progressed {
+                    self.consecutive_replay_drops = 0;
+                }
+                if sync.unacked_bytes == 0 {
+                    // All sent bytes are acknowledged on the server: stay lazy until the next
+                    // local write or EOF arrives.
+                    self.consecutive_replay_drops = 0;
+                    self.state = TcrStdinState::IdleClosed { force_refresh };
+                    return TcrStdinAction::AwaitIo;
+                }
+                if matches!(
+                    reason,
+                    RecoveryReason::StreamEnded | RecoveryReason::WriteFailed
+                ) {
+                    self.consecutive_replay_drops += 1;
+                    if self.consecutive_replay_drops > self.max_consecutive_replay_drops {
+                        return self.fail(TcrStdinError::ReplayDropLimitExceeded {
+                            drops: self.consecutive_replay_drops,
+                            max_drops: self.max_consecutive_replay_drops,
+                            server_offset: sync.server_offset,
+                            sent_offset: self.ring.sent_offset(),
+                        });
+                    }
+                }
+                let replay_chunks = match self
+                    .ring
+                    .replay_chunks_from(sync.server_offset, self.chunk_size)
+                {
+                    Ok(chunks) => chunks,
+                    Err(err) => return self.fail(err),
+                };
+                let backoff = self.backoff_for_drops();
+                self.state = TcrStdinState::Recovering {
+                    reason,
+                    force_refresh,
+                    phase: RecoveryPhase::Replaying {
+                        server_offset: sync.server_offset,
+                    },
+                };
+                TcrStdinAction::ReopenAndReplay {
+                    offset: sync.server_offset,
+                    force_refresh,
+                    backoff,
+                    replay_chunks,
+                }
+            }
+            TcrStdinState::Finishing {
+                phase: FinishingPhase::AwaitingStatus { force_refresh },
+            } => {
+                let status = match res {
+                    Ok(st) => st,
+                    Err(message) => {
+                        return self.fail(TcrStdinError::StatusQueryFailed { message });
+                    }
+                };
+                if let Err(err) = self.ring.validate_server_bounds(status.num_bytes_written) {
+                    return self.fail(err);
+                }
+                if status.closed {
+                    if status.num_bytes_written == self.ring.sent_offset() {
+                        self.state = TcrStdinState::Closed;
+                        return TcrStdinAction::StopClean;
+                    }
+                    return self.fail(TcrStdinError::RemoteClosed {
+                        server_offset: status.num_bytes_written,
+                        sent_offset: self.ring.sent_offset(),
+                    });
+                }
+                let sync = match self.ring.reconcile_server_offset(status.num_bytes_written) {
+                    Ok(s) => s,
+                    Err(err) => return self.fail(err),
+                };
+                if sync.progressed {
+                    self.consecutive_replay_drops = 0;
+                }
+                let replay_chunks = match self
+                    .ring
+                    .replay_chunks_from(sync.server_offset, self.chunk_size)
+                {
+                    Ok(chunks) => chunks,
+                    Err(err) => return self.fail(err),
+                };
+                let backoff = self.backoff_for_drops();
+                self.state = TcrStdinState::Finishing {
+                    phase: FinishingPhase::ReplayingAndClosing {
+                        server_offset: sync.server_offset,
+                        force_refresh,
+                    },
+                };
+                TcrStdinAction::ReopenReplayAndEnd {
+                    offset: sync.server_offset,
+                    force_refresh,
+                    backoff,
+                    replay_chunks,
+                }
+            }
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(err) => TcrStdinAction::StopFailed(err),
+            _ => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_status",
+            }),
+        }
+    }
+
+    /// Handle the outcome of [`TcrStdinAction::ReopenAndReplay`].
+    pub(crate) fn on_reopen_result(&mut self, res: Result<(), ReopenError>) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Recovering {
+                phase: RecoveryPhase::Replaying { server_offset },
+                ..
+            } => match res {
+                Ok(()) => {
+                    self.state = TcrStdinState::Active;
+                    TcrStdinAction::AwaitIo
+                }
+                Err(ReopenError::OpenFailed {
+                    resumable: false,
+                    message,
+                    ..
+                }) => self.fail(TcrStdinError::StreamOpenFailed {
+                    offset: server_offset,
+                    message,
+                }),
+                Err(
+                    ReopenError::OpenFailed {
+                        resumable: true,
+                        force_refresh,
+                        ..
+                    }
+                    | ReopenError::ReplaySendFailed { force_refresh },
+                ) => {
+                    self.state = TcrStdinState::Recovering {
+                        reason: RecoveryReason::WriteFailed,
+                        force_refresh,
+                        phase: RecoveryPhase::AwaitingStatus,
+                    };
+                    TcrStdinAction::QueryStatus
+                }
+            },
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            _ => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_reopen_result",
+            }),
+        }
+    }
+
+    /// Handle the outcome of [`TcrStdinAction::CloseActiveWithEnd`].
+    pub(crate) fn on_active_eof_result(
+        &mut self,
+        res: Result<(), ActiveEofError>,
+    ) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Finishing {
+                phase: FinishingPhase::ClosingActive,
+            } => match res {
+                Ok(()) => {
+                    self.state = TcrStdinState::Closed;
+                    TcrStdinAction::StopClean
+                }
+                Err(ActiveEofError { force_refresh }) => {
+                    self.state = TcrStdinState::Finishing {
+                        phase: FinishingPhase::AwaitingStatus { force_refresh },
+                    };
+                    TcrStdinAction::QueryStatus
+                }
+            },
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            _ => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_active_eof_result",
+            }),
+        }
+    }
+
+    /// Handle the outcome of [`TcrStdinAction::ReopenReplayAndEnd`].
+    pub(crate) fn on_reopen_eof_result(&mut self, res: Result<(), ReopenError>) -> TcrStdinAction {
+        match self.state {
+            TcrStdinState::Finishing {
+                phase: FinishingPhase::ReplayingAndClosing { server_offset, .. },
+            } => match res {
+                Ok(()) => {
+                    self.state = TcrStdinState::Closed;
+                    TcrStdinAction::StopClean
+                }
+                Err(ReopenError::OpenFailed {
+                    resumable: false,
+                    message,
+                    ..
+                }) => self.fail(TcrStdinError::StreamOpenFailed {
+                    offset: server_offset,
+                    message,
+                }),
+                Err(
+                    ReopenError::OpenFailed {
+                        resumable: true,
+                        force_refresh,
+                        ..
+                    }
+                    | ReopenError::ReplaySendFailed { force_refresh },
+                ) => {
+                    self.consecutive_replay_drops += 1;
+                    if self.consecutive_replay_drops > self.max_consecutive_replay_drops {
+                        return self.fail(TcrStdinError::ReplayDropLimitExceeded {
+                            drops: self.consecutive_replay_drops,
+                            max_drops: self.max_consecutive_replay_drops,
+                            server_offset,
+                            sent_offset: self.ring.sent_offset(),
+                        });
+                    }
+                    self.state = TcrStdinState::Finishing {
+                        phase: FinishingPhase::AwaitingStatus { force_refresh },
+                    };
+                    TcrStdinAction::QueryStatus
+                }
+            },
+            TcrStdinState::Closed => TcrStdinAction::StopClean,
+            TcrStdinState::Failed(ref err) => TcrStdinAction::StopFailed(err.clone()),
+            _ => self.fail(TcrStdinError::InvalidTransition {
+                state: self.state_name(),
+                event: "on_reopen_eof_result",
+            }),
+        }
+    }
+}
+
 /// Drive TCR stdin writes from `bridge_reader` with lazy offset recovery across Modal's
 /// 120-second idle `TaskExecStdinWriteStream` `DeadlineExceeded` (`ADR-0018`, Phase 1 Gate 2).
 async fn drive_tcr_stdin(
@@ -1875,199 +2669,207 @@ async fn drive_tcr_stdin(
     exec_id: String,
     mut bridge_reader: tokio::io::ReadHalf<DuplexStream>,
     stdin_mode: TcrStdinMode,
-) {
-    let mut buf = vec![0u8; STDIN_READ_CHUNK_BYTES];
+) -> Result<(), TcrStdinError> {
     match stdin_mode {
-        TcrStdinMode::Stream => {
-            let mut active: Option<ActiveStdinStream> =
-                tcr.open_stdin_stream(&exec_id, 0, false).await.ok();
-            let mut sent_offset: u64 = 0;
-            let mut replay_base: u64 = 0;
-            let mut replay_ring: VecDeque<u8> = VecDeque::new();
-            let mut last_observed_server_offset: u64 = 0;
-            let mut consecutive_replay_drops: u32 = 0;
+        TcrStdinMode::Stream => drive_tcr_stdin_stream(tcr, exec_id, bridge_reader).await,
+        TcrStdinMode::Unary => {
+            drive_tcr_stdin_unary(tcr, exec_id, &mut bridge_reader).await;
+            Ok(())
+        }
+    }
+}
 
-            loop {
-                let read_res = if let Some((_, ref mut handle)) = active {
+async fn drive_tcr_stdin_stream(
+    tcr: TcrClient,
+    exec_id: String,
+    mut bridge_reader: tokio::io::ReadHalf<DuplexStream>,
+) -> Result<(), TcrStdinError> {
+    let mut buf = vec![0u8; STDIN_READ_CHUNK_BYTES];
+    let (mut active, mut machine) = match tcr.open_stdin_stream(&exec_id, 0, false).await {
+        Ok(stream) => (Some(stream), TcrStdinMachine::new_active()),
+        Err(st) => (
+            None,
+            TcrStdinMachine::new_idle_closed(st.code() == Code::Unauthenticated),
+        ),
+    };
+
+    let mut action = TcrStdinAction::AwaitIo;
+    let outcome = loop {
+        action = match action {
+            TcrStdinAction::AwaitIo => {
+                debug_assert_eq!(
+                    active.is_some(),
+                    matches!(machine.state(), TcrStdinState::Active)
+                );
+                if let Some((_, ref mut handle)) = active {
                     tokio::select! {
                         // Modal closes idle TaskExecStdinWriteStream at 120 s with
-                        // DeadlineExceeded while leaving stdout, worker, and server stdin
-                        // offset (`closed = false`) intact. Query `TaskExecStdinStatus`
-                        // immediately: if all bytes were acknowledged (`num_bytes_written >= sent_offset`)
-                        // stay lazy (`active = None`); if unacknowledged bytes were in flight
-                        // (write-at-close race or transient drop), reopen immediately and replay
-                        // the unacknowledged tail so an in-flight yamux RPC never deadlocks.
+                        // DeadlineExceeded while leaving stdout, Worker, and server stdin
+                        // offset (`closed = false`) intact. Feed stream completion into
+                        // `TcrStdinMachine` to query `TaskExecStdinStatus` and either stay
+                        // `IdleClosed` or immediately replay unacknowledged in-flight bytes.
                         res = handle => {
                             active = None;
                             let force_refresh = matches!(
                                 &res,
                                 Ok(Err(st)) if st.code() == Code::Unauthenticated
                             );
-                            let Some(status) = query_stdin_status(&tcr, &exec_id).await else {
-                                break;
-                            };
-                            if status.closed {
-                                break;
-                            }
-                            if status.num_bytes_written > last_observed_server_offset {
-                                last_observed_server_offset = status.num_bytes_written;
-                                consecutive_replay_drops = 0;
-                            }
-                            if status.num_bytes_written < sent_offset {
-                                consecutive_replay_drops += 1;
-                                if consecutive_replay_drops > MAX_RETRY_ATTEMPTS {
-                                    break;
-                                }
-                                if consecutive_replay_drops > 1 {
-                                    tokio::time::sleep(Duration::from_millis(
-                                        100 * u64::from(consecutive_replay_drops),
-                                    ))
-                                    .await;
-                                }
-                                match resume_stdin_stream_with_status(
-                                    &tcr,
-                                    &exec_id,
-                                    replay_base,
-                                    &replay_ring,
-                                    status,
-                                    force_refresh,
-                                )
-                                .await
-                                {
-                                    Some(resumed) => active = Some(resumed),
-                                    None => break,
-                                }
-                            } else {
-                                consecutive_replay_drops = 0;
-                            }
-                            continue;
+                            machine.on_active_stream_ended(force_refresh)
                         }
-                        rd = bridge_reader.read(&mut buf) => rd,
+                        rd = bridge_reader.read(&mut buf) => match rd {
+                            Ok(0) => machine.on_local_eof(),
+                            Ok(n) => machine.on_local_bytes(&buf[..n]),
+                            Err(e) => machine.on_local_read_error(e.to_string()),
+                        }
                     }
                 } else {
-                    bridge_reader.read(&mut buf).await
+                    match bridge_reader.read(&mut buf).await {
+                        Ok(0) => machine.on_local_eof(),
+                        Ok(n) => machine.on_local_bytes(&buf[..n]),
+                        Err(e) => machine.on_local_read_error(e.to_string()),
+                    }
+                }
+            }
+            TcrStdinAction::SendData(chunk) => {
+                let send_ok = if let Some((ref tx, _)) = active {
+                    tx.send(TaskExecStdinWriteStreamRequest {
+                        payload: Some(StdinStreamPayload::Data(chunk)),
+                    })
+                    .await
+                    .is_ok()
+                } else {
+                    false
                 };
-
-                match read_res {
-                    Ok(0) => {
-                        finish_stdin_eof(&tcr, &exec_id, active.take(), replay_base, &replay_ring)
-                            .await;
-                        break;
-                    }
-                    Ok(n) => {
-                        consecutive_replay_drops = 0;
-                        let chunk = &buf[..n];
-                        for &b in chunk {
-                            if replay_ring.len() >= STDIN_REPLAY_RING_BYTES {
-                                replay_ring.pop_front();
-                                replay_base += 1;
-                            }
-                            replay_ring.push_back(b);
-                        }
-                        sent_offset += n as u64;
-
-                        if active.is_none() {
-                            match resume_stdin_stream(
-                                &tcr,
-                                &exec_id,
-                                replay_base,
-                                &replay_ring,
-                                false,
-                            )
-                            .await
-                            {
-                                Some(resumed) => {
-                                    active = Some(resumed);
-                                    continue;
-                                }
-                                None => break,
-                            }
-                        }
-
-                        let send_failed = if let Some((ref tx, _)) = active {
-                            tx.send(TaskExecStdinWriteStreamRequest {
-                                payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
-                            })
-                            .await
-                            .is_err()
-                        } else {
-                            false
-                        };
-                        if send_failed {
-                            if let Some((tx, handle)) = active.take() {
-                                drop(tx);
-                                handle.abort();
-                            }
-                            match resume_stdin_stream(
-                                &tcr,
-                                &exec_id,
-                                replay_base,
-                                &replay_ring,
-                                false,
-                            )
-                            .await
-                            {
-                                Some(resumed) => active = Some(resumed),
-                                None => break,
-                            }
-                        }
-                    }
-                    Err(_) => break,
+                if send_ok {
+                    TcrStdinAction::AwaitIo
+                } else {
+                    let force_refresh = teardown_failed_active_stream(active.take()).await;
+                    machine.on_write_failed(force_refresh)
                 }
             }
-
-            if let Some((tx, handle)) = active.take() {
-                drop(tx);
-                handle.abort();
+            TcrStdinAction::QueryStatus => {
+                let status_res = query_stdin_status(&tcr, &exec_id)
+                    .await
+                    .map(|st| StdinStatusSnapshot {
+                        num_bytes_written: st.num_bytes_written,
+                        closed: st.closed,
+                    })
+                    .map_err(|st| tcr.control.redact(&st.to_string()));
+                machine.on_status(status_res)
             }
-        }
-        TcrStdinMode::Unary => {
-            let mut offset = 0u64;
-            loop {
-                match bridge_reader.read(&mut buf).await {
-                    Ok(0) => {
-                        let _: Result<TaskExecStdinWriteResponse, _> = tcr
-                            .unary(
-                                "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
-                                TaskExecStdinWriteRequest {
-                                    task_id: tcr.task_id.clone(),
-                                    exec_id: exec_id.clone(),
-                                    offset,
-                                    data: Vec::new(),
-                                    eof: true,
-                                },
-                                Duration::from_secs(10),
-                            )
-                            .await;
-                        break;
+            TcrStdinAction::ReopenAndReplay {
+                offset,
+                force_refresh,
+                backoff,
+                replay_chunks,
+            } => {
+                if let Some(delay) = backoff {
+                    tokio::time::sleep(delay).await;
+                }
+                match open_and_replay_stdin_stream(
+                    &tcr,
+                    &exec_id,
+                    offset,
+                    force_refresh,
+                    replay_chunks,
+                )
+                .await
+                {
+                    Ok(stream) => {
+                        active = Some(stream);
+                        machine.on_reopen_result(Ok(()))
                     }
-                    Ok(n) => {
-                        let res: Result<TaskExecStdinWriteResponse, _> = tcr
-                            .unary(
-                                "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
-                                TaskExecStdinWriteRequest {
-                                    task_id: tcr.task_id.clone(),
-                                    exec_id: exec_id.clone(),
-                                    offset,
-                                    data: buf[..n].to_vec(),
-                                    eof: false,
-                                },
-                                Duration::from_secs(30),
-                            )
-                            .await;
-                        if res.is_err() {
-                            break;
-                        }
-                        offset += n as u64;
-                    }
-                    Err(_) => break,
+                    Err(err) => machine.on_reopen_result(Err(err)),
                 }
             }
+            TcrStdinAction::CloseActiveWithEnd => {
+                let res = close_active_stream_with_end(active.take()).await;
+                machine.on_active_eof_result(res)
+            }
+            TcrStdinAction::ReopenReplayAndEnd {
+                offset,
+                force_refresh,
+                backoff,
+                replay_chunks,
+            } => {
+                if let Some(delay) = backoff {
+                    tokio::time::sleep(delay).await;
+                }
+                let res = reopen_replay_and_end_stdin_stream(
+                    &tcr,
+                    &exec_id,
+                    offset,
+                    force_refresh,
+                    replay_chunks,
+                )
+                .await;
+                machine.on_reopen_eof_result(res)
+            }
+            TcrStdinAction::StopClean => break Ok(()),
+            TcrStdinAction::StopFailed(err) => break Err(err),
+        };
+    };
+
+    if let Some((tx, handle)) = active.take() {
+        drop(tx);
+        handle.abort();
+    }
+    outcome
+}
+
+async fn drive_tcr_stdin_unary(
+    tcr: TcrClient,
+    exec_id: String,
+    bridge_reader: &mut tokio::io::ReadHalf<DuplexStream>,
+) {
+    let mut buf = vec![0u8; STDIN_READ_CHUNK_BYTES];
+    let mut offset = 0u64;
+    loop {
+        match bridge_reader.read(&mut buf).await {
+            Ok(0) => {
+                let _: Result<TaskExecStdinWriteResponse, _> = tcr
+                    .unary(
+                        "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
+                        TaskExecStdinWriteRequest {
+                            task_id: tcr.task_id.clone(),
+                            exec_id: exec_id.clone(),
+                            offset,
+                            data: Vec::new(),
+                            eof: true,
+                        },
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                break;
+            }
+            Ok(n) => {
+                let res: Result<TaskExecStdinWriteResponse, _> = tcr
+                    .unary(
+                        "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
+                        TaskExecStdinWriteRequest {
+                            task_id: tcr.task_id.clone(),
+                            exec_id: exec_id.clone(),
+                            offset,
+                            data: buf[..n].to_vec(),
+                            eof: false,
+                        },
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                if res.is_err() {
+                    break;
+                }
+                offset += n as u64;
+            }
+            Err(_) => break,
         }
     }
 }
 
-async fn query_stdin_status(tcr: &TcrClient, exec_id: &str) -> Option<TaskExecStdinStatusResponse> {
+async fn query_stdin_status(
+    tcr: &TcrClient,
+    exec_id: &str,
+) -> Result<TaskExecStdinStatusResponse, Status> {
     tcr.unary(
         "/modal.task_command_router.TaskCommandRouter/TaskExecStdinStatus",
         TaskExecStdinStatusRequest {
@@ -2077,112 +2879,111 @@ async fn query_stdin_status(tcr: &TcrClient, exec_id: &str) -> Option<TaskExecSt
         Duration::from_secs(15),
     )
     .await
-    .ok()
 }
 
-async fn finish_stdin_eof(
-    tcr: &TcrClient,
-    exec_id: &str,
-    active: Option<ActiveStdinStream>,
-    replay_base: u64,
-    replay_ring: &VecDeque<u8>,
-) {
-    if let Some((tx, mut handle)) = active {
-        let end_sent = tx
-            .send(TaskExecStdinWriteStreamRequest {
-                payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
-            })
-            .await
-            .is_ok();
-        drop(tx);
-        if end_sent {
-            match tokio::time::timeout(Duration::from_secs(15), &mut handle).await {
-                Ok(Ok(Ok(_))) => return,
-                _ => handle.abort(),
-            }
-        } else {
+async fn teardown_failed_active_stream(active: Option<ActiveStdinStream>) -> bool {
+    let Some((tx, mut handle)) = active else {
+        return false;
+    };
+    drop(tx);
+    match tokio::time::timeout(Duration::from_millis(50), &mut handle).await {
+        Ok(Ok(Err(st))) => st.code() == Code::Unauthenticated,
+        Ok(_) => false,
+        Err(_) => {
             handle.abort();
-        }
-    }
-
-    // Active stream was either lazily closed (`None`) or failed to deliver `End`:
-    // query `TaskExecStdinStatus`, replay any unacknowledged tail bytes, and send `End`.
-    if let Some((tx, mut handle)) =
-        resume_stdin_stream(tcr, exec_id, replay_base, replay_ring, false).await
-    {
-        let end_sent = tx
-            .send(TaskExecStdinWriteStreamRequest {
-                payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
-            })
-            .await
-            .is_ok();
-        drop(tx);
-        if end_sent {
-            if tokio::time::timeout(Duration::from_secs(15), &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-            }
-        } else {
-            handle.abort();
+            false
         }
     }
 }
 
-async fn resume_stdin_stream(
+async fn open_and_replay_stdin_stream(
     tcr: &TcrClient,
     exec_id: &str,
-    replay_base: u64,
-    replay_ring: &VecDeque<u8>,
+    offset: u64,
     force_refresh: bool,
-) -> Option<ActiveStdinStream> {
-    let status = query_stdin_status(tcr, exec_id).await?;
-    resume_stdin_stream_with_status(
-        tcr,
-        exec_id,
-        replay_base,
-        replay_ring,
-        status,
-        force_refresh,
-    )
-    .await
-}
-
-async fn resume_stdin_stream_with_status(
-    tcr: &TcrClient,
-    exec_id: &str,
-    replay_base: u64,
-    replay_ring: &VecDeque<u8>,
-    status: TaskExecStdinStatusResponse,
-    force_refresh: bool,
-) -> Option<ActiveStdinStream> {
-    if status.closed || status.num_bytes_written < replay_base {
-        return None;
-    }
-    let server_off = status.num_bytes_written;
+    replay_chunks: Vec<Vec<u8>>,
+) -> Result<ActiveStdinStream, ReopenError> {
     let (tx, handle) = tcr
-        .open_stdin_stream(exec_id, server_off, force_refresh)
+        .open_stdin_stream(exec_id, offset, force_refresh)
         .await
-        .ok()?;
-    let skip = (server_off - replay_base) as usize;
-    if skip < replay_ring.len() {
-        let tail: Vec<u8> = replay_ring.iter().skip(skip).copied().collect();
-        for chunk in tail.chunks(STDIN_READ_CHUNK_BYTES) {
-            if tx
-                .send(TaskExecStdinWriteStreamRequest {
-                    payload: Some(StdinStreamPayload::Data(chunk.to_vec())),
-                })
-                .await
-                .is_err()
-            {
-                drop(tx);
-                handle.abort();
-                return None;
-            }
+        .map_err(|st| ReopenError::OpenFailed {
+            resumable: is_resumable_tcr_code(st.code()),
+            force_refresh: st.code() == Code::Unauthenticated,
+            message: tcr.control.redact(&st.to_string()),
+        })?;
+    for chunk in replay_chunks {
+        if tx
+            .send(TaskExecStdinWriteStreamRequest {
+                payload: Some(StdinStreamPayload::Data(chunk)),
+            })
+            .await
+            .is_err()
+        {
+            let force_refresh = teardown_failed_active_stream(Some((tx, handle))).await;
+            return Err(ReopenError::ReplaySendFailed { force_refresh });
         }
     }
-    Some((tx, handle))
+    Ok((tx, handle))
+}
+
+async fn close_active_stream_with_end(
+    active: Option<ActiveStdinStream>,
+) -> Result<(), ActiveEofError> {
+    let Some((tx, mut handle)) = active else {
+        return Err(ActiveEofError {
+            force_refresh: false,
+        });
+    };
+    let end_sent = tx
+        .send(TaskExecStdinWriteStreamRequest {
+            payload: Some(StdinStreamPayload::End(TaskExecStdinWriteStreamEnd {})),
+        })
+        .await
+        .is_ok();
+    drop(tx);
+    if !end_sent {
+        let force_refresh = match tokio::time::timeout(Duration::from_millis(50), &mut handle).await
+        {
+            Ok(Ok(Err(st))) => st.code() == Code::Unauthenticated,
+            Ok(_) => false,
+            Err(_) => {
+                handle.abort();
+                false
+            }
+        };
+        return Err(ActiveEofError { force_refresh });
+    }
+    match tokio::time::timeout(Duration::from_secs(15), &mut handle).await {
+        Ok(Ok(Ok(_))) => Ok(()),
+        Ok(Ok(Err(st))) => Err(ActiveEofError {
+            force_refresh: st.code() == Code::Unauthenticated,
+        }),
+        Ok(Err(_)) => Err(ActiveEofError {
+            force_refresh: false,
+        }),
+        Err(_) => {
+            handle.abort();
+            Err(ActiveEofError {
+                force_refresh: false,
+            })
+        }
+    }
+}
+
+async fn reopen_replay_and_end_stdin_stream(
+    tcr: &TcrClient,
+    exec_id: &str,
+    offset: u64,
+    force_refresh: bool,
+    replay_chunks: Vec<Vec<u8>>,
+) -> Result<(), ReopenError> {
+    let stream =
+        open_and_replay_stdin_stream(tcr, exec_id, offset, force_refresh, replay_chunks).await?;
+    close_active_stream_with_end(Some(stream))
+        .await
+        .map_err(|err| ReopenError::ReplaySendFailed {
+            force_refresh: err.force_refresh,
+        })
 }
 
 fn is_resumable_tcr_code(code: Code) -> bool {
@@ -2339,5 +3140,361 @@ mod tests {
             rpc_status.encode_to_vec().into(),
         );
         assert_eq!(parse_retry_after_secs(&status), Some(2.5));
+    }
+
+    #[test]
+    fn replay_ring_encapsulates_sliding_window_and_rejects_out_of_range_offsets() {
+        let mut ring = ReplayRing::with_capacity(8);
+        ring.append(b"abcd").unwrap();
+        assert_eq!(ring.sent_offset(), 4);
+        assert_eq!(ring.replay_base(), 0);
+        assert_eq!(ring.buffered_len(), 4);
+
+        // Exceed capacity: oldest 2 bytes evicted, invariant `replay_base + len == sent_offset` holds.
+        ring.append(b"efghij").unwrap();
+        assert_eq!(ring.sent_offset(), 10);
+        assert_eq!(ring.replay_base(), 2);
+        assert_eq!(ring.buffered_len(), 8);
+
+        // Partial offset inside window yields exact tail in requested chunks.
+        let sync = ring.reconcile_server_offset(4).unwrap();
+        assert_eq!(sync.server_offset, 4);
+        assert_eq!(sync.unacked_bytes, 6);
+        assert!(sync.progressed);
+        let chunks = ring.replay_chunks_from(4, 4).unwrap();
+        assert_eq!(chunks, vec![b"efgh".to_vec(), b"ij".to_vec()]);
+
+        // Server offset ahead of client sent_offset fails deterministically.
+        let ahead = ring.reconcile_server_offset(11).unwrap_err();
+        assert_eq!(
+            ahead,
+            TcrStdinError::ServerOffsetAhead {
+                server_offset: 11,
+                sent_offset: 10,
+            }
+        );
+
+        // Server offset regressing below last observed fails deterministically.
+        let regressed = ring.reconcile_server_offset(3).unwrap_err();
+        assert_eq!(
+            regressed,
+            TcrStdinError::ServerOffsetRegressed {
+                server_offset: 3,
+                last_observed: 4,
+            }
+        );
+
+        // Evict past last observed offset and query an evicted offset -> ReplayBufferExhausted.
+        let mut ring2 = ReplayRing::with_capacity(8);
+        ring2.append(b"0123456789ab").unwrap(); // 12 bytes -> replay_base = 4, keeps "456789ab"
+        assert_eq!(ring2.sent_offset(), 12);
+        assert_eq!(ring2.replay_base(), 4);
+        assert_eq!(ring2.buffered_len(), 8);
+        let exhausted = ring2.reconcile_server_offset(2).unwrap_err();
+        assert_eq!(
+            exhausted,
+            TcrStdinError::ReplayBufferExhausted {
+                server_offset: 2,
+                replay_base: 4,
+                sent_offset: 12,
+                ring_capacity_bytes: 8,
+            }
+        );
+        assert!(
+            exhausted.to_string().contains("STDIN_REPLAY_RING_BYTES"),
+            "error must name limit constant: {exhausted}"
+        );
+    }
+
+    #[test]
+    fn tcr_stdin_machine_idle_close_stays_lazy_and_delivers_new_bytes_once_in_order() {
+        let mut m = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        assert_eq!(*m.state(), TcrStdinState::Active);
+
+        // Normal active write.
+        assert_eq!(
+            m.on_local_bytes(b"hello "),
+            TcrStdinAction::SendData(b"hello ".to_vec())
+        );
+        assert_eq!(*m.state(), TcrStdinState::Active);
+
+        // Simulated 120s idle DeadlineExceeded on active stream.
+        assert_eq!(m.on_active_stream_ended(false), TcrStdinAction::QueryStatus);
+        assert!(matches!(
+            m.state(),
+            TcrStdinState::Recovering {
+                reason: RecoveryReason::StreamEnded,
+                force_refresh: false,
+                phase: RecoveryPhase::AwaitingStatus,
+            }
+        ));
+
+        // Server confirms all 6 bytes written -> transition to IdleClosed without reopening.
+        assert_eq!(
+            m.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 6,
+                closed: false,
+            })),
+            TcrStdinAction::AwaitIo
+        );
+        assert_eq!(
+            *m.state(),
+            TcrStdinState::IdleClosed {
+                force_refresh: false
+            }
+        );
+
+        // New local bytes arrive while IdleClosed -> query status, then reopen at offset 6
+        // and deliver ONLY the newly arrived bytes once in exact order.
+        assert_eq!(m.on_local_bytes(b"world!"), TcrStdinAction::QueryStatus);
+        assert_eq!(
+            m.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 6,
+                closed: false,
+            })),
+            TcrStdinAction::ReopenAndReplay {
+                offset: 6,
+                force_refresh: false,
+                backoff: None,
+                replay_chunks: vec![b"world!".to_vec()],
+            }
+        );
+        assert_eq!(m.on_reopen_result(Ok(())), TcrStdinAction::AwaitIo);
+        assert_eq!(*m.state(), TcrStdinState::Active);
+        assert_eq!(m.sent_offset(), 12);
+        assert_eq!(m.consecutive_replay_drops(), 0);
+    }
+
+    #[test]
+    fn tcr_stdin_machine_mid_stream_drop_replays_unacked_tail_and_resets_drops_on_progress() {
+        let mut m = TcrStdinMachine::with_limits(true, false, 64, 4, 4);
+        assert_eq!(
+            m.on_local_bytes(b"abcdefghij"),
+            TcrStdinAction::SendData(b"abcdefghij".to_vec())
+        );
+
+        // Drop with Unauthenticated -> force_refresh propagates into reopen.
+        assert_eq!(m.on_active_stream_ended(true), TcrStdinAction::QueryStatus);
+        assert_eq!(
+            m.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 4,
+                closed: false,
+            })),
+            TcrStdinAction::ReopenAndReplay {
+                offset: 4,
+                force_refresh: true,
+                backoff: None,
+                replay_chunks: vec![b"efgh".to_vec(), b"ij".to_vec()],
+            }
+        );
+        assert_eq!(m.consecutive_replay_drops(), 1);
+
+        // Mid-replay drop after server accepted 3 more bytes (offset 4 -> 7).
+        assert_eq!(
+            m.on_reopen_result(Err(ReopenError::ReplaySendFailed {
+                force_refresh: false,
+            })),
+            TcrStdinAction::QueryStatus
+        );
+        assert_eq!(
+            m.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 7,
+                closed: false,
+            })),
+            TcrStdinAction::ReopenAndReplay {
+                offset: 7,
+                force_refresh: false,
+                backoff: None,
+                replay_chunks: vec![b"hij".to_vec()],
+            }
+        );
+        // Progress reset the counter before counting the new drop (stays at 1, no backoff).
+        assert_eq!(m.consecutive_replay_drops(), 1);
+
+        assert_eq!(m.on_reopen_result(Ok(())), TcrStdinAction::AwaitIo);
+        assert_eq!(*m.state(), TcrStdinState::Active);
+    }
+
+    #[test]
+    fn tcr_stdin_machine_repeated_drops_without_progress_hit_ceiling_with_actionable_error() {
+        let mut m = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        let _ = m.on_local_bytes(b"payload");
+
+        for expected_drop in 1..=4u32 {
+            assert_eq!(m.on_active_stream_ended(false), TcrStdinAction::QueryStatus);
+            let expected_backoff =
+                (expected_drop > 1).then(|| Duration::from_millis(100 * u64::from(expected_drop)));
+            assert_eq!(
+                m.on_status(Ok(StdinStatusSnapshot {
+                    num_bytes_written: 0,
+                    closed: false,
+                })),
+                TcrStdinAction::ReopenAndReplay {
+                    offset: 0,
+                    force_refresh: false,
+                    backoff: expected_backoff,
+                    replay_chunks: vec![b"payload".to_vec()],
+                }
+            );
+            assert_eq!(m.consecutive_replay_drops(), expected_drop);
+            assert_eq!(m.on_reopen_result(Ok(())), TcrStdinAction::AwaitIo);
+        }
+
+        // 5th consecutive drop without server progress breaches MAX_RETRY_ATTEMPTS = 4.
+        assert_eq!(m.on_active_stream_ended(false), TcrStdinAction::QueryStatus);
+        let action = m.on_status(Ok(StdinStatusSnapshot {
+            num_bytes_written: 0,
+            closed: false,
+        }));
+        let expected_err = TcrStdinError::ReplayDropLimitExceeded {
+            drops: 5,
+            max_drops: 4,
+            server_offset: 0,
+            sent_offset: 7,
+        };
+        assert_eq!(action, TcrStdinAction::StopFailed(expected_err.clone()));
+        assert_eq!(*m.state(), TcrStdinState::Failed(expected_err.clone()));
+        assert!(
+            expected_err.to_string().contains("MAX_RETRY_ATTEMPTS"),
+            "error must name limit constant: {expected_err}"
+        );
+    }
+
+    #[test]
+    fn tcr_stdin_machine_replay_exhaustion_and_remote_close_fail_deterministically() {
+        // Replay-buffer exhaustion.
+        let mut m = TcrStdinMachine::with_limits(true, false, 8, 4, 16);
+        let _ = m.on_local_bytes(b"0123456789ab");
+        assert_eq!(m.on_active_stream_ended(false), TcrStdinAction::QueryStatus);
+        let expected_err = TcrStdinError::ReplayBufferExhausted {
+            server_offset: 2,
+            replay_base: 4,
+            sent_offset: 12,
+            ring_capacity_bytes: 8,
+        };
+        assert_eq!(
+            m.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 2,
+                closed: false,
+            })),
+            TcrStdinAction::StopFailed(expected_err.clone())
+        );
+        assert_eq!(*m.state(), TcrStdinState::Failed(expected_err));
+
+        // Remote stdin closed unexpectedly while still active/recovering.
+        let mut m2 = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        let _ = m2.on_local_bytes(b"abcdef");
+        assert_eq!(
+            m2.on_active_stream_ended(false),
+            TcrStdinAction::QueryStatus
+        );
+        let closed_err = TcrStdinError::RemoteClosed {
+            server_offset: 6,
+            sent_offset: 6,
+        };
+        assert_eq!(
+            m2.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 6,
+                closed: true,
+            })),
+            TcrStdinAction::StopFailed(closed_err.clone())
+        );
+        assert_eq!(*m2.state(), TcrStdinState::Failed(closed_err));
+    }
+
+    #[test]
+    fn tcr_stdin_machine_clean_eof_from_active_idle_closed_and_eof_recovery() {
+        // 1. Clean EOF directly from Active.
+        let mut active = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        let _ = active.on_local_bytes(b"hello");
+        assert_eq!(active.on_local_eof(), TcrStdinAction::CloseActiveWithEnd);
+        assert_eq!(
+            *active.state(),
+            TcrStdinState::Finishing {
+                phase: FinishingPhase::ClosingActive
+            }
+        );
+        assert_eq!(
+            active.on_active_eof_result(Ok(())),
+            TcrStdinAction::StopClean
+        );
+        assert_eq!(*active.state(), TcrStdinState::Closed);
+
+        // 2. Clean EOF from IdleClosed queries status, reopens at sent_offset, sends End.
+        let mut idle = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        let _ = idle.on_local_bytes(b"hello");
+        let _ = idle.on_active_stream_ended(false);
+        assert_eq!(
+            idle.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 5,
+                closed: false,
+            })),
+            TcrStdinAction::AwaitIo
+        );
+        assert_eq!(idle.on_local_eof(), TcrStdinAction::QueryStatus);
+        assert_eq!(
+            idle.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 5,
+                closed: false,
+            })),
+            TcrStdinAction::ReopenReplayAndEnd {
+                offset: 5,
+                force_refresh: false,
+                backoff: None,
+                replay_chunks: vec![],
+            }
+        );
+        assert_eq!(idle.on_reopen_eof_result(Ok(())), TcrStdinAction::StopClean);
+        assert_eq!(*idle.state(), TcrStdinState::Closed);
+
+        // 3. Active EOF fails after remote already closed with all bytes acked -> clean Closed.
+        let mut already_closed = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        let _ = already_closed.on_local_bytes(b"hello");
+        assert_eq!(
+            already_closed.on_local_eof(),
+            TcrStdinAction::CloseActiveWithEnd
+        );
+        assert_eq!(
+            already_closed.on_active_eof_result(Err(ActiveEofError {
+                force_refresh: false,
+            })),
+            TcrStdinAction::QueryStatus
+        );
+        assert_eq!(
+            already_closed.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 5,
+                closed: true,
+            })),
+            TcrStdinAction::StopClean
+        );
+        assert_eq!(*already_closed.state(), TcrStdinState::Closed);
+
+        // 4. Active EOF fails with unacked tail -> replays tail and sends End.
+        let mut eof_tail = TcrStdinMachine::with_limits(true, false, 64, 4, 16);
+        let _ = eof_tail.on_local_bytes(b"hello!");
+        assert_eq!(eof_tail.on_local_eof(), TcrStdinAction::CloseActiveWithEnd);
+        assert_eq!(
+            eof_tail.on_active_eof_result(Err(ActiveEofError {
+                force_refresh: true,
+            })),
+            TcrStdinAction::QueryStatus
+        );
+        assert_eq!(
+            eof_tail.on_status(Ok(StdinStatusSnapshot {
+                num_bytes_written: 2,
+                closed: false,
+            })),
+            TcrStdinAction::ReopenReplayAndEnd {
+                offset: 2,
+                force_refresh: true,
+                backoff: None,
+                replay_chunks: vec![b"llo!".to_vec()],
+            }
+        );
+        assert_eq!(
+            eof_tail.on_reopen_eof_result(Ok(())),
+            TcrStdinAction::StopClean
+        );
+        assert_eq!(*eof_tail.state(), TcrStdinState::Closed);
     }
 }
