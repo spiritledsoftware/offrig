@@ -12,12 +12,12 @@ const agentPromptTokens = agentPrompt
   .filter(Boolean)
   .map((part) => {
     if (part.startsWith("`") && part.endsWith("`")) {
-      return { text: part.slice(1, -1), code: true };
+      return { text: part.slice(1, -1), code: true, url: false };
     }
     if (part.startsWith("https://")) {
-      return { text: part, code: true };
+      return { text: part, code: true, url: true };
     }
-    return { text: part, code: false };
+    return { text: part, code: false, url: false };
   });
 
 const providers = [
@@ -139,6 +139,10 @@ const providers = [
 
       a {
         color: inherit;
+      }
+
+      code {
+        font-family: var(--font-mono);
       }
 
       a:focus-visible,
@@ -358,7 +362,7 @@ const providers = [
 
       .r-install-command[data-mode="prompt"] {
         align-items: flex-start;
-        padding: 0.88cqi 1.05cqi 0.92cqi 1.25cqi;
+        padding: 0.85cqi 1.05cqi 0.85cqi 1.25cqi;
       }
 
       .install-code {
@@ -372,12 +376,54 @@ const providers = [
       }
 
       .r-install-command[data-mode="prompt"] .install-code {
+        display: none;
+      }
+
+      .install-prompt-wrap {
+        display: none;
+        flex-direction: column;
+        gap: 0.42cqi;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .r-install-command[data-mode="prompt"] .install-prompt-wrap {
+        display: flex;
+      }
+
+      .install-prompt-hint {
         font-family: var(--font-sans);
-        font-size: 1.04cqi;
-        line-height: 1.48;
+        font-size: clamp(0.75rem, 0.25rem + 0.56cqi, 0.84rem);
+        line-height: 1.3;
+        color: var(--riso-ink-muted);
+      }
+
+      .install-prompt-hint code {
+        font-size: 0.94em;
+        color: var(--riso-ink);
+      }
+
+      .install-prompt-text {
+        font-family: var(--font-sans);
+        font-size: clamp(0.8125rem, 0.3rem + 0.68cqi, 0.98rem);
+        line-height: 1.5;
+        color: var(--riso-ink);
+      }
+
+      .install-prompt-text code {
+        font-size: 0.88em;
+        background: var(--riso-surface-alt);
+        border: 1px solid var(--riso-rule);
+        border-radius: 4px;
+        padding: 0.04em 0.3em;
+        white-space: nowrap;
+      }
+
+      .install-prompt-text code.is-url {
         white-space: normal;
-        overflow: visible;
-        text-overflow: clip;
+        overflow-wrap: anywhere;
+        box-decoration-break: clone;
+        -webkit-box-decoration-break: clone;
       }
 
       .copy-btn {
@@ -992,6 +1038,14 @@ const providers = [
         border: 1px solid var(--riso-rule);
         border-radius: 4px;
         padding: 0.08em 0.36em;
+        white-space: nowrap;
+      }
+
+      .prompt-text code.is-url {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        box-decoration-break: clone;
+        -webkit-box-decoration-break: clone;
       }
 
       /* ─── Section 7: Closing Install Band & Footer ─── */
@@ -1119,6 +1173,17 @@ const providers = [
 
 
 
+      /* ─── Narrow Desktop Vertical Clearance Guard ─── */
+      @media (min-width: 961px) and (max-width: 1180px) {
+        .hero-stage {
+          min-height: 700px;
+        }
+
+        .r-hero-actions {
+          top: 50%;
+        }
+      }
+
       /* ─── Tablet & Mobile Responsive Layout ─── */
       @media (max-width: 960px) {
         .hero-stage {
@@ -1195,29 +1260,38 @@ const providers = [
 
         .r-install-tabs {
           min-height: 0;
-          padding: 1.65rem 1.25rem 0;
-          gap: 0.48rem;
+          padding: 1.35rem 1.25rem 0;
+          gap: 0.42rem;
           flex-wrap: wrap;
+          align-items: center;
         }
 
         .install-tab {
           font-size: 0.93rem;
-          padding-bottom: 0.45rem;
+          min-height: 44px;
+          padding: 0.55rem 0.1rem;
+          display: inline-flex;
+          align-items: center;
         }
 
         .tab-sep {
           font-size: 0.88rem;
-          padding-bottom: 0.45rem;
+          padding-bottom: 0;
         }
 
         .r-install-command {
           min-height: 0;
-          margin: 0.45rem 1.25rem 0;
-          padding: 0.65rem 0.65rem 0.65rem 0.9rem;
+          margin: 0.35rem 1.25rem 0;
+          padding: 0.55rem 0.55rem 0.55rem 0.9rem;
         }
 
         .r-install-command[data-mode="prompt"] {
-          padding: 0.8rem 0.7rem 0.85rem 0.9rem;
+          padding: 0.8rem 0.6rem 0.85rem 0.9rem;
+        }
+
+        .copy-btn {
+          min-width: 44px;
+          min-height: 44px;
         }
 
         .install-code {
@@ -1228,9 +1302,22 @@ const providers = [
           overflow: visible;
         }
 
-        .r-install-command[data-mode="prompt"] .install-code {
-          font-size: 0.88rem;
+        .install-prompt-wrap {
+          gap: 0.45rem;
+        }
+
+        .install-prompt-text {
+          font-size: 0.9rem;
           line-height: 1.55;
+        }
+
+        .install-prompt-hint {
+          font-size: 0.8rem;
+        }
+
+        .prompt-copy-btn {
+          min-height: 44px;
+          padding: 0.5rem 0.9rem;
         }
 
         .r-quickstart-cta {
@@ -1399,7 +1486,21 @@ const providers = [
               aria-labelledby="tab-agent"
               data-mode="prompt"
             >
-              <code class="install-code" id="install-cmd">{agentPrompt}</code>
+              <div class="install-prompt-wrap">
+                <span class="install-prompt-hint">
+                  Paste into your coding agent · reads{" "}<code>offrig.dev/llms.txt</code>
+                </span>
+                <p class="install-prompt-text" id="install-prompt-display">
+                  {agentPromptTokens.map((token) =>
+                    token.code ? (
+                      <code class={token.url ? "is-url" : undefined}>{token.text}</code>
+                    ) : (
+                      token.text
+                    ),
+                  )}
+                </p>
+              </div>
+              <code class="install-code" id="install-cmd">curl -fsSL https://offrig.dev/install.sh | bash</code>
               <button
                 type="button"
                 class="copy-btn"
@@ -1652,8 +1753,8 @@ const providers = [
             <h2>Let your coding agent set up offrig.</h2>
             <div>
               <p class="section-lead">
-                Paste one prompt into Claude Code, Codex, Cursor, or any coding agent. It reads
-                <code>/llms.txt</code>, installs <code>offrig</code> with bundled Linux
+                Paste one prompt into Claude Code, Codex, Cursor, or any coding agent. It reads{" "}
+                <code>/llms.txt</code>, installs <code>offrig</code> with bundled Linux{" "}
                 <code>offrigd</code> <strong>Worker</strong> sidecars, checks your workstation, and
                 configures your chosen <strong>Rig</strong>.
               </p>
@@ -1690,7 +1791,11 @@ const providers = [
             <div class="prompt-body">
               <p class="prompt-text" id="agent-prompt-text">
                 {agentPromptTokens.map((token) =>
-                  token.code ? <code>{token.text}</code> : token.text,
+                  token.code ? (
+                    <code class={token.url ? "is-url" : undefined}>{token.text}</code>
+                  ) : (
+                    token.text
+                  ),
                 )}
               </p>
             </div>
@@ -1756,7 +1861,7 @@ const providers = [
         });
         const cmd = tab.getAttribute("data-cmd");
         const mode = tab.getAttribute("data-mode") ?? "command";
-        if (cmd && cmdEl) cmdEl.textContent = cmd;
+        if (mode === "command" && cmd && cmdEl) cmdEl.textContent = cmd;
         if (installPanel) {
           installPanel.setAttribute("data-mode", mode);
           if (tab.id) installPanel.setAttribute("aria-labelledby", tab.id);
@@ -1809,12 +1914,13 @@ const providers = [
 
       let heroCopyTimer: number | undefined;
       copyBtn?.addEventListener("click", async () => {
-        const text = cmdEl?.textContent?.trim() ?? "";
-        if (!text) return;
-        await copyText(text);
         const activeTab = document.querySelector<HTMLButtonElement>(
           '.install-tab[aria-selected="true"]',
         );
+        const text =
+          activeTab?.getAttribute("data-cmd")?.trim() ?? cmdEl?.textContent?.trim() ?? "";
+        if (!text) return;
+        await copyText(text);
         const activeMethod = (activeTab?.getAttribute("data-method") ?? "agent") as InstallMethod;
         trackInstallCommandCopied(activeMethod, "hero");
         copyBtn.setAttribute("data-copied", "true");
