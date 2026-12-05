@@ -88,9 +88,12 @@ assert.ok(
 );
 assert.ok(
   indexHtml.includes("https://offrig.dev/install-offrig/SKILL.md") &&
+    /<a\b[^>]*\bclass="install-prompt-url"[^>]*\bhref="\/install-offrig\/SKILL\.md"[^>]*>https:\/\/offrig\.dev\/install-offrig\/SKILL\.md<\/a>/.test(
+      indexHtml,
+    ) &&
     indexHtml.includes("brew install spiritledsoftware/tap/offrig") &&
     indexHtml.includes("cargo install --locked offrig"),
-  "Landing page hero must include the install-offrig skill prompt plus Homebrew and Cargo install commands",
+  "Landing page hero must include the clickable install-offrig skill prompt link plus Homebrew and Cargo install commands",
 );
 const indexText = indexHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 assert.ok(

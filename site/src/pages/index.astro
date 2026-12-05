@@ -4,23 +4,9 @@ import Telemetry from "../components/Telemetry.astro";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 
-const agentPrompt =
-  "Follow the instructions at https://offrig.dev/install-offrig/SKILL.md to install and set up offrig.";
-
-type PromptToken = { text: string; kind: "text" | "code" | "url" };
-
-const agentPromptTokens: PromptToken[] = agentPrompt
-  .split(/(https:\/\/\S+?(?=[,):]?(?:\s|$))|`[^`]+`)/g)
-  .filter(Boolean)
-  .map((part) => {
-    if (part.startsWith("`") && part.endsWith("`")) {
-      return { text: part.slice(1, -1), kind: "code" };
-    }
-    if (part.startsWith("https://")) {
-      return { text: part, kind: "url" };
-    }
-    return { text: part, kind: "text" };
-  });
+const installSkillPath = "/install-offrig/SKILL.md";
+const installSkillUrl = `https://offrig.dev${installSkillPath}`;
+const agentPrompt = `Follow the instructions at ${installSkillUrl} to install and set up offrig.`;
 
 const providers = [
   {
@@ -405,15 +391,6 @@ const providers = [
         font-size: clamp(0.8125rem, 0.3rem + 0.68cqi, 0.98rem);
         line-height: 1.5;
         color: var(--riso-ink);
-      }
-
-      .install-prompt-text code {
-        font-size: 0.88em;
-        background: var(--riso-surface-alt);
-        border: 1px solid var(--riso-rule);
-        border-radius: 4px;
-        padding: 0.04em 0.3em;
-        white-space: nowrap;
       }
 
       .install-prompt-url {
@@ -1350,18 +1327,9 @@ const providers = [
               <div class="install-prompt-wrap">
                 <span class="install-prompt-hint">Paste into your coding agent</span>
                 <p class="install-prompt-text" id="install-prompt-display">
-                  {agentPromptTokens.map((token) =>
-                    token.kind === "url" ? (
-                      <a
-                        class="install-prompt-url"
-                        href={new URL(token.text).pathname}
-                      >{token.text}</a>
-                    ) : token.kind === "code" ? (
-                      <code>{token.text}</code>
-                    ) : (
-                      token.text
-                    ),
-                  )}
+                  Follow the instructions at{" "}
+                  <a class="install-prompt-url" href={installSkillPath}>{installSkillUrl}</a>{" "}
+                  to install and set up offrig.
                 </p>
               </div>
               <code class="install-code" id="install-cmd">curl -fsSL https://offrig.dev/install.sh | bash</code>

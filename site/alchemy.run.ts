@@ -65,6 +65,11 @@ export default Alchemy.Stack(
             include: ["install.sh"],
             exclude: ["*/"],
           },
+          {
+            cwd: "../skills/install-offrig",
+            include: ["SKILL.md"],
+            exclude: ["*/"],
+          },
         ],
       },
     });
