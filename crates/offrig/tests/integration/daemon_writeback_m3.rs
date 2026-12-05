@@ -1397,3 +1397,145 @@ async fn daemon_client_idle_stop_serializes_concurrent_run_and_reconcile_retains
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn daemon_client_idle_stop_transient_failure_reuses_slot_for_immediate_run() {
+    let tmp = SocketTempDir::new();
+    let case_dir = tmp.path().join("client-idle-transient-reuse");
+    let wt = case_dir.join("wt");
+    let fake_root = case_dir.join("fake");
+    let daemon_dir = case_dir.join("daemon");
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&fake_root).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::write(wt.join("offrig.toml"), "[resources]\nidle_minutes = 1\n").unwrap();
+    fs::write(wt.join("marker.txt"), "v1\n").unwrap();
+
+    let provider = Arc::new(
+        FakeProvider::new(offrigd_bin(), fake_root.join("daemon")).with_client_idle_stop(true),
+    );
+    // Fail the first idle-stop attempt transiently, then succeed on the subsequent attempt.
+    provider.set_idle_stop_failures(1);
+    let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(Arc::clone(
+        &provider,
+    )
+        as Arc<dyn Provider>));
+    let mut dcfg = make_daemon_config(&daemon_dir, "transient-reuse-digest", 1);
+    dcfg.idle_timeout = Duration::from_millis(120);
+    let server = BoundDaemonServer::bind(dcfg.clone(), factory)
+        .unwrap()
+        .expect("bind daemon");
+    let pool = server.pool();
+    // 1 "minute" = 50ms idle timeout; long 5s backoff ensures Run 2 arrives strictly before retry.
+    pool.set_client_idle_test_timings(Duration::from_millis(50), Duration::from_secs(5));
+    let serve_task = tokio::spawn(async move { server.serve().await });
+
+    let cfg = load_isolated_config(&wt);
+    let layout = WorktreeLayout::discover(&wt).unwrap();
+    let run_args = base_run_args();
+
+    // Run 1 populates the warm pooled slot and arms client idle stop (50ms).
+    let stream1 = match connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon for Run 1"),
+    };
+    let req1 = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args,
+        &["cat".into(), "marker.txt".into()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res1 = run_via_daemon_stream(stream1, &run_args, req1, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(res1.exit_code, 0, "stderr={:?}", res1.report.stderr);
+    assert_eq!(res1.report.stdout.as_deref().map(str::trim), Some("v1"));
+
+    // Wait for the first (transiently failing) idle-stop attempt to fire and enter Backoff.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while provider.idle_stop_calls().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(provider.idle_stop_calls().len(), 1);
+    pool.wait_idle_stops_for_worktree("local", &layout.worktree_hash)
+        .await;
+    assert!(
+        pool.has_armed_client_idle_stops().await,
+        "slot must remain armed in Backoff after transient idle-stop failure"
+    );
+    let (sessions_after_fail, _) = pool.snapshot_status().await;
+    assert_eq!(
+        sessions_after_fail.len(),
+        1,
+        "slot must remain in DaemonPool after transient idle-stop failure"
+    );
+    assert!(
+        !sessions_after_fail[0].connected,
+        "warm WorkerSession must be disconnected after idle-stop attempt"
+    );
+
+    let sb_id_before = sessions_after_fail[0].sandbox_id.clone();
+
+    // Dispatch Run 2 immediately while the slot is in Backoff (before the 5s retry delay).
+    let stream2 = match connect_or_start_with_spawner(&dcfg, false, |_| Ok(()))
+        .await
+        .unwrap()
+    {
+        DaemonConnectOutcome::Connected { stream, .. } => stream,
+        _ => panic!("expected connected daemon for Run 2"),
+    };
+    let req2 = build_daemon_run_request(
+        &cfg,
+        &layout,
+        &run_args,
+        &[
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat marker.txt && echo reused-ok > reused.txt".into(),
+        ],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+    let res2 = run_via_daemon_stream(stream2, &run_args, req2, non_interactive_io())
+        .await
+        .unwrap();
+    assert_eq!(
+        res2.exit_code, 0,
+        "immediate Run after transient idle-stop failure must succeed; stderr={:?}",
+        res2.report.stderr
+    );
+    assert_eq!(res2.report.stdout.as_deref().map(str::trim), Some("v1"));
+    assert_eq!(
+        fs::read_to_string(wt.join("reused.txt")).unwrap().trim(),
+        "reused-ok",
+        "reused slot must complete Write-back cleanly after session reconnect"
+    );
+    let (sessions_after_run2, _) = pool.snapshot_status().await;
+    assert_eq!(sessions_after_run2.len(), 1);
+    assert_eq!(sessions_after_run2[0].sandbox_id, sb_id_before);
+    assert!(
+        sessions_after_run2[0].connected,
+        "reused slot must be connected after immediate Run 2"
+    );
+
+    // Re-armed idle stop after Run 2 must succeed on the next idle window and let the daemon exit.
+    tokio::time::timeout(Duration::from_secs(3), serve_task)
+        .await
+        .expect("daemon should cleanly stop Sandbox and self-exit after reused Run completes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.idle_stop_calls().len(), 2);
+    let sandboxes = provider
+        .list_sandboxes(&SandboxFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(sandboxes.len(), 1);
+    assert_eq!(sandboxes[0].state, offrig::provider::SandboxState::Stopped);
+}
