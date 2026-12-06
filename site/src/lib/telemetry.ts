@@ -1,5 +1,5 @@
 export type InstallMethod = "curl" | "homebrew" | "cargo" | "agent";
-export type InstallLocation = "hero" | "footer" | "quickstart" | "providers";
+export type InstallLocation = "hero" | "footer";
 export type GithubLocation = "nav" | "closing" | "footer";
 export type TraceTab = "live" | "clean" | "conflict";
 
@@ -131,6 +131,9 @@ function captureSiteEvent(
   }
   if (!initSettled && pendingEvents.length < MAX_QUEUED_EVENTS) {
     pendingEvents.push({ event, properties: payload });
+    if (!initialized) {
+      void initSiteTelemetry();
+    }
   }
 }
 

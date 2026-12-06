@@ -109,4 +109,12 @@ a {
   html {
     scroll-behavior: auto;
   }
+
+  a,
+  button,
+  summary,
+  details {
+    transition: none;
+    animation: none;
+  }
 }

@@ -272,13 +272,6 @@ const structuredData = {
           stored = null;
         }
         const qs = new URLSearchParams(window.location.search).get("theme");
-        if (qs === "dark" || qs === "light") {
-          try {
-            localStorage.setItem("starlight-theme", qs);
-          } catch {
-            // Storage disabled; apply theme in memory.
-          }
-        }
         const pref =
           qs === "dark" || qs === "light"
             ? qs
@@ -819,7 +812,7 @@ const structuredData = {
         container-type: inline-size;
       }
 
-      .r-hero-diagram picture {
+      .r-hero-diagram :global(picture) {
         position: absolute;
         inset: 0;
         display: block;
@@ -827,7 +820,7 @@ const structuredData = {
         height: 100%;
       }
 
-      .r-hero-diagram img {
+      .r-hero-diagram :global(img) {
         width: 100%;
         height: 100%;
         object-fit: contain;
@@ -2296,7 +2289,8 @@ const structuredData = {
               type="button"
               class="theme-toggle"
               id="theme-toggle"
-              aria-label="Switch to dark theme"
+              aria-label="Dark theme"
+              aria-pressed="false"
               title="Switch to dark theme"
             >
               <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
@@ -2418,31 +2412,26 @@ const structuredData = {
           <div class="r-hero-diagram-wrap">
             <figure
               class="r-hero-diagram"
+              id="hero-diagram-figure"
               aria-label="Architecture diagram: local Worktree projecting through Base, Deps, and Sandbox Snapshots to local, ssh, edge, and cloud microVM compute classes with guarded Write-back"
             >
-              <picture>
-                <source
-                  id="hero-plate-dark"
-                  media="(prefers-color-scheme: dark)"
-                  type="image/webp"
-                  srcset="/plates/hero-diagram-dark.webp"
-                />
-                <source
-                  id="hero-plate-light"
-                  type="image/webp"
-                  srcset="/plates/hero-diagram.webp"
-                />
-                <img
-                  id="hero-plate-img"
-                  src="/plates/hero-diagram.png"
-                  alt=""
-                  aria-hidden="true"
-                  width="1024"
-                  height="1024"
-                  fetchpriority="high"
-                  decoding="async"
-                />
-              </picture>
+              <noscript>
+                <picture>
+                  <source
+                    media="(prefers-color-scheme: dark)"
+                    type="image/webp"
+                    srcset="/plates/hero-diagram-dark.webp"
+                  />
+                  <source type="image/webp" srcset="/plates/hero-diagram.webp" />
+                  <img
+                    src="/plates/hero-diagram.png"
+                    alt=""
+                    aria-hidden="true"
+                    width="1024"
+                    height="1024"
+                  />
+                </picture>
+              </noscript>
               <span class="diag-lbl r-lbl-local" aria-hidden="true">local</span>
               <span class="diag-lbl r-lbl-ssh" aria-hidden="true">ssh</span>
               <span class="diag-lbl r-lbl-edge" aria-hidden="true">edge</span>
@@ -2455,21 +2444,25 @@ const structuredData = {
             </figure>
             <script is:inline>
               (() => {
-                const theme = document.documentElement.dataset.theme;
-                const darkSrc = document.getElementById("hero-plate-dark");
-                const lightSrc = document.getElementById("hero-plate-light");
-                const img = document.getElementById("hero-plate-img");
-                if (darkSrc && lightSrc && img) {
-                  if (theme === "dark") {
-                    darkSrc.setAttribute("media", "all");
-                    lightSrc.setAttribute("media", "not all");
-                    img.setAttribute("src", "/plates/hero-diagram-dark.png");
-                  } else {
-                    darkSrc.setAttribute("media", "not all");
-                    lightSrc.setAttribute("media", "all");
-                    img.setAttribute("src", "/plates/hero-diagram.png");
-                  }
-                }
+                const fig = document.getElementById("hero-diagram-figure");
+                if (!fig) return;
+                const isDark = document.documentElement.dataset.theme === "dark";
+                const pic = document.createElement("picture");
+                const src = document.createElement("source");
+                src.id = "hero-plate-webp";
+                src.type = "image/webp";
+                src.srcset = isDark ? "/plates/hero-diagram-dark.webp" : "/plates/hero-diagram.webp";
+                const img = document.createElement("img");
+                img.id = "hero-plate-img";
+                img.src = isDark ? "/plates/hero-diagram-dark.png" : "/plates/hero-diagram.png";
+                img.alt = "";
+                img.setAttribute("aria-hidden", "true");
+                img.width = 1024;
+                img.height = 1024;
+                img.setAttribute("fetchpriority", "high");
+                img.decoding = "async";
+                pic.append(src, img);
+                fig.prepend(pic);
               })();
             </script>
           </div>
@@ -2580,7 +2573,7 @@ const structuredData = {
                   loop
                   muted
                   playsinline
-                  preload="metadata"
+                  preload="none"
                   width="1180"
                   height="684"
                   aria-label="Live terminal recording of offrig offloading cargo test from macOS arm64 to a remote Linux x86_64 Sandbox and aborting Write-back with exit 124 on a local edit conflict"
@@ -2726,7 +2719,6 @@ acme-api > tail -n 1 src/lib.rs
                     type="button"
                     class="mini-copy-btn"
                     data-copy-inline={s.cmd}
-                    data-copy-location="quickstart"
                     aria-label={`Copy step ${s.step} command`}
                   >Copy</button>
                 </div>
@@ -2865,7 +2857,6 @@ acme-api > tail -n 1 src/lib.rs
                                 type="button"
                                 class="mini-copy-btn"
                                 data-copy-inline={p.setup}
-                                data-copy-location="providers"
                                 aria-label={`Copy ${p.name} setup command`}
                               >Copy</button>
                             </div>
@@ -2924,7 +2915,6 @@ acme-api > tail -n 1 src/lib.rs
                   type="button"
                   class="mini-copy-btn"
                   data-copy-inline="offrig skill install && offrig mcp"
-                  data-copy-location="quickstart"
                   aria-label="Copy MCP setup command"
                 >Copy</button>
               </div>
@@ -2950,7 +2940,7 @@ acme-api > tail -n 1 src/lib.rs
               <ul class="bridge-points">
                 <li><strong>Pre-snapshot <code>ctime</code> scans</strong> block accidental credential leaks before snapshotting</li>
                 <li><strong>Fail-closed memory-snapshot guard</strong> blocks shared Deps Snapshots with secrets on full-VM Providers such as InstaVM</li>
-                <li><strong>Offline verification</strong> checks config layers, sidecars, and Rig health with zero network calls</li>
+                <li><strong>Offline verification</strong> checks CLI version, config layers, Local daemon, bundled sidecars, and Shims with zero network calls</li>
               </ul>
               <div class="bridge-cmd-row">
                 <code class="bridge-cmd">offrig doctor --offline --json</code>
@@ -2958,7 +2948,6 @@ acme-api > tail -n 1 src/lib.rs
                   type="button"
                   class="mini-copy-btn"
                   data-copy-inline="offrig doctor --offline --json"
-                  data-copy-location="quickstart"
                   aria-label="Copy offline doctor command"
                 >Copy</button>
               </div>
@@ -3117,30 +3106,32 @@ acme-api > tail -n 1 src/lib.rs
         type TraceTab,
       } from "../lib/telemetry";
 
-      // ─── Theme switcher (guarded localStorage + dynamic ARIA + single-plate picture sync) ───
+      // ─── Theme switcher (guarded localStorage + ARIA pressed + single-plate picture sync) ───
       const themeBtn = document.getElementById("theme-toggle");
 
       function syncHeroPlate(theme: string) {
-        const darkSrc = document.getElementById("hero-plate-dark");
-        const lightSrc = document.getElementById("hero-plate-light");
+        const isDark = theme === "dark";
+        const src = document.getElementById("hero-plate-webp");
         const img = document.getElementById("hero-plate-img");
-        if (!darkSrc || !lightSrc || !img) return;
-        if (theme === "dark") {
-          darkSrc.setAttribute("media", "all");
-          lightSrc.setAttribute("media", "not all");
-          img.setAttribute("src", "/plates/hero-diagram-dark.png");
-        } else {
-          darkSrc.setAttribute("media", "not all");
-          lightSrc.setAttribute("media", "all");
-          img.setAttribute("src", "/plates/hero-diagram.png");
+        if (src) {
+          src.setAttribute(
+            "srcset",
+            isDark ? "/plates/hero-diagram-dark.webp" : "/plates/hero-diagram.webp",
+          );
+        }
+        if (img) {
+          img.setAttribute(
+            "src",
+            isDark ? "/plates/hero-diagram-dark.png" : "/plates/hero-diagram.png",
+          );
         }
       }
 
       function syncThemeButton(theme: string) {
         if (!themeBtn) return;
-        const label = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
-        themeBtn.setAttribute("aria-label", label);
-        themeBtn.setAttribute("title", label);
+        const isDark = theme === "dark";
+        themeBtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+        themeBtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
       }
 
       syncThemeButton(document.documentElement.dataset.theme ?? "light");
@@ -3157,95 +3148,13 @@ acme-api > tail -n 1 src/lib.rs
         }
       });
 
-      // ─── Synced Install Switchers (Hero + Closing Band) ───
-      const installPanel = document.getElementById("install-panel");
-      const cmdEl = document.getElementById("install-cmd");
-      const copyBtn = document.getElementById("copy-install");
-      const copyBtnLabel = document.getElementById("copy-install-label");
-      const cargoNote = document.getElementById("install-cargo-note");
-      const copyStatus = document.getElementById("copy-status");
-      const heroTabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".install-tab"));
-
-      const closePanel = document.getElementById("close-install-panel");
-      const closeCmdEl = document.getElementById("close-cmd-text");
-      const closeCopyBtn = document.getElementById("close-copy");
-      const closeCopyLabel = document.getElementById("close-copy-label");
-      const closeCargoNote = document.getElementById("close-cargo-note");
-      const closeTabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".close-tab"));
-
-      let activeInstallMethod: InstallMethod = "agent";
-
-      function applyInstallMethod(
-        method: InstallMethod,
-        sourceLocation: InstallLocation | null,
-        focusTarget?: HTMLButtonElement,
+      // ─── Shared Roving-Tabindex Helper ───
+      function wireRovingTablist(
+        tabList: HTMLButtonElement[],
+        onActivate: (tab: HTMLButtonElement, focusTab: boolean) => void,
       ) {
-        activeInstallMethod = method;
-
-        const heroTab = heroTabs.find((t) => t.getAttribute("data-method") === method);
-        if (heroTab) {
-          heroTabs.forEach((t) => {
-            const active = t === heroTab;
-            t.setAttribute("aria-selected", active ? "true" : "false");
-            t.tabIndex = active ? 0 : -1;
-          });
-          const payload = heroTab.getAttribute("data-copy") ?? "";
-          const mode = heroTab.getAttribute("data-mode") ?? "command";
-          if (mode === "command" && payload && cmdEl) cmdEl.textContent = payload;
-          if (installPanel) {
-            installPanel.setAttribute("data-mode", mode);
-            if (heroTab.id) installPanel.setAttribute("aria-labelledby", heroTab.id);
-          }
-          if (copyBtn) {
-            const label = mode === "prompt" ? "Copy agent prompt" : "Copy install command";
-            copyBtn.setAttribute("aria-label", label);
-            copyBtn.setAttribute("title", label);
-          }
-          if (cargoNote) {
-            if (method === "cargo") cargoNote.removeAttribute("hidden");
-            else cargoNote.setAttribute("hidden", "");
-          }
-        }
-
-        const closeTab = closeTabs.find((t) => t.getAttribute("data-method") === method);
-        if (closeTab) {
-          closeTabs.forEach((t) => {
-            const active = t === closeTab;
-            t.setAttribute("aria-selected", active ? "true" : "false");
-            t.tabIndex = active ? 0 : -1;
-          });
-          const payload = closeTab.getAttribute("data-copy") ?? "";
-          const mode = closeTab.getAttribute("data-mode") ?? "command";
-          if (mode === "command" && closeCmdEl && payload) closeCmdEl.textContent = payload;
-          if (closePanel) {
-            closePanel.setAttribute("data-mode", mode);
-            if (closeTab.id) closePanel.setAttribute("aria-labelledby", closeTab.id);
-          }
-          if (closeCopyBtn) {
-            const label = mode === "prompt" ? "Copy agent prompt" : "Copy install command";
-            closeCopyBtn.setAttribute("aria-label", label);
-            closeCopyBtn.setAttribute("title", label);
-          }
-          if (closeCargoNote) {
-            if (method === "cargo") closeCargoNote.removeAttribute("hidden");
-            else closeCargoNote.setAttribute("hidden", "");
-          }
-        }
-
-        if (sourceLocation) {
-          trackInstallTabSwitched(method, sourceLocation);
-        }
-        if (focusTarget) {
-          focusTarget.focus();
-        }
-      }
-
-      function wireInstallTablist(tabList: HTMLButtonElement[], location: InstallLocation) {
         tabList.forEach((tab, index) => {
-          tab.addEventListener("click", () => {
-            const method = (tab.getAttribute("data-method") ?? "agent") as InstallMethod;
-            applyInstallMethod(method, location);
-          });
+          tab.addEventListener("click", () => onActivate(tab, false));
           tab.addEventListener("keydown", (event) => {
             let nextIndex: number | null = null;
             if (event.key === "ArrowRight") nextIndex = (index + 1) % tabList.length;
@@ -3254,18 +3163,92 @@ acme-api > tail -n 1 src/lib.rs
             else if (event.key === "End") nextIndex = tabList.length - 1;
             if (nextIndex !== null) {
               event.preventDefault();
-              const nextTab = tabList[nextIndex];
-              const method = (nextTab.getAttribute("data-method") ?? "agent") as InstallMethod;
-              applyInstallMethod(method, location, nextTab);
+              onActivate(tabList[nextIndex], true);
             }
           });
         });
       }
 
-      wireInstallTablist(heroTabs, "hero");
-      wireInstallTablist(closeTabs, "footer");
+      // ─── Synced Install Switchers (Hero + Closing Band) ───
+      interface InstallSwitcherView {
+        location: InstallLocation;
+        tabs: HTMLButtonElement[];
+        panel: HTMLElement | null;
+        cmdEl: HTMLElement | null;
+        copyBtn: HTMLElement | null;
+        copyLabel: HTMLElement | null;
+        cargoNote: HTMLElement | null;
+      }
 
-      // ─── Honest Clipboard Helper ───
+      const copyStatus = document.getElementById("copy-status");
+      const installSwitchers: InstallSwitcherView[] = [
+        {
+          location: "hero",
+          tabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".install-tab")),
+          panel: document.getElementById("install-panel"),
+          cmdEl: document.getElementById("install-cmd"),
+          copyBtn: document.getElementById("copy-install"),
+          copyLabel: document.getElementById("copy-install-label"),
+          cargoNote: document.getElementById("install-cargo-note"),
+        },
+        {
+          location: "footer",
+          tabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".close-tab")),
+          panel: document.getElementById("close-install-panel"),
+          cmdEl: document.getElementById("close-cmd-text"),
+          copyBtn: document.getElementById("close-copy"),
+          copyLabel: document.getElementById("close-copy-label"),
+          cargoNote: document.getElementById("close-cargo-note"),
+        },
+      ];
+
+      let activeInstallMethod: InstallMethod = "agent";
+
+      function syncSwitcherView(view: InstallSwitcherView, method: InstallMethod) {
+        const activeTab = view.tabs.find((t) => t.getAttribute("data-method") === method);
+        if (!activeTab) return;
+        view.tabs.forEach((t) => {
+          const selected = t === activeTab;
+          t.setAttribute("aria-selected", selected ? "true" : "false");
+          t.tabIndex = selected ? 0 : -1;
+        });
+        const payload = activeTab.getAttribute("data-copy") ?? "";
+        const mode = activeTab.getAttribute("data-mode") ?? "command";
+        if (mode === "command" && payload && view.cmdEl) view.cmdEl.textContent = payload;
+        if (view.panel) {
+          view.panel.setAttribute("data-mode", mode);
+          if (activeTab.id) view.panel.setAttribute("aria-labelledby", activeTab.id);
+        }
+        if (view.copyBtn) {
+          const label = mode === "prompt" ? "Copy agent prompt" : "Copy install command";
+          view.copyBtn.setAttribute("aria-label", label);
+          view.copyBtn.setAttribute("title", label);
+        }
+        if (view.cargoNote) {
+          if (method === "cargo") view.cargoNote.removeAttribute("hidden");
+          else view.cargoNote.setAttribute("hidden", "");
+        }
+      }
+
+      function applyInstallMethod(
+        method: InstallMethod,
+        sourceLocation: InstallLocation,
+        focusTarget?: HTMLButtonElement,
+      ) {
+        activeInstallMethod = method;
+        installSwitchers.forEach((view) => syncSwitcherView(view, method));
+        trackInstallTabSwitched(method, sourceLocation);
+        if (focusTarget) focusTarget.focus();
+      }
+
+      installSwitchers.forEach((view) => {
+        wireRovingTablist(view.tabs, (tab, focusTab) => {
+          const method = (tab.getAttribute("data-method") ?? "agent") as InstallMethod;
+          applyInstallMethod(method, view.location, focusTab ? tab : undefined);
+        });
+      });
+
+      // ─── Honest Clipboard Helpers ───
       function announceCopy(message: string) {
         if (!copyStatus) return;
         copyStatus.textContent = "";
@@ -3299,124 +3282,57 @@ acme-api > tail -n 1 src/lib.rs
         }
       }
 
-      function wireCopyAction(
+      function bindCopyButton(
         button: HTMLElement | null,
-        getPayload: () => {
-          text: string;
-          method: InstallMethod;
-          location: InstallLocation;
-          announcement: string;
-          track?: boolean;
-        },
-        onResult: (ok: boolean) => () => void,
+        labelEl: HTMLElement | null,
+        errorText: string,
+        getCopyDetails: () => { text: string; announcement: string; onSuccess?: () => void },
       ) {
         let timer: number | undefined;
-        let reset: (() => void) | undefined;
         button?.addEventListener("click", async () => {
-          const { text, method, location, announcement, track = true } = getPayload();
+          const { text, announcement, onSuccess } = getCopyDetails();
           if (!text) return;
           const ok = await copyText(text);
-          if (ok && track) {
-            trackInstallCommandCopied(method, location);
+          if (ok) {
+            onSuccess?.();
+            button.removeAttribute("data-copy-error");
+            button.setAttribute("data-copied", "true");
+            if (labelEl) labelEl.textContent = "Copied";
+          } else {
+            button.removeAttribute("data-copied");
+            button.setAttribute("data-copy-error", "true");
+            if (labelEl) labelEl.textContent = errorText;
           }
           announceCopy(ok ? announcement : "Copy failed. Select the text and copy manually.");
           window.clearTimeout(timer);
-          reset?.();
-          reset = onResult(ok);
           timer = window.setTimeout(() => {
-            reset?.();
-            reset = undefined;
+            button.removeAttribute("data-copied");
+            button.removeAttribute("data-copy-error");
+            if (labelEl) labelEl.textContent = "Copy";
           }, 1800);
         });
       }
 
-      wireCopyAction(
-        copyBtn,
-        () => {
-          const activeTab = heroTabs.find((t) => t.getAttribute("aria-selected") === "true");
+      installSwitchers.forEach((view) => {
+        bindCopyButton(view.copyBtn, view.copyLabel, "Select text", () => {
+          const activeTab = view.tabs.find((t) => t.getAttribute("aria-selected") === "true");
           const method = (activeTab?.getAttribute("data-method") ?? activeInstallMethod) as InstallMethod;
           return {
-            text: activeTab?.getAttribute("data-copy")?.trim() ?? cmdEl?.textContent?.trim() ?? "",
-            method,
-            location: "hero",
+            text: activeTab?.getAttribute("data-copy")?.trim() ?? view.cmdEl?.textContent?.trim() ?? "",
             announcement:
               method === "agent"
                 ? "Agent prompt copied to clipboard."
                 : "Install command copied to clipboard.",
+            onSuccess: () => trackInstallCommandCopied(method, view.location),
           };
-        },
-        (ok) => {
-          if (ok) {
-            copyBtn?.setAttribute("data-copied", "true");
-            if (copyBtnLabel) copyBtnLabel.textContent = "Copied";
-          } else {
-            copyBtn?.setAttribute("data-copy-error", "true");
-            if (copyBtnLabel) copyBtnLabel.textContent = "Select text";
-          }
-          return () => {
-            copyBtn?.removeAttribute("data-copied");
-            copyBtn?.removeAttribute("data-copy-error");
-            if (copyBtnLabel) copyBtnLabel.textContent = "Copy";
-          };
-        },
-      );
-
-      wireCopyAction(
-        closeCopyBtn,
-        () => {
-          const activeTab = closeTabs.find((t) => t.getAttribute("aria-selected") === "true");
-          const method = (activeTab?.getAttribute("data-method") ?? activeInstallMethod) as InstallMethod;
-          return {
-            text: activeTab?.getAttribute("data-copy")?.trim() ?? closeCmdEl?.textContent?.trim() ?? "",
-            method,
-            location: "footer",
-            announcement:
-              method === "agent"
-                ? "Agent prompt copied to clipboard."
-                : "Install command copied to clipboard.",
-          };
-        },
-        (ok) => {
-          if (ok) {
-            closeCopyBtn?.setAttribute("data-copied", "true");
-            if (closeCopyLabel) closeCopyLabel.textContent = "Copied";
-          } else {
-            closeCopyBtn?.setAttribute("data-copy-error", "true");
-            if (closeCopyLabel) closeCopyLabel.textContent = "Select text";
-          }
-          return () => {
-            closeCopyBtn?.removeAttribute("data-copied");
-            closeCopyBtn?.removeAttribute("data-copy-error");
-            if (closeCopyLabel) closeCopyLabel.textContent = "Copy";
-          };
-        },
-      );
+        });
+      });
 
       document.querySelectorAll<HTMLButtonElement>("[data-copy-inline]").forEach((btn) => {
-        wireCopyAction(
-          btn,
-          () => ({
-            text: btn.getAttribute("data-copy-inline")?.trim() ?? "",
-            method: "homebrew",
-            location: (btn.getAttribute("data-copy-location") ?? "quickstart") as InstallLocation,
-            announcement: "Command copied to clipboard.",
-            track: false,
-          }),
-          (ok) => {
-            if (ok) {
-              btn.setAttribute("data-copied", "true");
-              btn.textContent = "Copied";
-            } else {
-              btn.setAttribute("data-copy-error", "true");
-              btn.textContent = "Failed";
-            }
-            return () => {
-              btn.removeAttribute("data-copied");
-              btn.removeAttribute("data-copy-error");
-              btn.textContent = "Copy";
-            };
-          },
-        );
+        bindCopyButton(btn, btn, "Failed", () => ({
+          text: btn.getAttribute("data-copy-inline")?.trim() ?? "",
+          announcement: "Command copied to clipboard.",
+        }));
       });
 
       // ─── Guarded Write-back Trace Tabs (WAI-ARIA + custom Play/Pause + reduced-motion gate) ───
@@ -3494,20 +3410,7 @@ acme-api > tail -n 1 src/lib.rs
         if (focusTab) tab.focus();
       }
 
-      traceTabs.forEach((tab, index) => {
-        tab.addEventListener("click", () => activateTraceTab(tab));
-        tab.addEventListener("keydown", (event) => {
-          let nextIndex: number | null = null;
-          if (event.key === "ArrowRight") nextIndex = (index + 1) % traceTabs.length;
-          else if (event.key === "ArrowLeft") nextIndex = (index - 1 + traceTabs.length) % traceTabs.length;
-          else if (event.key === "Home") nextIndex = 0;
-          else if (event.key === "End") nextIndex = traceTabs.length - 1;
-          if (nextIndex !== null) {
-            event.preventDefault();
-            activateTraceTab(traceTabs[nextIndex], true);
-          }
-        });
-      });
+      wireRovingTablist(traceTabs, activateTraceTab);
 
       if (traceVideo && typeof IntersectionObserver !== "undefined") {
         const motionQuery = window.matchMedia("(prefers-reduced-motion: no-preference)");
