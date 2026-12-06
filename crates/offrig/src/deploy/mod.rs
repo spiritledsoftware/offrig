@@ -1196,15 +1196,6 @@ fn diagnose_wal_snapshot(
             },
             _,
         ) => {
-            let hint = if wal.rig_config.is_present() {
-                Some(format!(
-                    "Remove orphaned `{}` if `{rig_name}` is an unmanaged Rig, or run \
-                     `offrig rig deploy {rig_name} --provider {provider} --force` to replace it with a managed Gateway.",
-                    wal.pending_token_path.display()
-                ))
-            } else {
-                recovery.recovery_hint(rig_name, provider)
-            };
             return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
@@ -1212,7 +1203,7 @@ fn diagnose_wal_snapshot(
                     "orphaned pending credential `{}` exists without managed Gateway metadata",
                     wal.pending_token_path.display()
                 ),
-                hint,
+                hint: wal.recovery_hint(),
             });
         }
         (ManagedGatewayRecoveryState::PartialDestroy { .. }, Some(state)) => {
@@ -1223,34 +1214,56 @@ fn diagnose_wal_snapshot(
                     "managed Cloudflare Gateway `{}` is half-destroyed (Cloudflare Worker deleted; Container application teardown incomplete)",
                     state.worker_name
                 ),
-                hint: recovery.recovery_hint(rig_name, provider),
+                hint: wal.recovery_hint(),
             });
         }
-        (ManagedGatewayRecoveryState::PartialDeploy { reason }, Some(state)) => {
-            let detail = match reason {
-                PartialDeployReason::InterruptedDeploy => format!(
+        (
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::InterruptedDeploy,
+            },
+            Some(state),
+        ) => {
+            return Some(DoctorCheck {
+                id: "managed_gateway".to_string(),
+                status: DoctorCheckStatus::Fail,
+                detail: format!(
                     "managed Cloudflare Gateway `{}` has an interrupted deploy (WAL phase `deploying`; readiness or local registration incomplete)",
                     state.worker_name
                 ),
-                PartialDeployReason::MissingManagedToken => format!(
+                hint: wal.recovery_hint(),
+            });
+        }
+        (
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::MissingManagedToken,
+            },
+            Some(state),
+        ) => {
+            return Some(DoctorCheck {
+                id: "managed_gateway".to_string(),
+                status: DoctorCheckStatus::Fail,
+                detail: format!(
                     "managed Cloudflare Gateway `{}` is missing its managed credential file `{}`",
                     state.worker_name,
                     wal.live_token_path.display()
                 ),
-                PartialDeployReason::MissingRigConfig => format!(
-                    "managed Cloudflare Gateway `{}` metadata exists without a `[rigs.{rig_name}]` config entry",
-                    state.worker_name
-                ),
-                PartialDeployReason::OrphanedPendingToken => format!(
-                    "orphaned pending credential `{}` exists without managed Gateway metadata",
-                    wal.pending_token_path.display()
-                ),
-            };
+                hint: wal.recovery_hint(),
+            });
+        }
+        (
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::MissingRigConfig,
+            },
+            Some(state),
+        ) => {
             return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
-                detail,
-                hint: recovery.recovery_hint(rig_name, provider),
+                detail: format!(
+                    "managed Cloudflare Gateway `{}` metadata exists without a `[rigs.{rig_name}]` config entry",
+                    state.worker_name
+                ),
+                hint: wal.recovery_hint(),
             });
         }
         (ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file }, Some(state)) => {

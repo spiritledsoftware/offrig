@@ -241,17 +241,37 @@ impl ManagedGatewayWalSnapshot {
                         reason: PartialDeployReason::MissingManagedToken,
                     };
                 }
-                match state.lifecycle_phase {
-                    ManagedGatewayLifecyclePhase::TlsPendingProvisioned => {
-                        ManagedGatewayRecoveryState::TlsPendingProvisioned {
-                            domain: state.custom_domain.clone(),
-                        }
+                if state.lifecycle_phase == ManagedGatewayLifecyclePhase::TlsPendingProvisioned {
+                    ManagedGatewayRecoveryState::TlsPendingProvisioned {
+                        domain: state.custom_domain.clone(),
                     }
-                    ManagedGatewayLifecyclePhase::Active => ManagedGatewayRecoveryState::Clean,
-                    _ => unreachable!(),
+                } else {
+                    ManagedGatewayRecoveryState::Clean
                 }
             }
         }
+    }
+
+    /// Context-aware recovery guidance accounting for whether `[rigs.<name>]` exists in `config.toml`.
+    pub fn recovery_hint(&self) -> Option<String> {
+        let recovery = self.recovery_state();
+        let provider = self.provider_name();
+        if matches!(
+            recovery,
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::OrphanedPendingToken
+            }
+        ) && self.rig_config.is_present()
+        {
+            return Some(format!(
+                "Remove orphaned `{}` if `{}` is an unmanaged Rig, or run \
+                 `offrig rig deploy {} --provider {provider} --force` to replace it with a managed Gateway.",
+                self.pending_token_path.display(),
+                self.rig_name,
+                self.rig_name
+            ));
+        }
+        recovery.recovery_hint(&self.rig_name, provider)
     }
 }
 

@@ -857,14 +857,24 @@ where
                     req.rig_name
                 )));
             }
-            ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
-                let hint = recovery
-                    .recovery_hint(&req.rig_name, "cloudflare")
-                    .unwrap_or_default();
+            ManagedGatewayRecoveryState::PendingTokenRotation {
+                has_pending_file: true,
+            } => {
+                let hint = wal.recovery_hint().unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` has an interrupted token rotation pending (`.token.pending` present); {hint} \
+                     (or run `offrig rig destroy {} --yes --force` to tear it down)",
+                    req.rig_name, req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PendingTokenRotation {
+                has_pending_file: false,
+            } if !req.force => {
+                let hint = wal.recovery_hint().unwrap_or_default();
                 return Err(OffrigError::Config(format!(
                     "Rig `{}` has an interrupted token rotation pending; {hint} \
-                     (or run `offrig rig destroy {} --yes` to tear it down)",
-                    req.rig_name, req.rig_name
+                     (or pass `--force` to redeploy if the active token cannot be recovered)",
+                    req.rig_name
                 )));
             }
             ManagedGatewayRecoveryState::Clean if !req.force => {
@@ -975,7 +985,10 @@ where
             ManagedGatewayRecoveryState::Absent
             | ManagedGatewayRecoveryState::Clean
             | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
-            | ManagedGatewayRecoveryState::PartialDeploy { .. } => {}
+            | ManagedGatewayRecoveryState::PartialDeploy { .. }
+            | ManagedGatewayRecoveryState::PendingTokenRotation {
+                has_pending_file: false,
+            } => {}
         }
 
         // Authenticate & resolve Cloudflare account ID.
@@ -1060,23 +1073,26 @@ where
             }
             None => {
                 token_managed = true;
-                let generated = if live_cred_path.exists() {
-                    let existing = resolver
-                        .resolve(
-                            "GATEWAY_TOKEN",
-                            &SecretSource::File {
-                                path: live_cred_path.to_string_lossy().into_owned(),
-                            },
-                        )
-                        .await?;
-                    validate_token_length(&existing)?;
-                    existing
-                } else if pending_path.exists() {
+                let generated = if pending_path.exists() {
+                    // Prefer an existing `.token.pending` over `live_cred_path` so `--force`
+                    // redeploy (e.g. after `rig rm` during `RotatingToken`) never clobbers a
+                    // pending token before `wrangler deploy` succeeds.
                     let existing = resolver
                         .resolve(
                             "GATEWAY_TOKEN",
                             &SecretSource::File {
                                 path: pending_path.to_string_lossy().into_owned(),
+                            },
+                        )
+                        .await?;
+                    validate_token_length(&existing)?;
+                    existing
+                } else if live_cred_path.exists() {
+                    let existing = resolver
+                        .resolve(
+                            "GATEWAY_TOKEN",
+                            &SecretSource::File {
+                                path: live_cred_path.to_string_lossy().into_owned(),
                             },
                         )
                         .await?;
@@ -1297,9 +1313,7 @@ where
                 )));
             }
             ManagedGatewayRecoveryState::PartialDeploy { .. } => {
-                let hint = recovery
-                    .recovery_hint(&req.rig_name, "cloudflare")
-                    .unwrap_or_default();
+                let hint = wal.recovery_hint().unwrap_or_default();
                 return Err(OffrigError::Config(format!(
                     "Rig `{}` is in a partial deploy state and cannot be upgraded; {hint}",
                     req.rig_name
@@ -1570,9 +1584,7 @@ where
                 )));
             }
             ManagedGatewayRecoveryState::PartialDeploy { .. } => {
-                let hint = recovery
-                    .recovery_hint(&req.rig_name, "cloudflare")
-                    .unwrap_or_default();
+                let hint = wal.recovery_hint().unwrap_or_default();
                 return Err(OffrigError::Config(format!(
                     "Rig `{}` is in a partial deploy state and cannot rotate tokens; {hint}",
                     req.rig_name
@@ -1677,15 +1689,8 @@ where
                         GatewayProbeOutcome::Unauthorized => {
                             if req.token_source.is_some() {
                                 // In-place external token rotation whose previous `secret_put` did
-                                // not take effect: discard stale `.pending` and re-upload cleanly.
-                                scrub_and_remove_file(&pending_path);
-                                if state.lifecycle_phase
-                                    == ManagedGatewayLifecyclePhase::RotatingToken
-                                {
-                                    state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
-                                    state.updated_at = now_rfc3339();
-                                    save_gateway_state(&req.state_dir, &state)?;
-                                }
+                                // not take effect: keep `.pending` and `RotatingToken` WAL intact
+                                // until auth and token validation succeed, then overwrite cleanly.
                                 discard_and_proceed_fresh = true;
                             } else {
                                 return Err(OffrigError::Config(format!(
@@ -2025,9 +2030,7 @@ where
             ManagedGatewayRecoveryState::PartialDeploy {
                 reason: PartialDeployReason::OrphanedPendingToken,
             } => {
-                let hint = recovery
-                    .recovery_hint(&req.rig_name, "cloudflare")
-                    .unwrap_or_default();
+                let hint = wal.recovery_hint().unwrap_or_default();
                 return Err(OffrigError::Config(format!(
                     "Rig `{}` has an orphaned pending token `{}` without managed Gateway metadata; {hint}",
                     req.rig_name,
