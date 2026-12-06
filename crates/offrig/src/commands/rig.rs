@@ -24,7 +24,8 @@ use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::deploy::cloudflare::CloudflareGatewayDeployer;
 use crate::deploy::{
     DeployOutcome, DeployRequest, DestroyOutcome, DestroyRequest, GatewayDeployer,
-    ManagedGatewayStatus, RotateTokenOutcome, RotateTokenRequest, UpgradeOutcome, UpgradeRequest,
+    ManagedGatewayLifecyclePhase, ManagedGatewayRecoveryState, ManagedGatewayStatus,
+    PartialDeployReason, RotateTokenOutcome, RotateTokenRequest, UpgradeOutcome, UpgradeRequest,
     diagnose_managed_gateway, inspect_managed_gateway_status, load_gateway_state,
     resolve_state_dir,
 };
@@ -368,11 +369,25 @@ pub async fn run_rig_with_state_dir(
             if let Some(dir) = state_dir
                 && let Ok(Some(state)) = load_gateway_state(dir, name)
             {
-                out.push_str(&format!(
-                    "Warning: managed Cloudflare Gateway `{}` is still deployed and billing on Cloudflare; \
-                     run `offrig rig destroy {name}` to tear it down.\n",
-                    state.worker_name
-                ));
+                match state.lifecycle_phase {
+                    ManagedGatewayLifecyclePhase::DestroyPendingContainer => {
+                        out.push_str(&format!(
+                            "Warning: managed Cloudflare Gateway `{}` is partially destroyed (Cloudflare Worker deleted; Container cleanup pending); \
+                             run `offrig rig destroy {name} --yes` to finish cleanup.\n",
+                            state.worker_name
+                        ));
+                    }
+                    ManagedGatewayLifecyclePhase::Active
+                    | ManagedGatewayLifecyclePhase::Deploying
+                    | ManagedGatewayLifecyclePhase::TlsPendingProvisioned
+                    | ManagedGatewayLifecyclePhase::RotatingToken => {
+                        out.push_str(&format!(
+                            "Warning: managed Cloudflare Gateway `{}` is still deployed and billing on Cloudflare; \
+                             run `offrig rig destroy {name}` to tear it down.\n",
+                            state.worker_name
+                        ));
+                    }
+                }
             }
             Ok(RigCommandOutcome {
                 output: out,
@@ -2015,38 +2030,99 @@ async fn run_rig_status(
             ));
         }
         if let Some(ref gw) = e.managed_gateway {
-            if gw.worker_deleted {
-                out.push_str(&format!(
-                    "Gateway:     managed (cloudflare_worker={}, half-destroyed; run `offrig rig destroy {} --yes`)\n",
-                    gw.worker_name, e.name
-                ));
-            } else {
-                let mut flags = Vec::new();
-                if gw.worker_drifted {
-                    flags.push("Cloudflare Worker code outdated");
-                }
-                if gw.dockerfile_drifted {
-                    flags.push("Container image outdated");
-                }
-                if gw.pending_token_rotation {
-                    flags.push("interrupted token rotation pending");
-                }
-                if flags.is_empty() {
+            match &gw.recovery_state {
+                ManagedGatewayRecoveryState::PartialDestroy { .. } => {
                     out.push_str(&format!(
-                        "Gateway:     managed (cloudflare_worker={}, up-to-date)\n",
-                        gw.worker_name
+                        "Gateway:     managed (cloudflare_worker={}, half-destroyed; run `offrig rig destroy {} --yes`)\n",
+                        gw.worker_name, e.name
                     ));
-                } else {
-                    let hint = if gw.pending_token_rotation {
-                        format!("run `offrig rig rotate-token {}`", e.name)
-                    } else {
-                        format!("run `offrig rig upgrade {}`", e.name)
+                }
+                ManagedGatewayRecoveryState::PartialDeploy { reason } => {
+                    let (summary, hint) = match reason {
+                        PartialDeployReason::InterruptedDeploy => (
+                            "partial deploy (interrupted before readiness/registration)",
+                            format!(
+                                "run `offrig rig deploy {} --provider cloudflare` or `offrig rig destroy {} --yes`",
+                                e.name, e.name
+                            ),
+                        ),
+                        PartialDeployReason::MissingManagedToken => (
+                            "partial deploy (managed token missing)",
+                            format!(
+                                "run `offrig rig deploy {} --provider cloudflare --force` or `offrig rig destroy {} --yes --force`",
+                                e.name, e.name
+                            ),
+                        ),
+                        PartialDeployReason::MissingRigConfig => (
+                            "partial deploy (missing Rig config entry)",
+                            format!(
+                                "run `offrig rig deploy {} --provider cloudflare --force` or `offrig rig destroy {} --yes`",
+                                e.name, e.name
+                            ),
+                        ),
+                        PartialDeployReason::OrphanedPendingToken => (
+                            "partial deploy (orphaned pending token)",
+                            format!("run `offrig rig deploy {} --provider cloudflare`", e.name),
+                        ),
                     };
                     out.push_str(&format!(
                         "Gateway:     managed (cloudflare_worker={}, {}; {hint})\n",
-                        gw.worker_name,
-                        flags.join(", ")
+                        gw.worker_name, summary
                     ));
+                }
+                ManagedGatewayRecoveryState::TlsPendingProvisioned { .. } => {
+                    let mut flags = vec!["TLS provisioning pending"];
+                    if gw.worker_drifted {
+                        flags.push("Cloudflare Worker code outdated");
+                    }
+                    if gw.dockerfile_drifted {
+                        flags.push("Container image outdated");
+                    }
+                    out.push_str(&format!(
+                        "Gateway:     managed (cloudflare_worker={}, {}; check with `offrig rig doctor {}` or run `offrig rig deploy {} --provider cloudflare`)\n",
+                        gw.worker_name,
+                        flags.join(", "),
+                        e.name,
+                        e.name
+                    ));
+                }
+                ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
+                    let mut flags = Vec::new();
+                    if gw.worker_drifted {
+                        flags.push("Cloudflare Worker code outdated");
+                    }
+                    if gw.dockerfile_drifted {
+                        flags.push("Container image outdated");
+                    }
+                    flags.push("interrupted token rotation pending");
+                    out.push_str(&format!(
+                        "Gateway:     managed (cloudflare_worker={}, {}; run `offrig rig rotate-token {}`)\n",
+                        gw.worker_name,
+                        flags.join(", "),
+                        e.name
+                    ));
+                }
+                ManagedGatewayRecoveryState::Clean | ManagedGatewayRecoveryState::Absent => {
+                    let mut flags = Vec::new();
+                    if gw.worker_drifted {
+                        flags.push("Cloudflare Worker code outdated");
+                    }
+                    if gw.dockerfile_drifted {
+                        flags.push("Container image outdated");
+                    }
+                    if flags.is_empty() {
+                        out.push_str(&format!(
+                            "Gateway:     managed (cloudflare_worker={}, up-to-date)\n",
+                            gw.worker_name
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "Gateway:     managed (cloudflare_worker={}, {}; run `offrig rig upgrade {}`)\n",
+                            gw.worker_name,
+                            flags.join(", "),
+                            e.name
+                        ));
+                    }
                 }
             }
         }

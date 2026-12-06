@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::config::rig_store::{remove_rig, upsert_rig};
 use crate::config::{
-    ResolvedConfig, RigConfig, RigProviderConfig, SecretSource, normalize_cloudflare_url,
+    RigConfig, RigProviderConfig, SecretSource, normalize_cloudflare_url,
     validate_cloudflare_default_disk_mib, validate_rig_name,
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
@@ -33,12 +33,15 @@ use crate::deploy::cloudflare::wrangler::{
 };
 use crate::deploy::{
     DeployOutcome, DeployRequest, DestroyOutcome, DestroyRequest, GatewayDeployer,
-    GatewayLockGuard, ImageSourceKind, InteractivePrompt, MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
-    ManagedGatewayState, RotateTokenOutcome, RotateTokenRequest, StdioPrompt, UpgradeOutcome,
-    UpgradeRequest, atomic_rename_with_fsync, expand_user_token_path, generate_gateway_token,
-    load_gateway_state, managed_credential_path, now_rfc3339, pending_credential_path,
-    reap_stale_staging_dirs, remove_gateway_state, save_gateway_state, scrub_and_remove_file,
-    write_private_file_atomically, write_private_file_atomically_for_user_path,
+    GatewayLockGuard, GatewayReadinessOutcome, ImageSourceKind, InteractivePrompt,
+    MANAGED_GATEWAY_STATE_SCHEMA_VERSION, ManagedGatewayLifecyclePhase,
+    ManagedGatewayRecoveryState, ManagedGatewayState, PartialDeployReason, PendingTokenResolution,
+    RotateTokenOutcome, RotateTokenRequest, StdioPrompt, UpgradeOutcome, UpgradeRequest,
+    atomic_rename_with_fsync, classify_pending_token_probes, describe_probe_outcome,
+    expand_user_token_path, generate_gateway_token, inspect_gateway_wal, managed_credential_path,
+    now_rfc3339, pending_credential_path, reap_stale_staging_dirs, remove_gateway_state,
+    save_gateway_state, scrub_and_remove_file, write_private_file_atomically,
+    write_private_file_atomically_for_user_path,
 };
 use crate::error::OffrigError;
 use crate::progress::{
@@ -363,7 +366,7 @@ where
         custom_domain: Option<&str>,
         worker_name: &str,
         sink: &mut dyn ProgressSink,
-    ) -> Result<(Option<String>, bool), OffrigError> {
+    ) -> Result<GatewayReadinessOutcome, OffrigError> {
         let (phase, detail, timeout, env_name, poll_interval) = match custom_domain {
             Some(domain) => (
                 ProgressPhase::WaitCustomDomainTls,
@@ -382,7 +385,8 @@ where
         };
 
         let deadline = Instant::now() + timeout;
-        let res = run_phase_with_heartbeat(
+        let mut non_ready_outcome: Option<GatewayReadinessOutcome> = None;
+        let poll_fut = run_phase_with_heartbeat(
             sink,
             phase,
             detail,
@@ -411,9 +415,13 @@ where
                             }
                         }
                         GatewayProbeOutcome::AccessDenied(msg) => {
-                            return Err(OffrigError::Config(format!(
+                            let reason = format!(
                                 "{msg} (configure `--cf-access-client-id-{{env|file}}` and `--cf-access-client-secret-{{env|file}}`)"
-                            )));
+                            );
+                            non_ready_outcome = Some(GatewayReadinessOutcome::Failed {
+                                reason: reason.clone(),
+                            });
+                            return Err(OffrigError::Config(reason));
                         }
                         GatewayProbeOutcome::NotConfigured => {
                             last_reason = "HTTP 503 Gateway not configured".to_string();
@@ -434,11 +442,27 @@ where
 
                     let now = Instant::now();
                     if now >= deadline {
-                        return Err(OffrigError::Config(format!(
+                        if let Some(domain) = custom_domain {
+                            non_ready_outcome =
+                                Some(GatewayReadinessOutcome::TlsPendingProvisioned {
+                                    domain: domain.to_string(),
+                                    timeout_secs: timeout.as_secs(),
+                                    last_reason: last_reason.clone(),
+                                });
+                            return Err(OffrigError::Config(format!(
+                                "custom-domain TLS provisioning timed out after {}s for `{domain}`",
+                                timeout.as_secs()
+                            )));
+                        }
+                        let reason = format!(
                             "timed out after {}s waiting for Cloudflare Gateway `{url}` \
                              (limit `{env_name}`): last probe error: {last_reason}",
                             timeout.as_secs()
-                        )));
+                        );
+                        non_ready_outcome = Some(GatewayReadinessOutcome::Failed {
+                            reason: reason.clone(),
+                        });
+                        return Err(OffrigError::Config(reason));
                     }
                     let sleep_dur = backoff.min(deadline.saturating_duration_since(now));
                     tokio::time::sleep(sleep_dur).await;
@@ -447,19 +471,223 @@ where
                     }
                 }
             },
-        )
-        .await;
+        );
 
-        match res {
-            Ok(img_digest) => Ok((img_digest, false)),
-            Err(err)
-                if custom_domain.is_some() && err.to_string().contains(ENV_TLS_TIMEOUT_SECS) =>
-            {
-                // D5.1: On custom-domain TLS timeout AFTER Worker deploy succeeded, caller MUST
-                // still commit state/config so the live Gateway is never orphaned, then exit 125.
-                Ok((None, true))
+        match await_with_signal_interrupt(poll_fut).await {
+            Ok(image_digest) => Ok(GatewayReadinessOutcome::Ready { image_digest }),
+            Err(err) => match non_ready_outcome {
+                Some(outcome) => Ok(outcome),
+                None => Err(err),
+            },
+        }
+    }
+
+    /// Complete readiness verification, optional token promotion, Rig config registration,
+    /// and terminal WAL phase commit (`Active` or `TlsPendingProvisioned`) for both fresh
+    /// deploys and resumed `Deploying` / `TlsPendingProvisioned` WAL states.
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_deployed_gateway(
+        &self,
+        req: &DeployRequest,
+        state: &mut ManagedGatewayState,
+        existing_rig_cfg: Option<&RigConfig>,
+        gateway_token: &SecretValue,
+        token_source: &SecretSource,
+        cf_access_id_val: Option<&SecretValue>,
+        cf_access_secret_val: Option<&SecretValue>,
+        container_list_image: Option<&str>,
+        secrets_for_redaction: &[String],
+        mut warnings: Vec<String>,
+        allow_overwrite_rig_config: bool,
+        sink: &mut dyn ProgressSink,
+    ) -> Result<DeployOutcome, OffrigError> {
+        let pending_path = pending_credential_path(&req.state_dir, &req.rig_name);
+        let live_cred_path = state
+            .managed_token_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| managed_credential_path(&req.state_dir, &req.rig_name));
+
+        let readiness = self
+            .wait_for_gateway_ready(
+                &state.url,
+                gateway_token,
+                cf_access_id_val,
+                cf_access_secret_val,
+                state.custom_domain.as_deref(),
+                &state.worker_name,
+                sink,
+            )
+            .await
+            .map_err(|err| {
+                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
+                err.redact_with(&refs)
+            })?;
+
+        let build_rig_cfg = || {
+            let (existing_cf_id, existing_cf_sec, existing_disk, existing_idle, existing_hold_cap) =
+                match existing_rig_cfg {
+                    Some(cfg) => match &cfg.provider {
+                        RigProviderConfig::Cloudflare {
+                            cf_access_client_id,
+                            cf_access_client_secret,
+                            default_disk_mib,
+                            ..
+                        } => (
+                            cf_access_client_id.clone(),
+                            cf_access_client_secret.clone(),
+                            *default_disk_mib,
+                            cfg.idle_minutes,
+                            cfg.hold_cap_minutes,
+                        ),
+                        _ => (None, None, None, cfg.idle_minutes, cfg.hold_cap_minutes),
+                    },
+                    None => (None, None, None, None, None),
+                };
+            RigConfig {
+                name: req.rig_name.clone(),
+                provider: RigProviderConfig::Cloudflare {
+                    url: state.url.clone(),
+                    token: Some(token_source.clone()),
+                    cf_access_client_id: req.cf_access_client_id.clone().or(existing_cf_id),
+                    cf_access_client_secret: req
+                        .cf_access_client_secret
+                        .clone()
+                        .or(existing_cf_sec),
+                    default_disk_mib: req.default_disk_mib.or(existing_disk),
+                },
+                allow_host_docker: false,
+                idle_minutes: req.idle_minutes.or(existing_idle),
+                hold_cap_minutes: existing_hold_cap,
             }
-            Err(err) => Err(err),
+        };
+
+        match readiness {
+            GatewayReadinessOutcome::Ready { image_digest } => {
+                // Capture authoritative digest-pinned `state.image_ref` under `--build-local` (D3.1.1).
+                if state.image_ref.is_none() {
+                    if let Some(ref probed) = image_digest
+                        && is_valid_cloudflare_managed_image_ref(probed, &state.account_id)
+                    {
+                        state.image_ref = Some(probed.clone());
+                    } else if let Some(listed) = container_list_image
+                        && is_valid_cloudflare_managed_image_ref(listed, &state.account_id)
+                    {
+                        state.image_ref = Some(listed.to_string());
+                    } else {
+                        let msg = format!(
+                            "could not capture a digest-pinned `registry.cloudflare.com/{}/...@sha256:...` \
+                             base image ref; future Cloudflare Worker-only `offrig rig upgrade {}` will self-heal via `/v1/probe`.",
+                            state.account_id, req.rig_name
+                        );
+                        let _ = sink.warning(msg.clone()).await;
+                        warnings.push(msg);
+                    }
+                }
+
+                // Commit managed credential, `[rigs.<name>]` in config.toml, then terminal `Active` WAL state.
+                if state.token_managed && pending_path.exists() {
+                    atomic_rename_with_fsync(&pending_path, &live_cred_path)?;
+                }
+
+                let rig_cfg = build_rig_cfg();
+                let upsert_out = upsert_rig(
+                    &req.config_path,
+                    &rig_cfg,
+                    req.set_default,
+                    allow_overwrite_rig_config,
+                )?;
+
+                state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+                state.updated_at = now_rfc3339();
+                let state_path = save_gateway_state(&req.state_dir, state)?;
+
+                if req.notify_daemon {
+                    best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
+                }
+
+                Ok(DeployOutcome {
+                    rig: req.rig_name.clone(),
+                    provider: "cloudflare".to_string(),
+                    url: state.url.clone(),
+                    account_id: state.account_id.clone(),
+                    worker_name: state.worker_name.clone(),
+                    container_app_id: state.container_app_id.clone(),
+                    container_app_name: state.container_app_name.clone(),
+                    worker_version_id: state.worker_version_id.clone(),
+                    image_ref: state.image_ref.clone(),
+                    image_source: state.image_source,
+                    gateway_bundle_digest: state.gateway_bundle_digest.clone(),
+                    gateway_dockerfile_digest: state.gateway_dockerfile_digest.clone(),
+                    token_source: token_source.descriptor(),
+                    workers_dev: state.workers_dev,
+                    custom_domain: state.custom_domain.clone(),
+                    route: state.route.clone(),
+                    default_set: upsert_out.default_set,
+                    config_path: upsert_out.path.to_string_lossy().into_owned(),
+                    state_path: state_path.to_string_lossy().into_owned(),
+                    warnings,
+                })
+            }
+            GatewayReadinessOutcome::TlsPendingProvisioned {
+                domain,
+                timeout_secs,
+                last_reason,
+            } => {
+                // On custom-domain TLS timeout AFTER Worker deploy succeeded, commit credential,
+                // config.toml, and explicit `TlsPendingProvisioned` WAL state so the live Gateway
+                // is never orphaned, then exit 125.
+                if state.token_managed && pending_path.exists() {
+                    atomic_rename_with_fsync(&pending_path, &live_cred_path)?;
+                }
+
+                let rig_cfg = build_rig_cfg();
+                let _ = upsert_rig(
+                    &req.config_path,
+                    &rig_cfg,
+                    req.set_default,
+                    allow_overwrite_rig_config,
+                )?;
+
+                state.lifecycle_phase = ManagedGatewayLifecyclePhase::TlsPendingProvisioned;
+                state.updated_at = now_rfc3339();
+                let state_path = save_gateway_state(&req.state_dir, state)?;
+
+                if req.notify_daemon {
+                    best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
+                }
+
+                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
+                let err = OffrigError::Config(format!(
+                    "Cloudflare Gateway `{}` was deployed and registered as Rig `{}` \
+                     (state saved to `{}` as `tls_pending_provisioned`), but TLS certificate \
+                     provisioning for `{domain}` did not complete within `{ENV_TLS_TIMEOUT_SECS}` \
+                     ({timeout_secs}s; last probe: {last_reason}); check readiness with \
+                     `offrig rig doctor {}` or re-run `offrig rig deploy {} --provider cloudflare`",
+                    state.worker_name,
+                    req.rig_name,
+                    state_path.display(),
+                    req.rig_name,
+                    req.rig_name
+                ));
+                Err(err.redact_with(&refs))
+            }
+            GatewayReadinessOutcome::Failed { reason } => {
+                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
+                let hint = ManagedGatewayRecoveryState::PartialDeploy {
+                    reason: PartialDeployReason::InterruptedDeploy,
+                }
+                .recovery_hint(&req.rig_name)
+                .unwrap_or_default();
+                let err = OffrigError::Config(format!(
+                    "Cloudflare Gateway `{}` was deployed to `{}`, but readiness verification \
+                     failed ({reason}); WAL checkpoint preserved (`{}`). {hint}",
+                    state.worker_name,
+                    state.url,
+                    state.lifecycle_phase.as_str(),
+                ));
+                Err(err.redact_with(&refs))
+            }
         }
     }
 
@@ -619,26 +847,142 @@ where
         };
         let container_app_name = format!("{worker_name}-sandboxdo");
 
-        // Fail fast before any network calls if Rig or active state already exists (unless --force).
-        let existing_cfg = load_user_config_allowing_missing(&req.config_path)?;
-        if existing_cfg.rigs.contains_key(&req.rig_name) && !req.force {
-            return Err(OffrigError::Config(format!(
-                "Rig `{}` already exists in `{}` (run `offrig rig upgrade {}` or pass `--force`)",
-                req.rig_name,
-                req.config_path.display(),
-                req.rig_name
-            )));
-        }
         let _lock = GatewayLockGuard::acquire(&req.state_dir, &req.rig_name)?;
         reap_stale_staging_dirs(&req.state_dir);
 
-        if let Some(existing_state) = load_gateway_state(&req.state_dir, &req.rig_name)?
-            && !req.force
-        {
-            return Err(OffrigError::Config(format!(
-                "managed Gateway state already exists for Rig `{}` (Cloudflare Worker `{}`; run `offrig rig upgrade {}` or `offrig rig destroy {}` first)",
-                req.rig_name, existing_state.worker_name, req.rig_name, req.rig_name
-            )));
+        // Inspect all four persisted files through the explicit WAL recovery classifier.
+        let wal = inspect_gateway_wal(&req.state_dir, Some(&req.config_path), &req.rig_name)?;
+        let recovery = wal.recovery_state();
+        let mut had_orphaned_pending_token = false;
+
+        match &recovery {
+            ManagedGatewayRecoveryState::PartialDestroy { .. } => {
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                let worker = wal
+                    .state
+                    .as_ref()
+                    .map(|s| s.worker_name.as_str())
+                    .unwrap_or(&worker_name);
+                return Err(OffrigError::Config(format!(
+                    "managed Cloudflare Gateway `{worker}` for Rig `{}` is half-destroyed \
+                     (Cloudflare Worker deleted; Container application cleanup pending); {hint}",
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PendingTokenRotation { .. } if !req.force => {
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` has an interrupted token rotation pending; {hint} (or pass `--force` to redeploy)",
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::Clean if !req.force => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` already exists in `{}` (run `offrig rig upgrade {}` or pass `--force`)",
+                    req.rig_name,
+                    req.config_path.display(),
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::InterruptedDeploy,
+            }
+            | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
+                if !req.force =>
+            {
+                let mut state = wal
+                    .state
+                    .expect("Deploying/TlsPendingProvisioned always has state");
+                validate_resume_request_matches_wal(
+                    req,
+                    custom_domain.as_deref(),
+                    route.as_deref(),
+                    &state,
+                )?;
+                let resolver = LocalSecretResolver::new();
+                let (gateway_token, token_source) = resolve_resume_gateway_token(
+                    req,
+                    &wal.pending_token_path,
+                    &wal.live_token_path,
+                    wal.has_pending_token,
+                    wal.has_live_token,
+                    wal.rig_config.as_ref(),
+                    &state,
+                    &resolver,
+                )
+                .await?;
+                let (cf_access_id_val, cf_access_secret_val) =
+                    resolve_resume_cf_access(req, wal.rig_config.as_ref(), &resolver).await?;
+                let mut secrets_for_redaction = vec![gateway_token.expose().to_string()];
+                if let Some(ref v) = cf_access_id_val {
+                    secrets_for_redaction.push(v.expose().to_string());
+                }
+                if let Some(ref v) = cf_access_secret_val {
+                    secrets_for_redaction.push(v.expose().to_string());
+                }
+                return self
+                    .finalize_deployed_gateway(
+                        req,
+                        &mut state,
+                        wal.rig_config.as_ref(),
+                        &gateway_token,
+                        &token_source,
+                        cf_access_id_val.as_ref(),
+                        cf_access_secret_val.as_ref(),
+                        None,
+                        &secrets_for_redaction,
+                        Vec::new(),
+                        true,
+                        sink,
+                    )
+                    .await;
+            }
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::MissingRigConfig,
+            } if !req.force => {
+                let state = wal
+                    .state
+                    .as_ref()
+                    .expect("MissingRigConfig always has state");
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "managed Gateway state already exists for Rig `{}` (Cloudflare Worker `{}`) without a `[rigs.{}]` config entry; {hint}",
+                    req.rig_name, state.worker_name, req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::MissingManagedToken,
+            } if !req.force => {
+                let state = wal
+                    .state
+                    .as_ref()
+                    .expect("MissingManagedToken always has state");
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "managed Gateway `{}` for Rig `{}` is missing its managed credential `{}`; {hint}",
+                    state.worker_name,
+                    req.rig_name,
+                    wal.live_token_path.display()
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::OrphanedPendingToken,
+            } => {
+                had_orphaned_pending_token = true;
+            }
+            ManagedGatewayRecoveryState::Absent if wal.rig_config.is_some() && !req.force => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` already exists in `{}` (run `offrig rig upgrade {}` or pass `--force`)",
+                    req.rig_name,
+                    req.config_path.display(),
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::Absent
+            | ManagedGatewayRecoveryState::Clean
+            | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
+            | ManagedGatewayRecoveryState::PartialDeploy { .. }
+            | ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {}
         }
 
         // Authenticate & resolve Cloudflare account ID.
@@ -658,8 +1002,16 @@ where
             .check_worker_exists(&account_id, &worker_name)
             .await?
         {
-            WorkerCollisionStatus::Absent => {}
-            WorkerCollisionStatus::Exists if req.force => {}
+            WorkerCollisionStatus::Absent => {
+                if had_orphaned_pending_token {
+                    scrub_and_remove_file(&wal.pending_token_path);
+                }
+            }
+            WorkerCollisionStatus::Exists if req.force => {
+                if had_orphaned_pending_token {
+                    scrub_and_remove_file(&wal.pending_token_path);
+                }
+            }
             WorkerCollisionStatus::Exists => {
                 return Err(OffrigError::Config(format!(
                     "Cloudflare Worker `{worker_name}` already exists in account `{account_id}` \
@@ -752,7 +1104,7 @@ where
         }
 
         // Prepare base image (pure-Rust OciMirror or local Dockerfile).
-        let (staged_base, image_source, mut resolved_image_ref) = match self
+        let (staged_base, image_source, resolved_image_ref) = match self
             .resolve_base_image(
                 &account_id,
                 req.base_image.as_deref(),
@@ -871,52 +1223,11 @@ where
             }
         };
 
-        // Wait for `/v1/probe` readiness (or custom-domain TLS).
-        let (probed_image_digest, tls_timed_out) = self
-            .wait_for_gateway_ready(
-                &url,
-                &gateway_token,
-                cf_access_id_val.as_ref(),
-                cf_access_secret_val.as_ref(),
-                custom_domain.as_deref(),
-                &worker_name,
-                sink,
-            )
-            .await
-            .map_err(|err| {
-                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
-                err.redact_with(&refs)
-            })?;
-
-        // Capture authoritative digest-pinned `state.image_ref` under `--build-local` (D3.1.1).
-        if resolved_image_ref.is_none() {
-            if let Some(ref probed) = probed_image_digest
-                && is_valid_cloudflare_managed_image_ref(probed, &account_id)
-            {
-                resolved_image_ref = Some(probed.clone());
-            } else if let Some(ref listed) = container_list_image
-                && is_valid_cloudflare_managed_image_ref(listed, &account_id)
-            {
-                resolved_image_ref = Some(listed.clone());
-            } else {
-                let msg = format!(
-                    "could not capture a digest-pinned `registry.cloudflare.com/{account_id}/...@sha256:...` \
-                     base image ref; future Cloudflare Worker-only `offrig rig upgrade {}` will self-heal via `/v1/probe`.",
-                    req.rig_name
-                );
-                let _ = sink.warning(msg.clone()).await;
-                warnings.push(msg);
-            }
-        }
-
-        // Commit managed credential, state file, and `[rigs.<name>]` in config.toml.
-        if token_managed {
-            atomic_rename_with_fsync(&pending_path, &live_cred_path)?;
-        }
-
+        // Checkpoint `Deploying` WAL state immediately after `wrangler deploy` succeeds
+        // so any readiness failure, timeout, or signal interrupt never orphans a live Gateway.
         let now = now_rfc3339();
         let workers_dev = custom_domain.is_none() && route.is_none();
-        let state = ManagedGatewayState {
+        let mut state = ManagedGatewayState {
             schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
             rig_name: req.rig_name.clone(),
             provider: "cloudflare".to_string(),
@@ -934,69 +1245,31 @@ where
             gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
             gateway_worker_digest: GATEWAY_WORKER_DIGEST.to_string(),
             gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
-            image_ref: resolved_image_ref.clone(),
+            image_ref: resolved_image_ref,
             image_source,
             token_managed,
             managed_token_path: managed_token_path_str,
-            worker_deleted: false,
+            lifecycle_phase: ManagedGatewayLifecyclePhase::Deploying,
             created_at: now.clone(),
             updated_at: now,
         };
-        let state_path = save_gateway_state(&req.state_dir, &state)?;
+        save_gateway_state(&req.state_dir, &state)?;
 
-        let rig_cfg = RigConfig {
-            name: req.rig_name.clone(),
-            provider: RigProviderConfig::Cloudflare {
-                url: url.clone(),
-                token: Some(token_source.clone()),
-                cf_access_client_id: req.cf_access_client_id.clone(),
-                cf_access_client_secret: req.cf_access_client_secret.clone(),
-                default_disk_mib: req.default_disk_mib,
-            },
-            allow_host_docker: false,
-            idle_minutes: req.idle_minutes,
-            hold_cap_minutes: None,
-        };
-        let upsert_out = upsert_rig(&req.config_path, &rig_cfg, req.set_default, req.force)?;
-        if req.notify_daemon {
-            best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
-        }
-
-        if tls_timed_out {
-            return Err(OffrigError::Config(format!(
-                "Cloudflare Gateway `{worker_name}` was deployed and registered as Rig `{}` \
-                 (state saved to `{}`), but TLS certificate provisioning for `{}` did not complete \
-                 within `{ENV_TLS_TIMEOUT_SECS}` ({}s); check readiness with `offrig rig doctor {}`",
-                req.rig_name,
-                state_path.display(),
-                custom_domain.as_deref().unwrap_or(&url),
-                self.timings.tls_timeout.as_secs(),
-                req.rig_name
-            )));
-        }
-
-        Ok(DeployOutcome {
-            rig: req.rig_name.clone(),
-            provider: "cloudflare".to_string(),
-            url,
-            account_id,
-            worker_name,
-            container_app_id,
-            container_app_name,
-            worker_version_id: deploy_out.version_id,
-            image_ref: resolved_image_ref,
-            image_source,
-            gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
-            gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
-            token_source: token_source.descriptor(),
-            workers_dev,
-            custom_domain,
-            route,
-            default_set: upsert_out.default_set,
-            config_path: upsert_out.path.to_string_lossy().into_owned(),
-            state_path: state_path.to_string_lossy().into_owned(),
+        self.finalize_deployed_gateway(
+            req,
+            &mut state,
+            None,
+            &gateway_token,
+            &token_source,
+            cf_access_id_val.as_ref(),
+            cf_access_secret_val.as_ref(),
+            container_list_image.as_deref(),
+            &secrets_for_redaction,
             warnings,
-        })
+            req.force,
+            sink,
+        )
+        .await
     }
 
     async fn upgrade(
@@ -1008,23 +1281,48 @@ where
         let _lock = GatewayLockGuard::acquire(&req.state_dir, &req.rig_name)?;
         reap_stale_staging_dirs(&req.state_dir);
 
-        let mut state = load_gateway_state(&req.state_dir, &req.rig_name)?.ok_or_else(|| {
-            OffrigError::Config(format!(
-                "Rig `{}` is not a managed Cloudflare Gateway (no state file in `{}`); \
-                 manually deployed Gateways cannot be upgraded via `offrig rig upgrade`",
-                req.rig_name,
-                req.state_dir.display()
-            ))
-        })?;
-        if state.worker_deleted {
-            return Err(OffrigError::Config(format!(
-                "Rig `{}` is half-destroyed; run `offrig rig destroy {} --yes` to complete cleanup",
-                req.rig_name, req.rig_name
-            )));
-        }
-
-        let cfg = load_user_config_allowing_missing(&req.config_path)?;
-        let rig_cfg = cfg.resolve_rig(&req.rig_name)?;
+        let wal = inspect_gateway_wal(&req.state_dir, Some(&req.config_path), &req.rig_name)?;
+        let recovery = wal.recovery_state();
+        let (mut state, rig_cfg) = match &recovery {
+            ManagedGatewayRecoveryState::Absent => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is not a managed Cloudflare Gateway (no state file in `{}`); \
+                     manually deployed Gateways cannot be upgraded via `offrig rig upgrade`",
+                    req.rig_name,
+                    req.state_dir.display()
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDestroy { .. } => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is half-destroyed; run `offrig rig destroy {} --yes` to complete cleanup",
+                    req.rig_name, req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDeploy { .. } => {
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is in a partial deploy state and cannot be upgraded; {hint}",
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` has an interrupted token rotation pending; {hint}",
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::Clean
+            | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. } => {
+                let state = wal
+                    .state
+                    .expect("Clean/TlsPendingProvisioned always carries state");
+                let rig_cfg = wal
+                    .rig_config
+                    .expect("Clean/TlsPendingProvisioned always carries rig_config");
+                (state, rig_cfg)
+            }
+        };
         let (token_val, cf_id_val, cf_sec_val) = resolve_rig_cloudflare_secrets(&rig_cfg).await?;
 
         let worker_changed = state.gateway_worker_digest != GATEWAY_WORKER_DIGEST;
@@ -1134,7 +1432,7 @@ where
         let deploy_out = deploy_out?;
 
         // Probe readiness with existing token (never rotating GATEWAY_TOKEN on upgrade).
-        let (probed_digest, _) = self
+        let probed_digest = match self
             .wait_for_gateway_ready(
                 &state.url,
                 &token_val,
@@ -1144,7 +1442,24 @@ where
                 &state.worker_name,
                 sink,
             )
-            .await?;
+            .await?
+        {
+            GatewayReadinessOutcome::Ready { image_digest } => image_digest,
+            GatewayReadinessOutcome::TlsPendingProvisioned {
+                domain,
+                timeout_secs,
+                last_reason,
+            } => {
+                return Err(OffrigError::Config(format!(
+                    "Cloudflare Gateway `{}` upgrade timed out waiting for TLS on `{domain}` \
+                     within `{ENV_TLS_TIMEOUT_SECS}` ({timeout_secs}s): {last_reason}",
+                    state.worker_name
+                )));
+            }
+            GatewayReadinessOutcome::Failed { reason } => {
+                return Err(OffrigError::Config(reason));
+            }
+        };
 
         if new_image_ref.is_none()
             && let Some(ref probed) = probed_digest
@@ -1186,6 +1501,7 @@ where
         state.gateway_dockerfile_digest = GATEWAY_DOCKERFILE_DIGEST.to_string();
         state.image_ref = new_image_ref.clone();
         state.image_source = image_source;
+        state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
         state.updated_at = now_rfc3339();
         save_gateway_state(&req.state_dir, &state)?;
 
@@ -1218,170 +1534,224 @@ where
         validate_rig_name(&req.rig_name).map_err(OffrigError::Config)?;
         let _lock = GatewayLockGuard::acquire(&req.state_dir, &req.rig_name)?;
 
-        let mut state = load_gateway_state(&req.state_dir, &req.rig_name)?.ok_or_else(|| {
-            OffrigError::Config(format!(
-                "Rig `{}` is not a managed Cloudflare Gateway (cannot rotate token via `offrig rig rotate-token`)",
-                req.rig_name
-            ))
-        })?;
-        if state.worker_deleted {
-            return Err(OffrigError::Config(format!(
-                "Rig `{}` is half-destroyed; run `offrig rig destroy {} --yes` to finish cleanup",
-                req.rig_name, req.rig_name
-            )));
-        }
+        let wal = inspect_gateway_wal(&req.state_dir, Some(&req.config_path), &req.rig_name)?;
+        let recovery = wal.recovery_state();
+        let (mut state, rig_cfg, pending_rotation) = match &recovery {
+            ManagedGatewayRecoveryState::Absent => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is not a managed Cloudflare Gateway (cannot rotate token via `offrig rig rotate-token`)",
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDestroy { .. } => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is half-destroyed; run `offrig rig destroy {} --yes` to finish cleanup",
+                    req.rig_name, req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDeploy { .. } => {
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is in a partial deploy state and cannot rotate tokens; {hint}",
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file } => {
+                let state = wal
+                    .state
+                    .expect("PendingTokenRotation always carries state");
+                let rig_cfg = wal.rig_config.ok_or_else(|| {
+                    OffrigError::Config(format!(
+                        "Rig `{}` has an interrupted token rotation pending, but `[rigs.{}]` is missing from `{}`",
+                        req.rig_name,
+                        req.rig_name,
+                        req.config_path.display()
+                    ))
+                })?;
+                (state, rig_cfg, Some(*has_pending_file))
+            }
+            ManagedGatewayRecoveryState::Clean
+            | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. } => {
+                let state = wal
+                    .state
+                    .expect("Clean/TlsPendingProvisioned always carries state");
+                let rig_cfg = wal
+                    .rig_config
+                    .expect("Clean/TlsPendingProvisioned always carries rig_config");
+                (state, rig_cfg, None)
+            }
+        };
 
-        let cfg = load_user_config_allowing_missing(&req.config_path)?;
-        let rig_cfg = cfg.resolve_rig(&req.rig_name)?;
         let (live_token, cf_id_val, cf_sec_val) = resolve_rig_cloudflare_secrets(&rig_cfg).await?;
 
         let resolver = LocalSecretResolver::new();
-        let pending_path = pending_credential_path(&req.state_dir, &req.rig_name);
-        let live_cred_path = state
-            .managed_token_path
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| managed_credential_path(&req.state_dir, &req.rig_name));
+        let pending_path = wal.pending_token_path;
+        let live_cred_path = wal.live_token_path;
 
-        // Crash recovery pre-check for interrupted rotation (`.token.pending`).
-        if pending_path.exists() {
-            let pending_val = resolver
-                .resolve(
-                    "GATEWAY_TOKEN",
-                    &SecretSource::File {
-                        path: pending_path.to_string_lossy().into_owned(),
-                    },
-                )
-                .await?;
-            let pending_probe = self
-                .prober
-                .probe(
-                    &state.url,
-                    &pending_val,
-                    cf_id_val.as_ref(),
-                    cf_sec_val.as_ref(),
-                )
-                .await?;
-            let live_probe = self
-                .prober
-                .probe(
-                    &state.url,
-                    &live_token,
-                    cf_id_val.as_ref(),
-                    cf_sec_val.as_ref(),
-                )
-                .await?;
+        // Explicit crash recovery for interrupted token rotation via dual-token liveness probing.
+        if let Some(has_pending_file) = pending_rotation {
+            if has_pending_file {
+                let pending_val = resolver
+                    .resolve(
+                        "GATEWAY_TOKEN",
+                        &SecretSource::File {
+                            path: pending_path.to_string_lossy().into_owned(),
+                        },
+                    )
+                    .await?;
+                let pending_probe = self
+                    .prober
+                    .probe(
+                        &state.url,
+                        &pending_val,
+                        cf_id_val.as_ref(),
+                        cf_sec_val.as_ref(),
+                    )
+                    .await?;
+                let live_probe = self
+                    .prober
+                    .probe(
+                        &state.url,
+                        &live_token,
+                        cf_id_val.as_ref(),
+                        cf_sec_val.as_ref(),
+                    )
+                    .await?;
 
-            match (pending_probe, live_probe) {
-                (GatewayProbeOutcome::Ready { .. }, GatewayProbeOutcome::Unauthorized) => {
-                    // Validate external token-source recovery BEFORE touching `.token.pending`!
-                    let recovery_external_source = if let Some(ref explicit_src) = req.token_source
-                    {
-                        let explicit_val = resolver.resolve("GATEWAY_TOKEN", explicit_src).await?;
-                        if explicit_val.expose() != pending_val.expose() {
+                match classify_pending_token_probes(&pending_probe, &live_probe) {
+                    PendingTokenResolution::PromotePending => {
+                        // Validate external token-source recovery BEFORE touching `.token.pending`!
+                        let recovery_external_source = if let Some(ref explicit_src) =
+                            req.token_source
+                        {
+                            let explicit_val =
+                                resolver.resolve("GATEWAY_TOKEN", explicit_src).await?;
+                            if explicit_val.expose() != pending_val.expose() {
+                                return Err(OffrigError::Config(format!(
+                                    "interrupted rotation file `{}` is active on Cloudflare Gateway `{}` \
+                                         but does not match the token resolved from `{}`; keep `.pending` intact \
+                                         and re-run with the matching token source",
+                                    pending_path.display(),
+                                    state.worker_name,
+                                    explicit_src.descriptor()
+                                )));
+                            }
+                            Some(explicit_src.clone())
+                        } else if !state.token_managed {
                             return Err(OffrigError::Config(format!(
-                                "interrupted rotation file `{}` is active on Cloudflare Gateway `{}` \
-                                 but does not match the token resolved from `{}`; keep `.pending` intact \
-                                 and re-run with the matching token source",
+                                "interrupted external token rotation file `{}` is active on Cloudflare Gateway `{}`, \
+                                     but no `--token-env` / `--token-file` was supplied to update `config.toml` \
+                                     (kept `{}` intact; re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>`)",
                                 pending_path.display(),
                                 state.worker_name,
-                                explicit_src.descriptor()
+                                pending_path.display(),
+                                req.rig_name
                             )));
+                        } else {
+                            None
+                        };
+
+                        let convergence_ms = if req.no_wait {
+                            0
+                        } else {
+                            match self
+                                .settle_rotated_token(
+                                    &state.url,
+                                    &pending_val,
+                                    cf_id_val.as_ref(),
+                                    cf_sec_val.as_ref(),
+                                    sink,
+                                )
+                                .await
+                            {
+                                Ok(ms) => ms,
+                                Err(err @ OffrigError::Interrupted { .. }) => {
+                                    let _ = sink
+                                        .warning(format!(
+                                            "interrupted during token settlement; kept `{}` on disk — re-run `offrig rig rotate-token {}` to finish promotion",
+                                            pending_path.display(),
+                                            req.rig_name
+                                        ))
+                                        .await;
+                                    return Err(err);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        };
+
+                        let token_source_desc = commit_rotated_token(
+                            req,
+                            &mut state,
+                            &rig_cfg,
+                            recovery_external_source,
+                            &pending_path,
+                            &live_cred_path,
+                        )?;
+                        if req.notify_daemon {
+                            best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
                         }
-                        Some(explicit_src.clone())
-                    } else if !state.token_managed {
+                        return Ok(RotateTokenOutcome {
+                            rig: req.rig_name.clone(),
+                            provider: "cloudflare".to_string(),
+                            url: state.url,
+                            worker_name: state.worker_name,
+                            token_source: token_source_desc,
+                            recovered_pending: true,
+                            converged: !req.no_wait,
+                            convergence_ms,
+                        });
+                    }
+                    PendingTokenResolution::DiscardStalePending => {
+                        // Remote never switched to `.pending`; scrub stale file, clear WAL phase,
+                        // and proceed cleanly with a fresh rotation.
+                        scrub_and_remove_file(&pending_path);
+                        if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken {
+                            state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+                            state.updated_at = now_rfc3339();
+                            save_gateway_state(&req.state_dir, &state)?;
+                        }
+                    }
+                    PendingTokenResolution::Ambiguous {
+                        pending_summary,
+                        live_summary,
+                    } => {
                         return Err(OffrigError::Config(format!(
-                            "interrupted external token rotation file `{}` is active on Cloudflare Gateway `{}`, \
-                             but no `--token-env` / `--token-file` was supplied to update `config.toml` \
-                             (kept `{}` intact; re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>`)",
+                            "interrupted rotation file `{}` exists and Gateway state is ambiguous \
+                             (pending probe: {pending_summary}; live probe: {live_summary}; \
+                             kept `.pending` intact; retry once network connectivity is restored)",
+                            pending_path.display()
+                        )));
+                    }
+                }
+            } else {
+                // WAL records `RotatingToken`, but `.token.pending` is absent: verify live token
+                // liveness before healing WAL back to `Active`.
+                let live_probe = self
+                    .prober
+                    .probe(
+                        &state.url,
+                        &live_token,
+                        cf_id_val.as_ref(),
+                        cf_sec_val.as_ref(),
+                    )
+                    .await?;
+                match live_probe {
+                    GatewayProbeOutcome::Ready { .. } => {
+                        state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+                        state.updated_at = now_rfc3339();
+                        save_gateway_state(&req.state_dir, &state)?;
+                    }
+                    other => {
+                        return Err(OffrigError::Config(format!(
+                            "WAL records an interrupted token rotation (`rotating_token`) for Rig `{}`, \
+                             `{}` is missing, and the configured live token probe returned {}; \
+                             restore the active token or redeploy with `offrig rig deploy {} --provider cloudflare --force`",
+                            req.rig_name,
                             pending_path.display(),
-                            state.worker_name,
-                            pending_path.display(),
+                            describe_probe_outcome(&other),
                             req.rig_name
                         )));
-                    } else {
-                        None
-                    };
-
-                    let convergence_ms = if req.no_wait {
-                        0
-                    } else {
-                        match self
-                            .settle_rotated_token(
-                                &state.url,
-                                &pending_val,
-                                cf_id_val.as_ref(),
-                                cf_sec_val.as_ref(),
-                                sink,
-                            )
-                            .await
-                        {
-                            Ok(ms) => ms,
-                            Err(err @ OffrigError::Interrupted { .. }) => {
-                                let _ = sink
-                                    .warning(format!(
-                                        "interrupted during token settlement; kept `{}` on disk — re-run `offrig rig rotate-token {}` to finish promotion",
-                                        pending_path.display(),
-                                        req.rig_name
-                                    ))
-                                    .await;
-                                return Err(err);
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    };
-
-                    let token_source_desc = if let Some(explicit) = recovery_external_source {
-                        let was_managed = state.token_managed;
-                        let mut updated_rig = rig_cfg.clone();
-                        if let RigProviderConfig::Cloudflare { ref mut token, .. } =
-                            updated_rig.provider
-                        {
-                            *token = Some(explicit.clone());
-                        }
-                        upsert_rig(&req.config_path, &updated_rig, false, true)?;
-                        scrub_and_remove_file(&pending_path);
-                        if was_managed && !secret_source_points_to_path(&explicit, &live_cred_path)
-                        {
-                            scrub_and_remove_file(&live_cred_path);
-                        }
-                        state.token_managed = false;
-                        state.managed_token_path = None;
-                        explicit.descriptor()
-                    } else {
-                        atomic_rename_with_fsync(&pending_path, &live_cred_path)?;
-                        SecretSource::File {
-                            path: live_cred_path.to_string_lossy().into_owned(),
-                        }
-                        .descriptor()
-                    };
-
-                    state.updated_at = now_rfc3339();
-                    save_gateway_state(&req.state_dir, &state)?;
-                    if req.notify_daemon {
-                        best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
                     }
-                    return Ok(RotateTokenOutcome {
-                        rig: req.rig_name.clone(),
-                        provider: "cloudflare".to_string(),
-                        url: state.url,
-                        worker_name: state.worker_name,
-                        token_source: token_source_desc,
-                        recovered_pending: true,
-                        converged: !req.no_wait,
-                        convergence_ms,
-                    });
-                }
-                (GatewayProbeOutcome::Unauthorized, GatewayProbeOutcome::Ready { .. }) => {
-                    // Remote never switched to `.pending`; discard stale file and proceed fresh.
-                    scrub_and_remove_file(&pending_path);
-                }
-                _ => {
-                    return Err(OffrigError::Config(format!(
-                        "interrupted rotation file `{}` exists and Gateway state is ambiguous \
-                         (kept `.pending` intact; retry once network connectivity is restored)",
-                        pending_path.display()
-                    )));
                 }
             }
         }
@@ -1423,16 +1793,19 @@ where
             secrets_for_redaction.push(v.expose().to_string());
         }
 
-        // Durably write `0600` `.token.pending` before uploading.
+        // Durably write `0600` `.token.pending` and checkpoint WAL `RotatingToken` before uploading.
         write_private_file_atomically(
             &pending_path,
             format!("{}\n", new_token.expose()).as_bytes(),
         )?;
+        state.lifecycle_phase = ManagedGatewayLifecyclePhase::RotatingToken;
+        state.updated_at = now_rfc3339();
+        save_gateway_state(&req.state_dir, &state)?;
 
         // Upload via stdin-only `wrangler secret put`.
-        // Keep `.token.pending` on disk even on transport/ambiguous errors so a retry can
-        // safely adjudicate after edge propagation settles (never prematurely discarding a
-        // freshly generated token at t=0s).
+        // Keep `.token.pending` and `RotatingToken` WAL on disk even on transport/ambiguous errors
+        // so a retry can safely adjudicate after edge propagation settles (never prematurely
+        // discarding a freshly generated token at t=0s).
         if let Err(err) = self
             .wrangler
             .secret_put(&account_id, &state.worker_name, "GATEWAY_TOKEN", &new_token)
@@ -1443,7 +1816,7 @@ where
         }
 
         // Wait for multi-isolate convergence unless `--no-wait`.
-        // CRITICAL: keep `.pending` on disk if settlement fails, times out, or is interrupted!
+        // CRITICAL: keep `.pending` and `RotatingToken` WAL on disk if settlement fails, times out, or is interrupted!
         let convergence_ms = if req.no_wait {
             0
         } else {
@@ -1481,30 +1854,15 @@ where
             }
         };
 
-        // Atomically commit new token locally.
-        let final_source = if let Some(explicit) = new_source_for_config {
-            let was_managed = state.token_managed;
-            let mut updated_rig = rig_cfg.clone();
-            if let RigProviderConfig::Cloudflare { ref mut token, .. } = updated_rig.provider {
-                *token = Some(explicit.clone());
-            }
-            upsert_rig(&req.config_path, &updated_rig, false, true)?;
-            scrub_and_remove_file(&pending_path);
-            if was_managed && !secret_source_points_to_path(&explicit, &live_cred_path) {
-                scrub_and_remove_file(&live_cred_path);
-            }
-            state.token_managed = false;
-            state.managed_token_path = None;
-            explicit
-        } else {
-            atomic_rename_with_fsync(&pending_path, &live_cred_path)?;
-            SecretSource::File {
-                path: live_cred_path.to_string_lossy().into_owned(),
-            }
-        };
-
-        state.updated_at = now_rfc3339();
-        save_gateway_state(&req.state_dir, &state)?;
+        // Atomically commit new token locally and transition WAL back to `Active`.
+        let token_source_desc = commit_rotated_token(
+            req,
+            &mut state,
+            &rig_cfg,
+            new_source_for_config,
+            &pending_path,
+            &live_cred_path,
+        )?;
         if req.notify_daemon {
             best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
         }
@@ -1514,7 +1872,7 @@ where
             provider: "cloudflare".to_string(),
             url: state.url,
             worker_name: state.worker_name,
-            token_source: final_source.descriptor(),
+            token_source: token_source_desc,
             recovered_pending: false,
             converged: !req.no_wait,
             convergence_ms,
@@ -1538,19 +1896,42 @@ where
         let _lock = GatewayLockGuard::acquire(&req.state_dir, &req.rig_name)?;
         reap_stale_staging_dirs(&req.state_dir);
 
-        // Guard 1: require managed Gateway state file.
-        let mut state = load_gateway_state(&req.state_dir, &req.rig_name)?.ok_or_else(|| {
-            OffrigError::Config(format!(
-                "Rig `{}` is not a managed Cloudflare Gateway (no state file in `{}`); \
-                 use `offrig rig rm {}` to remove an unmanaged Rig from local config.toml",
-                req.rig_name,
-                req.state_dir.display(),
-                req.rig_name
-            ))
-        })?;
+        // Guard 1: inspect four-file WAL and require managed Gateway metadata.
+        let wal = inspect_gateway_wal(&req.state_dir, Some(&req.config_path), &req.rig_name)?;
+        let recovery = wal.recovery_state();
+        let mut state = match &recovery {
+            ManagedGatewayRecoveryState::Absent => {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` is not a managed Cloudflare Gateway (no state file in `{}`); \
+                     use `offrig rig rm {}` to remove an unmanaged Rig from local config.toml",
+                    req.rig_name,
+                    req.state_dir.display(),
+                    req.rig_name
+                )));
+            }
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::OrphanedPendingToken,
+            } => {
+                let hint = recovery.recovery_hint(&req.rig_name).unwrap_or_default();
+                return Err(OffrigError::Config(format!(
+                    "Rig `{}` has an orphaned pending token `{}` without managed Gateway metadata; {hint}",
+                    req.rig_name,
+                    wal.pending_token_path.display()
+                )));
+            }
+            ManagedGatewayRecoveryState::Clean
+            | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
+            | ManagedGatewayRecoveryState::PartialDeploy { .. }
+            | ManagedGatewayRecoveryState::PendingTokenRotation { .. }
+            | ManagedGatewayRecoveryState::PartialDestroy { .. } => {
+                wal.state.expect("non-absent WAL always carries state")
+            }
+        };
+        let worker_already_deleted =
+            matches!(recovery, ManagedGatewayRecoveryState::PartialDestroy { .. });
 
         // Guard 2: refuse destroying the active `default_rig` unless `--force`.
-        let cfg = load_user_config_allowing_missing(&req.config_path)?;
+        let cfg = crate::deploy::wal::load_user_config_allowing_missing(&req.config_path)?;
         if cfg.default_rig.as_deref() == Some(req.rig_name.as_str()) && !req.force {
             return Err(OffrigError::Config(format!(
                 "Rig `{}` is currently the active `default_rig` (pass `--force` to destroy it \
@@ -1586,24 +1967,26 @@ where
             }
         }
 
-        // Guard 4: check for active Sandboxes unless `--force` or Cloudflare Worker already deleted.
+        // Guard 4: check for active Sandboxes unless `--force` or Phase 1 already deleted the Worker.
         // Fail CLOSED if credentials cannot be resolved (even after `offrig rig rm`), falling back
-        // to the managed credential file when `state.token_managed == true`.
-        if !req.force && !state.worker_deleted {
+        // to the managed credential file (or `.token.pending` on interrupted deploy) when `state.token_managed`.
+        if !req.force && !worker_already_deleted {
             let creds = match cfg.resolve_rig(&req.rig_name) {
                 Ok(rig_cfg) => resolve_rig_cloudflare_secrets(&rig_cfg).await,
                 Err(_) if state.token_managed => {
-                    let cred_path = state
-                        .managed_token_path
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| managed_credential_path(&req.state_dir, &req.rig_name));
+                    let token_path = if wal.has_live_token {
+                        wal.live_token_path.clone()
+                    } else if wal.has_pending_token {
+                        wal.pending_token_path.clone()
+                    } else {
+                        wal.live_token_path.clone()
+                    };
                     let resolver = LocalSecretResolver::new();
                     resolver
                         .resolve(
                             "GATEWAY_TOKEN",
                             &SecretSource::File {
-                                path: cred_path.to_string_lossy().into_owned(),
+                                path: token_path.to_string_lossy().into_owned(),
                             },
                         )
                         .await
@@ -1706,12 +2089,12 @@ where
             Duration::ZERO,
             self.timings.heartbeat,
             async {
-                // Phase 1: delete Cloudflare Worker and checkpoint `worker_deleted = true`.
-                if !state.worker_deleted {
+                // Phase 1: delete Cloudflare Worker and checkpoint `DestroyPendingContainer` WAL.
+                if !worker_already_deleted {
                     self.wrangler
                         .delete_worker(&account_id, &state.worker_name)
                         .await?;
-                    state.worker_deleted = true;
+                    state.lifecycle_phase = ManagedGatewayLifecyclePhase::DestroyPendingContainer;
                     state.container_app_id = Some(container_app_id.clone());
                     state.updated_at = now_rfc3339();
                     save_gateway_state(&req.state_dir, &state)?;
@@ -1955,14 +2338,183 @@ where
     }
 }
 
-fn load_user_config_allowing_missing(config_path: &Path) -> Result<ResolvedConfig, OffrigError> {
-    if !config_path.exists() {
-        return Ok(ResolvedConfig::default());
+fn validate_resume_request_matches_wal(
+    req: &DeployRequest,
+    custom_domain: Option<&str>,
+    route: Option<&str>,
+    state: &ManagedGatewayState,
+) -> Result<(), OffrigError> {
+    if let Some(ref w) = req.worker_name
+        && w != &state.worker_name
+    {
+        return Err(OffrigError::Config(format!(
+            "cannot resume `{}` deploy with `--worker-name {w}` (WAL records Cloudflare Worker `{}`); \
+             omit `--worker-name` to resume or pass `--force` to redeploy",
+            req.rig_name, state.worker_name
+        )));
     }
-    let path_str = config_path.to_string_lossy().into_owned();
-    ResolvedConfig::load_user_only_with_env(|k| {
-        (k == crate::config::ENV_OFFRIG_CONFIG).then(|| path_str.clone())
-    })
+    if let Some(ref acct) = req.account_id
+        && acct.trim() != state.account_id
+    {
+        return Err(OffrigError::Config(format!(
+            "cannot resume `{}` deploy with `--account-id {}` (WAL records account `{}`); \
+             omit `--account-id` to resume or pass `--force` to redeploy",
+            req.rig_name,
+            acct.trim(),
+            state.account_id
+        )));
+    }
+    if let Some(domain) = custom_domain
+        && state.custom_domain.as_deref() != Some(domain)
+    {
+        return Err(OffrigError::Config(format!(
+            "cannot resume `{}` deploy with `--custom-domain {domain}` (WAL records {:?}); \
+             omit `--custom-domain` to resume or pass `--force` to redeploy",
+            req.rig_name, state.custom_domain
+        )));
+    }
+    if let Some(r) = route
+        && state.route.as_deref() != Some(r)
+    {
+        return Err(OffrigError::Config(format!(
+            "cannot resume `{}` deploy with `--route {r}` (WAL records {:?}); \
+             omit `--route` to resume or pass `--force` to redeploy",
+            req.rig_name, state.route
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_resume_gateway_token(
+    req: &DeployRequest,
+    pending_path: &Path,
+    live_path: &Path,
+    has_pending_token: bool,
+    has_live_token: bool,
+    existing_rig_cfg: Option<&RigConfig>,
+    state: &ManagedGatewayState,
+    resolver: &LocalSecretResolver,
+) -> Result<(SecretValue, SecretSource), OffrigError> {
+    if state.token_managed {
+        let token_read_path = if has_pending_token {
+            pending_path
+        } else if has_live_token {
+            live_path
+        } else {
+            let hint = ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::MissingManagedToken,
+            }
+            .recovery_hint(&req.rig_name)
+            .unwrap_or_default();
+            return Err(OffrigError::Config(format!(
+                "cannot resume deploy for Rig `{}`: neither `{}` nor `{}` exists; {hint}",
+                req.rig_name,
+                pending_path.display(),
+                live_path.display()
+            )));
+        };
+        let val = resolver
+            .resolve(
+                "GATEWAY_TOKEN",
+                &SecretSource::File {
+                    path: token_read_path.to_string_lossy().into_owned(),
+                },
+            )
+            .await?;
+        validate_token_length(&val)?;
+        let final_source = SecretSource::File {
+            path: live_path.to_string_lossy().into_owned(),
+        };
+        return Ok((val, final_source));
+    }
+
+    let source = req
+        .token_source
+        .clone()
+        .or_else(|| {
+            existing_rig_cfg.and_then(|cfg| match &cfg.provider {
+                RigProviderConfig::Cloudflare { token, .. } => token.clone(),
+                _ => None,
+            })
+        })
+        .ok_or_else(|| {
+            OffrigError::Config(format!(
+                "cannot resume deploy for Rig `{}`: Gateway uses an externally managed token; \
+                 pass `--token-env <VAR>` or `--token-file <PATH>` to resume",
+                req.rig_name
+            ))
+        })?;
+    let val = resolver.resolve("GATEWAY_TOKEN", &source).await?;
+    validate_token_length(&val)?;
+    Ok((val, source))
+}
+
+async fn resolve_resume_cf_access(
+    req: &DeployRequest,
+    existing_rig_cfg: Option<&RigConfig>,
+    resolver: &LocalSecretResolver,
+) -> Result<(Option<SecretValue>, Option<SecretValue>), OffrigError> {
+    let (id_src, sec_src) = match (&req.cf_access_client_id, &req.cf_access_client_secret) {
+        (Some(id), Some(sec)) => (Some(id.clone()), Some(sec.clone())),
+        _ => match existing_rig_cfg {
+            Some(RigConfig {
+                provider:
+                    RigProviderConfig::Cloudflare {
+                        cf_access_client_id,
+                        cf_access_client_secret,
+                        ..
+                    },
+                ..
+            }) => (cf_access_client_id.clone(), cf_access_client_secret.clone()),
+            _ => (None, None),
+        },
+    };
+    let id_val = match id_src {
+        Some(ref s) => Some(resolver.resolve("cf_access_client_id", s).await?),
+        None => None,
+    };
+    let sec_val = match sec_src {
+        Some(ref s) => Some(resolver.resolve("cf_access_client_secret", s).await?),
+        None => None,
+    };
+    Ok((id_val, sec_val))
+}
+
+fn commit_rotated_token(
+    req: &RotateTokenRequest,
+    state: &mut ManagedGatewayState,
+    rig_cfg: &RigConfig,
+    explicit_source: Option<SecretSource>,
+    pending_path: &Path,
+    live_cred_path: &Path,
+) -> Result<String, OffrigError> {
+    let token_source_desc = if let Some(explicit) = explicit_source {
+        let was_managed = state.token_managed;
+        let mut updated_rig = rig_cfg.clone();
+        if let RigProviderConfig::Cloudflare { ref mut token, .. } = updated_rig.provider {
+            *token = Some(explicit.clone());
+        }
+        upsert_rig(&req.config_path, &updated_rig, false, true)?;
+        scrub_and_remove_file(pending_path);
+        if was_managed && !secret_source_points_to_path(&explicit, live_cred_path) {
+            scrub_and_remove_file(live_cred_path);
+        }
+        state.token_managed = false;
+        state.managed_token_path = None;
+        explicit.descriptor()
+    } else {
+        atomic_rename_with_fsync(pending_path, live_cred_path)?;
+        SecretSource::File {
+            path: live_cred_path.to_string_lossy().into_owned(),
+        }
+        .descriptor()
+    };
+
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+    state.updated_at = now_rfc3339();
+    save_gateway_state(&req.state_dir, state)?;
+    Ok(token_source_desc)
 }
 
 fn parse_env_u64(var: &str, default: u64, min: u64, max: u64) -> Result<u64, OffrigError> {

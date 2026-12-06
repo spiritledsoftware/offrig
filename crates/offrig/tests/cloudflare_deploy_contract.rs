@@ -29,9 +29,11 @@ use offrig::deploy::cloudflare::wrangler::{
 use offrig::deploy::cloudflare::{CloudflareDeployTimings, CloudflareGatewayDeployer};
 use offrig::deploy::fake::{FakeGatewayProber, FakeOciMirror, FakePrompt, FakeWranglerRunner};
 use offrig::deploy::{
-    ImageSourceKind, MANAGED_GATEWAY_STATE_SCHEMA_VERSION, ManagedGatewayState,
-    diagnose_managed_gateway, inspect_managed_gateway_status, load_gateway_state,
-    managed_credential_path, pending_credential_path, save_gateway_state,
+    ImageSourceKind, MANAGED_GATEWAY_STATE_SCHEMA_VERSION, ManagedGatewayLifecyclePhase,
+    ManagedGatewayRecoveryState, ManagedGatewayState, PartialDeployReason, PendingTokenResolution,
+    classify_pending_token_probes, diagnose_managed_gateway, inspect_gateway_wal,
+    inspect_managed_gateway_status, load_gateway_state, managed_credential_path,
+    pending_credential_path, save_gateway_state,
 };
 use offrig::error::OffrigError;
 use offrig::progress::{NullProgressSink, ProgressEvent, ProgressPhase, ProgressSink};
@@ -1298,7 +1300,7 @@ async fn rig_upgrade_handles_noop_dockerless_worker_only_self_heal_and_dockerfil
         image_source: ImageSourceKind::OciMirror,
         token_managed: true,
         managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
-        worker_deleted: false,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     };
@@ -1465,7 +1467,7 @@ async fn rig_rotate_token_enforces_25s_settle_floor_resets_on_401_and_recovers_p
         image_source: ImageSourceKind::OciMirror,
         token_managed: true,
         managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
-        worker_deleted: false,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     };
@@ -1630,7 +1632,7 @@ async fn rig_destroy_guards_fail_closed_missing_app_escape_hatch_and_resumable_t
         image_source: ImageSourceKind::OciMirror,
         token_managed: false, // User-owned file MUST NOT be deleted!
         managed_token_path: None,
-        worker_deleted: false,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     };
@@ -1732,7 +1734,7 @@ async fn rig_destroy_guards_fail_closed_missing_app_escape_hatch_and_resumable_t
     );
 
     // Two-phase resumable crash/recovery via `--container-app-id app-escaped`:
-    // Phase 1 deletes Worker & checkpoints `worker_deleted = true`; Phase 2 fails first!
+    // Phase 1 deletes Worker & checkpoints `DestroyPendingContainer`; Phase 2 fails first!
     {
         let mut st = wrangler.state.lock().unwrap();
         st.containers_delete_results
@@ -1761,7 +1763,10 @@ async fn rig_destroy_guards_fail_closed_missing_app_escape_hatch_and_resumable_t
     let mid_state = load_gateway_state(&dirs.state_dir, "dest")
         .unwrap()
         .unwrap();
-    assert!(mid_state.worker_deleted);
+    assert_eq!(
+        mid_state.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::DestroyPendingContainer
+    );
     assert_eq!(mid_state.container_app_id.as_deref(), Some("app-escaped"));
 
     // Retry skips Phase 1 (`delete_worker` still called only once!) and finishes Phase 2 + local cleanup.
@@ -1861,7 +1866,7 @@ async fn managed_gateway_status_and_doctor_check_11_leave_unmanaged_rigs_at_10_c
         image_source: ImageSourceKind::OciMirror,
         token_managed: true,
         managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
-        worker_deleted: false,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     };
@@ -1901,8 +1906,8 @@ async fn managed_gateway_status_and_doctor_check_11_leave_unmanaged_rigs_at_10_c
         fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // Half-destroyed (`worker_deleted: true`) -> Fail.
-    state.worker_deleted = true;
+    // Half-destroyed (`DestroyPendingContainer`) -> Fail.
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::DestroyPendingContainer;
     save_gateway_state(&dirs.state_dir, &state).unwrap();
     let fail_half = diagnose_managed_gateway(&dirs.state_dir, &rig, None).unwrap();
     assert_eq!(fail_half.status, DoctorCheckStatus::Fail);
@@ -1912,11 +1917,18 @@ async fn managed_gateway_status_and_doctor_check_11_leave_unmanaged_rigs_at_10_c
             .unwrap()
             .contains("offrig rig destroy doc --yes")
     );
-    assert!(
-        inspect_managed_gateway_status(&dirs.state_dir, "doc")
-            .unwrap()
-            .worker_deleted
+    let half_status = inspect_managed_gateway_status(&dirs.state_dir, "doc").unwrap();
+    assert_eq!(
+        half_status.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::DestroyPendingContainer
     );
+    assert_eq!(
+        half_status.recovery_state,
+        ManagedGatewayRecoveryState::PartialDestroy {
+            container_app_id: Some("app-doc".to_string()),
+        }
+    );
+    assert!(half_status.worker_deleted);
 }
 
 // ---------------------------------------------------------------------------
@@ -2097,7 +2109,7 @@ async fn rig_rm_warns_preserves_state_guard4_blocks_active_sandboxes_and_saved_a
         image_source: ImageSourceKind::OciMirror,
         token_managed: true,
         managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
-        worker_deleted: false,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     };
@@ -2383,7 +2395,7 @@ async fn rotate_token_timeout_preserves_pending_and_external_recovery_updates_co
         image_source: ImageSourceKind::OciMirror,
         token_managed: false,
         managed_token_path: None,
-        worker_deleted: false,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     };
@@ -2626,4 +2638,1084 @@ async fn reqwest_oci_mirror_rejects_wrong_arch_and_refreshes_401_on_manifest_put
 
     src_h2.abort();
     dest_h.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 13. Explicit WAL recovery classification & dual-token probe resolution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gateway_wal_classifies_four_file_states_legacy_json_and_dual_token_probes() {
+    let dirs = TestSandboxDirs::new("wal-classify");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let cred_path = managed_credential_path(&dirs.state_dir, "wal");
+    let pending_path = pending_credential_path(&dirs.state_dir, "wal");
+
+    // 1. Absent when neither state nor `.token.pending` exists.
+    let absent = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(absent.recovery_state(), ManagedGatewayRecoveryState::Absent);
+
+    // 2. Orphaned `.token.pending` without metadata -> PartialDeploy(OrphanedPendingToken).
+    fs::create_dir_all(pending_path.parent().unwrap()).unwrap();
+    fs::write(&pending_path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+    let orphan = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        orphan.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::OrphanedPendingToken,
+        }
+    );
+    fs::remove_file(&pending_path).unwrap();
+
+    // 3. Legacy v1 JSON with `"worker_deleted": true` and no `lifecycle_phase` deserializes
+    //    into `DestroyPendingContainer` and classifies as `PartialDestroy`.
+    let state_path = offrig::deploy::gateway_state_path(&dirs.state_dir, "wal");
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let legacy_json = serde_json::json!({
+        "schema_version": MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        "rig_name": "wal",
+        "provider": "cloudflare",
+        "account_id": acct,
+        "worker_name": "offrig-gw-wal",
+        "url": "https://offrig-gw-wal.acct.workers.dev",
+        "workers_dev": true,
+        "container_app_name": "offrig-gw-wal-sandboxdo",
+        "container_app_id": "app-legacy-1",
+        "deployed_offrig_version": "0.9.0",
+        "gateway_bundle_digest": GATEWAY_BUNDLE_DIGEST,
+        "gateway_worker_digest": offrig::deploy::cloudflare::bundle::GATEWAY_WORKER_DIGEST,
+        "gateway_dockerfile_digest": GATEWAY_DOCKERFILE_DIGEST,
+        "image_source": "oci_mirror",
+        "token_managed": true,
+        "managed_token_path": cred_path.to_string_lossy(),
+        "worker_deleted": true,
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-01T00:00:00Z"
+    });
+    fs::write(
+        &state_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_legacy = load_gateway_state(&dirs.state_dir, "wal").unwrap().unwrap();
+    assert_eq!(
+        loaded_legacy.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::DestroyPendingContainer
+    );
+    let partial_destroy =
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        partial_destroy.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDestroy {
+            container_app_id: Some("app-legacy-1".to_string()),
+        }
+    );
+
+    // 4. Active state without config.toml entry -> PartialDeploy(MissingRigConfig).
+    let mut state = loaded_legacy;
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+    fs::write(&cred_path, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n").unwrap();
+    let missing_cfg = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        missing_cfg.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::MissingRigConfig,
+        }
+    );
+
+    // 5. Register rig in config.toml -> Clean!
+    let rig = RigConfig {
+        name: "wal".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: state.url.clone(),
+            token: Some(SecretSource::File {
+                path: cred_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+    let clean = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(clean.recovery_state(), ManagedGatewayRecoveryState::Clean);
+
+    // 6. Missing live managed credential -> PartialDeploy(MissingManagedToken).
+    fs::remove_file(&cred_path).unwrap();
+    let missing_tok = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        missing_tok.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::MissingManagedToken,
+        }
+    );
+    fs::write(&cred_path, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n").unwrap();
+
+    // 7. TlsPendingProvisioned phase -> TlsPendingProvisioned { domain }.
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::TlsPendingProvisioned;
+    state.custom_domain = Some("gw.example.com".to_string());
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+    let tls_pending = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        tls_pending.recovery_state(),
+        ManagedGatewayRecoveryState::TlsPendingProvisioned {
+            domain: Some("gw.example.com".to_string()),
+        }
+    );
+
+    // 8. Deploying phase -> PartialDeploy(InterruptedDeploy).
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::Deploying;
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+    let interrupted_deploy =
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        interrupted_deploy.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::InterruptedDeploy,
+        }
+    );
+
+    // 9. RotatingToken without pending file -> PendingTokenRotation { has_pending_file: false }.
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::RotatingToken;
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+    let rot_no_file = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        rot_no_file.recovery_state(),
+        ManagedGatewayRecoveryState::PendingTokenRotation {
+            has_pending_file: false,
+        }
+    );
+
+    // 10. Legacy `.token.pending` present on Active state -> PendingTokenRotation { has_pending_file: true }.
+    state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+    fs::write(&pending_path, "cccccccccccccccccccccccccccccccc\n").unwrap();
+    let rot_pending = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "wal").unwrap();
+    assert_eq!(
+        rot_pending.recovery_state(),
+        ManagedGatewayRecoveryState::PendingTokenRotation {
+            has_pending_file: true,
+        }
+    );
+
+    // 11. Dual-token probe classification.
+    let ready = GatewayProbeOutcome::Ready {
+        gateway_version: Some("1".to_string()),
+        image_digest: None,
+    };
+    assert_eq!(
+        classify_pending_token_probes(&ready, &GatewayProbeOutcome::Unauthorized),
+        PendingTokenResolution::PromotePending
+    );
+    assert_eq!(
+        classify_pending_token_probes(&GatewayProbeOutcome::Unauthorized, &ready),
+        PendingTokenResolution::DiscardStalePending
+    );
+    assert!(matches!(
+        classify_pending_token_probes(
+            &GatewayProbeOutcome::NetworkOrTls("tls reset".into()),
+            &ready,
+        ),
+        PendingTokenResolution::Ambiguous { .. }
+    ));
+    assert!(matches!(
+        classify_pending_token_probes(&ready, &ready),
+        PendingTokenResolution::Ambiguous { .. }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 14. TLS-pending deploy persistence, diagnostics, & clean resume to Active
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tls_pending_deploy_persists_wal_phase_diagnostics_and_resumes_to_active() {
+    let dirs = TestSandboxDirs::new("tls-wal-resume");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let prebuilt = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wrangler.state.lock().unwrap();
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-tlsres".to_string()),
+            version_id: Some("ver-tls-1".to_string()),
+            targets: Vec::new(),
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-tls-1".to_string(),
+                name: "offrig-gw-tlsres-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+
+    let tls_prober = FakeGatewayProber::default();
+    tls_prober
+        .outcomes
+        .lock()
+        .unwrap()
+        .push_back(GatewayProbeOutcome::NetworkOrTls(
+            "TLS certificate provisioning".into(),
+        ));
+    let deployer_pending = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        tls_prober,
+        FakePrompt::default(),
+        CloudflareDeployTimings {
+            tls_timeout: Duration::from_millis(20),
+            ..fast_timings()
+        },
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+
+    let deploy_cmd = RigCommand::Deploy {
+        name: "tlsres".to_string(),
+        provider: RigProviderArg::Cloudflare,
+        default: false,
+        worker_name: Some("offrig-gw-tlsres".to_string()),
+        account_id: None,
+        custom_domain: Some("offrig.example.com".to_string()),
+        route: None,
+        token_env: None,
+        token_file: None,
+        cf_access_client_id_env: None,
+        cf_access_client_id_file: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_secret_file: None,
+        default_disk_mib: None,
+        idle_minutes: None,
+        base_image: None,
+        build_local: false,
+        force: false,
+        non_interactive: true,
+        json: true,
+    };
+    let mut sink = NullProgressSink;
+    let err = run_rig_lifecycle_with_deployer(
+        &deploy_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_pending,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 125);
+    assert!(err.to_string().contains("tls_pending_provisioned"));
+    assert!(err.to_string().contains("offrig rig doctor tlsres"));
+
+    // Persisted WAL records `TlsPendingProvisioned`, token promoted, config registered.
+    let saved = load_gateway_state(&dirs.state_dir, "tlsres")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::TlsPendingProvisioned
+    );
+    assert!(managed_credential_path(&dirs.state_dir, "tlsres").exists());
+    assert!(!pending_credential_path(&dirs.state_dir, "tlsres").exists());
+    assert_eq!(wrangler.state.lock().unwrap().deploy_calls.len(), 1);
+
+    // Status and doctor both surface `TlsPendingProvisioned` explicitly.
+    let status = inspect_managed_gateway_status(&dirs.state_dir, "tlsres").unwrap();
+    assert_eq!(
+        status.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::TlsPendingProvisioned
+    );
+    assert_eq!(
+        status.recovery_state,
+        ManagedGatewayRecoveryState::TlsPendingProvisioned {
+            domain: Some("offrig.example.com".to_string()),
+        }
+    );
+    let rig_cfg = RigConfig {
+        name: "tlsres".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: saved.url.clone(),
+            token: Some(SecretSource::File {
+                path: managed_credential_path(&dirs.state_dir, "tlsres")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    let doc_pending = diagnose_managed_gateway(&dirs.state_dir, &rig_cfg, None).unwrap();
+    assert_eq!(doc_pending.status, DoctorCheckStatus::Warn);
+    assert!(doc_pending.detail.contains("tls_pending_provisioned"));
+    let doc_reachable =
+        diagnose_managed_gateway(&dirs.state_dir, &rig_cfg, saved.image_ref.as_deref()).unwrap();
+    assert_eq!(doc_reachable.status, DoctorCheckStatus::Warn);
+    assert!(
+        doc_reachable
+            .hint
+            .unwrap()
+            .contains("offrig rig deploy tlsres --provider cloudflare")
+    );
+
+    // Re-running `rig deploy` once TLS is ready skips `wrangler deploy` and commits `Active`!
+    let deployer_ready = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(saved.image_ref.as_deref()),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+    let resume_cmd = RigCommand::Deploy {
+        name: "tlsres".to_string(),
+        provider: RigProviderArg::Cloudflare,
+        default: false,
+        worker_name: None,
+        account_id: None,
+        custom_domain: None,
+        route: None,
+        token_env: None,
+        token_file: None,
+        cf_access_client_id_env: None,
+        cf_access_client_id_file: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_secret_file: None,
+        default_disk_mib: None,
+        idle_minutes: None,
+        base_image: None,
+        build_local: false,
+        force: false,
+        non_interactive: true,
+        json: true,
+    };
+    let ok = run_rig_lifecycle_with_deployer(
+        &resume_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_ready,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.exit_code, 0);
+    // Still only 1 `wrangler deploy` call (resumed readiness only)!
+    assert_eq!(wrangler.state.lock().unwrap().deploy_calls.len(), 1);
+    let finalized = load_gateway_state(&dirs.state_dir, "tlsres")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        finalized.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Active
+    );
+    assert_eq!(
+        inspect_managed_gateway_status(&dirs.state_dir, "tlsres")
+            .unwrap()
+            .recovery_state,
+        ManagedGatewayRecoveryState::Clean
+    );
+    let doc_pass =
+        diagnose_managed_gateway(&dirs.state_dir, &rig_cfg, finalized.image_ref.as_deref())
+            .unwrap();
+    assert_eq!(doc_pass.status, DoctorCheckStatus::Pass);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Interrupted deploy WAL checkpoint, diagnostics, & clean resume
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn interrupted_deploy_checkpoints_wal_blocks_upgrade_rotate_and_resumes_cleanly() {
+    let dirs = TestSandboxDirs::new("deploy-interrupted");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let prebuilt = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wrangler.state.lock().unwrap();
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-int".to_string()),
+            version_id: Some("ver-int-1".to_string()),
+            targets: vec!["https://offrig-gw-int.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-int-1".to_string(),
+                name: "offrig-gw-int-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+
+    // First deploy fails during readiness polling -> checkpoints `Deploying` WAL + keeps `.pending`.
+    let fail_prober = FakeGatewayProber::default();
+    fail_prober
+        .outcomes
+        .lock()
+        .unwrap()
+        .push_back(GatewayProbeOutcome::Unauthorized);
+    let deployer_fail = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        fail_prober,
+        FakePrompt::default(),
+        CloudflareDeployTimings {
+            deploy_ready_timeout: Duration::from_millis(20),
+            ..fast_timings()
+        },
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+
+    let deploy_cmd = RigCommand::Deploy {
+        name: "int".to_string(),
+        provider: RigProviderArg::Cloudflare,
+        default: false,
+        worker_name: None,
+        account_id: None,
+        custom_domain: None,
+        route: None,
+        token_env: None,
+        token_file: None,
+        cf_access_client_id_env: None,
+        cf_access_client_id_file: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_secret_file: None,
+        default_disk_mib: None,
+        idle_minutes: None,
+        base_image: None,
+        build_local: false,
+        force: false,
+        non_interactive: true,
+        json: true,
+    };
+    let mut sink = NullProgressSink;
+    let err = run_rig_lifecycle_with_deployer(
+        &deploy_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_fail,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 125);
+    assert!(
+        err.to_string()
+            .contains("offrig rig deploy int --provider cloudflare")
+    );
+    assert!(pending_credential_path(&dirs.state_dir, "int").exists());
+    assert!(!managed_credential_path(&dirs.state_dir, "int").exists());
+    assert!(!dirs.config_path.exists());
+
+    let wal_mid = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "int").unwrap();
+    assert_eq!(
+        wal_mid.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::InterruptedDeploy,
+        }
+    );
+    assert_eq!(
+        inspect_managed_gateway_status(&dirs.state_dir, "int")
+            .unwrap()
+            .recovery_state,
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::InterruptedDeploy,
+        }
+    );
+
+    let dummy_rig = RigConfig {
+        name: "int".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://offrig-gw-int.acct.workers.dev".to_string(),
+            token: None,
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    let doc_fail = diagnose_managed_gateway(&dirs.state_dir, &dummy_rig, None).unwrap();
+    assert_eq!(doc_fail.status, DoctorCheckStatus::Fail);
+    assert!(
+        doc_fail
+            .hint
+            .unwrap()
+            .contains("offrig rig deploy int --provider cloudflare")
+    );
+
+    // `upgrade` and `rotate-token` both refuse with deterministic partial-deploy guidance.
+    let err_up = run_rig_lifecycle_with_deployer(
+        &RigCommand::Upgrade {
+            name: "int".to_string(),
+            base_image: None,
+            build_local: false,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_fail,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_up.to_string().contains("partial deploy"));
+
+    let err_rot = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "int".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_fail,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_rot.to_string().contains("partial deploy"));
+
+    // Resume `rig deploy` once Gateway becomes ready -> zero new `wrangler deploy` calls!
+    let deployer_resume = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+    let ok = run_rig_lifecycle_with_deployer(
+        &deploy_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_resume,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.exit_code, 0);
+    assert_eq!(wrangler.state.lock().unwrap().deploy_calls.len(), 1);
+    assert!(!pending_credential_path(&dirs.state_dir, "int").exists());
+    assert!(managed_credential_path(&dirs.state_dir, "int").exists());
+    assert!(dirs.config_path.exists());
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "int")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Clean
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16. Interrupted token-rotation recovery: discard stale pending, ambiguous fail-closed, & promote
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_token_rotation_covers_discard_stale_ambiguous_and_promote_paths() {
+    let dirs = TestSandboxDirs::new("rot-wal-paths");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let cred_path = managed_credential_path(&dirs.state_dir, "rot2");
+    fs::create_dir_all(cred_path.parent().unwrap()).unwrap();
+    let initial_tok = "1111111111111111111111111111111111111111111111111111111111111111";
+    fs::write(&cred_path, format!("{initial_tok}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let rig = RigConfig {
+        name: "rot2".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://offrig-gw-rot2.acct.workers.dev".to_string(),
+            token: Some(SecretSource::File {
+                path: cred_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+
+    let state = ManagedGatewayState {
+        schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        rig_name: "rot2".to_string(),
+        provider: "cloudflare".to_string(),
+        account_id: acct.to_string(),
+        account_name: None,
+        worker_name: "offrig-gw-rot2".to_string(),
+        url: "https://offrig-gw-rot2.acct.workers.dev".to_string(),
+        workers_dev: true,
+        custom_domain: None,
+        route: None,
+        container_app_name: "offrig-gw-rot2-sandboxdo".to_string(),
+        container_app_id: Some("app-rot2".to_string()),
+        deployed_offrig_version: "0.9.0".to_string(),
+        worker_version_id: Some("v1".to_string()),
+        gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
+        gateway_worker_digest: offrig::deploy::cloudflare::bundle::GATEWAY_WORKER_DIGEST
+            .to_string(),
+        gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+        image_ref: None,
+        image_source: ImageSourceKind::OciMirror,
+        token_managed: true,
+        managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    // (a) `secret_put` fails -> WAL checkpoints `RotatingToken` + keeps `.token.pending`.
+    let fail_wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    fail_wrangler.state.lock().unwrap().secret_put_error = Some("transient API 503".into());
+    let fail_deployer = CloudflareGatewayDeployer::with_components(
+        fail_wrangler,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let rotate_cmd = RigCommand::RotateToken {
+        name: "rot2".to_string(),
+        token_env: None,
+        token_file: None,
+        no_wait: true,
+        non_interactive: true,
+        json: true,
+    };
+    let mut sink = NullProgressSink;
+    let err_put = run_rig_lifecycle_with_deployer(
+        &rotate_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &fail_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_put.exit_code(), 125);
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "rot2")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::RotatingToken
+    );
+    let pending_path = pending_credential_path(&dirs.state_dir, "rot2");
+    assert!(pending_path.exists());
+    let stale_pending_tok = fs::read_to_string(&pending_path)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Diagnostics & `rig upgrade` both report the pending rotation cleanly.
+    let doc_warn = diagnose_managed_gateway(&dirs.state_dir, &rig, None).unwrap();
+    assert_eq!(doc_warn.status, DoctorCheckStatus::Warn);
+    assert!(
+        doc_warn
+            .hint
+            .unwrap()
+            .contains("offrig rig rotate-token rot2")
+    );
+    let err_up = run_rig_lifecycle_with_deployer(
+        &RigCommand::Upgrade {
+            name: "rot2".to_string(),
+            base_image: None,
+            build_local: false,
+            force: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &fail_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_up.to_string().contains("offrig rig rotate-token rot2"));
+
+    // (b) Ambiguous dual-token probe (network/TLS outage) fails closed & preserves `.pending`.
+    let ambig_prober = FakeGatewayProber::default();
+    ambig_prober
+        .outcomes
+        .lock()
+        .unwrap()
+        .push_back(GatewayProbeOutcome::NetworkOrTls("connection reset".into()));
+    let ambig_deployer = CloudflareGatewayDeployer::with_components(
+        FakeWranglerRunner::authenticated(acct, "Main"),
+        FakeOciMirror::default(),
+        ambig_prober,
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let err_ambig = run_rig_lifecycle_with_deployer(
+        &rotate_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &ambig_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_ambig.exit_code(), 125);
+    assert!(err_ambig.to_string().contains("ambiguous"));
+    assert!(pending_path.exists());
+
+    // (c) Discard path: live token still active (`200`), stale `.pending` rejected (`401`) ->
+    //     discards stale `.pending`, issues fresh `secret_put`, promotes new token, commits `Active`!
+    let discard_wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let discard_prober = FakeGatewayProber::default();
+    let live_expected = initial_tok.to_string();
+    *discard_prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
+        if tok == live_expected {
+            GatewayProbeOutcome::Ready {
+                gateway_version: Some("1".to_string()),
+                image_digest: None,
+            }
+        } else {
+            GatewayProbeOutcome::Unauthorized
+        }
+    }));
+    let discard_deployer = CloudflareGatewayDeployer::with_components(
+        discard_wrangler.clone(),
+        FakeOciMirror::default(),
+        discard_prober,
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let discard_out = run_rig_lifecycle_with_deployer(
+        &rotate_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &discard_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let discard_json: serde_json::Value = serde_json::from_str(&discard_out.output).unwrap();
+    assert_eq!(discard_json["recovered_pending"], false);
+    assert_eq!(discard_wrangler.state.lock().unwrap().secret_puts.len(), 1);
+    assert!(!pending_path.exists());
+    let rotated_tok = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_ne!(rotated_tok, initial_tok);
+    assert_ne!(rotated_tok, stale_pending_tok);
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "rot2")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Active
+    );
+
+    // (d) Promote path from explicit `RotatingToken` WAL checkpoint:
+    //     pending token active (`200`), live rejected (`401`) -> promotes with 0 `secret_put` calls!
+    let promoted_tok = "9999999999999999999999999999999999999999999999999999999999999999";
+    fs::write(&pending_path, format!("{promoted_tok}\n")).unwrap();
+    let mut mid_state = load_gateway_state(&dirs.state_dir, "rot2")
+        .unwrap()
+        .unwrap();
+    mid_state.lifecycle_phase = ManagedGatewayLifecyclePhase::RotatingToken;
+    save_gateway_state(&dirs.state_dir, &mid_state).unwrap();
+
+    let promote_wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let promote_prober = FakeGatewayProber::default();
+    let expected_promote = promoted_tok.to_string();
+    *promote_prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
+        if tok == expected_promote {
+            GatewayProbeOutcome::Ready {
+                gateway_version: Some("1".to_string()),
+                image_digest: None,
+            }
+        } else {
+            GatewayProbeOutcome::Unauthorized
+        }
+    }));
+    let promote_deployer = CloudflareGatewayDeployer::with_components(
+        promote_wrangler.clone(),
+        FakeOciMirror::default(),
+        promote_prober,
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let promote_out = run_rig_lifecycle_with_deployer(
+        &rotate_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &promote_deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let promote_json: serde_json::Value = serde_json::from_str(&promote_out.output).unwrap();
+    assert_eq!(promote_json["recovered_pending"], true);
+    assert!(
+        promote_wrangler
+            .state
+            .lock()
+            .unwrap()
+            .secret_puts
+            .is_empty()
+    );
+    assert!(!pending_path.exists());
+    assert_eq!(fs::read_to_string(&cred_path).unwrap().trim(), promoted_tok);
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "rot2")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Active
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 17. Resumed two-phase destroy: blocks deploy/upgrade/rotate-token, skips Guard 4 & Phase 1
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn partial_destroy_wal_blocks_other_lifecycle_verbs_and_resumes_phase2_without_force() {
+    let dirs = TestSandboxDirs::new("destroy-wal");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let cred_path = managed_credential_path(&dirs.state_dir, "half");
+    fs::create_dir_all(cred_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cred_path,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n",
+    )
+    .unwrap();
+
+    let rig = RigConfig {
+        name: "half".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://offrig-gw-half.acct.workers.dev".to_string(),
+            token: Some(SecretSource::File {
+                path: cred_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+
+    let state = ManagedGatewayState {
+        schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        rig_name: "half".to_string(),
+        provider: "cloudflare".to_string(),
+        account_id: acct.to_string(),
+        account_name: None,
+        worker_name: "offrig-gw-half".to_string(),
+        url: "https://offrig-gw-half.acct.workers.dev".to_string(),
+        workers_dev: true,
+        custom_domain: None,
+        route: None,
+        container_app_name: "offrig-gw-half-sandboxdo".to_string(),
+        container_app_id: Some("app-half-1".to_string()),
+        deployed_offrig_version: "0.9.0".to_string(),
+        worker_version_id: Some("v1".to_string()),
+        gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
+        gateway_worker_digest: offrig::deploy::cloudflare::bundle::GATEWAY_WORKER_DIGEST
+            .to_string(),
+        gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+        image_ref: None,
+        image_source: ImageSourceKind::OciMirror,
+        token_managed: true,
+        managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
+        lifecycle_phase: ManagedGatewayLifecyclePhase::Active,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wrangler.state.lock().unwrap();
+        st.containers_delete_results
+            .push_back(Err("503 container API unavailable".into()));
+        st.containers_delete_results.push_back(Ok(true));
+    }
+    let prober = FakeGatewayProber::always_ready(None);
+    let deployer = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        prober.clone(),
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let mut sink = NullProgressSink;
+
+    let destroy_cmd = RigCommand::Destroy {
+        name: "half".to_string(),
+        container_app_id: None,
+        yes: true,
+        force: false,
+        non_interactive: true,
+        json: true,
+    };
+
+    // First attempt deletes Worker, checkpoints `DestroyPendingContainer`, then fails in Phase 2.
+    let err_p2 = run_rig_lifecycle_with_deployer(
+        &destroy_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_p2.exit_code(), 125);
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "half")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::PartialDestroy {
+            container_app_id: Some("app-half-1".to_string()),
+        }
+    );
+
+    // While in `PartialDestroy`, `deploy` (even `--force`), `upgrade`, and `rotate-token` refuse!
+    let err_deploy = run_rig_lifecycle_with_deployer(
+        &RigCommand::Deploy {
+            name: "half".to_string(),
+            provider: RigProviderArg::Cloudflare,
+            default: false,
+            worker_name: None,
+            account_id: None,
+            custom_domain: None,
+            route: None,
+            token_env: None,
+            token_file: None,
+            cf_access_client_id_env: None,
+            cf_access_client_id_file: None,
+            cf_access_client_secret_env: None,
+            cf_access_client_secret_file: None,
+            default_disk_mib: None,
+            idle_minutes: None,
+            base_image: None,
+            build_local: true,
+            force: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_deploy
+            .to_string()
+            .contains("offrig rig destroy half --yes")
+    );
+
+    let err_up = run_rig_lifecycle_with_deployer(
+        &RigCommand::Upgrade {
+            name: "half".to_string(),
+            base_image: None,
+            build_local: false,
+            force: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_up.to_string().contains("offrig rig destroy half --yes"));
+
+    let err_rot = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "half".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_rot
+            .to_string()
+            .contains("offrig rig destroy half --yes")
+    );
+
+    // Even when the deleted Worker is unreachable (list_sandboxes errors), resuming `destroy --yes`
+    // WITHOUT `--force` skips Guard 4 & Phase 1 and finishes Phase 2 + local cleanup cleanly!
+    *prober.sandboxes.lock().unwrap() = Err("404 worker already deleted".into());
+    let done = run_rig_lifecycle_with_deployer(
+        &destroy_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let done_json: serde_json::Value = serde_json::from_str(&done.output).unwrap();
+    assert_eq!(done_json["worker_deleted"], true);
+    assert_eq!(done_json["container_app_deleted"], true);
+    assert_eq!(done_json["config_removed"], true);
+    assert_eq!(done_json["credential_removed"], true);
+    assert_eq!(done_json["state_removed"], true);
+    assert_eq!(wrangler.state.lock().unwrap().delete_worker_calls.len(), 1);
+    assert_eq!(
+        wrangler.state.lock().unwrap().containers_delete_calls.len(),
+        2
+    );
+    assert!(!cred_path.exists());
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "half")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Absent
+    );
 }
