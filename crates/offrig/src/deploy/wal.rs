@@ -216,23 +216,24 @@ impl ManagedGatewayWalSnapshot {
             ManagedGatewayLifecyclePhase::Deploying => ManagedGatewayRecoveryState::PartialDeploy {
                 reason: PartialDeployReason::InterruptedDeploy,
             },
-            ManagedGatewayLifecyclePhase::RotatingToken => {
-                ManagedGatewayRecoveryState::PendingTokenRotation {
-                    has_pending_file: self.has_pending_token,
-                }
-            }
-            ManagedGatewayLifecyclePhase::Active
+            ManagedGatewayLifecyclePhase::RotatingToken
+            | ManagedGatewayLifecyclePhase::Active
             | ManagedGatewayLifecyclePhase::TlsPendingProvisioned => {
+                if self.rig_config.is_missing() {
+                    return ManagedGatewayRecoveryState::PartialDeploy {
+                        reason: PartialDeployReason::MissingRigConfig,
+                    };
+                }
+                if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken {
+                    return ManagedGatewayRecoveryState::PendingTokenRotation {
+                        has_pending_file: self.has_pending_token,
+                    };
+                }
                 // Backwards compatibility: an existing `.token.pending` file written alongside
                 // an Active/TlsPendingProvisioned state file indicates an interrupted rotation.
                 if self.has_pending_token {
                     return ManagedGatewayRecoveryState::PendingTokenRotation {
                         has_pending_file: true,
-                    };
-                }
-                if self.rig_config.is_missing() {
-                    return ManagedGatewayRecoveryState::PartialDeploy {
-                        reason: PartialDeployReason::MissingRigConfig,
                     };
                 }
                 if state.token_managed && !self.has_live_token {
@@ -289,7 +290,7 @@ pub fn inspect_gateway_wal_with_config(
     let state = load_gateway_state(state_dir, rig_name)?;
     let live_token_path = state
         .as_ref()
-        .and_then(|s| s.managed_token_path.as_deref().map(PathBuf::from))
+        .map(|s| s.live_credential_path(state_dir))
         .unwrap_or_else(|| managed_credential_path(state_dir, rig_name));
     let has_live_token = live_token_path.exists();
     let has_pending_token = pending_token_path.exists();

@@ -20,7 +20,8 @@ use offrig::config::{ResolvedConfig, RigConfig, RigProviderConfig, SecretSource}
 use offrig::deploy::cloudflare::bundle::{GATEWAY_BUNDLE_DIGEST, GATEWAY_DOCKERFILE_DIGEST};
 use offrig::deploy::cloudflare::oci_mirror::{OciMirror, ReqwestOciMirror};
 use offrig::deploy::cloudflare::probe::{
-    ActiveSandboxSummary, GatewayProbeOutcome, GatewayProber, ReqwestGatewayProber,
+    ActiveSandboxSummary, GatewayProbeOutcome, GatewayProber, PendingTokenResolution,
+    ReqwestGatewayProber, classify_pending_token_probes,
 };
 use offrig::deploy::cloudflare::wrangler::{
     ProcessWranglerRunner, RegistryCredentials, WorkerCollisionStatus, WranglerAccount,
@@ -30,10 +31,9 @@ use offrig::deploy::cloudflare::{CloudflareDeployTimings, CloudflareGatewayDeplo
 use offrig::deploy::fake::{FakeGatewayProber, FakeOciMirror, FakePrompt, FakeWranglerRunner};
 use offrig::deploy::{
     ImageSourceKind, MANAGED_GATEWAY_STATE_SCHEMA_VERSION, ManagedGatewayLifecyclePhase,
-    ManagedGatewayRecoveryState, ManagedGatewayState, PartialDeployReason, PendingTokenResolution,
-    classify_pending_token_probes, diagnose_managed_gateway, inspect_gateway_wal,
-    inspect_managed_gateway_status, load_gateway_state, managed_credential_path,
-    pending_credential_path, save_gateway_state,
+    ManagedGatewayRecoveryState, ManagedGatewayState, PartialDeployReason,
+    diagnose_managed_gateway, inspect_gateway_wal, inspect_managed_gateway_status,
+    load_gateway_state, managed_credential_path, pending_credential_path, save_gateway_state,
 };
 use offrig::error::OffrigError;
 use offrig::progress::{NullProgressSink, ProgressEvent, ProgressPhase, ProgressSink};
@@ -4016,5 +4016,164 @@ async fn wal_edge_cases_post_tls_401_force_external_scrub_and_rotation_reconcili
             .unwrap()
             .lifecycle_phase,
         ManagedGatewayLifecyclePhase::TlsPendingProvisioned
+    );
+
+    // (e) Crash during external-token commit (config.toml already points to new external token AND
+    //     `.token.pending` still holds that identical new token): recovers cleanly instead of deadlocking!
+    let pending_same = pending_credential_path(&dirs.state_dir, "authfail");
+    fs::write(
+        &pending_same,
+        "8888888888888888888888888888888888888888888888888888888888888888\n",
+    )
+    .unwrap();
+    let mut same_state = load_gateway_state(&dirs.state_dir, "authfail")
+        .unwrap()
+        .unwrap();
+    same_state.lifecycle_phase = ManagedGatewayLifecyclePhase::RotatingToken;
+    save_gateway_state(&dirs.state_dir, &same_state).unwrap();
+    let w_same = FakeWranglerRunner::authenticated(acct, "Main");
+    let d_same = CloudflareGatewayDeployer::with_components(
+        w_same.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let same_out = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "authfail".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &d_same,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let same_json: serde_json::Value = serde_json::from_str(&same_out.output).unwrap();
+    assert_eq!(same_json["recovered_pending"], true);
+    assert!(w_same.state.lock().unwrap().secret_puts.is_empty());
+    assert!(!pending_same.exists());
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "authfail")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Active
+    );
+
+    // (f) Orphaned `.token.pending` on a configured Rig surfaces in `inspect_managed_gateway_status`
+    //     and still fails fast in `deploy` without `--force`.
+    let orphan_rig = RigConfig {
+        name: "orph".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://offrig-gw-orph.acct.workers.dev".to_string(),
+            token: Some(SecretSource::File {
+                path: next_tok_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &orphan_rig, false, true).unwrap();
+    let orphan_pending = pending_credential_path(&dirs.state_dir, "orph");
+    fs::write(
+        &orphan_pending,
+        "9999999999999999999999999999999999999999999999999999999999999999\n",
+    )
+    .unwrap();
+    let orphan_status = inspect_managed_gateway_status(&dirs.state_dir, "orph").unwrap();
+    assert_eq!(
+        orphan_status.recovery_state,
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::OrphanedPendingToken,
+        }
+    );
+    let err_orphan_deploy = run_rig_lifecycle_with_deployer(
+        &RigCommand::Deploy {
+            name: "orph".to_string(),
+            provider: RigProviderArg::Cloudflare,
+            default: false,
+            worker_name: None,
+            account_id: None,
+            custom_domain: None,
+            route: None,
+            token_env: None,
+            token_file: None,
+            cf_access_client_id_env: None,
+            cf_access_client_id_file: None,
+            cf_access_client_secret_env: None,
+            cf_access_client_secret_file: None,
+            default_disk_mib: None,
+            idle_minutes: None,
+            base_image: None,
+            build_local: true,
+            force: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &d_same,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_orphan_deploy.to_string().contains("already exists"));
+    assert!(w_same.state.lock().unwrap().deploy_calls.is_empty());
+
+    // (g) `RotatingToken` with missing `[rigs.<name>]` classifies as `PartialDeploy(MissingRigConfig)`
+    //     so `rig doctor <name> --json` fails (exit 125) with actionable recovery guidance!
+    let mut rm_rot_state = load_gateway_state(&dirs.state_dir, "authfail")
+        .unwrap()
+        .unwrap();
+    rm_rot_state.rig_name = "rmrot".to_string();
+    rm_rot_state.lifecycle_phase = ManagedGatewayLifecyclePhase::RotatingToken;
+    save_gateway_state(&dirs.state_dir, &rm_rot_state).unwrap();
+    let rmrot_wal = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "rmrot").unwrap();
+    assert_eq!(
+        rmrot_wal.recovery_state(),
+        ManagedGatewayRecoveryState::PartialDeploy {
+            reason: PartialDeployReason::MissingRigConfig,
+        }
+    );
+    let rmrot_doc = run_rig_with_state_dir(
+        &RigCommand::Doctor {
+            name: Some("rmrot".to_string()),
+            json: true,
+        },
+        &dirs.config_path,
+        &offrig::provider::ProviderRuntimeEnv::with_docker_host(None),
+        "ssh",
+        false,
+        Some(&dirs.state_dir),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rmrot_doc.exit_code, 125);
+    let rmrot_json: serde_json::Value = serde_json::from_str(&rmrot_doc.output).unwrap();
+    let rmrot_check = rmrot_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "managed_gateway")
+        .unwrap();
+    assert_eq!(rmrot_check["status"], "fail");
+    assert!(
+        rmrot_check["hint"]
+            .as_str()
+            .unwrap()
+            .contains("offrig rig destroy rmrot --yes")
     );
 }

@@ -5,10 +5,6 @@ pub mod cloudflare;
 pub mod fake;
 pub mod wal;
 
-pub use cloudflare::probe::{
-    GatewayReadinessOutcome, PendingTokenResolution, classify_pending_token_probes,
-    describe_probe_outcome,
-};
 pub use wal::{
     ManagedGatewayLifecyclePhase, ManagedGatewayRecoveryState, ManagedGatewayWalSnapshot,
     PartialDeployReason, WalRigConfigState, discover_managed_gateway_rigs, inspect_gateway_wal,
@@ -405,6 +401,14 @@ impl From<ManagedGatewayStateWire> for ManagedGatewayState {
 }
 
 impl ManagedGatewayState {
+    /// Resolve the live managed credential file path for this Gateway.
+    pub fn live_credential_path(&self, state_dir: &Path) -> PathBuf {
+        self.managed_token_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| managed_credential_path(state_dir, &self.rig_name))
+    }
+
     /// Format the local-removal warning emitted by `offrig rig rm <rig>` when managed
     /// Gateway state remains persisted on disk.
     pub fn format_rm_warning(&self, rig_name: &str) -> String {
@@ -430,6 +434,8 @@ impl ManagedGatewayState {
 /// Managed Gateway drift and WAL recovery summary surfaced by `offrig rig status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ManagedGatewayStatus {
+    #[serde(skip)]
+    pub provider: String,
     pub worker_name: String,
     pub account_id: String,
     pub deployed_bundle_digest: String,
@@ -455,6 +461,11 @@ impl ManagedGatewayStatus {
         if self.dockerfile_drifted {
             drift_flags.push("Container image outdated");
         }
+        let provider = if self.provider.is_empty() {
+            "cloudflare"
+        } else {
+            self.provider.as_str()
+        };
 
         match &self.recovery_state {
             ManagedGatewayRecoveryState::PartialDestroy { .. } => format!(
@@ -478,19 +489,23 @@ impl ManagedGatewayStatus {
                 };
                 let hint = self
                     .recovery_state
-                    .recovery_hint(rig_name, "cloudflare")
+                    .recovery_hint(rig_name, provider)
                     .unwrap_or_default();
-                format!(
-                    "Gateway:     managed (cloudflare_worker={}, {summary}; {hint})\n",
-                    self.worker_name
-                )
+                if self.worker_name.is_empty() {
+                    format!("Gateway:     managed ({summary}; {hint})\n")
+                } else {
+                    format!(
+                        "Gateway:     managed (cloudflare_worker={}, {summary}; {hint})\n",
+                        self.worker_name
+                    )
+                }
             }
             ManagedGatewayRecoveryState::TlsPendingProvisioned { .. } => {
                 let mut flags = vec!["TLS provisioning pending"];
                 flags.extend(drift_flags);
                 let hint = self
                     .recovery_state
-                    .recovery_hint(rig_name, "cloudflare")
+                    .recovery_hint(rig_name, provider)
                     .unwrap_or_default();
                 format!(
                     "Gateway:     managed (cloudflare_worker={}, {}; {hint})\n",
@@ -523,6 +538,17 @@ impl ManagedGatewayStatus {
             }
         }
     }
+}
+
+/// Consolidated diagnostic snapshot for an unconfigured Rig that still has managed
+/// Gateway WAL files on disk, keeping provider identity and WAL reads behind `deploy`.
+#[derive(Debug, Clone)]
+pub struct UnconfiguredManagedGatewayDiagnostics {
+    pub provider: String,
+    pub endpoint: String,
+    pub managed_gateway: Option<ManagedGatewayStatus>,
+    pub doctor_check: crate::commands::rig::DoctorCheck,
+    pub status_error: String,
 }
 
 /// Resolve the XDG state root for managed **Gateway** metadata, credentials, and temp dirs:
@@ -997,7 +1023,26 @@ pub fn inspect_managed_gateway_status_for_wal(
     wal: &ManagedGatewayWalSnapshot,
 ) -> Option<ManagedGatewayStatus> {
     let recovery_state = wal.recovery_state();
-    let state = wal.state.as_ref()?;
+    let Some(state) = wal.state.as_ref() else {
+        return match recovery_state {
+            ManagedGatewayRecoveryState::PartialDeploy {
+                reason: PartialDeployReason::OrphanedPendingToken,
+            } => Some(ManagedGatewayStatus {
+                provider: wal.provider_name().to_string(),
+                worker_name: String::new(),
+                account_id: String::new(),
+                deployed_bundle_digest: String::new(),
+                expected_bundle_digest: cloudflare::bundle::GATEWAY_BUNDLE_DIGEST.to_string(),
+                worker_drifted: false,
+                dockerfile_drifted: false,
+                lifecycle_phase: ManagedGatewayLifecyclePhase::Deploying,
+                recovery_state,
+                pending_token_rotation: false,
+                worker_deleted: false,
+            }),
+            _ => None,
+        };
+    };
     let pending_token_rotation = matches!(
         recovery_state,
         ManagedGatewayRecoveryState::PendingTokenRotation { .. }
@@ -1007,6 +1052,7 @@ pub fn inspect_managed_gateway_status_for_wal(
         ManagedGatewayRecoveryState::PartialDestroy { .. }
     );
     Some(ManagedGatewayStatus {
+        provider: state.provider.clone(),
         worker_name: state.worker_name.clone(),
         account_id: state.account_id.clone(),
         deployed_bundle_digest: state.gateway_bundle_digest.clone(),
@@ -1037,15 +1083,63 @@ pub fn diagnose_managed_gateway(
     )
 }
 
-/// Evaluate read-only `managed_gateway` diagnostics for an **unconfigured** Rig name whose
-/// managed Gateway WAL files exist on disk (e.g. `InterruptedDeploy`, `OrphanedPendingToken`,
-/// `MissingRigConfig`, or `PartialDestroy` after `offrig rig rm`).
+/// Inspect an **unconfigured** Rig name once and return all diagnostic metadata needed by
+/// `offrig rig status`, `offrig rig doctor`, and `offrig doctor`.
 /// Returns `None` when no managed Gateway WAL artifacts exist (`Absent`).
-pub fn diagnose_unconfigured_managed_gateway(
+pub fn inspect_unconfigured_managed_gateway(
     state_dir: &Path,
     rig_name: &str,
-) -> Option<crate::commands::rig::DoctorCheck> {
-    diagnose_managed_gateway_inner(state_dir, rig_name, WalRigConfigState::Missing, None)
+) -> Option<UnconfiguredManagedGatewayDiagnostics> {
+    use crate::commands::rig::{DoctorCheck, DoctorCheckStatus};
+
+    let state_path = gateway_state_path(state_dir, rig_name);
+    let wal = match inspect_gateway_wal_with_config(state_dir, WalRigConfigState::Missing, rig_name)
+    {
+        Ok(w) => w,
+        Err(err) => {
+            let detail = err.to_string();
+            let hint = format!(
+                "Inspect `{}` or redeploy with `offrig rig deploy {rig_name} --provider cloudflare --force`.",
+                state_path.display()
+            );
+            return Some(UnconfiguredManagedGatewayDiagnostics {
+                provider: "cloudflare".to_string(),
+                endpoint: "unconfigured".to_string(),
+                managed_gateway: None,
+                doctor_check: DoctorCheck {
+                    id: "managed_gateway".to_string(),
+                    status: DoctorCheckStatus::Fail,
+                    detail: detail.clone(),
+                    hint: Some(hint),
+                },
+                status_error: detail,
+            });
+        }
+    };
+
+    let recovery = wal.recovery_state();
+    if recovery == ManagedGatewayRecoveryState::Absent {
+        return None;
+    }
+    let provider = wal.provider_name().to_string();
+    let endpoint = wal
+        .state
+        .as_ref()
+        .map(|s| s.url.clone())
+        .unwrap_or_else(|| "unconfigured".to_string());
+    let managed_gateway = inspect_managed_gateway_status_for_wal(&wal);
+    let status_error = recovery
+        .recovery_hint(rig_name, &provider)
+        .unwrap_or_else(|| "managed Gateway is not registered in config.toml".to_string());
+    let doctor_check = diagnose_wal_snapshot(&wal, None)?;
+
+    Some(UnconfiguredManagedGatewayDiagnostics {
+        provider,
+        endpoint,
+        managed_gateway,
+        doctor_check,
+        status_error,
+    })
 }
 
 fn diagnose_managed_gateway_inner(
@@ -1071,29 +1165,41 @@ fn diagnose_managed_gateway_inner(
             });
         }
     };
+    diagnose_wal_snapshot(&wal, live_image_digest)
+}
 
+fn diagnose_wal_snapshot(
+    wal: &ManagedGatewayWalSnapshot,
+    live_image_digest: Option<&str>,
+) -> Option<crate::commands::rig::DoctorCheck> {
+    use crate::commands::rig::{DoctorCheck, DoctorCheckStatus};
+
+    let rig_name = &wal.rig_name;
     let recovery = wal.recovery_state();
-    let provider = wal.provider_name().to_string();
-    let Some(state) = wal.state else {
-        return match recovery {
-            ManagedGatewayRecoveryState::Absent => None,
+    let provider = wal.provider_name();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+
+    let state = match (&recovery, wal.state.as_ref()) {
+        (ManagedGatewayRecoveryState::Absent, _) => return None,
+        (
             ManagedGatewayRecoveryState::PartialDeploy {
                 reason: PartialDeployReason::OrphanedPendingToken,
-            } => Some(DoctorCheck {
+            },
+            _,
+        ) => {
+            return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
                 detail: format!(
                     "orphaned pending credential `{}` exists without managed Gateway metadata",
                     wal.pending_token_path.display()
                 ),
-                hint: recovery.recovery_hint(rig_name, &provider),
-            }),
-            _ => None,
-        };
-    };
-
-    match &recovery {
-        ManagedGatewayRecoveryState::PartialDestroy { .. } => {
+                hint: recovery.recovery_hint(rig_name, provider),
+            });
+        }
+        (ManagedGatewayRecoveryState::PartialDestroy { .. }, Some(state)) => {
             return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
@@ -1101,10 +1207,10 @@ fn diagnose_managed_gateway_inner(
                     "managed Cloudflare Gateway `{}` is half-destroyed (Cloudflare Worker deleted; Container application teardown incomplete)",
                     state.worker_name
                 ),
-                hint: recovery.recovery_hint(rig_name, &provider),
+                hint: recovery.recovery_hint(rig_name, provider),
             });
         }
-        ManagedGatewayRecoveryState::PartialDeploy { reason } => {
+        (ManagedGatewayRecoveryState::PartialDeploy { reason }, Some(state)) => {
             let detail = match reason {
                 PartialDeployReason::InterruptedDeploy => format!(
                     "managed Cloudflare Gateway `{}` has an interrupted deploy (WAL phase `deploying`; readiness or local registration incomplete)",
@@ -1119,22 +1225,56 @@ fn diagnose_managed_gateway_inner(
                     "managed Cloudflare Gateway `{}` metadata exists without a `[rigs.{rig_name}]` config entry",
                     state.worker_name
                 ),
-                PartialDeployReason::OrphanedPendingToken => {
-                    unreachable!("OrphanedPendingToken only arises when state is None")
-                }
+                PartialDeployReason::OrphanedPendingToken => format!(
+                    "orphaned pending credential `{}` exists without managed Gateway metadata",
+                    wal.pending_token_path.display()
+                ),
             };
             return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
                 detail,
-                hint: recovery.recovery_hint(rig_name, &provider),
+                hint: recovery.recovery_hint(rig_name, provider),
             });
         }
-        ManagedGatewayRecoveryState::Absent
-        | ManagedGatewayRecoveryState::Clean
-        | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
-        | ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {}
-    }
+        (ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file }, Some(state)) => {
+            if *has_pending_file {
+                warnings.push(
+                    "interrupted token rotation pending (.token.pending present)".to_string(),
+                );
+            } else {
+                warnings.push(
+                    "interrupted token rotation recorded in WAL (`rotating_token`) without `.token.pending`"
+                        .to_string(),
+                );
+            }
+            if let Some(h) = recovery.recovery_hint(rig_name, provider) {
+                hints.push(h);
+            }
+            state
+        }
+        (ManagedGatewayRecoveryState::TlsPendingProvisioned { domain }, Some(state)) => {
+            let target = domain.as_deref().unwrap_or(&state.url);
+            if live_image_digest.is_some() {
+                warnings.push(format!(
+                    "custom-domain TLS for `{target}` is now reachable, but local state still records `tls_pending_provisioned`"
+                ));
+                hints.push(format!(
+                    "Run `offrig rig deploy {rig_name} --provider {provider}` to finalize state as active."
+                ));
+            } else {
+                warnings.push(format!(
+                    "custom-domain TLS provisioning for `{target}` is still pending (`tls_pending_provisioned`)"
+                ));
+                if let Some(h) = recovery.recovery_hint(rig_name, provider) {
+                    hints.push(h);
+                }
+            }
+            state
+        }
+        (ManagedGatewayRecoveryState::Clean, Some(state)) => state,
+        (_, None) => return None,
+    };
 
     // Check managed credential permissions (0600) if managed token file exists.
     if state.token_managed {
@@ -1157,49 +1297,6 @@ fn diagnose_managed_gateway_inner(
                 });
             }
         }
-    }
-
-    let mut warnings: Vec<String> = Vec::new();
-    let mut hints: Vec<String> = Vec::new();
-
-    match &recovery {
-        ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file } => {
-            if *has_pending_file {
-                warnings.push(
-                    "interrupted token rotation pending (.token.pending present)".to_string(),
-                );
-            } else {
-                warnings.push(
-                    "interrupted token rotation recorded in WAL (`rotating_token`) without `.token.pending`"
-                        .to_string(),
-                );
-            }
-            if let Some(h) = recovery.recovery_hint(rig_name, &provider) {
-                hints.push(h);
-            }
-        }
-        ManagedGatewayRecoveryState::TlsPendingProvisioned { domain } => {
-            let target = domain.as_deref().unwrap_or(&state.url);
-            if live_image_digest.is_some() {
-                warnings.push(format!(
-                    "custom-domain TLS for `{target}` is now reachable, but local state still records `tls_pending_provisioned`"
-                ));
-                hints.push(format!(
-                    "Run `offrig rig deploy {rig_name} --provider {provider}` to finalize state as active."
-                ));
-            } else {
-                warnings.push(format!(
-                    "custom-domain TLS provisioning for `{target}` is still pending (`tls_pending_provisioned`)"
-                ));
-                if let Some(h) = recovery.recovery_hint(rig_name, &provider) {
-                    hints.push(h);
-                }
-            }
-        }
-        ManagedGatewayRecoveryState::Clean
-        | ManagedGatewayRecoveryState::Absent
-        | ManagedGatewayRecoveryState::PartialDeploy { .. }
-        | ManagedGatewayRecoveryState::PartialDestroy { .. } => {}
     }
 
     let worker_drifted = state.gateway_worker_digest != cloudflare::bundle::GATEWAY_WORKER_DIGEST;

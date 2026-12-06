@@ -17,8 +17,7 @@ use crate::config::{ResolvedConfig, RigConfig};
 use crate::daemon::client::query_daemon_status;
 use crate::daemon::{DaemonConfig, is_pid_lock_held};
 use crate::deploy::{
-    diagnose_unconfigured_managed_gateway, discover_managed_gateway_rigs,
-    resolve_state_dir_with_env,
+    discover_managed_gateway_rigs, inspect_unconfigured_managed_gateway, resolve_state_dir_with_env,
 };
 use crate::error::OffrigError;
 use crate::provider::sidecar::{
@@ -94,7 +93,7 @@ where
     {
         let has_managed_wal = state_dir
             .as_deref()
-            .and_then(|dir| diagnose_unconfigured_managed_gateway(dir, target_rig))
+            .and_then(|dir| inspect_unconfigured_managed_gateway(dir, target_rig))
             .is_some();
         if !has_managed_wal {
             return Err(err);
@@ -151,26 +150,21 @@ where
             && cfg.resolve_rig(target_rig).is_err()
         {
             if let Some(dir) = state_dir.as_deref()
-                && let Some(check) = diagnose_unconfigured_managed_gateway(dir, target_rig)
+                && let Some(report) = diagnose_unconfigured_managed_gateway_rig(target_rig, dir)
             {
-                rigs.push(diagnose_unconfigured_managed_gateway_rig(
-                    target_rig, dir, check,
-                ));
+                rigs.push(report);
             }
         } else {
             let (selected, dangling_default) = select_rigs_for_doctor(cfg, args)?;
-            let configured_names: std::collections::HashSet<String> =
+            let mut reported_names: std::collections::HashSet<String> =
                 selected.iter().map(|r| r.name.clone()).collect();
             if let Some(dangling) = dangling_default {
-                if let Some(dir) = state_dir.as_deref()
-                    && let Some(check) = diagnose_unconfigured_managed_gateway(dir, &dangling)
-                {
-                    rigs.push(diagnose_unconfigured_managed_gateway_rig(
-                        &dangling, dir, check,
-                    ));
-                } else {
-                    rigs.push(diagnose_dangling_default_rig(&dangling));
-                }
+                reported_names.insert(dangling.clone());
+                let report = state_dir
+                    .as_deref()
+                    .and_then(|dir| diagnose_unconfigured_managed_gateway_rig(&dangling, dir))
+                    .unwrap_or_else(|| diagnose_dangling_default_rig(&dangling));
+                rigs.push(report);
             }
             for rig in selected {
                 rigs.push(
@@ -188,12 +182,11 @@ where
                 && let Some(dir) = state_dir.as_deref()
             {
                 for rig_name in discover_managed_gateway_rigs(dir) {
-                    if !configured_names.contains(&rig_name)
-                        && let Some(check) = diagnose_unconfigured_managed_gateway(dir, &rig_name)
+                    if !reported_names.contains(&rig_name)
+                        && let Some(report) =
+                            diagnose_unconfigured_managed_gateway_rig(&rig_name, dir)
                     {
-                        rigs.push(diagnose_unconfigured_managed_gateway_rig(
-                            &rig_name, dir, check,
-                        ));
+                        rigs.push(report);
                     }
                 }
             }

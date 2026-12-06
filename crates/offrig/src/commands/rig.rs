@@ -26,9 +26,8 @@ use crate::deploy::wal::load_user_config_allowing_missing;
 use crate::deploy::{
     DeployOutcome, DeployRequest, DestroyOutcome, DestroyRequest, GatewayDeployer,
     ManagedGatewayStatus, RotateTokenOutcome, RotateTokenRequest, UpgradeOutcome, UpgradeRequest,
-    WalRigConfigState, diagnose_managed_gateway, diagnose_unconfigured_managed_gateway,
-    discover_managed_gateway_rigs, inspect_gateway_wal_with_config, inspect_managed_gateway_status,
-    inspect_managed_gateway_status_for_wal, load_gateway_state, resolve_state_dir,
+    diagnose_managed_gateway, discover_managed_gateway_rigs, inspect_managed_gateway_status,
+    inspect_unconfigured_managed_gateway, load_gateway_state, resolve_state_dir,
 };
 use crate::error::OffrigError;
 use crate::progress::{ProgressSink, StderrProgressSink};
@@ -2148,48 +2147,11 @@ fn build_unconfigured_managed_gateway_status_entry(
     rig_name: &str,
     is_default: bool,
 ) -> Option<RigStatusEntry> {
-    let wal = match inspect_gateway_wal_with_config(state_dir, WalRigConfigState::Missing, rig_name)
-    {
-        Ok(w) => w,
-        Err(err) => {
-            return Some(RigStatusEntry {
-                name: rig_name.to_string(),
-                provider: "cloudflare".to_string(),
-                endpoint: "unconfigured".to_string(),
-                is_default,
-                reachable: false,
-                latency_ms: None,
-                arch: None,
-                runtime_kind: None,
-                runtime_version: None,
-                rootless: None,
-                supports_dind: None,
-                supports_host_docker: None,
-                supports_resize: None,
-                allow_host_docker: false,
-                max_cpu: None,
-                max_memory_mib: None,
-                max_disk_mib: None,
-                sandboxes: None,
-                snapshots: None,
-                managed_gateway: None,
-                error: Some(err.to_string()),
-            });
-        }
-    };
-    let recovery = wal.recovery_state();
-    let hint = recovery.recovery_hint(rig_name, wal.provider_name())?;
-    let managed_gateway = inspect_managed_gateway_status_for_wal(&wal);
-    let provider = wal.provider_name().to_string();
-    let endpoint = wal
-        .state
-        .as_ref()
-        .map(|s| s.url.clone())
-        .unwrap_or_else(|| "unconfigured".to_string());
+    let diag = inspect_unconfigured_managed_gateway(state_dir, rig_name)?;
     Some(RigStatusEntry {
         name: rig_name.to_string(),
-        provider,
-        endpoint,
+        provider: diag.provider,
+        endpoint: diag.endpoint,
         is_default,
         reachable: false,
         latency_ms: None,
@@ -2206,35 +2168,12 @@ fn build_unconfigured_managed_gateway_status_entry(
         max_disk_mib: None,
         sandboxes: None,
         snapshots: None,
-        managed_gateway,
-        error: Some(hint),
+        managed_gateway: diag.managed_gateway,
+        error: Some(diag.status_error),
     })
 }
 
-/// Build a diagnostic report for an unconfigured Rig that still has managed Gateway WAL
-/// state on disk (for example `InterruptedDeploy`, `OrphanedPendingToken`, `MissingRigConfig`,
-/// or `PartialDestroy` after `offrig rig rm`).
-pub fn diagnose_unconfigured_managed_gateway_rig(
-    rig_name: &str,
-    state_dir: &Path,
-    managed_check: DoctorCheck,
-) -> RigDoctorReport {
-    let wal = inspect_gateway_wal_with_config(state_dir, WalRigConfigState::Missing, rig_name).ok();
-    let provider = wal
-        .as_ref()
-        .map(|w| w.provider_name().to_string())
-        .unwrap_or_else(|| "cloudflare".to_string());
-    let endpoint = wal
-        .as_ref()
-        .and_then(|w| w.state.as_ref().map(|s| s.url.clone()))
-        .unwrap_or_else(|| "unconfigured".to_string());
-    let mut checks = Vec::with_capacity(11);
-    checks.push(DoctorCheck {
-        id: "config_valid".to_string(),
-        status: DoctorCheckStatus::Warn,
-        detail: format!("`[rigs.{rig_name}]` is not registered in config.toml"),
-        hint: managed_check.hint.clone(),
-    });
+fn push_skipped_unconfigured_rig_checks(checks: &mut Vec<DoctorCheck>, skip_detail: &str) {
     for id in [
         "provider_supported",
         "ssh_binary",
@@ -2249,12 +2188,38 @@ pub fn diagnose_unconfigured_managed_gateway_rig(
         checks.push(DoctorCheck {
             id: id.to_string(),
             status: DoctorCheckStatus::Warn,
-            detail: "skipped (Rig is not registered in config.toml)".to_string(),
+            detail: skip_detail.to_string(),
             hint: None,
         });
     }
-    checks.push(managed_check);
-    RigDoctorReport::from_checks(rig_name.to_string(), provider, endpoint, checks)
+}
+
+/// Build a diagnostic report for an unconfigured Rig that still has managed Gateway WAL
+/// state on disk (for example `InterruptedDeploy`, `OrphanedPendingToken`, `MissingRigConfig`,
+/// or `PartialDestroy` after `offrig rig rm`). Returns `None` when no managed WAL exists.
+pub fn diagnose_unconfigured_managed_gateway_rig(
+    rig_name: &str,
+    state_dir: &Path,
+) -> Option<RigDoctorReport> {
+    let diag = inspect_unconfigured_managed_gateway(state_dir, rig_name)?;
+    let mut checks = Vec::with_capacity(11);
+    checks.push(DoctorCheck {
+        id: "config_valid".to_string(),
+        status: DoctorCheckStatus::Warn,
+        detail: format!("`[rigs.{rig_name}]` is not registered in config.toml"),
+        hint: diag.doctor_check.hint.clone(),
+    });
+    push_skipped_unconfigured_rig_checks(
+        &mut checks,
+        "skipped (Rig is not registered in config.toml)",
+    );
+    checks.push(diag.doctor_check);
+    Some(RigDoctorReport::from_checks(
+        rig_name.to_string(),
+        diag.provider,
+        diag.endpoint,
+        checks,
+    ))
 }
 
 /// Produce the 10-check failure report for a dangling `default_rig` reference.
@@ -2268,24 +2233,7 @@ pub fn diagnose_dangling_default_rig(rig_name: &str) -> RigDoctorReport {
             "Run `offrig rig default local` or `offrig rig add {rig_name} ...`."
         )),
     });
-    for id in [
-        "provider_supported",
-        "ssh_binary",
-        "ssh_connectivity",
-        "ssh_socket_tunnel",
-        "daemon_reachable",
-        "arch_supported",
-        "worker_sidecar",
-        "docker_modes",
-        "runtime_compatibility",
-    ] {
-        checks.push(DoctorCheck {
-            id: id.to_string(),
-            status: DoctorCheckStatus::Warn,
-            detail: "skipped (default Rig is not configured)".to_string(),
-            hint: None,
-        });
-    }
+    push_skipped_unconfigured_rig_checks(&mut checks, "skipped (default Rig is not configured)");
     RigDoctorReport::from_checks(
         rig_name.to_string(),
         "unknown".to_string(),
@@ -2314,9 +2262,9 @@ async fn run_rig_doctor(
         Ok(rig) => diagnose_rig_with_state_dir(cfg, &rig, runtime_env, ssh_bin, state_dir).await?,
         Err(err) => {
             if let Some(dir) = state_dir
-                && let Some(check) = diagnose_unconfigured_managed_gateway(dir, rig_name)
+                && let Some(report) = diagnose_unconfigured_managed_gateway_rig(rig_name, dir)
             {
-                diagnose_unconfigured_managed_gateway_rig(rig_name, dir, check)
+                report
             } else if name.is_none() {
                 diagnose_dangling_default_rig(rig_name)
             } else {
