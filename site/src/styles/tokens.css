@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --font-display: "Miranda Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-sans: "Miranda Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -23,7 +24,15 @@
   --riso-coral-soft: rgba(255, 79, 56, 0.08);
   --riso-overprint: #141b52;
   --riso-chalk: #f8f9fc;
-  --riso-chalk-muted: rgba(248, 249, 252, 0.85);
+  --riso-chalk-muted: rgba(248, 249, 252, 0.86);
+
+  /* Surfaces and controls placed directly on cobalt field */
+  --riso-on-cobalt-surface: rgba(16, 19, 25, 0.30);
+  --riso-on-cobalt-border: rgba(248, 249, 252, 0.34);
+  --riso-on-cobalt-btn: rgba(248, 249, 252, 0.18);
+  --riso-on-cobalt-btn-hover: rgba(248, 249, 252, 0.28);
+  --riso-on-cobalt-hover: rgba(248, 249, 252, 0.18);
+  --riso-terminal-bg: #0a0c10;
 
   /* Strata logo registers */
   --strata-base: #1b4dff;
@@ -32,11 +41,13 @@
 
   /* Focus, caret & selection */
   --riso-focus: #1b4dff;
+  --riso-focus-on-cobalt: #f8f9fc;
   --riso-selection-bg: rgba(27, 77, 255, 0.18);
   --riso-selection-fg: #101319;
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   /* Risograph Scientific Plate — Matte Print-Black Dark Stock */
   --riso-paper: #111318;
   --riso-surface: #171b23;
@@ -57,7 +68,15 @@
   --riso-coral-soft: rgba(255, 94, 71, 0.14);
   --riso-overprint: #17245e;
   --riso-chalk: #eef2fa;
-  --riso-chalk-muted: rgba(238, 242, 250, 0.84);
+  --riso-chalk-muted: rgba(238, 242, 250, 0.86);
+
+  /* Surfaces and controls placed directly on dark cobalt field */
+  --riso-on-cobalt-surface: rgba(11, 14, 22, 0.44);
+  --riso-on-cobalt-border: rgba(238, 242, 250, 0.28);
+  --riso-on-cobalt-btn: rgba(238, 242, 250, 0.16);
+  --riso-on-cobalt-btn-hover: rgba(238, 242, 250, 0.26);
+  --riso-on-cobalt-hover: rgba(238, 242, 250, 0.16);
+  --riso-terminal-bg: #0a0c10;
 
   /* Strata logo registers */
   --strata-base: #4d7cff;
@@ -66,6 +85,7 @@
 
   /* Focus, caret & selection */
   --riso-focus: #6c94ff;
+  --riso-focus-on-cobalt: #eef2fa;
   --riso-selection-bg: rgba(108, 148, 255, 0.28);
   --riso-selection-fg: #f4f6f9;
 }
@@ -86,10 +106,7 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+  html {
+    scroll-behavior: auto;
   }
 }

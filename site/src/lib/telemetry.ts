@@ -1,5 +1,7 @@
 export type InstallMethod = "curl" | "homebrew" | "cargo" | "agent";
-export type InstallLocation = "hero" | "footer";
+export type InstallLocation = "hero" | "footer" | "quickstart" | "providers";
+export type GithubLocation = "nav" | "closing" | "footer";
+export type TraceTab = "live" | "clean" | "conflict";
 
 interface PrivacyNavigatorLike {
   globalPrivacyControl?: boolean;
@@ -22,11 +24,23 @@ interface PostHogClientLike {
   capture: (event: string, properties?: Record<string, unknown>) => void;
 }
 
+interface QueuedEvent {
+  event: string;
+  properties: Record<string, unknown>;
+}
+
 const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
 const PROD_HOSTNAME = "offrig.dev";
+const MAX_QUEUED_EVENTS = 16;
+
+export const ALLOWED_REF_RE = /^[a-z0-9-]{1,32}$/;
+const ALLOWED_PROVIDER_RE = /^[a-z0-9-]{1,24}$/;
 
 let activePostHog: PostHogClientLike | null = null;
 let initialized = false;
+let initSettled = false;
+let activeRef: string | undefined;
+const pendingEvents: QueuedEvent[] = [];
 
 function isDntValueEnabled(val: unknown): boolean {
   return val === "1" || val === "yes";
@@ -73,6 +87,67 @@ export function sanitizeUrlPathOnly(rawUrl: string): string {
   }
 }
 
+/**
+ * Extracts a short, lowercase campaign tag from `?ref=...` when it matches
+ * `/^[a-z0-9-]{1,32}$/`. Any other query parameters or non-matching values are
+ * discarded so arbitrary strings or PII are never recorded.
+ */
+export function extractAllowedRef(search: string): string | undefined {
+  if (!search) {
+    return undefined;
+  }
+  try {
+    const raw = new URLSearchParams(search).get("ref");
+    if (!raw) {
+      return undefined;
+    }
+    const normalized = raw.trim().toLowerCase();
+    return ALLOWED_REF_RE.test(normalized) ? normalized : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function captureSiteEvent(
+  event: string,
+  properties: Record<string, unknown>,
+): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const payload: Record<string, unknown> = {
+    ...properties,
+    ...(activeRef ? { ref: activeRef } : {}),
+    $current_url: `${window.location.origin}${window.location.pathname}`,
+    $geoip_disable: true,
+  };
+  if (activePostHog) {
+    try {
+      activePostHog.capture(event, payload);
+    } catch {
+      // Never interrupt interactive UX.
+    }
+    return;
+  }
+  if (!initSettled && pendingEvents.length < MAX_QUEUED_EVENTS) {
+    pendingEvents.push({ event, properties: payload });
+  }
+}
+
+export function scheduleSiteTelemetryInit(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const run = () => {
+    void initSiteTelemetry();
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(run, { timeout: 2500 });
+  } else {
+    window.setTimeout(run, 1200);
+  }
+}
+
 export async function initSiteTelemetry(): Promise<void> {
   if (initialized || typeof window === "undefined") {
     return;
@@ -95,10 +170,13 @@ export async function initSiteTelemetry(): Promise<void> {
       optedOut,
     })
   ) {
+    initSettled = true;
+    pendingEvents.length = 0;
     return;
   }
 
   initialized = true;
+  activeRef = extractAllowedRef(window.location.search);
 
   if (posthogKey) {
     try {
@@ -118,13 +196,25 @@ export async function initSiteTelemetry(): Promise<void> {
       });
       activePostHog = posthog;
       posthog.capture("$pageview", {
+        ...(activeRef ? { ref: activeRef } : {}),
         $current_url: `${window.location.origin}${window.location.pathname}`,
         $geoip_disable: true,
       });
+      for (const queued of pendingEvents.splice(0, pendingEvents.length)) {
+        posthog.capture(queued.event, {
+          ...queued.properties,
+          ...(activeRef ? { ref: activeRef } : {}),
+        });
+      }
     } catch {
+      pendingEvents.length = 0;
       // Fail silently if blocked by content blockers or network errors.
     }
+  } else {
+    pendingEvents.length = 0;
   }
+
+  initSettled = true;
 
   if (sentryDsn) {
     try {
@@ -184,17 +274,32 @@ export function trackInstallCommandCopied(
   method: InstallMethod,
   location: InstallLocation,
 ): void {
-  if (!activePostHog) {
+  captureSiteEvent("install_command_copied", { method, location });
+}
+
+export function trackInstallTabSwitched(
+  method: InstallMethod,
+  location: InstallLocation,
+): void {
+  captureSiteEvent("install_tab_switched", { method, location });
+}
+
+export function trackQuickstartClicked(location: InstallLocation): void {
+  captureSiteEvent("quickstart_clicked", { location });
+}
+
+export function trackGithubClicked(location: GithubLocation): void {
+  captureSiteEvent("github_clicked", { location });
+}
+
+export function trackProviderGuideClicked(provider: string): void {
+  const normalized = provider.trim().toLowerCase();
+  if (!ALLOWED_PROVIDER_RE.test(normalized)) {
     return;
   }
-  try {
-    activePostHog.capture("install_command_copied", {
-      method,
-      location,
-      $current_url: `${window.location.origin}${window.location.pathname}`,
-      $geoip_disable: true,
-    });
-  } catch {
-    // Never interrupt copy UX.
-  }
+  captureSiteEvent("provider_guide_clicked", { provider: normalized });
+}
+
+export function trackTraceTabSwitched(trace: TraceTab): void {
+  captureSiteEvent("trace_tab_switched", { trace });
 }
