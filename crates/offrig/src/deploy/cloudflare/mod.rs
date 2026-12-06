@@ -857,13 +857,14 @@ where
                     req.rig_name
                 )));
             }
-            ManagedGatewayRecoveryState::PendingTokenRotation { .. } if !req.force => {
+            ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
                 let hint = recovery
                     .recovery_hint(&req.rig_name, "cloudflare")
                     .unwrap_or_default();
                 return Err(OffrigError::Config(format!(
-                    "Rig `{}` has an interrupted token rotation pending; {hint} (or pass `--force` to redeploy)",
-                    req.rig_name
+                    "Rig `{}` has an interrupted token rotation pending; {hint} \
+                     (or run `offrig rig destroy {} --yes` to tear it down)",
+                    req.rig_name, req.rig_name
                 )));
             }
             ManagedGatewayRecoveryState::Clean if !req.force => {
@@ -954,10 +955,11 @@ where
             } => {
                 if wal.rig_config.is_present() && !req.force {
                     return Err(OffrigError::Config(format!(
-                        "Rig `{}` already exists in `{}` (run `offrig rig upgrade {}` or pass `--force`)",
+                        "Rig `{}` already exists in `{}` alongside an orphaned pending credential `{}` \
+                         (remove the orphaned file if this is an unmanaged Rig, or pass `--force` to replace it with a managed Gateway)",
                         req.rig_name,
                         req.config_path.display(),
-                        req.rig_name
+                        wal.pending_token_path.display()
                     )));
                 }
                 had_orphaned_pending_token = true;
@@ -973,8 +975,7 @@ where
             ManagedGatewayRecoveryState::Absent
             | ManagedGatewayRecoveryState::Clean
             | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
-            | ManagedGatewayRecoveryState::PartialDeploy { .. }
-            | ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {}
+            | ManagedGatewayRecoveryState::PartialDeploy { .. } => {}
         }
 
         // Authenticate & resolve Cloudflare account ID.
@@ -1024,6 +1025,7 @@ where
         let mut managed_token_path_str: Option<String> = None;
         let pending_path = pending_credential_path(&req.state_dir, &req.rig_name);
         let live_cred_path = managed_credential_path(&req.state_dir, &req.rig_name);
+        let had_existing_pending = pending_path.exists();
 
         let (gateway_token, token_source) = match &req.token_source {
             Some(SecretSource::Env { var }) => {
@@ -1069,6 +1071,17 @@ where
                         .await?;
                     validate_token_length(&existing)?;
                     existing
+                } else if pending_path.exists() {
+                    let existing = resolver
+                        .resolve(
+                            "GATEWAY_TOKEN",
+                            &SecretSource::File {
+                                path: pending_path.to_string_lossy().into_owned(),
+                            },
+                        )
+                        .await?;
+                    validate_token_length(&existing)?;
+                    existing
                 } else {
                     generate_gateway_token()?
                 };
@@ -1102,7 +1115,7 @@ where
         {
             Ok(v) => v,
             Err(err) => {
-                if token_managed {
+                if token_managed && !had_existing_pending {
                     scrub_and_remove_file(&pending_path);
                 }
                 let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
@@ -1121,7 +1134,7 @@ where
             match StagingDir::stage(&req.state_dir, &render_spec, Some(&gateway_token)) {
                 Ok(s) => s,
                 Err(err) => {
-                    if token_managed {
+                    if token_managed && !had_existing_pending {
                         scrub_and_remove_file(&pending_path);
                     }
                     let refs: Vec<&str> =
@@ -1149,7 +1162,7 @@ where
         let deploy_out = match deploy_out {
             Ok(o) => o,
             Err(err) => {
-                if token_managed {
+                if token_managed && !had_existing_pending {
                     scrub_and_remove_file(&pending_path);
                 }
                 let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
@@ -1619,8 +1632,10 @@ where
                 if let Some(ref v) = cf_sec_val {
                     recovery_secrets.push(v.expose().to_string());
                 }
-                // Crash right after `upsert_rig` updated config.toml to the new external token
-                // and before `.token.pending` was scrubbed: both hold the identical new token.
+                // Pending and configured live tokens are identical (either crash after `upsert_rig`
+                // updated config.toml before scrubbing `.token.pending`, or an in-place update of
+                // an external `--token-file` / `--token-env`).
+                let mut discard_and_proceed_fresh = false;
                 if pending_val.expose() == live_token.expose() {
                     let probe = self
                         .prober
@@ -1631,138 +1646,199 @@ where
                             cf_sec_val.as_ref(),
                         )
                         .await?;
-                    return match probe {
+                    match probe {
                         GatewayProbeOutcome::Ready { .. } => {
-                            finalize_already_committed_rotation(
+                            let convergence_ms = if req.no_wait {
+                                0
+                            } else {
+                                let settle_ctx = TokenSettlementContext {
+                                    rig_name: &req.rig_name,
+                                    url: &state.url,
+                                    candidate_token: &live_token,
+                                    cf_access_id: cf_id_val.as_ref(),
+                                    cf_access_secret: cf_sec_val.as_ref(),
+                                    pending_path: &pending_path,
+                                    secrets_for_redaction: &recovery_secrets,
+                                };
+                                self.settle_rotated_token_or_preserve_pending(&settle_ctx, sink)
+                                    .await?
+                            };
+                            return finalize_already_committed_rotation(
                                 req,
                                 &mut state,
                                 &rig_cfg,
                                 Some(&pending_path),
                                 &live_cred_path,
+                                !req.no_wait,
+                                convergence_ms,
                             )
-                            .await
+                            .await;
                         }
-                        other => Err(OffrigError::Config(format!(
-                            "interrupted rotation file `{}` matches the configured live token, \
-                             but Gateway probe returned {} (kept `.pending` intact; retry once \
-                             network connectivity is restored)",
-                            pending_path.display(),
-                            describe_probe_outcome(&other)
-                        ))),
-                    };
-                }
-
-                let pending_probe = self
-                    .prober
-                    .probe(
-                        &state.url,
-                        &pending_val,
-                        cf_id_val.as_ref(),
-                        cf_sec_val.as_ref(),
-                    )
-                    .await?;
-                let live_probe = self
-                    .prober
-                    .probe(
-                        &state.url,
-                        &live_token,
-                        cf_id_val.as_ref(),
-                        cf_sec_val.as_ref(),
-                    )
-                    .await?;
-
-                match classify_pending_token_probes(&pending_probe, &live_probe) {
-                    PendingTokenResolution::PromotePending => {
-                        // Validate external token-source recovery BEFORE touching `.token.pending`!
-                        let recovery_external_source = if let Some(ref explicit_src) =
-                            req.token_source
-                        {
-                            let explicit_val =
-                                resolver.resolve("GATEWAY_TOKEN", explicit_src).await?;
-                            if explicit_val.expose() != pending_val.expose() {
+                        GatewayProbeOutcome::Unauthorized => {
+                            if req.token_source.is_some() {
+                                // In-place external token rotation whose previous `secret_put` did
+                                // not take effect: discard stale `.pending` and re-upload cleanly.
+                                scrub_and_remove_file(&pending_path);
+                                if state.lifecycle_phase
+                                    == ManagedGatewayLifecyclePhase::RotatingToken
+                                {
+                                    state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+                                    state.updated_at = now_rfc3339();
+                                    save_gateway_state(&req.state_dir, &state)?;
+                                }
+                                discard_and_proceed_fresh = true;
+                            } else {
                                 return Err(OffrigError::Config(format!(
-                                    "interrupted rotation file `{}` is active on Cloudflare Gateway `{}` \
-                                         but does not match the token resolved from `{}`; keep `.pending` intact \
-                                         and re-run with the matching token source",
+                                    "interrupted rotation file `{}` matches the configured live token, \
+                                     which Cloudflare Gateway `{}` rejected with HTTP 401; re-run \
+                                     `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>` \
+                                     to push the token (or wait for propagation and retry)",
                                     pending_path.display(),
                                     state.worker_name,
-                                    explicit_src.descriptor()
+                                    req.rig_name
                                 )));
                             }
-                            Some(explicit_src.clone())
-                        } else if !state.token_managed {
+                        }
+                        other => {
                             return Err(OffrigError::Config(format!(
-                                "interrupted external token rotation file `{}` is active on Cloudflare Gateway `{}`, \
+                                "interrupted rotation file `{}` matches the configured live token, \
+                                 but Gateway probe returned {} (kept `.pending` intact; retry once \
+                                 network connectivity is restored)",
+                                pending_path.display(),
+                                describe_probe_outcome(&other)
+                            )));
+                        }
+                    }
+                }
+
+                if !discard_and_proceed_fresh {
+                    let pending_probe = self
+                        .prober
+                        .probe(
+                            &state.url,
+                            &pending_val,
+                            cf_id_val.as_ref(),
+                            cf_sec_val.as_ref(),
+                        )
+                        .await?;
+                    let live_probe = self
+                        .prober
+                        .probe(
+                            &state.url,
+                            &live_token,
+                            cf_id_val.as_ref(),
+                            cf_sec_val.as_ref(),
+                        )
+                        .await?;
+
+                    match classify_pending_token_probes(&pending_probe, &live_probe) {
+                        PendingTokenResolution::PromotePending => {
+                            // Validate external token-source recovery BEFORE touching `.token.pending`!
+                            let recovery_external_source = if let Some(ref explicit_src) =
+                                req.token_source
+                            {
+                                let explicit_val =
+                                    resolver.resolve("GATEWAY_TOKEN", explicit_src).await?;
+                                if explicit_val.expose() != pending_val.expose() {
+                                    return Err(OffrigError::Config(format!(
+                                        "interrupted rotation file `{}` is active on Cloudflare Gateway `{}` \
+                                         but does not match the token resolved from `{}`; keep `.pending` intact \
+                                         and re-run with the matching token source",
+                                        pending_path.display(),
+                                        state.worker_name,
+                                        explicit_src.descriptor()
+                                    )));
+                                }
+                                Some(explicit_src.clone())
+                            } else if !state.token_managed {
+                                return Err(OffrigError::Config(format!(
+                                    "interrupted external token rotation file `{}` is active on Cloudflare Gateway `{}`, \
                                      but no `--token-env` / `--token-file` was supplied to update `config.toml` \
                                      (kept `{}` intact; re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>`)",
-                                pending_path.display(),
-                                state.worker_name,
-                                pending_path.display(),
-                                req.rig_name
-                            )));
-                        } else {
-                            None
-                        };
-
-                        let convergence_ms = if req.no_wait {
-                            0
-                        } else {
-                            let settle_ctx = TokenSettlementContext {
-                                rig_name: &req.rig_name,
-                                url: &state.url,
-                                candidate_token: &pending_val,
-                                cf_access_id: cf_id_val.as_ref(),
-                                cf_access_secret: cf_sec_val.as_ref(),
-                                pending_path: &pending_path,
-                                secrets_for_redaction: &recovery_secrets,
+                                    pending_path.display(),
+                                    state.worker_name,
+                                    pending_path.display(),
+                                    req.rig_name
+                                )));
+                            } else {
+                                None
                             };
-                            self.settle_rotated_token_or_preserve_pending(&settle_ctx, sink)
-                                .await?
-                        };
 
-                        let token_source_desc = commit_rotated_token(
-                            req,
-                            &mut state,
-                            &rig_cfg,
-                            recovery_external_source,
-                            &pending_path,
-                            &live_cred_path,
-                            ManagedGatewayLifecyclePhase::Active,
-                        )?;
-                        if req.notify_daemon {
-                            best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
+                            let convergence_ms = if req.no_wait {
+                                0
+                            } else {
+                                let settle_ctx = TokenSettlementContext {
+                                    rig_name: &req.rig_name,
+                                    url: &state.url,
+                                    candidate_token: &pending_val,
+                                    cf_access_id: cf_id_val.as_ref(),
+                                    cf_access_secret: cf_sec_val.as_ref(),
+                                    pending_path: &pending_path,
+                                    secrets_for_redaction: &recovery_secrets,
+                                };
+                                self.settle_rotated_token_or_preserve_pending(&settle_ctx, sink)
+                                    .await?
+                            };
+
+                            let token_source_desc = commit_rotated_token(
+                                req,
+                                &mut state,
+                                &rig_cfg,
+                                recovery_external_source,
+                                &pending_path,
+                                &live_cred_path,
+                                ManagedGatewayLifecyclePhase::Active,
+                            )?;
+                            if req.notify_daemon {
+                                best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
+                            }
+                            return Ok(RotateTokenOutcome {
+                                rig: req.rig_name.clone(),
+                                provider: "cloudflare".to_string(),
+                                url: state.url,
+                                worker_name: state.worker_name,
+                                token_source: token_source_desc,
+                                recovered_pending: true,
+                                converged: !req.no_wait,
+                                convergence_ms,
+                            });
                         }
-                        return Ok(RotateTokenOutcome {
-                            rig: req.rig_name.clone(),
-                            provider: "cloudflare".to_string(),
-                            url: state.url,
-                            worker_name: state.worker_name,
-                            token_source: token_source_desc,
-                            recovered_pending: true,
-                            converged: !req.no_wait,
-                            convergence_ms,
-                        });
-                    }
-                    PendingTokenResolution::DiscardStalePending => {
-                        // Remote never switched to `.pending`; scrub stale file, clear WAL phase,
-                        // and proceed cleanly with a fresh rotation.
-                        scrub_and_remove_file(&pending_path);
-                        if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken {
-                            state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
-                            state.updated_at = now_rfc3339();
-                            save_gateway_state(&req.state_dir, &state)?;
+                        PendingTokenResolution::DiscardStalePending => {
+                            // Remote never switched to `.pending`; scrub stale file and restore `Active`.
+                            // For an external-token Rig invoked without `--token-env`/`--token-file`
+                            // (e.g. following recovery guidance), finish recovery cleanly instead of
+                            // failing later on missing token flags.
+                            if !state.token_managed && req.token_source.is_none() {
+                                return finalize_already_committed_rotation(
+                                    req,
+                                    &mut state,
+                                    &rig_cfg,
+                                    Some(&pending_path),
+                                    &live_cred_path,
+                                    true,
+                                    0,
+                                )
+                                .await;
+                            }
+                            scrub_and_remove_file(&pending_path);
+                            if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken
+                            {
+                                state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+                                state.updated_at = now_rfc3339();
+                                save_gateway_state(&req.state_dir, &state)?;
+                            }
                         }
-                    }
-                    PendingTokenResolution::Ambiguous {
-                        pending_summary,
-                        live_summary,
-                    } => {
-                        return Err(OffrigError::Config(format!(
-                            "interrupted rotation file `{}` exists and Gateway state is ambiguous \
+                        PendingTokenResolution::Ambiguous {
+                            pending_summary,
+                            live_summary,
+                        } => {
+                            return Err(OffrigError::Config(format!(
+                                "interrupted rotation file `{}` exists and Gateway state is ambiguous \
                              (pending probe: {pending_summary}; live probe: {live_summary}; \
                              kept `.pending` intact; retry once network connectivity is restored)",
-                            pending_path.display()
-                        )));
+                                pending_path.display()
+                            )));
+                        }
                     }
                 }
             } else {
@@ -1787,6 +1863,8 @@ where
                             &rig_cfg,
                             None,
                             &live_cred_path,
+                            true,
+                            0,
                         )
                         .await;
                     }
@@ -2673,6 +2751,8 @@ async fn finalize_already_committed_rotation(
     rig_cfg: &RigConfig,
     pending_path: Option<&Path>,
     live_cred_path: &Path,
+    converged: bool,
+    convergence_ms: u64,
 ) -> Result<RotateTokenOutcome, OffrigError> {
     let configured_source = match &rig_cfg.provider {
         RigProviderConfig::Cloudflare { token, .. } => token.clone(),
@@ -2710,8 +2790,8 @@ async fn finalize_already_committed_rotation(
         worker_name: state.worker_name.clone(),
         token_source: token_source_desc,
         recovered_pending: true,
-        converged: true,
-        convergence_ms: 0,
+        converged,
+        convergence_ms,
     })
 }
 

@@ -487,10 +487,17 @@ impl ManagedGatewayStatus {
                         "partial deploy (orphaned pending token)"
                     }
                 };
-                let hint = self
-                    .recovery_state
-                    .recovery_hint(rig_name, provider)
-                    .unwrap_or_default();
+                let hint = if matches!(reason, PartialDeployReason::OrphanedPendingToken)
+                    && self.worker_name.is_empty()
+                {
+                    format!(
+                        "re-run `offrig rig deploy {rig_name} --provider {provider}` (or `--force` if `{rig_name}` is already in config.toml)"
+                    )
+                } else {
+                    self.recovery_state
+                        .recovery_hint(rig_name, provider)
+                        .unwrap_or_default()
+                };
                 if self.worker_name.is_empty() {
                     format!("Gateway:     managed ({summary}; {hint})\n")
                 } else {
@@ -1189,6 +1196,15 @@ fn diagnose_wal_snapshot(
             },
             _,
         ) => {
+            let hint = if wal.rig_config.is_present() {
+                Some(format!(
+                    "Remove orphaned `{}` if `{rig_name}` is an unmanaged Rig, or run \
+                     `offrig rig deploy {rig_name} --provider {provider} --force` to replace it with a managed Gateway.",
+                    wal.pending_token_path.display()
+                ))
+            } else {
+                recovery.recovery_hint(rig_name, provider)
+            };
             return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
@@ -1196,7 +1212,7 @@ fn diagnose_wal_snapshot(
                     "orphaned pending credential `{}` exists without managed Gateway metadata",
                     wal.pending_token_path.display()
                 ),
-                hint: recovery.recovery_hint(rig_name, provider),
+                hint,
             });
         }
         (ManagedGatewayRecoveryState::PartialDestroy { .. }, Some(state)) => {
