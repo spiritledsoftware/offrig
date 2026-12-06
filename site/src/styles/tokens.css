@@ -125,8 +125,7 @@ a {
   [class*="offrig-"],
   .copy button,
   .feedback {
+    transition: none !important;
     animation: none !important;
-    transition-property: color, background-color, border-color, opacity !important;
-    transition-duration: 90ms !important;
   }
 }

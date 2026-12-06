@@ -588,6 +588,10 @@ const structuredData = {
         transform-origin: left center;
         pointer-events: none;
         opacity: 0;
+      }
+
+      .r-install-tabs[data-slider-animated="true"] .tab-ink-bar,
+      .close-install-tabs[data-slider-animated="true"] .tab-ink-bar {
         transition: transform var(--dur-state) var(--ease-print), opacity var(--dur-fast) ease;
       }
 
@@ -618,7 +622,22 @@ const structuredData = {
         padding: 0.3rem 0.05rem 0.4rem;
         cursor: pointer;
         white-space: nowrap;
+        display: inline-flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
         transition: color 140ms ease, border-color 140ms ease;
+      }
+
+      .install-tab::after,
+      .close-tab::after {
+        content: attr(data-label);
+        font-weight: 600;
+        height: 0;
+        overflow: hidden;
+        visibility: hidden;
+        pointer-events: none;
+        user-select: none;
       }
 
       .install-tab:hover {
@@ -795,9 +814,9 @@ const structuredData = {
 
       .copy-btn[data-copied="true"] .icon-check path,
       .close-copy[data-copied="true"] .icon-check path {
-        stroke-dasharray: 24;
+        stroke-dasharray: 1;
         stroke-dashoffset: 0;
-        animation: check-draw 200ms var(--ease-print) both;
+        animation: check-draw 180ms var(--ease-print) both;
       }
 
       .hero-cta-row {
@@ -1113,7 +1132,7 @@ const structuredData = {
         padding: 0.3rem 0.68rem;
         border-radius: 4px;
         cursor: pointer;
-        transition: border-color 140ms ease, color 140ms ease;
+        transition: border-color 140ms ease, color 140ms ease, transform 100ms var(--ease-print);
       }
 
       .trace-play-btn:hover {
@@ -1362,13 +1381,6 @@ const structuredData = {
           transform 100ms var(--ease-print);
       }
 
-      .copy-btn:active,
-      .close-copy:active,
-      .mini-copy-btn:active,
-      .trace-play-btn:active {
-        transform: scale(0.97);
-      }
-
       .mini-copy-btn:hover {
         background: var(--riso-cobalt-soft);
         border-color: var(--riso-cobalt);
@@ -1426,19 +1438,19 @@ const structuredData = {
         color: var(--riso-rule-strong);
       }
 
-      .strata-diagram.is-fork-draw .strata-connectors path {
-        stroke-dasharray: 280;
+      .strata-connector-base {
+        opacity: 0.34;
+      }
+
+      .strata-connector-pulse {
+        stroke: var(--riso-cobalt);
+        stroke-dasharray: 1;
         stroke-dashoffset: 0;
-        animation: fork-line-draw 420ms var(--ease-print) both;
       }
 
-      .strata-diagram.is-fork-draw .strata-fork {
-        animation: fork-slab-settle 280ms var(--ease-print) both;
+      .strata-diagram.is-fork-draw .strata-connector-pulse {
+        animation: fork-line-draw 460ms var(--ease-print) both;
       }
-
-      .strata-diagram.is-fork-draw .strata-fork:nth-child(1) { animation-delay: 80ms; }
-      .strata-diagram.is-fork-draw .strata-fork:nth-child(2) { animation-delay: 140ms; }
-      .strata-diagram.is-fork-draw .strata-fork:nth-child(3) { animation-delay: 200ms; }
 
       .strata-mobile-cue {
         display: none;
@@ -1653,7 +1665,7 @@ const structuredData = {
         font-weight: 600;
         color: var(--riso-ink);
         text-decoration: none;
-        padding: 0.25rem 0.1rem;
+        padding: 0.25rem 0.32rem 0.25rem 0.1rem;
       }
 
       .provider-docs:hover {
@@ -1862,7 +1874,7 @@ const structuredData = {
 
       @keyframes check-draw {
         from {
-          stroke-dashoffset: 24;
+          stroke-dashoffset: 0.72;
         }
         to {
           stroke-dashoffset: 0;
@@ -1871,21 +1883,10 @@ const structuredData = {
 
       @keyframes fork-line-draw {
         from {
-          stroke-dashoffset: 280;
+          stroke-dashoffset: 1;
         }
         to {
           stroke-dashoffset: 0;
-        }
-      }
-
-      @keyframes fork-slab-settle {
-        from {
-          opacity: 0.75;
-          transform: translate3d(0, 5px, 0);
-        }
-        to {
-          opacity: 1;
-          transform: translate3d(0, 0, 0);
         }
       }
 
@@ -1915,8 +1916,7 @@ const structuredData = {
         .r-hero-diagram :global(picture),
         .r-hero-diagram :global(img.is-swapping),
         .diag-lbl,
-        .strata-diagram.is-fork-draw .strata-connectors path,
-        .strata-diagram.is-fork-draw .strata-fork,
+        .strata-diagram.is-fork-draw .strata-connector-pulse,
         .faq-item[open] .faq-answer,
         .is-panel-settling,
         .theme-toggle.is-toggled svg,
@@ -2016,6 +2016,10 @@ const structuredData = {
         padding: 0.3rem 0.05rem 0.38rem;
         cursor: pointer;
         white-space: nowrap;
+        display: inline-flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
       }
 
       .close-tab:hover {
@@ -2113,7 +2117,11 @@ const structuredData = {
         font-weight: 600;
         cursor: pointer;
         flex-shrink: 0;
-        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+        transition:
+          background-color 140ms ease,
+          border-color 140ms ease,
+          color 140ms ease,
+          transform 100ms var(--ease-print);
       }
 
       .close-copy:hover {
@@ -2499,8 +2507,6 @@ const structuredData = {
           color: var(--riso-ink-muted);
         }
       }
-
-      /* Motion suppression handled cleanly in shared tokens.css */
     </style>
   </head>
   <body>
@@ -2573,6 +2579,7 @@ const structuredData = {
                       data-method={m.id}
                       data-mode={m.mode}
                       data-copy={m.copy}
+                      data-label={m.label}
                     >{m.label}</button>
                   ))}
                   <span class="tab-ink-bar" aria-hidden="true"></span>
@@ -2613,7 +2620,7 @@ const structuredData = {
                       <path d="M6 7H4.8A1.3 1.3 0 0 0 3.5 8.3v8.4A1.3 1.3 0 0 0 4.8 18h7.4a1.3 1.3 0 0 0 1.3-1.3V16" />
                     </svg>
                     <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M4.5 10.5 8.2 14.2 15.5 6.5" />
+                      <path pathLength="1" d="M4.5 10.5 8.2 14.2 15.5 6.5" />
                     </svg>
                     <span class="copy-btn-label" id="copy-install-label">Copy</span>
                   </button>
@@ -2973,7 +2980,8 @@ acme-api > tail -n 1 src/lib.rs
               <div class="strata-tier" aria-hidden="true">
                 <span></span>
                 <svg class="strata-connectors" viewBox="0 0 300 20" preserveAspectRatio="none" fill="none">
-                  <path d="M50 0 V10 H250 V0 M150 0 V20" stroke="currentColor" stroke-width="1.5" />
+                  <path class="strata-connector-base" d="M50 0 V10 H250 V0 M150 0 V20" stroke="currentColor" stroke-width="1.5" />
+                  <path class="strata-connector-pulse" pathLength="1" d="M50 0 V10 H250 V0 M150 0 V20" stroke="currentColor" stroke-width="1.5" />
                 </svg>
                 <span class="strata-mobile-cue">↑ CoW fork per Worktree</span>
               </div>
@@ -3259,6 +3267,7 @@ acme-api > tail -n 1 src/lib.rs
                   data-method={m.id}
                   data-mode={m.mode}
                   data-copy={m.copy}
+                  data-label={m.label}
                 >{m.label}</button>
               ))}
               <span class="tab-ink-bar" aria-hidden="true"></span>
@@ -3289,7 +3298,7 @@ acme-api > tail -n 1 src/lib.rs
                   <path d="M6 7H4.8A1.3 1.3 0 0 0 3.5 8.3v8.4A1.3 1.3 0 0 0 4.8 18h7.4a1.3 1.3 0 0 0 1.3-1.3V16" />
                 </svg>
                 <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4.5 10.5 8.2 14.2 15.5 6.5" />
+                  <path pathLength="1" d="M4.5 10.5 8.2 14.2 15.5 6.5" />
                 </svg>
                 <span id="close-copy-label">Copy</span>
               </button>
@@ -3514,16 +3523,20 @@ acme-api > tail -n 1 src/lib.rs
       }
 
       installSwitchers.forEach((view) => {
-        const initial = view.tabs.find((t) => t.getAttribute("aria-selected") === "true") ?? view.tabs[0];
-        if (initial) {
-          positionTabInkBar(view, initial);
-          if (typeof ResizeObserver !== "undefined" && view.tablist) {
-            new ResizeObserver(() => {
-              const current =
-                view.tabs.find((t) => t.getAttribute("aria-selected") === "true") ?? view.tabs[0];
-              if (current) positionTabInkBar(view, current);
-            }).observe(view.tablist);
-          }
+        const repositionActive = () => {
+          const current =
+            view.tabs.find((t) => t.getAttribute("aria-selected") === "true") ?? view.tabs[0];
+          if (current) positionTabInkBar(view, current);
+        };
+        repositionActive();
+        window.requestAnimationFrame(() => {
+          view.tablist?.setAttribute("data-slider-animated", "true");
+        });
+        document.fonts?.ready.then(repositionActive).catch(() => {});
+        if (typeof ResizeObserver !== "undefined" && view.tablist) {
+          const ro = new ResizeObserver(repositionActive);
+          ro.observe(view.tablist);
+          view.tabs.forEach((tab) => ro.observe(tab));
         }
         wireRovingTablist(view.tabs, (tab, focusTab) => {
           const method = (tab.getAttribute("data-method") ?? "agent") as InstallMethod;
@@ -3708,7 +3721,7 @@ acme-api > tail -n 1 src/lib.rs
               }
             }
           },
-          { threshold: 0.35 },
+          { threshold: 0.12 },
         );
         strataObserver.observe(strataDiagram);
       }
@@ -3731,7 +3744,7 @@ acme-api > tail -n 1 src/lib.rs
               }
             }
           },
-          { threshold: 0.35 },
+          { threshold: 0.12 },
         );
         observer.observe(traceVideo);
       }
