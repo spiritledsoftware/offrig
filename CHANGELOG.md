@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/spiritledsoftware/offrig/compare/v0.9.0...v0.10.0) (2026-12-06)
+
+
+### Features
+
+* **site:** overhaul offrig.dev landing page for conversions, a11y, and perf ([#105](https://github.com/spiritledsoftware/offrig/issues/105)) ([a3fbb89](https://github.com/spiritledsoftware/offrig/commit/a3fbb89c591af9284595d611c567d239c14b26b0))
+
+
+### Documentation
+
+* add live terminal demo and rewrite readme for launch ([ee895d6](https://github.com/spiritledsoftware/offrig/commit/ee895d6bd7d899251d169afb8e57483a5682a618))
+
 ## [0.9.0](https://github.com/spiritledsoftware/offrig/compare/v0.8.0...v0.9.0) (2026-12-06)
 
 
