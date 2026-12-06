@@ -111,8 +111,23 @@ assert.ok(
   "Landing page must include canonical link, llms.txt alternate link, and SoftwareApplication + FAQPage JSON-LD",
 );
 assert.ok(
-  !/\bLayer\s+[012]\b/i.test(indexText) && !indexText.includes("rig=box"),
-  "Landing page must use canonical GLOSSARY.md terms (no Layer 0/1/2 or rig=box)",
+  !/\bLayer\s+[012]\b/i.test(indexText) &&
+    !indexText.includes("rig=box") &&
+    !/\bbackends?\b/i.test(indexText),
+  "Landing page must use canonical GLOSSARY.md terms (no Layer 0/1/2, rig=box, or backend)",
+);
+const bodyOnlyHtml = indexHtml
+  .replace(/<script[\s\S]*?<\/script>/gi, " ")
+  .replace(/<style[\s\S]*?<\/style>/gi, " ")
+  .replace(/<pre[\s\S]*?<\/pre>/gi, " ");
+const gluedInlineMatches = [
+  ...bodyOnlyHtml.matchAll(/[A-Za-z0-9]<(?:code|strong)\b/g),
+  ...bodyOnlyHtml.matchAll(/<\/(?:code|strong)>[A-Za-z]/g),
+];
+assert.equal(
+  gluedInlineMatches.length,
+  0,
+  `Landing page must not strip whitespace around inline tags (found: ${gluedInlineMatches.map((m) => m[0]).join(", ")})`,
 );
 
 // Enforce DESIGN.md Flat-Print & theme-register rules across site/src/ stylesheets & Astro components.

@@ -27,12 +27,12 @@
   --riso-chalk-muted: rgba(248, 249, 252, 0.86);
 
   /* Surfaces and controls placed directly on cobalt field */
-  --riso-on-cobalt-surface: rgba(16, 19, 25, 0.30);
-  --riso-on-cobalt-border: rgba(248, 249, 252, 0.34);
-  --riso-on-cobalt-btn: rgba(248, 249, 252, 0.18);
-  --riso-on-cobalt-btn-hover: rgba(248, 249, 252, 0.28);
-  --riso-on-cobalt-hover: rgba(248, 249, 252, 0.18);
-  --riso-terminal-bg: #0a0c10;
+  --riso-on-cobalt-surface: rgba(16, 19, 25, 0.34);
+  --riso-on-cobalt-border: rgba(248, 249, 252, 0.38);
+  --riso-on-cobalt-btn: rgba(20, 27, 82, 0.36);
+  --riso-on-cobalt-btn-hover: rgba(20, 27, 82, 0.54);
+  --riso-on-cobalt-hover: rgba(20, 27, 82, 0.32);
+  --riso-terminal-bg: #090b0f;
 
   /* Strata logo registers */
   --strata-base: #1b4dff;
@@ -76,7 +76,7 @@
   --riso-on-cobalt-btn: rgba(238, 242, 250, 0.16);
   --riso-on-cobalt-btn-hover: rgba(238, 242, 250, 0.26);
   --riso-on-cobalt-hover: rgba(238, 242, 250, 0.16);
-  --riso-terminal-bg: #0a0c10;
+  --riso-terminal-bg: #090b0f;
 
   /* Strata logo registers */
   --strata-base: #4d7cff;
