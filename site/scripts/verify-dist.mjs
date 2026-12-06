@@ -32,7 +32,10 @@ for (const rel of [
   "favicon.svg",
   "og-image.png",
   "plates/hero-diagram.png",
+  "plates/hero-diagram.webp",
   "plates/hero-diagram-dark.png",
+  "plates/hero-diagram-dark.webp",
+  "terminal-demo-poster.webp",
   "_headers",
   "_redirects",
 ]) {
@@ -99,6 +102,32 @@ const indexText = indexHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 assert.ok(
   !/\b\d+\s+providers?\b/i.test(indexText),
   "Landing page must stay provider-agnostic and never hardcode a Provider count",
+);
+assert.ok(
+  indexHtml.includes('<link rel="canonical" href="https://offrig.dev/"') &&
+    indexHtml.includes('<link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt"') &&
+    indexHtml.includes('"@type":"SoftwareApplication"') &&
+    indexHtml.includes('"@type":"FAQPage"'),
+  "Landing page must include canonical link, llms.txt alternate link, and SoftwareApplication + FAQPage JSON-LD",
+);
+assert.ok(
+  !/\bLayer\s+[012]\b/i.test(indexText) &&
+    !indexText.includes("rig=box") &&
+    !/\bbackends?\b/i.test(indexText),
+  "Landing page must use canonical GLOSSARY.md terms (no Layer 0/1/2, rig=box, or backend)",
+);
+const bodyOnlyHtml = indexHtml
+  .replace(/<script[\s\S]*?<\/script>/gi, " ")
+  .replace(/<style[\s\S]*?<\/style>/gi, " ")
+  .replace(/<pre[\s\S]*?<\/pre>/gi, " ");
+const gluedInlineMatches = [
+  ...bodyOnlyHtml.matchAll(/[A-Za-z0-9]<(?:code|strong)\b/g),
+  ...bodyOnlyHtml.matchAll(/<\/(?:code|strong)>[A-Za-z]/g),
+];
+assert.equal(
+  gluedInlineMatches.length,
+  0,
+  `Landing page must not strip whitespace around inline tags (found: ${gluedInlineMatches.map((m) => m[0]).join(", ")})`,
 );
 
 // Enforce DESIGN.md Flat-Print & theme-register rules across site/src/ stylesheets & Astro components.
@@ -234,6 +263,26 @@ assert.equal(
 assert.equal(
   telemetryMod.sanitizeUrlPathOnly("https://offrig.dev/docs/quickstart/?token=secret#hash"),
   "https://offrig.dev/docs/quickstart/",
+);
+assert.equal(
+  telemetryMod.extractAllowedRef("?ref=Show-HN&token=secret"),
+  "show-hn",
+  "extractAllowedRef must normalize allowlisted campaign ref tags",
+);
+assert.equal(
+  telemetryMod.extractAllowedRef("?ref=user@example.com"),
+  undefined,
+  "extractAllowedRef must reject non-alphanumeric or PII-like values",
+);
+assert.equal(
+  telemetryMod.extractAllowedRef("?ref=" + "a".repeat(33)),
+  undefined,
+  "extractAllowedRef must reject ref values longer than 32 characters",
+);
+assert.equal(
+  telemetryMod.extractAllowedRef("?utm_source=x"),
+  undefined,
+  "extractAllowedRef must ignore non-ref query params",
 );
 
 console.log("verify-dist: all static artifacts, install.sh parity, telemetry gates, robots.txt, and llms endpoints verified.");

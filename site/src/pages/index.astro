@@ -8,62 +8,228 @@ const installSkillPath = "/install-offrig/SKILL.md";
 const installSkillUrl = `https://offrig.dev${installSkillPath}`;
 const agentPrompt = `Follow the instructions at ${installSkillUrl} to install and set up offrig.`;
 
-const providers = [
+const installMethods = [
   {
-    name: "local",
-    compute: "Local Docker, OrbStack, or Podman",
-    setup: "offrig rig add local --provider local",
-    href: "/docs/providers/local/",
+    id: "agent",
+    label: "Agent prompt",
+    mode: "prompt",
+    copy: agentPrompt,
   },
   {
-    name: "ssh",
-    compute: "Your Linux VM or workstation over OpenSSH",
-    setup: "offrig rig add box --provider ssh --host dev@build.example",
-    href: "/docs/providers/ssh/",
+    id: "curl",
+    label: "install.sh",
+    mode: "command",
+    copy: "curl -fsSL https://offrig.dev/install.sh | bash",
   },
   {
-    name: "daytona",
-    compute: "Managed cloud Sandboxes via Daytona API",
-    setup: "offrig rig add cloud --provider daytona",
-    href: "/docs/providers/daytona/",
+    id: "homebrew",
+    label: "Homebrew",
+    mode: "command",
+    copy: "brew install spiritledsoftware/tap/offrig",
   },
   {
-    name: "boat",
-    compute: "KVM microVMs over REST API v1 + isolated SSH",
-    setup: "offrig rig add vm --provider boat",
-    href: "/docs/providers/boat/",
+    id: "cargo",
+    label: "Cargo",
+    mode: "command",
+    copy: "cargo install --locked offrig",
+  },
+] as const;
+
+const quickstartSteps = [
+  {
+    step: "1",
+    title: "Install locally",
+    note: "Rust CLI with bundled static Linux Worker.",
+    cmd: "brew install spiritledsoftware/tap/offrig",
   },
   {
-    name: "cloudflare",
-    compute: "Self-hosted Cloudflare Containers Gateway",
-    setup: "offrig rig deploy edge --provider cloudflare",
-    href: "/docs/providers/cloudflare/",
+    step: "2",
+    title: "Add any Rig",
+    note: "Point at local Docker, an SSH host, or cloud microVMs.",
+    cmd: "offrig rig add homelab --provider ssh --host dev@build.example",
   },
   {
-    name: "modal",
-    compute: "Modal serverless Sandboxes (CPU, GPU, KVM)",
-    setup: "offrig rig add modal --provider modal",
-    href: "/docs/providers/modal/",
-  },
-  {
-    name: "e2b",
-    compute: "Hosted or BYOC E2B Firecracker microVMs",
-    setup: "offrig rig add e2b --provider e2b",
-    href: "/docs/providers/e2b/",
-  },
-  {
-    name: "sprites",
-    compute: "Fly Sprites Firecracker microVMs (scale-to-zero)",
-    setup: "offrig rig add sprites --provider sprites",
-    href: "/docs/providers/sprites/",
-  },
-  {
-    name: "instavm",
-    compute: "InstaVM Firecracker microVMs over REST + isolated SSH",
-    setup: "offrig rig add instavm --provider instavm",
-    href: "/docs/providers/instavm/",
+    step: "3",
+    title: "Offload a heavy Run",
+    note: "Pushes local deltas, runs remotely, and guards Write-back.",
+    cmd: "offrig cargo test",
   },
 ];
+
+const providerGroups = [
+  {
+    group: "Your own machines",
+    summary: "Run on hardware you already own over Docker or OpenSSH.",
+    items: [
+      {
+        name: "local",
+        compute: "Local Docker, OrbStack, or Podman (implicit, zero setup)",
+        setup: "offrig doctor --rig local",
+        href: "/docs/providers/local/",
+      },
+      {
+        name: "ssh",
+        compute: "Your Linux VM or workstation over OpenSSH / Tailscale",
+        setup: "offrig rig add homelab --provider ssh --host dev@build.example",
+        href: "/docs/providers/ssh/",
+      },
+    ],
+  },
+  {
+    group: "Self-hosted edge",
+    summary: "Deploy your own gateway inside your Cloudflare account.",
+    items: [
+      {
+        name: "cloudflare",
+        compute: "Self-hosted Cloudflare Containers Gateway",
+        setup: "offrig rig deploy edge --provider cloudflare",
+        href: "/docs/providers/cloudflare/",
+      },
+    ],
+  },
+  {
+    group: "Managed cloud & Firecracker microVMs",
+    summary: "Bring your own API key across hosted microVM and Sandbox compute.",
+    items: [
+      {
+        name: "daytona",
+        compute: "Managed cloud Sandboxes via Daytona API",
+        setup: "offrig rig add cloud --provider daytona",
+        href: "/docs/providers/daytona/",
+      },
+      {
+        name: "boat",
+        compute: "KVM microVMs over REST API v1 + isolated SSH",
+        setup: "offrig rig add vm --provider boat",
+        href: "/docs/providers/boat/",
+      },
+      {
+        name: "modal",
+        compute: "Modal serverless Sandboxes (CPU, GPU, KVM)",
+        setup: "offrig rig add modal --provider modal",
+        href: "/docs/providers/modal/",
+      },
+      {
+        name: "e2b",
+        compute: "Hosted or BYOC E2B Firecracker microVMs",
+        setup: "offrig rig add e2b --provider e2b",
+        href: "/docs/providers/e2b/",
+      },
+      {
+        name: "sprites",
+        compute: "Fly Sprites Firecracker microVMs (scale-to-zero)",
+        setup: "offrig rig add sprites --provider sprites",
+        href: "/docs/providers/sprites/",
+      },
+      {
+        name: "instavm",
+        compute: "InstaVM Firecracker microVMs over REST + isolated SSH",
+        setup: "offrig rig add instavm --provider instavm",
+        href: "/docs/providers/instavm/",
+      },
+    ],
+  },
+];
+
+const comparisonRows = [
+  {
+    approach: "Local laptop",
+    localTools: "Kept local",
+    parallelRam: "Exhausts laptop CPU and RAM",
+    warmDeps: "Rebuilt per Worktree",
+    controlPlane: "None",
+    highlight: false,
+  },
+  {
+    approach: "Ad-hoc ssh + rsync",
+    localTools: "Kept local",
+    parallelRam: "Offloaded",
+    warmDeps: "Cold or clobbered across Worktrees",
+    controlPlane: "None (risks overwriting local edits)",
+    highlight: false,
+  },
+  {
+    approach: "Cloud coding agents",
+    localTools: "Missing local keys and MCPs",
+    parallelRam: "Offloaded",
+    warmDeps: "Per-task cold starts",
+    controlPlane: "Vendor SaaS",
+    highlight: false,
+  },
+  {
+    approach: "Cloud IDEs / VS Code Remote",
+    localTools: "Editor and dotfiles relocated",
+    parallelRam: "Offloaded",
+    warmDeps: "Per-devbox volume",
+    controlPlane: "Hosted or remote server",
+    highlight: false,
+  },
+  {
+    approach: "offrig",
+    localTools: "100% local (editor, keys, MCPs)",
+    parallelRam: "Offloaded per Worktree",
+    warmDeps: "CoW Deps Snapshot shared",
+    controlPlane: "None (client-side CLI)",
+    highlight: true,
+  },
+];
+
+const faqItems = [
+  {
+    q: "Is there a hosted control plane or paid tier?",
+    a: "No. offrig is MIT-licensed and runs strictly as a client-side Rust CLI on your laptop. It talks directly to your container daemon, your SSH or Tailscale host, or your own API key on cloud compute with no vendor proxy in between.",
+  },
+  {
+    q: "What if a remote Run overwrites a file I edited locally?",
+    a: "Before applying Write-back, offrig checks every modified path against your local Worktree. If a file changed locally mid-Run, offrig aborts Write-back with exit code 124 and leaves your local Worktree untouched until you reconcile explicitly with offrig sync pull.",
+  },
+  {
+    q: "Does every small command pay remote network latency?",
+    a: "No. With offrig shim, commands run locally while host CPU, RAM, and concurrency stay below your thresholds, and spill to a remote Rig only when your laptop is under load.",
+  },
+  {
+    q: "Is it safe to clone an untrusted repository containing offrig.toml?",
+    a: "Yes. Checked-in offrig.toml files can only reference secret names. Secret resolvers, Rig definitions, git credential hosts, telemetry settings, and host Docker mounts require explicit user-local opt-in.",
+  },
+  {
+    q: "Can I use offrig for laptop-off coding from my phone or continuous file sync?",
+    a: "No. offrig is intentionally local-first: your local Worktree stays the source of truth and drives every Run. If you want a browser-based cloud IDE, continuous bidirectional sync daemon, or headless laptop-off agent hosting, use a hosted remote devbox instead.",
+  },
+];
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      name: "offrig",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS, Linux",
+      url: "https://offrig.dev/",
+      codeRepository: "https://github.com/spiritledsoftware/offrig",
+      license: "https://opensource.org/license/mit",
+      isAccessibleForFree: true,
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+      description:
+        "Provider-agnostic MIT-licensed Rust CLI that offloads local developer and coding-agent builds and tests onto snapshotted remote Sandboxes while keeping your local git Worktree as the source of truth.",
+    },
+    {
+      "@type": "FAQPage",
+      mainEntity: faqItems.map((item) => ({
+        "@type": "Question",
+        name: item.q,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: item.a,
+        },
+      })),
+    },
+  ],
+};
 ---
 <!doctype html>
 <html lang="en" data-theme="light">
@@ -73,12 +239,21 @@ const providers = [
     <title>offrig — Offload compute. Keep your Worktree.</title>
     <meta
       name="description"
-      content="Provider-agnostic CLI for offloading local developer and coding-agent commands onto snapshotted remote Sandboxes while keeping your local Worktree as the source of truth."
+      content="MIT-licensed, provider-agnostic CLI for offloading local developer and coding-agent commands onto snapshotted remote Sandboxes while keeping your local Worktree as the source of truth."
+    />
+    <link rel="canonical" href="https://offrig.dev/" />
+    <link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt" />
+    <link
+      rel="preload"
+      href="/fonts/miranda-sans-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
     />
     <meta property="og:title" content="offrig — Offload compute. Keep your Worktree." />
     <meta
       property="og:description"
-      content="Zero control plane. Provider-agnostic. Three-layer CoW Snapshots and guarded Write-back for heavy builds and parallel coding agents."
+      content="MIT open-source. Zero control plane. Provider-agnostic CLI with three-layer CoW Snapshots and conflict-guarded Write-back for heavy builds and parallel coding agents."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://offrig.dev/" />
@@ -86,11 +261,17 @@ const providers = [
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="https://offrig.dev/og-image.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />
     <Telemetry />
     <script is:inline>
       (() => {
+        let stored = null;
+        try {
+          stored = localStorage.getItem("starlight-theme");
+        } catch {
+          stored = null;
+        }
         const qs = new URLSearchParams(window.location.search).get("theme");
-        const stored = localStorage.getItem("starlight-theme");
         const pref =
           qs === "dark" || qs === "light"
             ? qs
@@ -115,7 +296,12 @@ const providers = [
         font-family: var(--font-sans);
         -webkit-font-smoothing: antialiased;
         text-rendering: optimizeLegibility;
-        scroll-behavior: smooth;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        html {
+          scroll-behavior: smooth;
+        }
       }
 
       body {
@@ -131,146 +317,15 @@ const providers = [
 
       code {
         font-family: var(--font-mono);
+        font-synthesis-weight: none;
       }
 
       a:focus-visible,
-      button:focus-visible {
+      button:focus-visible,
+      summary:focus-visible,
+      [tabindex="0"]:focus-visible {
         outline: 2px solid var(--riso-focus);
         outline-offset: 2px;
-      }
-
-      /* ─── Opening Two-Field Risograph Plate (measured 1376:768 desktop contract) ─── */
-      .hero-stage {
-        position: relative;
-        width: 100%;
-        aspect-ratio: 1376 / 768;
-        background: linear-gradient(
-          90deg,
-          var(--riso-paper) 0 50%,
-          var(--riso-cobalt-field) 50% 100%
-        );
-        overflow: hidden;
-      }
-
-      .hero-canvas {
-        position: relative;
-        width: 100%;
-        height: 100%;
-        container-type: inline-size;
-      }
-
-      .r-brand-lockup {
-        position: absolute;
-        left: 4.72%;
-        top: 4.43%;
-        width: 12.94%;
-        height: 6.77%;
-        display: flex;
-        align-items: center;
-        gap: 0.72cqi;
-        text-decoration: none;
-        color: var(--riso-ink);
-        z-index: 3;
-      }
-
-      .r-brand-lockup .brand-svg {
-        width: 3.1cqi;
-        height: 3.1cqi;
-        flex-shrink: 0;
-      }
-
-      .r-brand-lockup .brand-name {
-        font-family: var(--font-display);
-        font-weight: 700;
-        font-size: 2.32cqi;
-        letter-spacing: -0.03em;
-        line-height: 1;
-      }
-
-      .r-nav-utility {
-        position: absolute;
-        left: 79.51%;
-        top: 5.21%;
-        width: 16.13%;
-        height: 5.21%;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 1.2cqi;
-        z-index: 3;
-      }
-
-      .r-nav-utility a {
-        color: var(--riso-chalk);
-        text-decoration: none;
-        font-size: 1.48cqi;
-        font-weight: 400;
-        letter-spacing: -0.01em;
-        transition: opacity 140ms ease;
-      }
-
-      .r-nav-utility a:hover {
-        text-decoration: underline;
-        text-underline-offset: 4px;
-      }
-
-      .theme-toggle {
-        appearance: none;
-        border: 0;
-        background: transparent;
-        color: var(--riso-chalk);
-        width: 2.2cqi;
-        height: 2.2cqi;
-        min-width: 28px;
-        min-height: 28px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-        border-radius: 999px;
-        transition: background-color 140ms ease;
-      }
-
-      .theme-toggle:hover {
-        background: rgba(255, 255, 255, 0.14);
-      }
-
-      .theme-toggle svg {
-        width: 1.6cqi;
-        height: 1.6cqi;
-        min-width: 18px;
-        min-height: 18px;
-      }
-
-      .theme-toggle .icon-moon {
-        display: none;
-      }
-      :root[data-theme="dark"] .theme-toggle .icon-sun {
-        display: none;
-      }
-      :root[data-theme="dark"] .theme-toggle .icon-moon {
-        display: block;
-      }
-
-      .r-hero-headline {
-        position: absolute;
-        left: 4.94%;
-        top: 29.69%;
-        width: 42.44%;
-        height: 17.45%;
-        display: flex;
-        align-items: flex-start;
-        z-index: 2;
-      }
-
-      .r-hero-headline h1 {
-        font-family: var(--font-display);
-        font-weight: 700;
-        font-size: 4.35cqi;
-        line-height: 1.07;
-        letter-spacing: -0.028em;
-        color: var(--riso-ink);
-        text-wrap: balance;
       }
 
       .sr-only {
@@ -285,22 +340,273 @@ const providers = [
         border: 0;
       }
 
-      .r-hero-actions {
+      .skip-link {
         position: absolute;
-        left: 4.94%;
-        top: 52.6%;
-        width: 42.3%;
+        top: 0.75rem;
+        left: 0.75rem;
+        z-index: 50;
+        min-height: 44px;
+        display: inline-flex;
+        align-items: center;
+        padding: 0.55rem 1rem;
+        border-radius: 4px;
+        background: var(--riso-cobalt-bar);
+        color: var(--riso-chalk);
+        font-weight: 600;
+        font-size: 0.92rem;
+        text-decoration: none;
+        transform: translateY(-220%);
+      }
+
+      .skip-link:focus-visible {
+        transform: translateY(0);
+        outline: 2px solid var(--riso-ink);
+        outline-offset: 2px;
+      }
+
+      /* ─── Top-Level Banner & Opening Two-Field Risograph Split ─── */
+      .site-header {
+        width: 100%;
+        background: linear-gradient(
+          90deg,
+          var(--riso-paper) 0 50%,
+          var(--riso-cobalt-field) 50% 100%
+        );
+      }
+
+      .header-inner {
+        max-width: 1320px;
+        margin: 0 auto;
+        padding: clamp(1.25rem, 2vw, 1.85rem) clamp(1.5rem, 4.5vw, 4rem);
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        align-items: center;
+        gap: 1.5rem;
+      }
+
+      .header-left {
+        display: flex;
+        align-items: center;
+      }
+
+      .header-right {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+      }
+
+      .r-brand-lockup {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.62rem;
+        min-height: 44px;
+        text-decoration: none;
+        color: var(--riso-ink);
+      }
+
+      .r-brand-lockup .brand-svg {
+        width: clamp(30px, 2.4vw, 38px);
+        height: clamp(30px, 2.4vw, 38px);
+        flex-shrink: 0;
+        overflow: visible;
+      }
+
+      .r-brand-lockup :global(.strata-slab-sandbox),
+      .r-brand-lockup :global(.strata-slab-deps) {
+        transition: transform var(--dur-state) var(--ease-print);
+      }
+
+      .r-brand-lockup:hover :global(.strata-slab-sandbox) {
+        transform: translate(2.5px, -1.5px);
+      }
+
+      .r-brand-lockup:hover :global(.strata-slab-deps) {
+        transform: translate(0.8px, -0.5px);
+      }
+
+      .r-brand-lockup .brand-name {
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: clamp(1.35rem, 1.8vw, 1.8rem);
+        letter-spacing: -0.03em;
+        line-height: 1;
+      }
+
+      .r-nav-utility {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 0.65rem clamp(1rem, 1.8vw, 1.65rem);
+      }
+
+      .r-nav-utility a {
+        color: var(--riso-chalk);
+        text-decoration: none;
+        font-size: clamp(0.95rem, 1.05vw, 1.04rem);
+        font-weight: 500;
+        letter-spacing: -0.01em;
+        min-height: 44px;
+        display: inline-flex;
+        align-items: center;
+        padding: 0 0.25rem;
+      }
+
+      .r-nav-utility a:hover {
+        text-decoration: underline;
+        text-underline-offset: 4px;
+      }
+
+      .r-nav-utility a:focus-visible,
+      .r-nav-utility .theme-toggle:focus-visible,
+      .close-band a:focus-visible,
+      .close-band button:focus-visible {
+        outline-color: var(--riso-focus-on-cobalt);
+      }
+
+      .theme-toggle {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--riso-chalk);
+        width: 44px;
+        height: 44px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        border-radius: 999px;
+        transition: background-color 140ms ease;
+      }
+
+      .theme-toggle:hover {
+        background: var(--riso-on-cobalt-hover);
+      }
+
+      .theme-toggle svg {
+        width: 19px;
+        height: 19px;
+      }
+
+      .theme-toggle .icon-moon {
+        display: none;
+      }
+      :root[data-theme="dark"] .theme-toggle .icon-sun {
+        display: none;
+      }
+      :root[data-theme="dark"] .theme-toggle .icon-moon {
+        display: block;
+      }
+
+      .hero-stage {
+        position: relative;
+        width: 100%;
+        min-height: calc(100svh - 84px);
         display: flex;
         flex-direction: column;
-        z-index: 2;
+        background: linear-gradient(
+          90deg,
+          var(--riso-paper) 0 50%,
+          var(--riso-cobalt-field) 50% 100%
+        );
+      }
+
+      .hero-grid {
+        width: 100%;
+        max-width: 1320px;
+        margin: 0 auto;
+        padding: 0 clamp(1.5rem, 4.5vw, 4rem);
+        flex: 1;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        align-items: stretch;
+        gap: clamp(2rem, 4vw, 4.5rem);
+      }
+
+      .hero-copy-col {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: clamp(1.5rem, 3vh, 2.5rem);
+        padding: clamp(1.25rem, 2.6vw, 2.5rem) 0 clamp(1.75rem, 3vw, 2.75rem);
+        min-width: 0;
+      }
+
+      .hero-main-stack {
+        display: flex;
+        flex-direction: column;
+        gap: clamp(1rem, 1.8vw, 1.45rem);
+        margin: auto 0;
+        max-width: 560px;
+      }
+
+      .r-hero-headline h1 {
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: clamp(2.25rem, 3.8vw, 3.85rem);
+        line-height: 1.06;
+        letter-spacing: -0.028em;
+        color: var(--riso-ink);
+        text-wrap: balance;
+      }
+
+      .hero-sub {
+        font-size: clamp(0.98rem, 1.1vw, 1.08rem);
+        line-height: 1.56;
+        color: var(--riso-ink-muted);
+        max-width: 50ch;
+        text-wrap: pretty;
+      }
+
+      .hero-sub code {
+        font-size: 0.9em;
+        color: var(--riso-ink);
+      }
+
+      .r-hero-actions {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
       }
 
       .r-install-tabs {
-        width: 100%;
-        min-height: 2.91cqi;
+        position: relative;
         display: flex;
-        align-items: flex-end;
-        gap: 0.72cqi;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.25rem 1.15rem;
+        margin-bottom: 0.65rem;
+      }
+
+      .tab-ink-bar {
+        position: absolute;
+        left: 0;
+        top: 0;
+        height: 2px;
+        width: 1px;
+        background: var(--riso-rule-strong);
+        transform-origin: left center;
+        pointer-events: none;
+        opacity: 0;
+      }
+
+      .r-install-tabs[data-slider-animated="true"] .tab-ink-bar,
+      .close-install-tabs[data-slider-animated="true"] .tab-ink-bar {
+        transition: transform var(--dur-state) var(--ease-print), opacity var(--dur-fast) ease;
+      }
+
+      .r-install-tabs[data-slider-ready="true"] .tab-ink-bar,
+      .close-install-tabs[data-slider-ready="true"] .tab-ink-bar {
+        opacity: 1;
+      }
+
+      .r-install-tabs[data-slider-ready="true"] .install-tab[aria-selected="true"],
+      .close-install-tabs[data-slider-ready="true"] .close-tab[aria-selected="true"] {
+        border-bottom-color: transparent;
+      }
+
+      .close-install-tabs .tab-ink-bar {
+        background: var(--riso-chalk);
       }
 
       .install-tab {
@@ -310,12 +616,28 @@ const providers = [
         background: transparent;
         color: var(--riso-ink-muted);
         font-family: var(--font-sans);
-        font-size: 1.56cqi;
+        font-size: clamp(0.9rem, 1vw, 0.96rem);
         font-weight: 400;
-        padding: 0 0 0.55cqi;
+        min-height: 36px;
+        padding: 0.3rem 0.05rem 0.4rem;
         cursor: pointer;
         white-space: nowrap;
+        display: inline-flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
         transition: color 140ms ease, border-color 140ms ease;
+      }
+
+      .install-tab::after,
+      .close-tab::after {
+        content: attr(data-label);
+        font-weight: 600;
+        height: 0;
+        overflow: hidden;
+        visibility: hidden;
+        pointer-events: none;
+        user-select: none;
       }
 
       .install-tab:hover {
@@ -324,25 +646,17 @@ const providers = [
 
       .install-tab[aria-selected="true"] {
         color: var(--riso-ink);
-        font-weight: 500;
+        font-weight: 600;
         border-bottom-color: var(--riso-rule-strong);
-      }
-
-      .tab-sep {
-        color: var(--riso-ink-muted);
-        font-size: 1.35cqi;
-        padding-bottom: 0.62cqi;
-        user-select: none;
       }
 
       .r-install-command {
         width: 100%;
-        min-height: 4.07cqi;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 0.8cqi;
-        padding: 0 1.05cqi 0 1.35cqi;
+        gap: 0.75rem;
+        padding: 0.72rem 0.75rem 0.72rem 1rem;
         background: var(--riso-surface);
         border: 1px solid var(--riso-rule);
         border-radius: 6px;
@@ -350,17 +664,20 @@ const providers = [
 
       .r-install-command[data-mode="prompt"] {
         align-items: flex-start;
-        padding: 0.85cqi 1.05cqi 0.85cqi 1.25cqi;
+        padding: 0.85rem 0.8rem 0.85rem 1rem;
       }
 
       .install-code {
         font-family: var(--font-mono);
-        font-size: 1.28cqi;
+        font-size: clamp(0.8rem, 0.92vw, 0.88rem);
         font-weight: 400;
         color: var(--riso-ink);
         white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        overflow-x: auto;
+        scrollbar-width: thin;
+        min-width: 0;
+        flex: 1;
+        padding: 0.12rem 0;
       }
 
       .r-install-command[data-mode="prompt"] .install-code {
@@ -370,7 +687,7 @@ const providers = [
       .install-prompt-wrap {
         display: none;
         flex-direction: column;
-        gap: 0.42cqi;
+        gap: 0.35rem;
         min-width: 0;
         flex: 1;
       }
@@ -381,221 +698,322 @@ const providers = [
 
       .install-prompt-hint {
         font-family: var(--font-sans);
-        font-size: clamp(0.75rem, 0.25rem + 0.56cqi, 0.84rem);
-        line-height: 1.3;
+        font-size: 0.8rem;
+        line-height: 1.35;
         color: var(--riso-ink-muted);
       }
 
       .install-prompt-text {
         font-family: var(--font-sans);
-        font-size: clamp(0.8125rem, 0.3rem + 0.68cqi, 0.98rem);
-        line-height: 1.5;
+        font-size: clamp(0.86rem, 0.96vw, 0.94rem);
+        line-height: 1.48;
         color: var(--riso-ink);
+        overflow-wrap: break-word;
+      }
+
+      .install-prompt-sub {
+        font-size: 0.78rem;
+        line-height: 1.45;
+        color: var(--riso-ink-muted);
       }
 
       .install-prompt-url {
         font-family: var(--font-mono);
-        font-size: 0.88em;
-        color: var(--riso-cobalt);
+        font-size: 0.92em;
+        color: var(--riso-ink-muted);
         text-decoration: underline;
         text-underline-offset: 3px;
         overflow-wrap: anywhere;
       }
 
       .install-prompt-url:hover {
-        color: var(--riso-coral);
+        color: var(--riso-cobalt);
+      }
+
+      .install-cargo-note {
+        margin-top: 0.55rem;
+        font-size: 0.82rem;
+        line-height: 1.45;
+        color: var(--riso-ink-muted);
+        text-wrap: pretty;
+      }
+
+      .install-cargo-note[hidden] {
+        display: none;
       }
 
       .copy-btn {
         appearance: none;
-        border: 0;
-        background: var(--riso-surface-alt);
-        color: var(--riso-ink);
-        width: 2.55cqi;
-        height: 2.55cqi;
-        min-width: 30px;
-        min-height: 30px;
-        border-radius: 5px;
+        border: 1px solid var(--riso-ink);
+        background: var(--riso-ink);
+        color: var(--riso-paper);
+        min-width: 102px;
+        min-height: 38px;
+        padding: 0.42rem 0.85rem;
+        border-radius: 4px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
+        gap: 0.42rem;
+        font-family: var(--font-sans);
+        font-size: 0.84rem;
+        font-weight: 600;
         cursor: pointer;
         flex-shrink: 0;
-        transition: background-color 140ms ease, color 140ms ease;
+        transition:
+          background-color var(--dur-fast) ease,
+          color var(--dur-fast) ease,
+          border-color var(--dur-fast) ease,
+          transform 100ms var(--ease-print);
+      }
+
+      .copy-btn:active,
+      .close-copy:active,
+      .mini-copy-btn:active,
+      .trace-play-btn:active {
+        transform: scale(0.97);
       }
 
       .copy-btn:hover {
-        background: var(--riso-cobalt-soft);
-        color: var(--riso-cobalt);
+        background: var(--riso-cobalt-bar);
+        border-color: var(--riso-cobalt-bar);
+        color: var(--riso-chalk);
       }
 
       .copy-btn[data-copied="true"] {
         background: var(--riso-cobalt-bar);
+        border-color: var(--riso-cobalt-bar);
         color: var(--riso-chalk);
       }
 
-      .copy-btn svg {
-        width: 1.35cqi;
-        height: 1.35cqi;
-        min-width: 15px;
-        min-height: 15px;
+      .copy-btn[data-copy-error="true"] {
+        background: var(--riso-coral-soft);
+        border-color: var(--riso-coral);
+        color: var(--riso-coral);
       }
 
-      .copy-btn .icon-check {
+      .copy-btn svg,
+      .close-copy svg {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+      }
+
+      .copy-btn .icon-check,
+      .close-copy .icon-check {
         display: none;
       }
-      .copy-btn[data-copied="true"] .icon-clip {
+      .copy-btn[data-copied="true"] .icon-clip,
+      .close-copy[data-copied="true"] .icon-clip {
         display: none;
       }
-      .copy-btn[data-copied="true"] .icon-check {
+      .copy-btn[data-copied="true"] .icon-check,
+      .close-copy[data-copied="true"] .icon-check {
         display: block;
       }
 
+      .copy-btn[data-copied="true"] .icon-check path,
+      .close-copy[data-copied="true"] .icon-check path {
+        stroke-dasharray: 1;
+        stroke-dashoffset: 0;
+        animation: check-draw 180ms var(--ease-print) both;
+      }
+
+      .hero-cta-row {
+        margin-top: 1.15rem;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.65rem 1.4rem;
+      }
+
       .r-quickstart-cta {
-        margin-top: 1.84cqi;
-        align-self: flex-start;
         display: inline-flex;
         align-items: center;
-        gap: 0.48cqi;
+        gap: 0.42rem;
+        min-height: 44px;
         color: var(--riso-coral);
         font-family: var(--font-display);
         font-weight: 700;
-        font-size: 1.76cqi;
+        font-size: clamp(1.06rem, 1.28vw, 1.22rem);
         line-height: 1.2;
         letter-spacing: -0.015em;
         text-decoration: none;
-        transition: gap 180ms cubic-bezier(0.16, 1, 0.3, 1);
+        padding: 0.25rem 0;
       }
 
-      .r-quickstart-cta:hover {
-        gap: 0.78cqi;
+      .cta-arrow {
+        display: inline-block;
+        transition: transform 160ms var(--ease-print);
+      }
+
+      .r-quickstart-cta:hover .cta-arrow,
+      .section-link:hover .cta-arrow,
+      .provider-docs:hover .cta-arrow,
+      .close-cta:hover .cta-arrow {
+        transform: translateX(3px);
+      }
+
+      .hero-proof-link:hover .cta-arrow {
+        transform: translateY(2px);
+      }
+
+      .close-cta-secondary:hover .cta-arrow {
+        transform: translate(2px, -2px);
+      }
+
+      .hero-proof-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        min-height: 44px;
+        color: var(--riso-ink-muted);
+        font-size: 0.94rem;
+        font-weight: 600;
+        text-decoration: none;
+        padding: 0.25rem 0;
+      }
+
+      .hero-proof-link:hover {
+        color: var(--riso-cobalt);
+        text-decoration: underline;
+        text-underline-offset: 4px;
       }
 
       .r-hero-meta-note {
-        position: absolute;
-        left: 4.8%;
-        top: 89.58%;
-        width: 42%;
-        height: 4.43%;
         display: flex;
-        align-items: center;
-        color: var(--riso-ink);
-        font-size: 1.38cqi;
+        flex-wrap: wrap;
+        gap: 0.35rem 1.15rem;
+        list-style: none;
+        color: var(--riso-ink-muted);
+        font-size: clamp(0.84rem, 0.94vw, 0.92rem);
         font-weight: 400;
         letter-spacing: -0.01em;
-        white-space: nowrap;
-        z-index: 2;
+        line-height: 1.45;
       }
 
       .r-hero-diagram-wrap {
-        position: absolute;
-        left: 54.94%;
-        top: 13.54%;
-        width: 43.02%;
-        height: 79.17%;
-        z-index: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: clamp(0.5rem, 1.5vw, 1.5rem) 0 clamp(1.75rem, 3vw, 2.75rem);
+        min-width: 0;
       }
 
       .r-hero-diagram {
         position: relative;
-        width: 100%;
-        height: 100%;
+        width: min(100%, clamp(460px, 38vw, 660px));
+        aspect-ratio: 1 / 1;
         container-type: inline-size;
       }
 
-      .r-hero-diagram img {
+      .r-hero-diagram :global(picture) {
         position: absolute;
         inset: 0;
+        display: block;
+        width: 100%;
+        height: 100%;
+        animation: riso-register var(--dur-focal) var(--ease-print) both;
+      }
+
+      .r-hero-diagram :global(img) {
         width: 100%;
         height: 100%;
         object-fit: contain;
         display: block;
         pointer-events: none;
         user-select: none;
-        transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
       }
 
-      .r-hero-diagram .plate-dark {
-        opacity: 0;
-      }
-      :root[data-theme="dark"] .r-hero-diagram .plate-light {
-        opacity: 0;
-      }
-      :root[data-theme="dark"] .r-hero-diagram .plate-dark {
-        opacity: 1;
+      .r-hero-diagram :global(img.is-swapping) {
+        animation: plate-swap 200ms var(--ease-print) both;
       }
 
       .diag-lbl {
         position: absolute;
         color: var(--riso-chalk);
         font-family: var(--font-sans);
-        font-size: 3.39cqi;
-        font-weight: 400;
+        font-size: max(11px, 3.15cqi);
+        font-weight: 500;
         line-height: 1.15;
         letter-spacing: -0.01em;
         white-space: nowrap;
         z-index: 2;
         pointer-events: none;
+        animation: diag-callout-in 340ms var(--ease-print) both;
       }
 
-      .r-lbl-local { left: 46.28%; top: 0.33%; }
-      .r-lbl-ssh { left: 57.28%; top: 5.70%; font-size: 3.21cqi; }
-      .r-lbl-daytona { left: 64.88%; top: 10.03%; }
-      .r-lbl-boat { left: 72.99%; top: 14.64%; }
-      .r-lbl-cloudflare { left: 80.40%; top: 19.58%; }
-      .r-lbl-sandbox { left: 2.81%; top: 29.44%; }
-      .r-lbl-deps { left: 7.76%; top: 39.14%; }
-      .r-lbl-base { left: 8.11%; top: 49.01%; }
-      .r-lbl-writeback { left: 80.40%; top: 54.60%; }
-      .r-lbl-worktree { left: 16.88%; top: 90.96%; }
+      .r-lbl-worktree { left: 14.8%; top: 91.8%; animation-delay: 50ms; }
+      .r-lbl-base { top: 50.0%; animation-delay: 95ms; }
+      .r-lbl-deps { top: 39.9%; animation-delay: 135ms; }
+      .r-lbl-sandbox { top: 29.8%; animation-delay: 175ms; }
+      .r-lbl-local { left: 45.0%; top: 0.2%; animation-delay: 215ms; }
+      .r-lbl-ssh { left: 57.1%; top: 6.5%; animation-delay: 245ms; }
+      .r-lbl-edge { left: 67.4%; top: 13.3%; animation-delay: 275ms; }
+      .r-lbl-cloud { left: 77.5%; top: 19.6%; font-size: max(11px, 2.75cqi); animation-delay: 300ms; }
+      .r-lbl-sandbox,
+      .r-lbl-deps,
+      .r-lbl-base {
+        left: auto;
+        right: 83.4%;
+        text-align: right;
+      }
+      .r-lbl-writeback { left: 79.4%; top: 54.6%; animation-delay: 320ms; }
 
       /* ─── Editorial Scientific Plate Sections Below the Fold ─── */
       .plate-section {
         border-top: 1px solid var(--riso-rule);
-        padding: clamp(3.75rem, 6.5vw, 6.25rem) clamp(1.5rem, 4.94vw, 4.5rem);
+        padding: clamp(3.5rem, 6vw, 5.75rem) clamp(1.5rem, 4.5vw, 4rem);
       }
 
       .plate-inner {
-        max-width: 1240px;
+        max-width: 1320px;
         margin: 0 auto;
       }
 
       .section-head {
         display: flex;
-        align-items: flex-end;
+        align-items: flex-start;
         justify-content: space-between;
-        gap: 2rem;
+        gap: 1.5rem 2.5rem;
         flex-wrap: wrap;
-        margin-bottom: clamp(2rem, 3.8vw, 3.25rem);
+        margin-bottom: clamp(1.75rem, 3.4vw, 2.85rem);
+      }
+
+      .section-head > div {
+        padding-top: 0.2rem;
       }
 
       .section-head h2 {
         font-family: var(--font-display);
         font-weight: 700;
-        font-size: clamp(1.9rem, 3.2vw, 2.85rem);
+        font-size: clamp(1.85rem, 3vw, 2.7rem);
         line-height: 1.08;
         letter-spacing: -0.028em;
         color: var(--riso-ink);
-        max-width: 18ch;
+        max-width: 20ch;
         text-wrap: balance;
       }
 
       .section-lead {
-        max-width: 44ch;
-        font-size: 1.02rem;
+        max-width: 48ch;
+        font-size: 1.01rem;
         line-height: 1.6;
         color: var(--riso-ink-muted);
+        text-wrap: pretty;
       }
 
       .section-link {
         display: inline-flex;
         align-items: center;
         gap: 0.42rem;
-        margin-top: 0.85rem;
+        margin-top: 0.65rem;
+        min-height: 44px;
         font-weight: 600;
-        font-size: 0.96rem;
+        font-size: 0.95rem;
         color: var(--riso-cobalt);
         text-decoration: none;
+        padding: 0.2rem 0;
       }
 
       .section-link:hover {
@@ -603,183 +1021,47 @@ const providers = [
         text-underline-offset: 4px;
       }
 
-      /* ─── Section 2: Provider Matrix ─── */
-      .provider-table {
-        width: 100%;
-        border-top: 1.5px solid var(--riso-rule-strong);
-      }
-
-      .provider-row {
+      /* ─── Section 2: Live Run Proof & Guarded Write-back ─── */
+      .proof-strip {
         display: grid;
-        grid-template-columns: minmax(110px, 0.75fr) minmax(200px, 1.35fr) minmax(260px, 1.9fr) auto;
-        align-items: center;
-        gap: 1rem 1.5rem;
-        padding: 1.15rem 0;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 0.9rem 1.25rem;
+        padding: 1rem 0;
+        margin-bottom: 1.5rem;
+        border-top: 1.5px solid var(--riso-rule-strong);
         border-bottom: 1px solid var(--riso-rule);
-        transition: background-color 140ms ease;
       }
 
-      .provider-name {
+      .proof-reading {
+        display: flex;
+        flex-direction: column;
+        gap: 0.18rem;
+      }
+
+      .proof-val {
         font-family: var(--font-mono);
-        font-weight: 600;
-        font-size: 0.96rem;
-        color: var(--riso-cobalt);
-        display: inline-flex;
-        align-items: center;
-        gap: 0.55rem;
-      }
-
-      .provider-dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 1px;
-        background: var(--riso-cobalt);
-        transform: skewX(-24deg);
-        flex-shrink: 0;
-      }
-
-      .provider-row:last-child .provider-dot {
-        background: var(--riso-coral-bright);
-      }
-
-      .provider-compute {
-        font-size: 0.96rem;
-        color: var(--riso-ink);
-      }
-
-      .provider-cmd {
-        font-family: var(--font-mono);
-        font-size: 0.84rem;
-        color: var(--riso-ink-muted);
-        background: var(--riso-surface);
-        border: 1px solid var(--riso-rule);
-        border-radius: 5px;
-        padding: 0.48rem 0.75rem;
-        overflow-x: auto;
-        white-space: nowrap;
-      }
-
-      .provider-docs {
-        font-size: 0.88rem;
+        font-variant-numeric: tabular-nums;
+        font-size: 1.06rem;
         font-weight: 600;
         color: var(--riso-ink);
-        text-decoration: none;
-        white-space: nowrap;
       }
 
-      .provider-docs:hover {
+      .proof-val.is-coral {
         color: var(--riso-coral);
       }
 
-      /* ─── Section 3: Three-Layer Snapshots & Parallel Worktrees ─── */
-      .strata-split {
-        display: grid;
-        grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-        gap: clamp(2rem, 5vw, 5rem);
-        align-items: center;
-      }
-
-      .strata-diagram {
-        display: flex;
-        flex-direction: column;
-        gap: 0.9rem;
-        padding: clamp(1.5rem, 3vw, 2.5rem);
-        background: var(--riso-surface);
-        border: 1px solid var(--riso-rule);
-        border-radius: 6px;
-      }
-
-      .strata-tier {
-        display: grid;
-        grid-template-columns: 112px 1fr;
-        align-items: center;
-        gap: 1rem;
-      }
-
-      .strata-key {
-        font-family: var(--font-mono);
-        font-size: 0.82rem;
-        font-weight: 600;
+      .proof-key {
+        font-size: 0.8rem;
         color: var(--riso-ink-muted);
-      }
-
-      .strata-bar {
-        padding: 0.85rem 1.05rem;
-        border-radius: 4px;
-        font-size: 0.9rem;
-        font-weight: 500;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 0.75rem;
-      }
-
-      .strata-bar.base {
-        background: var(--riso-cobalt-soft);
-        border: 1px solid var(--riso-cobalt);
-        color: var(--riso-ink);
-      }
-
-      .strata-bar.deps {
-        background: var(--riso-cobalt-bar);
-        color: var(--riso-chalk);
-      }
-
-      .strata-forks {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 0.55rem;
-      }
-
-      .strata-fork {
-        padding: 0.78rem 0.7rem;
-        border-radius: 4px;
-        background: var(--riso-coral-bright);
-        color: var(--riso-coral-ink-on);
-        font-family: var(--font-mono);
-        font-size: 0.76rem;
-        font-weight: 600;
         line-height: 1.35;
       }
 
-      .strata-bar code,
-      .strata-fork span {
-        font-family: var(--font-mono);
-        font-size: 0.78rem;
-        opacity: 0.92;
-      }
-
-      .strata-list {
-        list-style: none;
-        display: flex;
-        flex-direction: column;
-        gap: 1.5rem;
-      }
-
-      .strata-list li {
-        padding-top: 1.15rem;
-        border-top: 1px solid var(--riso-rule);
-      }
-
-      .strata-list li:first-child {
-        padding-top: 0;
-        border-top: 0;
-      }
-
-      .strata-list h3 {
-        font-size: 1.12rem;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-        margin-bottom: 0.35rem;
-      }
-
-      .strata-list p {
-        font-size: 0.96rem;
+      .proof-footnote {
+        margin-top: 0.85rem;
+        font-size: 0.84rem;
         color: var(--riso-ink-muted);
-        max-width: 48ch;
       }
 
-      /* ─── Section 4: Guarded Write-back Interactive Proof ─── */
       .trace-shell {
         border: 1px solid var(--riso-rule);
         border-radius: 6px;
@@ -791,29 +1073,39 @@ const providers = [
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 1rem;
-        padding: 0.75rem 1.25rem;
+        gap: 0.75rem 1rem;
+        padding: 0.7rem 1.15rem;
         border-bottom: 1px solid var(--riso-rule);
         background: var(--riso-surface-alt);
         flex-wrap: wrap;
       }
 
-      .trace-tabs {
+      .trace-bar-right {
         display: inline-flex;
-        gap: 0.45rem;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.65rem 0.9rem;
+      }
+
+      .trace-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem;
       }
 
       .trace-tab {
         appearance: none;
-        border: 1px solid transparent;
+        border: 2px solid transparent;
         background: transparent;
         color: var(--riso-ink-muted);
         font-family: var(--font-mono);
         font-size: 0.82rem;
         font-weight: 500;
-        padding: 0.42rem 0.78rem;
+        min-height: 36px;
+        padding: 0.38rem 0.74rem;
         border-radius: 4px;
         cursor: pointer;
+        white-space: nowrap;
         transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
       }
 
@@ -823,8 +1115,33 @@ const providers = [
 
       .trace-tab[aria-selected="true"] {
         background: var(--riso-surface);
-        border-color: var(--riso-rule);
+        border-color: var(--riso-rule-strong);
         color: var(--riso-ink);
+        font-weight: 600;
+      }
+
+      .trace-play-btn {
+        appearance: none;
+        border: 1px solid var(--riso-rule);
+        background: var(--riso-surface);
+        color: var(--riso-ink);
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        font-weight: 600;
+        min-height: 34px;
+        padding: 0.3rem 0.68rem;
+        border-radius: 4px;
+        cursor: pointer;
+        transition: border-color 140ms ease, color 140ms ease, transform 100ms var(--ease-print);
+      }
+
+      .trace-play-btn:hover {
+        border-color: var(--riso-cobalt);
+        color: var(--riso-cobalt);
+      }
+
+      .trace-play-btn[hidden] {
+        display: none;
       }
 
       .trace-exit {
@@ -839,13 +1156,16 @@ const providers = [
       }
 
       .trace-body {
-        padding: 1.45rem 1.5rem;
+        padding: 1.5rem 1.65rem;
         font-family: var(--font-mono);
         font-size: 0.88rem;
         line-height: 1.72;
         color: var(--riso-ink);
         overflow-x: auto;
-        min-height: 228px;
+        min-height: clamp(280px, 34vw, 440px);
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
       }
 
       .trace-panel[hidden] {
@@ -854,14 +1174,18 @@ const providers = [
 
       .trace-panel-video {
         padding: 0;
-        background: #0a0c10;
+        background: var(--riso-terminal-bg);
       }
 
       .trace-video {
         display: block;
         width: 100%;
+        max-height: 460px;
         height: auto;
-        border-radius: 0 0 5px 5px;
+        aspect-ratio: 1180 / 684;
+        object-fit: contain;
+        background: var(--riso-terminal-bg);
+        cursor: pointer;
       }
 
       .trace-prompt {
@@ -878,7 +1202,477 @@ const providers = [
         font-weight: 600;
       }
 
-      /* ─── Section 5: Deep-Dive Editorial Bridges ─── */
+      .trace-transcript {
+        margin-top: 0.9rem;
+        border-top: 1px solid var(--riso-rule);
+      }
+
+      .trace-transcript summary {
+        list-style: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        min-height: 44px;
+        font-size: 0.86rem;
+        font-weight: 600;
+        color: var(--riso-cobalt);
+        cursor: pointer;
+      }
+
+      .trace-transcript summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .trace-transcript pre {
+        margin-top: 0.45rem;
+        padding: 1rem 1.15rem;
+        background: var(--riso-surface);
+        border: 1px solid var(--riso-rule);
+        border-radius: 6px;
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        line-height: 1.6;
+        color: var(--riso-ink);
+        overflow-x: auto;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      /* ─── Section 3: Comparison Table ─── */
+      .table-scroll {
+        width: 100%;
+        overflow-x: auto;
+        border-top: 1.5px solid var(--riso-rule-strong);
+      }
+
+      .compare-table {
+        width: 100%;
+        border-collapse: collapse;
+        min-width: 720px;
+        text-align: left;
+      }
+
+      .compare-table th {
+        padding: 0.9rem 0.85rem;
+        font-size: 0.84rem;
+        font-weight: 600;
+        color: var(--riso-ink-muted);
+        border-bottom: 1px solid var(--riso-rule);
+      }
+
+      .compare-table td {
+        padding: 1rem 0.85rem;
+        font-size: 0.94rem;
+        color: var(--riso-ink-muted);
+        border-bottom: 1px solid var(--riso-rule);
+        vertical-align: top;
+      }
+
+      .compare-table td:first-child {
+        font-weight: 600;
+        color: var(--riso-ink);
+        white-space: nowrap;
+      }
+
+      .compare-table tr.is-offrig td {
+        background: var(--riso-cobalt-soft);
+        color: var(--riso-ink);
+        font-weight: 500;
+        border-bottom-color: var(--riso-cobalt);
+      }
+
+      .compare-table tr.is-offrig td:first-child {
+        font-family: var(--font-mono);
+        font-weight: 600;
+        font-synthesis-weight: none;
+        color: var(--riso-cobalt);
+      }
+
+      /* ─── Section 4: 3-Command Quickstart + Three-Layer Snapshots ─── */
+      .quickstart-steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1.5rem 2rem;
+        padding: 1.5rem 0 2.5rem;
+        margin-bottom: 2.5rem;
+        border-top: 1.5px solid var(--riso-rule-strong);
+        border-bottom: 1px solid var(--riso-rule);
+        list-style: none;
+      }
+
+      .qstep {
+        display: flex;
+        flex-direction: column;
+        gap: 0.55rem;
+        min-width: 0;
+      }
+
+      .qstep-head {
+        display: flex;
+        align-items: baseline;
+        gap: 0.55rem;
+      }
+
+      .qstep-num {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        font-size: 0.84rem;
+        font-weight: 600;
+        font-synthesis-weight: none;
+        color: var(--riso-cobalt);
+      }
+
+      .qstep h3 {
+        font-size: 1.05rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--riso-ink);
+      }
+
+      .qstep-note {
+        font-size: 0.9rem;
+        color: var(--riso-ink-muted);
+        line-height: 1.45;
+        text-wrap: pretty;
+      }
+
+      .qstep-cmd-row {
+        margin-top: auto;
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 0.55rem;
+        padding: 0.55rem 0.55rem 0.55rem 0.78rem;
+        background: var(--riso-surface);
+        border: 1px solid var(--riso-rule);
+        border-radius: 6px;
+      }
+
+      .qstep-cmd {
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        line-height: 1.48;
+        color: var(--riso-ink);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        min-width: 0;
+        flex: 1;
+        padding: 0.18rem 0;
+      }
+
+      .mini-copy-btn {
+        appearance: none;
+        border: 1px solid var(--riso-rule);
+        background: var(--riso-surface-alt);
+        color: var(--riso-ink);
+        border-radius: 4px;
+        padding: 0.28rem 0.6rem;
+        min-width: 70px;
+        min-height: 32px;
+        font-family: var(--font-sans);
+        font-size: 0.78rem;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition:
+          background-color var(--dur-fast) ease,
+          color var(--dur-fast) ease,
+          border-color var(--dur-fast) ease,
+          transform 100ms var(--ease-print);
+      }
+
+      .mini-copy-btn:hover {
+        background: var(--riso-cobalt-soft);
+        border-color: var(--riso-cobalt);
+        color: var(--riso-cobalt);
+      }
+
+      .mini-copy-btn[data-copied="true"] {
+        background: var(--riso-cobalt-bar);
+        border-color: var(--riso-cobalt-bar);
+        color: var(--riso-chalk);
+      }
+
+      .mini-copy-btn[data-copy-error="true"] {
+        background: var(--riso-coral-soft);
+        border-color: var(--riso-coral);
+        color: var(--riso-coral);
+      }
+
+      .strata-split {
+        display: grid;
+        grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+        gap: clamp(2rem, 4.5vw, 4.5rem);
+        align-items: center;
+      }
+
+      .strata-diagram {
+        display: flex;
+        flex-direction: column;
+        gap: 0.65rem;
+        padding: clamp(1.35rem, 2.6vw, 2.15rem);
+        background: var(--riso-surface);
+        border: 1px solid var(--riso-rule);
+        border-radius: 6px;
+        min-width: 0;
+      }
+
+      .strata-tier {
+        display: grid;
+        grid-template-columns: 92px minmax(0, 1fr);
+        align-items: center;
+        gap: 0.85rem;
+      }
+
+      .strata-key {
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--riso-ink-muted);
+      }
+
+      .strata-connectors {
+        display: block;
+        width: 100%;
+        height: 20px;
+        color: var(--riso-rule-strong);
+      }
+
+      .strata-connector-base {
+        opacity: 0.34;
+      }
+
+      .strata-connector-pulse {
+        stroke: var(--riso-cobalt);
+        stroke-dasharray: 1;
+        stroke-dashoffset: 0;
+      }
+
+      .strata-diagram.is-fork-draw .strata-connector-pulse {
+        animation: fork-line-draw 460ms var(--ease-print) both;
+      }
+
+      .strata-mobile-cue {
+        display: none;
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        color: var(--riso-ink-muted);
+        padding-left: 0.2rem;
+      }
+
+      .strata-bar {
+        padding: 0.82rem 1rem;
+        border-radius: 4px;
+        font-size: 0.9rem;
+        font-weight: 500;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.35rem 0.75rem;
+      }
+
+      .strata-bar.base {
+        background: var(--riso-cobalt-soft);
+        border: 1px solid var(--riso-cobalt);
+        color: var(--riso-ink);
+      }
+
+      .strata-bar.deps {
+        background: var(--riso-cobalt-bar);
+        color: var(--riso-chalk);
+      }
+
+      .strata-forks {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 0.5rem;
+      }
+
+      .strata-fork {
+        padding: 0.72rem 0.65rem;
+        border-radius: 4px;
+        background: var(--riso-coral-bright);
+        color: var(--riso-coral-ink-on);
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        font-weight: 600;
+        line-height: 1.35;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+
+      .strata-bar code,
+      .strata-fork span {
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        opacity: 0.92;
+      }
+
+      .strata-list {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 1.35rem;
+        min-width: 0;
+      }
+
+      .strata-list li {
+        padding-top: 1.1rem;
+        border-top: 1px solid var(--riso-rule);
+      }
+
+      .strata-list li:first-child {
+        padding-top: 0;
+        border-top: 0;
+      }
+
+      .strata-list h3 {
+        font-size: 1.1rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        margin-bottom: 0.35rem;
+      }
+
+      .strata-list p {
+        font-size: 0.96rem;
+        color: var(--riso-ink-muted);
+        max-width: 50ch;
+        text-wrap: pretty;
+      }
+
+      /* ─── Section 5: Grouped Provider Matrix ─── */
+      .provider-groups {
+        display: flex;
+        flex-direction: column;
+        gap: 2.25rem;
+      }
+
+      .provider-group-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.35rem 1.5rem;
+        margin-bottom: 0.75rem;
+      }
+
+      .provider-group-head h3 {
+        font-family: var(--font-display);
+        font-size: 1.15rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--riso-ink);
+      }
+
+      .provider-group-head p {
+        font-size: 0.9rem;
+        color: var(--riso-ink-muted);
+        text-wrap: pretty;
+      }
+
+      .provider-table {
+        width: 100%;
+        min-width: 760px;
+        table-layout: fixed;
+        border-collapse: collapse;
+        text-align: left;
+      }
+
+      .provider-table col.col-provider { width: 15%; }
+      .provider-table col.col-compute { width: 32%; }
+      .provider-table col.col-setup { width: 43%; }
+      .provider-table col.col-docs { width: 10%; }
+
+      .provider-table thead th {
+        padding: 0.72rem 1rem 0.72rem 0;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--riso-ink-muted);
+        border-bottom: 1px solid var(--riso-rule);
+      }
+
+      .provider-table thead th:last-child {
+        padding-right: 0;
+        text-align: right;
+      }
+
+      .provider-table tbody td {
+        padding: 0.95rem 1rem 0.95rem 0;
+        border-bottom: 1px solid var(--riso-rule);
+        vertical-align: middle;
+      }
+
+      .provider-table tbody td:last-child {
+        padding-right: 0;
+        text-align: right;
+        white-space: nowrap;
+      }
+
+      .provider-name {
+        font-family: var(--font-mono);
+        font-weight: 600;
+        font-size: 0.95rem;
+        color: var(--riso-cobalt);
+        display: inline-flex;
+        align-items: center;
+        gap: 0.55rem;
+        white-space: nowrap;
+      }
+
+      .provider-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 0;
+        background: var(--riso-cobalt);
+        transform: skewX(-24deg);
+        flex-shrink: 0;
+      }
+
+      .provider-compute {
+        font-size: 0.93rem;
+        color: var(--riso-ink);
+        text-wrap: pretty;
+      }
+
+      .provider-cmd-wrap {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        background: var(--riso-surface);
+        border: 1px solid var(--riso-rule);
+        border-radius: 6px;
+        padding: 0.42rem 0.45rem 0.42rem 0.72rem;
+      }
+
+      .provider-cmd {
+        font-family: var(--font-mono);
+        font-size: 0.81rem;
+        color: var(--riso-ink-muted);
+        overflow-x: auto;
+        white-space: nowrap;
+        scrollbar-width: thin;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .provider-docs {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        font-size: 0.88rem;
+        font-weight: 600;
+        color: var(--riso-ink);
+        text-decoration: none;
+        padding: 0.25rem 0.32rem 0.25rem 0.1rem;
+      }
+
+      .provider-docs:hover {
+        color: var(--riso-coral);
+      }
+
+      /* ─── Section 6: Coding Agents & Local Trust Boundary ─── */
       .bridges {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -887,110 +1681,479 @@ const providers = [
       }
 
       .bridge-col {
-        padding: 2.25rem 2.25rem 2.25rem 0;
+        padding: 2.1rem 2.25rem 2.1rem 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.85rem;
+        min-width: 0;
       }
 
       .bridge-col + .bridge-col {
-        padding: 2.25rem 0 2.25rem 2.5rem;
+        padding: 2.1rem 0 2.1rem 2.5rem;
         border-left: 1px solid var(--riso-rule);
       }
 
       .bridge-col h3 {
         font-family: var(--font-display);
-        font-size: 1.38rem;
+        font-size: 1.32rem;
         font-weight: 700;
         letter-spacing: -0.022em;
-        margin-bottom: 0.7rem;
+        text-wrap: balance;
       }
 
       .bridge-col p {
-        font-size: 0.98rem;
+        font-size: 0.96rem;
         color: var(--riso-ink-muted);
-        max-width: 48ch;
-        margin-bottom: 1.1rem;
+        max-width: 52ch;
+        text-wrap: pretty;
+      }
+
+      .bridge-points {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        font-size: 0.93rem;
+        color: var(--riso-ink);
+      }
+
+      .bridge-points li {
+        padding-left: 1rem;
+        position: relative;
+        text-wrap: pretty;
+      }
+
+      .bridge-points li::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 0.56em;
+        width: 6px;
+        height: 6px;
+        background: var(--riso-cobalt);
+        transform: skewX(-24deg);
+      }
+
+      .bridge-cmd-row {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 0.6rem;
+        padding: 0.52rem 0.55rem 0.52rem 0.78rem;
+        border-radius: 6px;
+        border: 1px solid var(--riso-rule);
+        background: var(--riso-surface);
+        min-width: 0;
       }
 
       .bridge-cmd {
-        display: inline-block;
+        display: block;
         font-family: var(--font-mono);
-        font-size: 0.84rem;
-        padding: 0.42rem 0.68rem;
-        border-radius: 5px;
-        border: 1px solid var(--riso-rule);
-        background: var(--riso-surface);
+        font-size: 0.82rem;
+        line-height: 1.48;
         color: var(--riso-ink);
-        margin-bottom: 1rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        min-width: 0;
+        flex: 1;
+        padding: 0.16rem 0;
       }
 
-      /* ─── Section 6: Closing Install Band & Footer ─── */
+      .bridge-links {
+        margin-top: auto;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.2rem 1.35rem;
+      }
+
+      .bridge-links .section-link {
+        margin-top: 0.15rem;
+      }
+
+      /* ─── Section 7: Objection FAQ ─── */
+      .faq-list {
+        border-top: 1.5px solid var(--riso-rule-strong);
+      }
+
+      .faq-item {
+        border-bottom: 1px solid var(--riso-rule);
+      }
+
+      .faq-item summary {
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 1.2rem 0;
+        font-family: var(--font-display);
+        font-size: 1.08rem;
+        font-weight: 700;
+        letter-spacing: -0.018em;
+        color: var(--riso-ink);
+        cursor: pointer;
+      }
+
+      .faq-item summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .faq-item summary::after {
+        content: "+" / "";
+        font-family: var(--font-mono);
+        font-size: 1.2rem;
+        font-weight: 500;
+        color: var(--riso-cobalt);
+        flex-shrink: 0;
+      }
+
+      .faq-item[open] summary::after {
+        content: "−" / "";
+      }
+
+      .faq-answer {
+        padding: 0 0 1.3rem;
+        font-size: 0.96rem;
+        line-height: 1.62;
+        color: var(--riso-ink-muted);
+        max-width: 54ch;
+        text-wrap: pretty;
+      }
+
+      .faq-item[open] .faq-answer {
+        animation: faq-open 180ms var(--ease-print) both;
+      }
+
+      .is-panel-settling {
+        animation: panel-settle 180ms var(--ease-print) both;
+      }
+
+      .theme-toggle.is-toggled svg {
+        animation: theme-icon-in 220ms var(--ease-print) both;
+      }
+
+      @keyframes riso-register {
+        from {
+          opacity: 0.88;
+          transform: translate3d(5px, -5px, 0);
+        }
+        to {
+          opacity: 1;
+          transform: translate3d(0, 0, 0);
+        }
+      }
+
+      @keyframes diag-callout-in {
+        from {
+          opacity: 0.25;
+          transform: translate3d(0, 4px, 0);
+        }
+        to {
+          opacity: 1;
+          transform: translate3d(0, 0, 0);
+        }
+      }
+
+      @keyframes plate-swap {
+        from {
+          opacity: 0.78;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+
+      @keyframes panel-settle {
+        from {
+          opacity: 0.68;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+
+      @keyframes check-draw {
+        from {
+          stroke-dashoffset: 0.72;
+        }
+        to {
+          stroke-dashoffset: 0;
+        }
+      }
+
+      @keyframes fork-line-draw {
+        from {
+          stroke-dashoffset: 1;
+        }
+        to {
+          stroke-dashoffset: 0;
+        }
+      }
+
+      @keyframes faq-open {
+        from {
+          opacity: 0.45;
+          transform: translate3d(0, -4px, 0);
+        }
+        to {
+          opacity: 1;
+          transform: translate3d(0, 0, 0);
+        }
+      }
+
+      @keyframes theme-icon-in {
+        from {
+          opacity: 0.4;
+          transform: rotate(-28deg) scale(0.84);
+        }
+        to {
+          opacity: 1;
+          transform: rotate(0deg) scale(1);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .r-hero-diagram :global(picture),
+        .r-hero-diagram :global(img.is-swapping),
+        .diag-lbl,
+        .strata-diagram.is-fork-draw .strata-connector-pulse,
+        .faq-item[open] .faq-answer,
+        .is-panel-settling,
+        .theme-toggle.is-toggled svg,
+        .copy-btn[data-copied="true"] .icon-check path,
+        .close-copy[data-copied="true"] .icon-check path {
+          animation: none !important;
+        }
+
+        .tab-ink-bar,
+        .cta-arrow,
+        .r-brand-lockup :global(.strata-slab-sandbox),
+        .r-brand-lockup :global(.strata-slab-deps) {
+          transition: none !important;
+        }
+
+        .copy-btn:active,
+        .close-copy:active,
+        .mini-copy-btn:active,
+        .trace-play-btn:active,
+        .r-brand-lockup:hover :global(.strata-slab-sandbox),
+        .r-brand-lockup:hover :global(.strata-slab-deps),
+        .r-quickstart-cta:hover .cta-arrow,
+        .section-link:hover .cta-arrow,
+        .provider-docs:hover .cta-arrow,
+        .close-cta:hover .cta-arrow,
+        .hero-proof-link:hover .cta-arrow,
+        .close-cta-secondary:hover .cta-arrow {
+          transform: none !important;
+        }
+      }
+
+      /* ─── Section 8: Trust-Consistent Closing Band & Footer ─── */
       .close-band {
         border-top: 1px solid var(--riso-rule);
         background: var(--riso-cobalt-field);
         color: var(--riso-chalk);
-        padding: clamp(3.5rem, 6vw, 5.25rem) clamp(1.5rem, 4.94vw, 4.5rem);
+        padding: clamp(3.5rem, 6vw, 5.25rem) clamp(1.5rem, 4.5vw, 4rem);
       }
 
       .close-grid {
-        max-width: 1240px;
+        max-width: 1320px;
         margin: 0 auto;
-        display: flex;
+        display: grid;
+        grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
         align-items: center;
-        justify-content: space-between;
-        gap: 2rem;
-        flex-wrap: wrap;
+        gap: 2rem 3rem;
+      }
+
+      .close-copy-block {
+        display: flex;
+        flex-direction: column;
+        gap: 0.85rem;
+        min-width: 0;
       }
 
       .close-grid h2 {
         font-family: var(--font-display);
         font-weight: 700;
-        font-size: clamp(1.85rem, 3vw, 2.65rem);
+        font-size: clamp(1.9rem, 3vw, 2.7rem);
         line-height: 1.08;
         letter-spacing: -0.028em;
         max-width: 18ch;
+        text-wrap: balance;
+      }
+
+      .close-meta {
+        font-size: 0.92rem;
+        color: var(--riso-chalk-muted);
+        text-wrap: pretty;
+      }
+
+      .close-switcher {
+        display: flex;
+        flex-direction: column;
+        gap: 0.65rem;
+        min-width: 0;
+      }
+
+      .close-install-tabs {
+        position: relative;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.25rem 1.15rem;
+      }
+
+      .close-tab {
+        appearance: none;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        background: transparent;
+        color: var(--riso-chalk-muted);
+        font-family: var(--font-sans);
+        font-size: 0.92rem;
+        font-weight: 400;
+        min-height: 36px;
+        padding: 0.3rem 0.05rem 0.38rem;
+        cursor: pointer;
+        white-space: nowrap;
+        display: inline-flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .close-tab:hover {
+        color: var(--riso-chalk);
+      }
+
+      .close-tab[aria-selected="true"] {
+        color: var(--riso-chalk);
+        font-weight: 600;
+        border-bottom-color: var(--riso-chalk);
+      }
+
+      .close-cmd {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.78rem 0.8rem 0.78rem 1rem;
+        border-radius: 6px;
+        background: var(--riso-on-cobalt-surface);
+        border: 1px solid var(--riso-on-cobalt-border);
+        color: var(--riso-chalk);
+      }
+
+      .close-cmd[data-mode="prompt"] {
+        align-items: flex-start;
+      }
+
+      .close-prompt-wrap {
+        display: none;
+        flex-direction: column;
+        gap: 0.28rem;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .close-cmd[data-mode="prompt"] .close-prompt-wrap {
+        display: flex;
+      }
+
+      .close-cmd[data-mode="prompt"] .close-cmd-text {
+        display: none;
+      }
+
+      .close-prompt-hint {
+        font-size: 0.78rem;
+        color: var(--riso-chalk-muted);
+      }
+
+      .close-prompt-text {
+        font-family: var(--font-sans);
+        font-size: 0.9rem;
+        line-height: 1.48;
+        color: var(--riso-chalk);
+        overflow-wrap: break-word;
+      }
+
+      .close-cmd-text {
+        font-family: var(--font-mono);
+        font-size: 0.85rem;
+        line-height: 1.48;
+        color: var(--riso-chalk);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .close-cargo-note {
+        font-size: 0.82rem;
+        line-height: 1.45;
+        color: var(--riso-chalk-muted);
+        text-wrap: pretty;
+      }
+
+      .close-cargo-note[hidden] {
+        display: none;
+      }
+
+      .close-copy {
+        appearance: none;
+        border: 1px solid var(--riso-on-cobalt-border);
+        background: var(--riso-on-cobalt-btn);
+        color: var(--riso-chalk);
+        border-radius: 4px;
+        padding: 0.42rem 0.82rem;
+        min-width: 102px;
+        min-height: 38px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.4rem;
+        font-family: var(--font-sans);
+        font-size: 0.84rem;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition:
+          background-color 140ms ease,
+          border-color 140ms ease,
+          color 140ms ease,
+          transform 100ms var(--ease-print);
+      }
+
+      .close-copy:hover {
+        background: var(--riso-on-cobalt-btn-hover);
+      }
+
+      .close-copy[data-copied="true"] {
+        background: var(--riso-chalk);
+        border-color: var(--riso-chalk);
+        color: var(--riso-overprint);
+      }
+
+      .close-copy[data-copy-error="true"] {
+        background: var(--riso-coral-bright);
+        border-color: var(--riso-coral-bright);
+        color: var(--riso-coral-ink-on);
       }
 
       .close-actions {
         display: flex;
         align-items: center;
-        gap: 1rem;
+        gap: 0.85rem;
         flex-wrap: wrap;
-      }
-
-      .close-cmd {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.75rem;
-        padding: 0.65rem 0.85rem 0.65rem 1rem;
-        border-radius: 6px;
-        background: rgba(16, 19, 25, 0.28);
-        border: 1px solid rgba(248, 249, 252, 0.28);
-        font-family: var(--font-mono);
-        font-size: 0.88rem;
-        color: var(--riso-chalk);
-      }
-
-      .close-copy {
-        appearance: none;
-        border: 0;
-        background: rgba(248, 249, 252, 0.16);
-        color: var(--riso-chalk);
-        border-radius: 4px;
-        padding: 0.34rem 0.62rem;
-        font-family: var(--font-sans);
-        font-size: 0.8rem;
-        font-weight: 600;
-        cursor: pointer;
-      }
-
-      .close-copy:hover {
-        background: rgba(248, 249, 252, 0.24);
+        margin-top: 0.35rem;
       }
 
       .close-cta {
         display: inline-flex;
         align-items: center;
         gap: 0.45rem;
-        padding: 0.72rem 1.25rem;
+        min-height: 44px;
+        padding: 0.65rem 1.25rem;
         border-radius: 6px;
         background: var(--riso-coral-bright);
         color: var(--riso-coral-ink-on);
@@ -1004,18 +2167,38 @@ const providers = [
         opacity: 0.92;
       }
 
+      .close-cta-secondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        min-height: 44px;
+        padding: 0.65rem 1.15rem;
+        border-radius: 6px;
+        border: 1px solid var(--riso-on-cobalt-border);
+        background: var(--riso-on-cobalt-btn);
+        color: var(--riso-chalk);
+        font-weight: 600;
+        font-size: 0.94rem;
+        text-decoration: none;
+        transition: background-color 140ms ease;
+      }
+
+      .close-cta-secondary:hover {
+        background: var(--riso-on-cobalt-btn-hover);
+      }
+
       .site-footer {
         border-top: 1px solid var(--riso-rule);
-        padding: 2rem clamp(1.5rem, 4.94vw, 4.5rem);
+        padding: 1.5rem clamp(1.5rem, 4.5vw, 4rem);
       }
 
       .footer-inner {
-        max-width: 1240px;
+        max-width: 1320px;
         margin: 0 auto;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 1.25rem;
+        gap: 1rem 1.5rem;
         flex-wrap: wrap;
         font-size: 0.88rem;
         color: var(--riso-ink-muted);
@@ -1025,6 +2208,7 @@ const providers = [
         display: inline-flex;
         align-items: center;
         gap: 0.5rem;
+        min-height: 44px;
         color: var(--riso-ink);
         font-weight: 700;
         text-decoration: none;
@@ -1033,68 +2217,60 @@ const providers = [
       .footer-links {
         display: inline-flex;
         align-items: center;
-        gap: 1.35rem;
+        gap: 0.35rem 1.35rem;
         flex-wrap: wrap;
       }
 
       .footer-links a {
         text-decoration: none;
+        min-height: 44px;
+        display: inline-flex;
+        align-items: center;
+        padding: 0 0.1rem;
       }
 
       .footer-links a:hover {
         color: var(--riso-cobalt);
       }
 
+      /* ─── Coarse Pointer (Touch Tablets & Phones) ─── */
+      @media (pointer: coarse) {
+        .install-tab,
+        .close-tab,
+        .trace-tab,
+        .trace-play-btn,
+        .copy-btn,
+        .close-copy,
+        .mini-copy-btn {
+          min-height: 44px;
+        }
+      }
 
+      /* ─── Medium Desktop / Laptop Breakpoint ─── */
+      @media (max-width: 1160px) {
+        .strata-split {
+          grid-template-columns: minmax(0, 1fr);
+        }
 
-      /* ─── Tablet & Mobile Responsive Layout ─── */
-      @media (max-width: 960px) {
+        .proof-strip {
+          grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+        }
+
+        .quickstart-steps {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      /* ─── Hero Stack & Tablet Breakpoint (clear 980px squeeze) ─── */
+      @media (max-width: 1040px) {
+        .site-header,
         .hero-stage {
-          aspect-ratio: auto;
           background: var(--riso-paper);
-          overflow: visible;
         }
 
-        .hero-canvas {
-          display: flex;
-          flex-direction: column;
-          container-type: normal;
-        }
-
-        .r-brand-lockup,
-        .r-nav-utility,
-        .r-hero-headline,
-        .r-hero-actions,
-        .r-install-tabs,
-        .r-install-command,
-        .r-quickstart-cta,
-        .r-hero-meta-note {
-          position: static;
-          width: auto;
-          height: auto;
-        }
-
-        .r-brand-lockup {
-          padding: 1.25rem 1.25rem 0;
-          gap: 0.55rem;
-        }
-
-        .r-brand-lockup .brand-svg {
-          width: 28px;
-          height: 28px;
-        }
-
-        .r-brand-lockup .brand-name {
-          font-size: 1.35rem;
-        }
-
-        .r-nav-utility {
-          position: absolute;
-          left: auto;
-          top: 1.2rem;
-          right: 1.25rem;
-          width: auto;
-          gap: 1rem;
+        .header-inner {
+          grid-template-columns: auto minmax(0, 1fr);
+          padding: 0.85rem 1.25rem 0;
         }
 
         .r-nav-utility a {
@@ -1102,58 +2278,57 @@ const providers = [
           font-size: 0.94rem;
         }
 
+        .r-nav-utility a:focus-visible,
+        .r-nav-utility .theme-toggle:focus-visible {
+          outline-color: var(--riso-focus);
+        }
+
         .theme-toggle {
           color: var(--riso-ink);
-          width: 32px;
-          height: 32px;
         }
 
-        .theme-toggle svg {
-          width: 18px;
-          height: 18px;
+        .theme-toggle:hover {
+          background: var(--riso-surface-alt);
         }
 
-        .r-hero-headline {
-          padding: 2.4rem 1.25rem 0;
-        }
-
-        .r-hero-headline h1 {
-          font-size: clamp(2.15rem, 8.8vw, 3.1rem);
-        }
-
-        .r-install-tabs {
+        .hero-stage {
           min-height: 0;
-          padding: 1.35rem 1.25rem 0;
-          gap: 0.42rem;
-          flex-wrap: wrap;
-          align-items: center;
         }
 
-        .install-tab {
-          font-size: 0.93rem;
-          min-height: 44px;
-          padding: 0.55rem 0.1rem;
-          display: inline-flex;
-          align-items: center;
+        .hero-grid {
+          grid-template-columns: minmax(0, 1fr);
+          padding: 0;
+          gap: 0;
         }
 
-        .tab-sep {
-          font-size: 0.88rem;
-          padding-bottom: 0;
+        .hero-copy-col {
+          padding: 1.75rem 1.25rem 1.85rem;
+          gap: 1.35rem;
         }
 
-        .r-install-command {
-          min-height: 0;
-          margin: 0.35rem 1.25rem 0;
-          padding: 0.55rem 0.55rem 0.55rem 0.9rem;
+        .hero-main-stack {
+          max-width: 640px;
         }
 
-        .r-install-command[data-mode="prompt"] {
-          padding: 0.8rem 0.6rem 0.85rem 0.9rem;
+        .r-hero-diagram-wrap {
+          background: var(--riso-cobalt-field);
+          padding: 1.5rem 1.25rem 1.75rem;
         }
 
-        .copy-btn {
-          min-width: 44px;
+        .r-hero-diagram {
+          width: min(100%, 520px);
+        }
+      }
+
+      /* ─── Mobile Layout ─── */
+      @media (max-width: 960px) {
+        .install-tab,
+        .close-tab,
+        .trace-tab,
+        .trace-play-btn,
+        .copy-btn,
+        .close-copy,
+        .mini-copy-btn {
           min-height: 44px;
         }
 
@@ -1162,60 +2337,64 @@ const providers = [
           white-space: normal;
           overflow-wrap: anywhere;
           line-height: 1.45;
-          overflow: visible;
         }
 
-        .install-prompt-wrap {
-          gap: 0.45rem;
+        .trace-body {
+          min-height: 220px;
+          padding: 1.2rem 1rem;
         }
 
-        .install-prompt-text {
-          font-size: 0.9rem;
-          line-height: 1.55;
+        .trace-body.trace-panel-video {
+          min-height: 0;
+          padding: 0;
         }
 
-        .install-prompt-hint {
-          font-size: 0.8rem;
+        .provider-table {
+          min-width: 0;
+          table-layout: auto;
         }
 
-        .r-quickstart-cta {
-          margin-top: 0;
-          padding: 1.1rem 1.25rem 0;
-          font-size: 1.05rem;
-          gap: 0.38rem;
+        .provider-table colgroup,
+        .provider-table thead {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip: rect(0, 0, 0, 0);
         }
 
-        .r-hero-meta-note {
-          padding: 1.35rem 1.25rem 1.85rem;
-          font-size: 0.88rem;
-          color: var(--riso-ink-muted);
-          white-space: normal;
-        }
-
-        .r-hero-diagram-wrap {
-          position: relative;
-          left: auto;
-          top: auto;
+        .provider-table,
+        .provider-table tbody,
+        .provider-table tr,
+        .provider-table td {
+          display: block;
           width: 100%;
-          height: auto;
-          background: var(--riso-cobalt-field);
-          padding: 1.35rem 1rem 1.5rem;
         }
 
-        .r-hero-diagram {
-          width: 100%;
-          aspect-ratio: 592 / 608;
+        .provider-table tr {
+          padding: 1rem 0;
+          border-bottom: 1px solid var(--riso-rule);
         }
 
-        .provider-row {
+        .provider-table tbody td {
+          padding: 0.25rem 0;
+          border-bottom: 0;
+          text-align: left;
+        }
+
+        .provider-table tbody td:last-child {
+          text-align: left;
+          padding-top: 0.35rem;
+        }
+
+        .provider-cmd {
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+        }
+
+        .bridges,
+        .close-grid {
           grid-template-columns: minmax(0, 1fr);
-          gap: 0.45rem;
-          padding: 1.15rem 0;
-        }
-
-        .strata-split,
-        .bridges {
-          grid-template-columns: 1fr;
         }
 
         .bridge-col {
@@ -1229,243 +2408,596 @@ const providers = [
         }
 
         .strata-tier {
-          grid-template-columns: 1fr;
+          grid-template-columns: minmax(0, 1fr);
           gap: 0.35rem;
         }
 
+        .strata-connectors {
+          display: none;
+        }
+
+        .strata-mobile-cue {
+          display: block;
+        }
+
         .strata-forks {
-          grid-template-columns: 1fr;
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .close-cmd {
+          flex-wrap: wrap;
+        }
+
+        .close-copy {
+          align-self: flex-start;
         }
       }
 
+      /* ─── Mobile Stacked Comparison Table & Compact Proof Strip ─── */
+      @media (max-width: 760px) {
+        .proof-strip {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
 
+        .proof-reading:last-child {
+          grid-column: 1 / -1;
+          padding-top: 0.55rem;
+          border-top: 1px solid var(--riso-rule);
+        }
+
+        .table-scroll {
+          overflow-x: visible;
+        }
+
+        .compare-table {
+          min-width: 0;
+        }
+
+        .compare-table thead {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip: rect(0, 0, 0, 0);
+        }
+
+        .compare-table,
+        .compare-table tbody,
+        .compare-table tr,
+        .compare-table td {
+          display: block;
+          width: 100%;
+        }
+
+        .compare-table tr {
+          padding: 1rem 0;
+          border-bottom: 1px solid var(--riso-rule);
+        }
+
+        .compare-table tr.is-offrig {
+          padding: 1rem 0.85rem;
+          background: var(--riso-cobalt-soft);
+          border-bottom: 1px solid var(--riso-cobalt);
+          border-radius: 4px;
+        }
+
+        .compare-table tr.is-offrig td {
+          background: transparent;
+          border-bottom: 0;
+        }
+
+        .compare-table td {
+          padding: 0.3rem 0;
+          border-bottom: 0;
+          display: grid;
+          grid-template-columns: minmax(0, 1fr);
+          gap: 0.1rem;
+        }
+
+        .compare-table td:first-child {
+          font-size: 1rem;
+          margin-bottom: 0.35rem;
+          white-space: normal;
+        }
+
+        .compare-table td[data-label]::before {
+          content: attr(data-label);
+          font-size: 0.76rem;
+          font-weight: 600;
+          color: var(--riso-ink-muted);
+        }
+      }
     </style>
   </head>
   <body>
-    <main>
-      <section class="hero-stage" aria-label="offrig overview">
-        <div class="hero-canvas">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="header-inner">
+        <div class="header-left">
           <a href="/" class="r-brand-lockup" aria-label="offrig home">
-            <BrandMark size={42} class="brand-svg" />
+            <BrandMark size={38} class="brand-svg" />
             <span class="brand-name">offrig</span>
           </a>
-
+        </div>
+        <div class="header-right">
           <nav class="r-nav-utility" aria-label="Primary navigation">
             <a href="/docs/">Docs</a>
-            <a href="https://github.com/spiritledsoftware/offrig" rel="noopener noreferrer">GitHub</a>
+            <a
+              href="https://github.com/spiritledsoftware/offrig"
+              rel="noopener noreferrer"
+              data-track-github="nav"
+            >GitHub</a>
             <button
               type="button"
               class="theme-toggle"
               id="theme-toggle"
-              aria-label="Toggle light and dark theme"
-              title="Toggle light and dark theme"
+              aria-label="Dark theme"
+              aria-pressed="false"
+              title="Switch to dark theme"
             >
-              <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="none" />
                 <path d="M12 2.5V5M12 19v2.5M4.5 12H2M22 12h-2.5M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8" />
               </svg>
-              <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" />
               </svg>
             </button>
           </nav>
+        </div>
+      </div>
+    </header>
 
-          <div class="r-hero-headline">
-            <h1>Offload compute.<br />Keep your Worktree.</h1>
-          </div>
-
-          <div class="r-hero-actions">
-            <div class="r-install-tabs" role="tablist" aria-label="Install method">
-              <button
-                type="button"
-                role="tab"
-                id="tab-agent"
-                class="install-tab"
-                aria-selected="true"
-                aria-controls="install-panel"
-                tabindex="0"
-                data-method="agent"
-                data-mode="prompt"
-                data-copy={agentPrompt}
-              >Agent prompt</button>
-              <span class="tab-sep" aria-hidden="true">·</span>
-              <button
-                type="button"
-                role="tab"
-                id="tab-curl"
-                class="install-tab"
-                aria-selected="false"
-                aria-controls="install-panel"
-                tabindex="-1"
-                data-method="curl"
-                data-mode="command"
-                data-copy="curl -fsSL https://offrig.dev/install.sh | bash"
-              >install.sh</button>
-              <span class="tab-sep" aria-hidden="true">·</span>
-              <button
-                type="button"
-                role="tab"
-                id="tab-homebrew"
-                class="install-tab"
-                aria-selected="false"
-                aria-controls="install-panel"
-                tabindex="-1"
-                data-method="homebrew"
-                data-mode="command"
-                data-copy="brew install spiritledsoftware/tap/offrig"
-              >Homebrew</button>
-              <span class="tab-sep" aria-hidden="true">·</span>
-              <button
-                type="button"
-                role="tab"
-                id="tab-cargo"
-                class="install-tab"
-                aria-selected="false"
-                aria-controls="install-panel"
-                tabindex="-1"
-                data-method="cargo"
-                data-mode="command"
-                data-copy="cargo install --locked offrig"
-              >Cargo</button>
-            </div>
-
-            <div
-              class="r-install-command"
-              id="install-panel"
-              role="tabpanel"
-              aria-labelledby="tab-agent"
-              data-mode="prompt"
-            >
-              <div class="install-prompt-wrap">
-                <span class="install-prompt-hint">Paste into your coding agent</span>
-                <p class="install-prompt-text" id="install-prompt-display">
-                  Follow the instructions at{" "}
-                  <a class="install-prompt-url" href={installSkillPath}>{installSkillUrl}</a>{" "}
-                  to install and set up offrig.
-                </p>
+    <main id="main-content">
+      <!-- Section 1: Opening Two-Field Risograph Split -->
+      <section class="hero-stage" aria-label="offrig overview">
+        <div class="hero-grid">
+          <div class="hero-copy-col">
+            <div class="hero-main-stack">
+              <div class="r-hero-headline">
+                <h1>Offload compute.<br />Keep your Worktree.</h1>
               </div>
-              <code class="install-code" id="install-cmd">curl -fsSL https://offrig.dev/install.sh | bash</code>
-              <button
-                type="button"
-                class="copy-btn"
-                id="copy-install"
-                aria-label="Copy agent prompt"
-                title="Copy agent prompt"
-              >
-                <svg class="icon-clip" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="6" y="4" width="10" height="12" rx="1.6" />
-                  <path d="M8.5 4V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1" />
-                  <path d="M6 7H4.8A1.3 1.3 0 0 0 3.5 8.3v8.4A1.3 1.3 0 0 0 4.8 18h7.4a1.3 1.3 0 0 0 1.3-1.3V16" />
-                </svg>
-                <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4.5 10.5 8.2 14.2 15.5 6.5" />
-                </svg>
-              </button>
+
+              <p class="hero-sub">
+                Keep Claude Code, Codex, your editor, keys, and MCP servers on your laptop. Run heavy{" "}
+                <code>cargo test</code> and <code>pnpm build</code> commands on snapshotted remote{" "}
+                <strong>Sandboxes</strong>.
+              </p>
+
+              <div class="r-hero-actions">
+                <div class="r-install-tabs" id="hero-install-tabs" role="tablist" aria-label="Install method">
+                  {installMethods.map((m, idx) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      id={`tab-${m.id}`}
+                      class="install-tab"
+                      aria-selected={idx === 0 ? "true" : "false"}
+                      aria-controls="install-panel"
+                      tabindex={idx === 0 ? "0" : "-1"}
+                      data-method={m.id}
+                      data-mode={m.mode}
+                      data-copy={m.copy}
+                      data-label={m.label}
+                    >{m.label}</button>
+                  ))}
+                  <span class="tab-ink-bar" aria-hidden="true"></span>
+                </div>
+
+                <div
+                  class="r-install-command"
+                  id="install-panel"
+                  role="tabpanel"
+                  aria-labelledby="tab-agent"
+                  data-mode="prompt"
+                >
+                  <div class="install-prompt-wrap">
+                    <span class="install-prompt-hint">Paste into your coding agent</span>
+                    <p class="install-prompt-text" id="install-prompt-display">{agentPrompt}</p>
+                    <span class="install-prompt-sub">
+                      Inspect skill:{" "}
+                      <a
+                        class="install-prompt-url"
+                        href={installSkillPath}
+                        target="_blank"
+                        rel="noopener"
+                      >{installSkillUrl}</a>{" "}
+                      — installs the CLI, runs <code>offrig doctor</code>, and wires your first Rig.
+                    </span>
+                  </div>
+                  <code class="install-code" id="install-cmd" tabindex="0">curl -fsSL https://offrig.dev/install.sh | bash</code>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    id="copy-install"
+                    aria-label="Copy agent prompt"
+                    title="Copy agent prompt"
+                  >
+                    <svg class="icon-clip" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="6" y="4" width="10" height="12" rx="1.6" />
+                      <path d="M8.5 4V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1" />
+                      <path d="M6 7H4.8A1.3 1.3 0 0 0 3.5 8.3v8.4A1.3 1.3 0 0 0 4.8 18h7.4a1.3 1.3 0 0 0 1.3-1.3V16" />
+                    </svg>
+                    <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path pathLength="1" d="M4.5 10.5 8.2 14.2 15.5 6.5" />
+                    </svg>
+                    <span class="copy-btn-label" id="copy-install-label">Copy</span>
+                  </button>
+                </div>
+
+                <p class="install-cargo-note" id="install-cargo-note" hidden>
+                  <code>cargo install</code> builds the local CLI from source without the pre-built
+                  Linux <code>offrigd</code> Worker sidecar. Use <code>install.sh</code> or Homebrew
+                  for remote Rigs.
+                </p>
+
+                <div class="hero-cta-row">
+                  <a href="/docs/quickstart/" class="r-quickstart-cta" data-track-quickstart="hero">
+                    <span>Quickstart</span>
+                    <span class="cta-arrow" aria-hidden="true">→</span>
+                  </a>
+                  <a href="#proof" class="hero-proof-link">
+                    <span>Watch live Run</span>
+                    <span class="cta-arrow" aria-hidden="true">↓</span>
+                  </a>
+                </div>
+              </div>
+              <span class="sr-only" id="copy-status" aria-live="polite"></span>
             </div>
 
-            <a href="/docs/quickstart/" class="r-quickstart-cta">
-              <span>Quickstart</span>
-              <span aria-hidden="true">→</span>
-            </a>
+            <ul class="r-hero-meta-note" aria-label="Core guarantees">
+              <li>MIT open-source</li>
+              <li>Zero control plane</li>
+              <li>Provider-agnostic</li>
+              <li>Guarded Write-back</li>
+            </ul>
           </div>
-          <span class="sr-only" id="copy-status" aria-live="polite"></span>
-
-          <p class="r-hero-meta-note">Zero control plane · Provider-agnostic · Guarded Write-back</p>
 
           <div class="r-hero-diagram-wrap">
-            <figure class="r-hero-diagram" aria-label="Architecture diagram: local Worktree projecting through Base, Deps, and Sandbox Snapshots to remote Providers with guarded Write-back">
-              <img
-                class="plate-light"
-                src="/plates/hero-diagram.png"
-                alt="Isometric two-ink risograph cutaway diagram showing a local Worktree laptop projecting through Base, Deps, and coral Sandbox Snapshot layers to remote Provider nodes with a coral Write-back return arc"
-                width="1024"
-                height="1024"
-              />
-              <img
-                class="plate-dark"
-                src="/plates/hero-diagram-dark.png"
-                alt=""
-                aria-hidden="true"
-                width="1024"
-                height="1024"
-              />
-              <span class="diag-lbl r-lbl-local">local</span>
-              <span class="diag-lbl r-lbl-ssh">ssh</span>
-              <span class="diag-lbl r-lbl-daytona">daytona</span>
-              <span class="diag-lbl r-lbl-boat">boat</span>
-              <span class="diag-lbl r-lbl-cloudflare">cloudflare</span>
-              <span class="diag-lbl r-lbl-sandbox">Sandbox</span>
-              <span class="diag-lbl r-lbl-deps">Deps</span>
-              <span class="diag-lbl r-lbl-base">Base</span>
-              <span class="diag-lbl r-lbl-writeback">Write-back</span>
-              <span class="diag-lbl r-lbl-worktree">Worktree</span>
+            <figure
+              class="r-hero-diagram"
+              id="hero-diagram-figure"
+              aria-label="Architecture diagram: local Worktree projecting through Base, Deps, and Sandbox Snapshots to local, ssh, edge, and cloud microVM compute classes with guarded Write-back"
+            >
+              <noscript>
+                <picture>
+                  <source type="image/webp" srcset="/plates/hero-diagram.webp" />
+                  <img
+                    src="/plates/hero-diagram.png"
+                    alt=""
+                    aria-hidden="true"
+                    width="1024"
+                    height="1024"
+                    fetchpriority="high"
+                  />
+                </picture>
+              </noscript>
+              <span class="diag-lbl r-lbl-local" aria-hidden="true">local</span>
+              <span class="diag-lbl r-lbl-ssh" aria-hidden="true">ssh</span>
+              <span class="diag-lbl r-lbl-edge" aria-hidden="true">edge</span>
+              <span class="diag-lbl r-lbl-cloud" aria-hidden="true">cloud microVMs</span>
+              <span class="diag-lbl r-lbl-sandbox" aria-hidden="true">Sandbox</span>
+              <span class="diag-lbl r-lbl-deps" aria-hidden="true">Deps</span>
+              <span class="diag-lbl r-lbl-base" aria-hidden="true">Base</span>
+              <span class="diag-lbl r-lbl-writeback" aria-hidden="true">Write-back</span>
+              <span class="diag-lbl r-lbl-worktree" aria-hidden="true">Worktree</span>
             </figure>
+            <script is:inline>
+              (() => {
+                const fig = document.getElementById("hero-diagram-figure");
+                if (!fig) return;
+                const isDark = document.documentElement.dataset.theme === "dark";
+                const pic = document.createElement("picture");
+                const src = document.createElement("source");
+                src.id = "hero-plate-webp";
+                src.type = "image/webp";
+                src.srcset = isDark ? "/plates/hero-diagram-dark.webp" : "/plates/hero-diagram.webp";
+                const img = document.createElement("img");
+                img.id = "hero-plate-img";
+                img.src = isDark ? "/plates/hero-diagram-dark.png" : "/plates/hero-diagram.png";
+                img.alt = "";
+                img.setAttribute("aria-hidden", "true");
+                img.width = 1024;
+                img.height = 1024;
+                img.setAttribute("fetchpriority", "high");
+                img.decoding = "async";
+                pic.append(src, img);
+                fig.prepend(pic);
+              })();
+            </script>
           </div>
         </div>
       </section>
 
-      <!-- Section 2: Provider-agnostic compute -->
-      <section class="plate-section" id="providers">
+      <!-- Section 2: Live Run Proof & Guarded Write-back -->
+      <section class="plate-section" id="proof">
         <div class="plate-inner">
           <div class="section-head">
-            <h2>One CLI, every Provider.</h2>
+            <h2>Guarded Write-back, live on a real Run.</h2>
             <div>
               <p class="section-lead">
-                <code>offrig</code> runs purely on your machine with zero hosted control plane.
-                Point any <strong>Rig</strong> at compute you already own or choose behind one narrow <code>Provider</code> seam.
+                Your local <strong>Worktree</strong> stays authoritative. Output streams live with
+                exit-code parity, and atomic conflict detection halts <strong>Write-back</strong> if a
+                file changed locally mid-<strong>Run</strong>.
               </p>
-              <a href="/docs/providers/" class="section-link">Compare Providers →</a>
+              <a href="/docs/concepts/sync-and-write-back/" class="section-link">
+                <span>Sync &amp; Write-back rules</span>
+                <span class="cta-arrow" aria-hidden="true">→</span>
+              </a>
             </div>
           </div>
 
-          <div class="provider-table" role="table" aria-label="Shipped Providers">
-            {providers.map((p) => (
-              <div class="provider-row" role="row">
-                <div class="provider-name" role="cell">
-                  <span class="provider-dot" aria-hidden="true" />
-                  <span>{p.name}</span>
-                </div>
-                <div class="provider-compute" role="cell">{p.compute}</div>
-                <code class="provider-cmd" role="cell">{p.setup}</code>
-                <a class="provider-docs" href={p.href} role="cell">Guide →</a>
+          <div class="proof-strip" aria-label="Observed timings from the live Daytona recording">
+            <div class="proof-reading">
+              <span class="proof-val">5.4s</span>
+              <span class="proof-key">First Deps Snapshot</span>
+            </div>
+            <div class="proof-reading">
+              <span class="proof-val">3.3s</span>
+              <span class="proof-key">Per-Worktree Sandbox fork</span>
+            </div>
+            <div class="proof-reading">
+              <span class="proof-val">0.81s</span>
+              <span class="proof-key">Warm <code>offrig cargo test</code></span>
+            </div>
+            <div class="proof-reading">
+              <span class="proof-val">~2%</span>
+              <span class="proof-key">Local laptop CPU</span>
+            </div>
+            <div class="proof-reading">
+              <span class="proof-val is-coral">exit 124</span>
+              <span class="proof-key">Conflict-guarded Write-back</span>
+            </div>
+          </div>
+
+          <div class="trace-shell">
+            <div class="trace-bar">
+              <div class="trace-tabs" role="tablist" aria-label="Run trace scenarios">
+                <button
+                  type="button"
+                  role="tab"
+                  id="trace-tab-live"
+                  class="trace-tab"
+                  aria-selected="true"
+                  aria-controls="trace-panel-live"
+                  tabindex="0"
+                  data-trace="live"
+                >Live recording</button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="trace-tab-clean"
+                  class="trace-tab"
+                  aria-selected="false"
+                  aria-controls="trace-panel-clean"
+                  tabindex="-1"
+                  data-trace="clean"
+                >Clean Run (exit 0)</button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="trace-tab-conflict"
+                  class="trace-tab"
+                  aria-selected="false"
+                  aria-controls="trace-panel-conflict"
+                  tabindex="-1"
+                  data-trace="conflict"
+                >Conflict Guard (exit 124)</button>
               </div>
-            ))}
+              <div class="trace-bar-right">
+                <button
+                  type="button"
+                  class="trace-play-btn"
+                  id="trace-play-toggle"
+                  aria-label="Play live recording"
+                >Play</button>
+                <span class="trace-exit" id="trace-exit" aria-live="polite">
+                  Live capture · macOS arm64 → remote Linux x86_64 · exit 124 verified
+                </span>
+              </div>
+            </div>
+
+            <div class="trace-body trace-panel-video" id="trace-body">
+              <div
+                class="trace-panel"
+                id="trace-panel-live"
+                role="tabpanel"
+                aria-labelledby="trace-tab-live"
+                data-panel="live"
+              >
+                <video
+                  id="trace-video"
+                  class="trace-video"
+                  src="/terminal-demo.mp4"
+                  poster="/terminal-demo-poster.webp"
+                  loop
+                  muted
+                  playsinline
+                  preload="none"
+                  width="1180"
+                  height="684"
+                  aria-label="Live terminal recording of offrig offloading cargo test from macOS arm64 to a remote Linux x86_64 Sandbox and aborting Write-back with exit 124 on a local edit conflict"
+                ></video>
+              </div>
+
+              <div
+                class="trace-panel"
+                id="trace-panel-clean"
+                role="tabpanel"
+                aria-labelledby="trace-tab-clean"
+                data-panel="clean"
+                hidden
+              >
+                <div><span class="trace-prompt">$</span> offrig cargo test -p offrig-protocol</div>
+                <div class="trace-dim">offrig: rig=homelab sandbox=feat-sync (Deps Snapshot warm)</div>
+                <div class="trace-dim">offrig: pushed local Worktree delta to Sandbox</div>
+                <div>&nbsp;&nbsp;&nbsp;Compiling offrig-protocol (/work/crates/offrig-protocol)</div>
+                <div>&nbsp;&nbsp;&nbsp;Running unittests src/lib.rs (5 passed, 0 failed)</div>
+                <div class="trace-dim">offrig: Write-back applied (0 conflicts)</div>
+              </div>
+
+              <div
+                class="trace-panel"
+                id="trace-panel-conflict"
+                role="tabpanel"
+                aria-labelledby="trace-tab-conflict"
+                data-panel="conflict"
+                hidden
+              >
+                <div><span class="trace-prompt">$</span> offrig pnpm run codegen</div>
+                <div class="trace-dim">offrig: rig=homelab sandbox=feat-sync (Deps Snapshot warm)</div>
+                <div class="trace-dim">offrig: pushed local Worktree delta to Sandbox</div>
+                <div>Generated src/api/schema.ts inside Sandbox</div>
+                <div class="trace-warn">offrig: Write-back aborted due to local edits on 1 conflicting path(s): src/api/schema.ts (re-run `offrig sync pull --force` to overwrite local files or `offrig sync pull --conflict=keep-local` to apply non-conflicting changes)</div>
+                <div class="trace-dim">exit: 124 (local Worktree untouched)</div>
+              </div>
+            </div>
+          </div>
+
+          <details class="trace-transcript">
+            <summary>Read full terminal transcript</summary>
+            <pre>{`acme-api > uname -srm
+Darwin 27.2.0 arm64
+acme-api > offrig sh -c 'uname -srm && cargo test -q --lib'
+Linux 6.8.0-151-generic x86_64
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+acme-api > # 2. target/ stays remote (zero local build bloat)
+acme-api > ls
+Cargo.lock  Cargo.toml  offrig.local.toml  offrig.toml  src
+acme-api > # 3. Edit locally mid-Run -> guarded Write-back aborts (exit 124)
+acme-api > (sleep 1 && echo '// local edit' >> src/lib.rs) & offrig sh -c 'sleep 2 && echo "// remote edit" >> src/lib.rs'; echo "exit: $?"
+offrig: Write-back aborted due to local edits on 1 conflicting path(s): src/lib.rs (re-run \`offrig sync pull --force\` to overwrite local files or \`offrig sync pull --conflict=keep-local\` to apply non-conflicting changes)
+exit: 124
+acme-api > tail -n 1 src/lib.rs
+// local edit`}</pre>
+          </details>
+
+          <p class="proof-footnote">
+            Timings measured on the live Daytona capture above (macOS arm64 → remote Linux x86_64).
+          </p>
+        </div>
+      </section>
+
+      <!-- Section 3: Comparison Table -->
+      <section class="plate-section" id="compare">
+        <div class="plate-inner">
+          <div class="section-head">
+            <h2>Keep your laptop. Offload the heat.</h2>
+            <div>
+              <p class="section-lead">
+                Moving agents into the cloud breaks local keys and MCP servers. Running everything on
+                your laptop maxes out RAM across parallel git <strong>Worktrees</strong>.
+              </p>
+            </div>
+          </div>
+
+          <div
+            class="table-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="Comparison of local-first and cloud compute approaches"
+          >
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Approach</th>
+                  <th scope="col">Local keys, editor &amp; MCPs</th>
+                  <th scope="col">Parallel Worktree RAM</th>
+                  <th scope="col">Shared warm deps</th>
+                  <th scope="col">Hosted control plane</th>
+                </tr>
+              </thead>
+              <tbody>
+                {comparisonRows.map((row) => (
+                  <tr class={row.highlight ? "is-offrig" : undefined}>
+                    <td>{row.approach}</td>
+                    <td data-label="Local keys, editor & MCPs">{row.localTools}</td>
+                    <td data-label="Parallel Worktree RAM">{row.parallelRam}</td>
+                    <td data-label="Shared warm deps">{row.warmDeps}</td>
+                    <td data-label="Hosted control plane">{row.controlPlane}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       </section>
 
-      <!-- Section 3: Three-layer Snapshots & Multi-Worktree Concurrency -->
+      <!-- Section 4: 3-Command Quickstart + Three-Layer Snapshots -->
       <section class="plate-section" id="snapshots">
         <div class="plate-inner">
           <div class="section-head">
-            <h2>Three-layer Snapshots. Parallel Worktrees.</h2>
+            <h2>Three commands to offload. Three layers underneath.</h2>
             <div>
               <p class="section-lead">
-                Share warm OS and dependency caches across branches while every git <strong>Worktree</strong> runs in its own isolated copy-on-write <strong>Sandbox</strong>.
+                Share warm OS and dependency caches across branches while every git{" "}
+                <strong>Worktree</strong> runs in its own isolated copy-on-write{" "}
+                <strong>Sandbox</strong>.
               </p>
-              <a href="/docs/concepts/snapshots/" class="section-link">How Snapshots work →</a>
+              <a href="/docs/concepts/snapshots/" class="section-link">
+                <span>How Snapshots work</span>
+                <span class="cta-arrow" aria-hidden="true">→</span>
+              </a>
             </div>
           </div>
 
+          <ol class="quickstart-steps" aria-label="Three-step setup">
+            {quickstartSteps.map((s) => (
+              <li class="qstep">
+                <div class="qstep-head">
+                  <span class="qstep-num">{s.step}.</span>
+                  <h3>{s.title}</h3>
+                </div>
+                <p class="qstep-note">{s.note}</p>
+                <div class="qstep-cmd-row">
+                  <code class="qstep-cmd">{s.cmd}</code>
+                  <button
+                    type="button"
+                    class="mini-copy-btn"
+                    data-copy-inline={s.cmd}
+                    aria-label={`Copy step ${s.step} command`}
+                  >Copy</button>
+                </div>
+              </li>
+            ))}
+          </ol>
+
           <div class="strata-split">
-            <div class="strata-diagram" aria-label="Three-layer Copy-on-Write Snapshot hierarchy">
+            <div class="strata-diagram" id="strata-diagram" aria-label="Copy-on-Write Snapshot hierarchy from Base Snapshot to Deps Snapshot to per-Worktree Sandboxes">
               <div class="strata-tier">
-                <span class="strata-key">Layer 2</span>
+                <span class="strata-key">Sandboxes</span>
                 <div class="strata-forks">
-                  <div class="strata-fork">Sandbox A<br /><span>worktree/main</span></div>
+                  <div class="strata-fork">Sandbox A<br /><span>main</span></div>
                   <div class="strata-fork">Sandbox B<br /><span>feat/auth</span></div>
                   <div class="strata-fork">Sandbox C<br /><span>--isolated</span></div>
                 </div>
               </div>
+              <div class="strata-tier" aria-hidden="true">
+                <span></span>
+                <svg class="strata-connectors" viewBox="0 0 300 20" preserveAspectRatio="none" fill="none">
+                  <path class="strata-connector-base" d="M50 0 V10 H250 V0 M150 0 V20" stroke="currentColor" stroke-width="1.5" />
+                  <path class="strata-connector-pulse" pathLength="1" d="M50 0 V10 H250 V0 M150 0 V20" stroke="currentColor" stroke-width="1.5" />
+                </svg>
+                <span class="strata-mobile-cue">↑ CoW fork per Worktree</span>
+              </div>
               <div class="strata-tier">
-                <span class="strata-key">Layer 1</span>
+                <span class="strata-key">Deps</span>
                 <div class="strata-bar deps">
                   <span>Deps Snapshot</span>
                   <code>lockfile-keyed caches</code>
                 </div>
               </div>
+              <div class="strata-tier" aria-hidden="true">
+                <span></span>
+                <span class="strata-mobile-cue">↑ built once per lockfile</span>
+              </div>
               <div class="strata-tier">
-                <span class="strata-key">Layer 0</span>
+                <span class="strata-key">Base</span>
                 <div class="strata-bar base">
                   <span>Base Snapshot</span>
                   <code>OS + mise toolchains</code>
@@ -1478,19 +3010,25 @@ const providers = [
                 <h3>Zero-config Environment detection</h3>
                 <p>
                   Reads <code>mise.toml</code>, lockfiles, and repo <code>offrig.toml</code> to build
-                  a reusable <strong>Base Snapshot</strong> and lockfile-keyed <strong>Deps Snapshot</strong> without hand-maintained Dockerfiles.
+                  a reusable <strong>Base Snapshot</strong> and lockfile-keyed{" "}
+                  <strong>Deps Snapshot</strong> without hand-maintained Dockerfiles.
                 </p>
               </li>
               <li>
                 <h3>Per-Worktree CoW Sandboxes</h3>
                 <p>
-                  Every linked git <strong>Worktree</strong> forks its own writable Layer-2 <strong>Sandbox</strong> via copy-on-write without reinstalling dependencies, keeping build artifacts and <strong>Remote-only paths</strong> (<code>target/</code>, <code>node_modules/</code>) off your laptop.
+                  Every linked git <strong>Worktree</strong> forks its own writable{" "}
+                  <strong>Sandbox</strong> via copy-on-write without reinstalling dependencies, keeping
+                  build artifacts and <strong>Remote-only paths</strong> (<code>target/</code>,{" "}
+                  <code>node_modules/</code>, <code>.venv/</code>) off your laptop.
                 </p>
               </li>
               <li>
-                <h3>Imperative Saved Snapshots</h3>
+                <h3>Saved Snapshots and rollbacks</h3>
                 <p>
-                  Drop into <code>offrig shell</code>, install extra tooling, and pin the state with <code>offrig snap save</code>—or revert cleanly with <code>offrig snap rollback</code>.
+                  Drop into <code>offrig shell</code>, install extra tooling, and pin the state with{" "}
+                  <code>offrig snap save</code>, or revert cleanly with{" "}
+                  <code>offrig snap rollback</code>.
                 </p>
               </li>
             </ul>
@@ -1498,100 +3036,139 @@ const providers = [
         </div>
       </section>
 
-      <!-- Section 4: Guarded Write-back Proof -->
-      <section class="plate-section" id="writeback">
+      <!-- Section 5: Grouped Provider Matrix -->
+      <section class="plate-section" id="providers">
         <div class="plate-inner">
           <div class="section-head">
-            <h2>Guarded Write-back, zero silent overwrites.</h2>
+            <h2>One CLI, any Provider you choose.</h2>
             <div>
               <p class="section-lead">
-                Your local <strong>Worktree</strong> stays authoritative. Output streams live with
-                exit-code parity, and atomic conflict detection halts <strong>Write-back</strong> if a
-                file changed locally mid-<strong>Run</strong>.
+                <code>offrig</code> runs purely on your machine with zero hosted control plane.
+                Point any <strong>Rig</strong> at compute you already own or your preferred cloud microVM
+                behind one narrow <code>Provider</code> seam.
               </p>
-              <a href="/docs/concepts/sync-and-write-back/" class="section-link">Sync &amp; Write-back rules →</a>
+              <a href="/docs/providers/" class="section-link">
+                <span>Compare Providers</span>
+                <span class="cta-arrow" aria-hidden="true">→</span>
+              </a>
             </div>
           </div>
 
-          <div class="trace-shell">
-            <div class="trace-bar">
-              <div class="trace-tabs" role="tablist" aria-label="Run trace scenarios">
-                <button
-                  type="button"
-                  role="tab"
-                  class="trace-tab"
-                  aria-selected="true"
-                  data-trace="live"
-                >Live recording</button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="trace-tab"
-                  aria-selected="false"
-                  data-trace="clean"
-                >Clean Run (exit 0)</button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="trace-tab"
-                  aria-selected="false"
-                  data-trace="conflict"
-                >Conflict Guard (exit 124)</button>
+          <div class="provider-groups">
+            {providerGroups.map((group) => (
+              <div class="provider-group">
+                <div class="provider-group-head">
+                  <h3>{group.group}</h3>
+                  <p>{group.summary}</p>
+                </div>
+                <div
+                  class="table-scroll"
+                  tabindex="0"
+                  role="region"
+                  aria-label={`${group.group} Providers`}
+                >
+                  <table class="provider-table">
+                    <colgroup>
+                      <col class="col-provider" />
+                      <col class="col-compute" />
+                      <col class="col-setup" />
+                      <col class="col-docs" />
+                    </colgroup>
+                    <thead>
+                      <tr>
+                        <th scope="col">Provider</th>
+                        <th scope="col">Compute</th>
+                        <th scope="col">Setup command</th>
+                        <th scope="col">Docs</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {group.items.map((p) => (
+                        <tr>
+                          <td>
+                            <span class="provider-name">
+                              <span class="provider-dot" aria-hidden="true" />
+                              <span>{p.name}</span>
+                            </span>
+                          </td>
+                          <td class="provider-compute">{p.compute}</td>
+                          <td>
+                            <div class="provider-cmd-wrap">
+                              <code class="provider-cmd" tabindex="0">{p.setup}</code>
+                              <button
+                                type="button"
+                                class="mini-copy-btn"
+                                data-copy-inline={p.setup}
+                                aria-label={`Copy ${p.name} setup command`}
+                              >Copy</button>
+                            </div>
+                          </td>
+                          <td>
+                            <a
+                              class="provider-docs"
+                              href={p.href}
+                              aria-label={`Read ${p.name} Provider guide`}
+                              data-track-provider={p.name}
+                            >
+                              <span>Guide</span>
+                              <span class="cta-arrow" aria-hidden="true">&nbsp;→</span>
+                            </a>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-              <span class="trace-exit" id="trace-exit">Live capture · macOS -> remote Linux Sandbox · exit 124 verified</span>
-            </div>
-
-            <div class="trace-body trace-panel-video" id="trace-body">
-              <div class="trace-panel" data-panel="live">
-                <video
-                  class="trace-video"
-                  src="/terminal-demo.mp4"
-                  autoplay
-                  loop
-                  muted
-                  playsinline
-                  controls
-                  preload="metadata"
-                  aria-label="Live terminal recording of offrig offloading cargo test from macOS to a remote Linux Sandbox and aborting Write-back with exit 124 on a local edit conflict"
-                ></video>
-              </div>
-
-              <div class="trace-panel" data-panel="clean" hidden>
-                <div><span class="trace-prompt">$</span> offrig cargo test -p offrig-protocol</div>
-                <div class="trace-dim">offrig: rig=box sandbox=feat-sync (Deps Snapshot warm)</div>
-                <div class="trace-dim">offrig: pushed local Worktree delta to Sandbox</div>
-                <div>&nbsp;&nbsp;&nbsp;Compiling offrig-protocol (/work/crates/offrig-protocol)</div>
-                <div>&nbsp;&nbsp;&nbsp;Running unittests src/lib.rs — ok</div>
-                <div class="trace-dim">offrig: Write-back applied (0 conflicts)</div>
-              </div>
-
-              <div class="trace-panel" data-panel="conflict" hidden>
-                <div><span class="trace-prompt">$</span> offrig pnpm run codegen</div>
-                <div class="trace-dim">offrig: rig=box sandbox=feat-sync (Deps Snapshot warm)</div>
-                <div class="trace-dim">offrig: pushed local Worktree delta to Sandbox</div>
-                <div>Generated src/api/schema.ts inside Sandbox</div>
-                <div class="trace-warn">offrig: Write-back aborted (exit 124) — src/api/schema.ts changed locally during Run</div>
-                <div class="trace-dim">offrig: local Worktree untouched. Reconcile explicitly with: offrig sync pull --conflict keep-local</div>
-              </div>
-            </div>
+            ))}
           </div>
         </div>
       </section>
 
-      <!-- Section 5: Deep-dive Bridges -->
+      <!-- Section 6: Coding Agents & Local Trust Boundary -->
       <section class="plate-section" id="architecture">
         <div class="plate-inner">
+          <div class="section-head">
+            <h2>Built for coding agents. Locked to your trust boundary.</h2>
+            <div>
+              <p class="section-lead">
+                First-class MCP tools, skills, and load-aware <strong>Shims</strong> paired with an
+                explicit local security boundary for untrusted repositories.
+              </p>
+            </div>
+          </div>
+
           <div class="bridges">
             <div class="bridge-col">
-              <h3>Elastic Shims &amp; coding-agent harnesses</h3>
+              <h3>MCP server, agent skill, and elastic Shims</h3>
               <p>
-                Opt into load-aware <strong>Shims</strong> so heavy commands run locally while your
-                laptop has headroom and spill transparently to a remote <strong>Rig</strong> under
-                CPU, RAM, or concurrency pressure—with automatic pre-start local fallback if offline.
+                Wire Claude Code, Codex, or OpenCode straight into <code>offrig</code> without
+                surrendering local context, or opt into load-aware <strong>Shims</strong> that run
+                locally while your laptop has headroom and spill remotely under pressure.
               </p>
-              <code class="bridge-cmd">offrig shim install cargo pnpm &amp;&amp; eval "$(offrig shim env)"</code>
-              <div>
-                <a href="/docs/guides/shims/" class="section-link">Configure Shims →</a>
+              <ul class="bridge-points">
+                <li><strong>19 stdio MCP tools</strong> via <code>offrig mcp</code> with bounded output and runtime secret redaction</li>
+                <li><strong>Bundled agent skill</strong> (<code>offrig skill install</code>) plus structured <code>--json</code> and <code>--report-file</code> Run reports</li>
+                <li><strong>Load-aware Shims</strong> with automatic pre-start local fallback when offline</li>
+              </ul>
+              <div class="bridge-cmd-row">
+                <code class="bridge-cmd">npx add-mcp "offrig mcp" --name offrig &amp;&amp; offrig skill install</code>
+                <button
+                  type="button"
+                  class="mini-copy-btn"
+                  data-copy-inline='npx add-mcp "offrig mcp" --name offrig && offrig skill install'
+                  aria-label="Copy MCP and skill setup command"
+                >Copy</button>
+              </div>
+              <div class="bridge-links">
+                <a href="/docs/guides/coding-agents/" class="section-link">
+                  <span>Coding-agent guide</span>
+                  <span class="cta-arrow" aria-hidden="true">→</span>
+                </a>
+                <a href="/docs/guides/shims/" class="section-link">
+                  <span>Configure Shims</span>
+                  <span class="cta-arrow" aria-hidden="true">→</span>
+                </a>
               </div>
             </div>
 
@@ -1599,28 +3176,139 @@ const providers = [
               <h3>Explicit local trust boundary</h3>
               <p>
                 Checked-in <code>offrig.toml</code> files can never execute local secret resolver
-                commands, escape the <strong>Worktree</strong> root via <code>sync.include</code>, or
-                mount host Docker sockets without user-local opt-in. Pre-snapshot <code>ctime</code> scans block accidental credential leaks.
+                commands, escape the <strong>Worktree</strong> root via <code>sync.include</code>,
+                enable telemetry, or mount host Docker sockets without user-local opt-in.
               </p>
-              <code class="bridge-cmd">offrig doctor --offline --json</code>
-              <div>
-                <a href="/docs/concepts/security/" class="section-link">Security &amp; trust model →</a>
+              <ul class="bridge-points">
+                <li><strong>Pre-snapshot <code>ctime</code> scans</strong> block accidental credential leaks before snapshotting</li>
+                <li><strong>Fail-closed memory-snapshot guard</strong> blocks shared Deps Snapshots with secrets on full-VM Providers such as InstaVM</li>
+                <li><strong>Offline verification</strong> checks CLI version, config layers, Local daemon, bundled sidecars, and Shims with zero network calls</li>
+              </ul>
+              <div class="bridge-cmd-row">
+                <code class="bridge-cmd">offrig doctor --offline --json</code>
+                <button
+                  type="button"
+                  class="mini-copy-btn"
+                  data-copy-inline="offrig doctor --offline --json"
+                  aria-label="Copy offline doctor command"
+                >Copy</button>
+              </div>
+              <div class="bridge-links">
+                <a href="/docs/concepts/security/" class="section-link">
+                  <span>Security &amp; trust model</span>
+                  <span class="cta-arrow" aria-hidden="true">→</span>
+                </a>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Section 6: Closing Install Band -->
-      <section class="close-band" aria-label="Install offrig">
-        <div class="close-grid">
-          <h2>Keep your laptop cool.<br />Keep your Worktree local.</h2>
-          <div class="close-actions">
-            <div class="close-cmd">
-              <code id="close-cmd-text">curl -fsSL https://offrig.dev/install.sh | bash</code>
-              <button type="button" class="close-copy" id="close-copy">Copy</button>
+      <!-- Section 7: Objection FAQ -->
+      <section class="plate-section" id="faq">
+        <div class="plate-inner">
+          <div class="section-head">
+            <h2>Common questions.</h2>
+            <div>
+              <p class="section-lead">
+                Straight answers on architecture, Write-back safety, untrusted repos, and where{" "}
+                <code>offrig</code> is not the right fit.
+              </p>
             </div>
-            <a href="/docs/quickstart/" class="close-cta">Quickstart →</a>
+          </div>
+
+          <div class="faq-list">
+            {faqItems.map((item, idx) => (
+              <details class="faq-item" open={idx === 0}>
+                <summary>{item.q}</summary>
+                <p class="faq-answer">{item.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 8: Trust-Consistent Closing Band -->
+      <section class="close-band" id="install" aria-label="Install offrig">
+        <div class="close-grid">
+          <div class="close-copy-block">
+            <h2>Keep your laptop cool.<br />Keep your Worktree local.</h2>
+            <p class="close-meta">
+              MIT open-source · Zero control plane · SHA-256 verified sidecars.
+            </p>
+            <div class="close-actions">
+              <a href="/docs/quickstart/" class="close-cta" data-track-quickstart="footer">
+                <span>Quickstart</span>
+                <span class="cta-arrow" aria-hidden="true">→</span>
+              </a>
+              <a
+                href="https://github.com/spiritledsoftware/offrig"
+                rel="noopener noreferrer"
+                class="close-cta-secondary"
+                data-track-github="closing"
+              >
+                <span>Star on GitHub</span>
+                <span class="cta-arrow" aria-hidden="true">↗</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="close-switcher">
+            <div class="close-install-tabs" id="close-install-tabs" role="tablist" aria-label="Closing install method">
+              {installMethods.map((m, idx) => (
+                <button
+                  type="button"
+                  role="tab"
+                  id={`close-tab-${m.id}`}
+                  class="close-tab"
+                  aria-selected={idx === 0 ? "true" : "false"}
+                  aria-controls="close-install-panel"
+                  tabindex={idx === 0 ? "0" : "-1"}
+                  data-method={m.id}
+                  data-mode={m.mode}
+                  data-copy={m.copy}
+                  data-label={m.label}
+                >{m.label}</button>
+              ))}
+              <span class="tab-ink-bar" aria-hidden="true"></span>
+            </div>
+
+            <div
+              class="close-cmd"
+              id="close-install-panel"
+              role="tabpanel"
+              aria-labelledby="close-tab-agent"
+              data-mode="prompt"
+            >
+              <div class="close-prompt-wrap">
+                <span class="close-prompt-hint">Paste into your coding agent</span>
+                <p class="close-prompt-text">{agentPrompt}</p>
+              </div>
+              <code class="close-cmd-text" id="close-cmd-text">curl -fsSL https://offrig.dev/install.sh | bash</code>
+              <button
+                type="button"
+                class="close-copy"
+                id="close-copy"
+                aria-label="Copy agent prompt"
+                title="Copy agent prompt"
+              >
+                <svg class="icon-clip" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="6" y="4" width="10" height="12" rx="1.6" />
+                  <path d="M8.5 4V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1" />
+                  <path d="M6 7H4.8A1.3 1.3 0 0 0 3.5 8.3v8.4A1.3 1.3 0 0 0 4.8 18h7.4a1.3 1.3 0 0 0 1.3-1.3V16" />
+                </svg>
+                <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path pathLength="1" d="M4.5 10.5 8.2 14.2 15.5 6.5" />
+                </svg>
+                <span id="close-copy-label">Copy</span>
+              </button>
+            </div>
+
+            <p class="close-cargo-note" id="close-cargo-note" hidden>
+              <code>cargo install</code> builds the local CLI from source without the pre-built
+              Linux <code>offrigd</code> Worker sidecar. Use <code>install.sh</code> or Homebrew for
+              remote Rigs.
+            </p>
           </div>
         </div>
       </section>
@@ -1636,8 +3324,13 @@ const providers = [
           <a href="/docs/">Docs</a>
           <a href="/docs/reference/cli/">CLI Reference</a>
           <a href="/docs/reference/glossary/">Glossary</a>
+          <a href="/docs/reference/telemetry/">Telemetry</a>
           <a href="/llms.txt">llms.txt</a>
-          <a href="https://github.com/spiritledsoftware/offrig" rel="noopener noreferrer">GitHub</a>
+          <a
+            href="https://github.com/spiritledsoftware/offrig"
+            rel="noopener noreferrer"
+            data-track-github="footer"
+          >GitHub</a>
           <span>MIT License</span>
         </nav>
       </div>
@@ -1645,62 +3338,213 @@ const providers = [
 
     <script>
       import {
+        trackGithubClicked,
         trackInstallCommandCopied,
+        trackInstallTabSwitched,
+        trackProviderGuideClicked,
+        trackQuickstartClicked,
+        trackTraceTabSwitched,
+        type GithubLocation,
         type InstallLocation,
         type InstallMethod,
+        type TraceTab,
       } from "../lib/telemetry";
 
-      // Theme switcher synced with Starlight's localStorage key
+      const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+      function replayClass(el: HTMLElement | null, className: string) {
+        if (!el || reducedMotionQuery.matches) return;
+        el.classList.remove(className);
+        void el.offsetWidth;
+        el.classList.add(className);
+      }
+
+      // ─── Theme switcher (guarded localStorage + ARIA pressed + single-plate picture sync) ───
       const themeBtn = document.getElementById("theme-toggle");
+
+      function syncHeroPlate(theme: string) {
+        const isDark = theme === "dark";
+        const src = document.getElementById("hero-plate-webp");
+        const img = document.getElementById("hero-plate-img");
+        if (src) {
+          src.setAttribute(
+            "srcset",
+            isDark ? "/plates/hero-diagram-dark.webp" : "/plates/hero-diagram.webp",
+          );
+        }
+        if (img) {
+          img.setAttribute(
+            "src",
+            isDark ? "/plates/hero-diagram-dark.png" : "/plates/hero-diagram.png",
+          );
+          replayClass(img, "is-swapping");
+        }
+      }
+
+      function syncThemeButton(theme: string) {
+        if (!themeBtn) return;
+        const isDark = theme === "dark";
+        themeBtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+        themeBtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
+      }
+
+      syncThemeButton(document.documentElement.dataset.theme ?? "light");
+
       themeBtn?.addEventListener("click", () => {
         const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
         document.documentElement.dataset.theme = next;
-        localStorage.setItem("starlight-theme", next);
+        syncHeroPlate(next);
+        syncThemeButton(next);
+        replayClass(themeBtn, "is-toggled");
+        try {
+          localStorage.setItem("starlight-theme", next);
+        } catch {
+          // Storage disabled; in-memory theme still updates.
+        }
       });
 
-      // Install switcher
-      const installPanel = document.getElementById("install-panel");
-      const cmdEl = document.getElementById("install-cmd");
-      const copyBtn = document.getElementById("copy-install");
-      const copyStatus = document.getElementById("copy-status");
-      const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".install-tab"));
-
-      function activateInstallTab(tab: HTMLButtonElement, focusTab = false) {
-        tabs.forEach((t) => {
-          const active = t === tab;
-          t.setAttribute("aria-selected", active ? "true" : "false");
-          t.tabIndex = active ? 0 : -1;
+      // ─── Shared Roving-Tabindex Helper ───
+      function wireRovingTablist(
+        tabList: HTMLButtonElement[],
+        onActivate: (tab: HTMLButtonElement, focusTab: boolean) => void,
+      ) {
+        tabList.forEach((tab, index) => {
+          tab.addEventListener("click", () => onActivate(tab, false));
+          tab.addEventListener("keydown", (event) => {
+            let nextIndex: number | null = null;
+            if (event.key === "ArrowRight") nextIndex = (index + 1) % tabList.length;
+            else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabList.length) % tabList.length;
+            else if (event.key === "Home") nextIndex = 0;
+            else if (event.key === "End") nextIndex = tabList.length - 1;
+            if (nextIndex !== null) {
+              event.preventDefault();
+              onActivate(tabList[nextIndex], true);
+            }
+          });
         });
-        const payload = tab.getAttribute("data-copy");
-        const mode = tab.getAttribute("data-mode") ?? "command";
-        if (mode === "command" && payload && cmdEl) cmdEl.textContent = payload;
-        if (installPanel) {
-          installPanel.setAttribute("data-mode", mode);
-          if (tab.id) installPanel.setAttribute("aria-labelledby", tab.id);
-        }
-        if (copyBtn) {
-          const label = mode === "prompt" ? "Copy agent prompt" : "Copy install command";
-          copyBtn.setAttribute("aria-label", label);
-          copyBtn.setAttribute("title", label);
-        }
-        if (focusTab) tab.focus();
       }
 
-      tabs.forEach((tab, index) => {
-        tab.addEventListener("click", () => activateInstallTab(tab));
-        tab.addEventListener("keydown", (event) => {
-          let nextIndex: number | null = null;
-          if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
-          else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
-          else if (event.key === "Home") nextIndex = 0;
-          else if (event.key === "End") nextIndex = tabs.length - 1;
-          if (nextIndex !== null) {
-            event.preventDefault();
-            activateInstallTab(tabs[nextIndex], true);
+      // ─── Synced Install Switchers (Hero + Closing Band) ───
+      interface InstallSwitcherView {
+        location: InstallLocation;
+        tablist: HTMLElement | null;
+        tabs: HTMLButtonElement[];
+        panel: HTMLElement | null;
+        cmdEl: HTMLElement | null;
+        copyBtn: HTMLElement | null;
+        copyLabel: HTMLElement | null;
+        cargoNote: HTMLElement | null;
+      }
+
+      const copyStatus = document.getElementById("copy-status");
+      const installSwitchers: InstallSwitcherView[] = [
+        {
+          location: "hero",
+          tablist: document.getElementById("hero-install-tabs"),
+          tabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".install-tab")),
+          panel: document.getElementById("install-panel"),
+          cmdEl: document.getElementById("install-cmd"),
+          copyBtn: document.getElementById("copy-install"),
+          copyLabel: document.getElementById("copy-install-label"),
+          cargoNote: document.getElementById("install-cargo-note"),
+        },
+        {
+          location: "footer",
+          tablist: document.getElementById("close-install-tabs"),
+          tabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".close-tab")),
+          panel: document.getElementById("close-install-panel"),
+          cmdEl: document.getElementById("close-cmd-text"),
+          copyBtn: document.getElementById("close-copy"),
+          copyLabel: document.getElementById("close-copy-label"),
+          cargoNote: document.getElementById("close-cargo-note"),
+        },
+      ];
+
+      function positionTabInkBar(view: InstallSwitcherView, activeTab: HTMLButtonElement) {
+        const bar = view.tablist?.querySelector<HTMLElement>(".tab-ink-bar");
+        if (!view.tablist || !bar) return;
+        const x = activeTab.offsetLeft;
+        const y = activeTab.offsetTop + activeTab.offsetHeight - 2;
+        const w = activeTab.offsetWidth;
+        if (w <= 0) return;
+        bar.style.transform = `translate3d(${x}px, ${y}px, 0) scaleX(${w})`;
+        view.tablist.setAttribute("data-slider-ready", "true");
+      }
+
+      let activeInstallMethod: InstallMethod = "agent";
+
+      function syncSwitcherView(view: InstallSwitcherView, method: InstallMethod, animate = false) {
+        const activeTab = view.tabs.find((t) => t.getAttribute("data-method") === method);
+        if (!activeTab) return;
+        view.tabs.forEach((t) => {
+          const selected = t === activeTab;
+          t.setAttribute("aria-selected", selected ? "true" : "false");
+          t.tabIndex = selected ? 0 : -1;
+        });
+        positionTabInkBar(view, activeTab);
+        const payload = activeTab.getAttribute("data-copy") ?? "";
+        const mode = activeTab.getAttribute("data-mode") ?? "command";
+        if (mode === "command" && payload && view.cmdEl) view.cmdEl.textContent = payload;
+        if (view.panel) {
+          view.panel.setAttribute("data-mode", mode);
+          if (activeTab.id) view.panel.setAttribute("aria-labelledby", activeTab.id);
+          if (animate) {
+            const inner =
+              mode === "prompt"
+                ? view.panel.querySelector<HTMLElement>(".install-prompt-wrap, .close-prompt-wrap")
+                : view.cmdEl;
+            replayClass(inner, "is-panel-settling");
           }
+        }
+        if (view.copyBtn) {
+          const label = mode === "prompt" ? "Copy agent prompt" : "Copy install command";
+          view.copyBtn.setAttribute("aria-label", label);
+          view.copyBtn.setAttribute("title", label);
+        }
+        if (view.cargoNote) {
+          if (method === "cargo") {
+            view.cargoNote.removeAttribute("hidden");
+            if (animate) replayClass(view.cargoNote, "is-panel-settling");
+          } else {
+            view.cargoNote.setAttribute("hidden", "");
+          }
+        }
+      }
+
+      function applyInstallMethod(
+        method: InstallMethod,
+        sourceLocation: InstallLocation,
+        focusTarget?: HTMLButtonElement,
+      ) {
+        activeInstallMethod = method;
+        installSwitchers.forEach((view) => syncSwitcherView(view, method, true));
+        trackInstallTabSwitched(method, sourceLocation);
+        if (focusTarget) focusTarget.focus();
+      }
+
+      installSwitchers.forEach((view) => {
+        const repositionActive = () => {
+          const current =
+            view.tabs.find((t) => t.getAttribute("aria-selected") === "true") ?? view.tabs[0];
+          if (current) positionTabInkBar(view, current);
+        };
+        repositionActive();
+        window.requestAnimationFrame(() => {
+          view.tablist?.setAttribute("data-slider-animated", "true");
+        });
+        document.fonts?.ready.then(repositionActive).catch(() => {});
+        if (typeof ResizeObserver !== "undefined" && view.tablist) {
+          const ro = new ResizeObserver(repositionActive);
+          ro.observe(view.tablist);
+          view.tabs.forEach((tab) => ro.observe(tab));
+        }
+        wireRovingTablist(view.tabs, (tab, focusTab) => {
+          const method = (tab.getAttribute("data-method") ?? "agent") as InstallMethod;
+          applyInstallMethod(method, view.location, focusTab ? tab : undefined);
         });
       });
 
+      // ─── Honest Clipboard Helpers ───
       function announceCopy(message: string) {
         if (!copyStatus) return;
         copyStatus.textContent = "";
@@ -1709,124 +3553,223 @@ const providers = [
         });
       }
 
-      async function copyText(text: string) {
+      async function copyText(text: string): Promise<boolean> {
+        if (navigator.clipboard?.writeText) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch {
+            // Fall through to execCommand fallback.
+          }
+        }
         try {
-          await navigator.clipboard.writeText(text);
-        } catch {
           const ta = document.createElement("textarea");
           ta.value = text;
+          ta.setAttribute("readonly", "");
           ta.style.position = "fixed";
           ta.style.opacity = "0";
           document.body.appendChild(ta);
           ta.select();
-          document.execCommand("copy");
+          const ok = document.execCommand("copy");
           document.body.removeChild(ta);
+          return ok;
+        } catch {
+          return false;
         }
       }
 
-      function wireCopyAction(
+      function bindCopyButton(
         button: HTMLElement | null,
-        getPayload: () => {
-          text: string;
-          method: InstallMethod;
-          location: InstallLocation;
-          announcement: string;
-        },
-        onCopied: () => () => void,
+        labelEl: HTMLElement | null,
+        errorText: string,
+        getCopyDetails: () => { text: string; announcement: string; onSuccess?: () => void },
       ) {
         let timer: number | undefined;
-        let reset: (() => void) | undefined;
         button?.addEventListener("click", async () => {
-          const { text, method, location, announcement } = getPayload();
+          const { text, announcement, onSuccess } = getCopyDetails();
           if (!text) return;
-          await copyText(text);
-          trackInstallCommandCopied(method, location);
-          announceCopy(announcement);
+          const ok = await copyText(text);
+          if (ok) {
+            onSuccess?.();
+            button.removeAttribute("data-copy-error");
+            button.setAttribute("data-copied", "true");
+            if (labelEl) labelEl.textContent = "Copied";
+          } else {
+            button.removeAttribute("data-copied");
+            button.setAttribute("data-copy-error", "true");
+            if (labelEl) labelEl.textContent = errorText;
+          }
+          announceCopy(ok ? announcement : "Copy failed. Select the text and copy manually.");
           window.clearTimeout(timer);
-          reset?.();
-          reset = onCopied();
           timer = window.setTimeout(() => {
-            reset?.();
-            reset = undefined;
-          }, 1600);
+            button.removeAttribute("data-copied");
+            button.removeAttribute("data-copy-error");
+            if (labelEl) labelEl.textContent = "Copy";
+          }, 1800);
         });
       }
 
-      wireCopyAction(
-        copyBtn,
-        () => {
-          const activeTab = document.querySelector<HTMLButtonElement>(
-            '.install-tab[aria-selected="true"]',
-          );
-          const method = (activeTab?.getAttribute("data-method") ?? "agent") as InstallMethod;
+      installSwitchers.forEach((view) => {
+        bindCopyButton(view.copyBtn, view.copyLabel, "Select text", () => {
+          const activeTab = view.tabs.find((t) => t.getAttribute("aria-selected") === "true");
+          const method = (activeTab?.getAttribute("data-method") ?? activeInstallMethod) as InstallMethod;
           return {
-            text: activeTab?.getAttribute("data-copy")?.trim() ?? cmdEl?.textContent?.trim() ?? "",
-            method,
-            location: "hero",
+            text: activeTab?.getAttribute("data-copy")?.trim() ?? view.cmdEl?.textContent?.trim() ?? "",
             announcement:
               method === "agent"
                 ? "Agent prompt copied to clipboard."
                 : "Install command copied to clipboard.",
+            onSuccess: () => trackInstallCommandCopied(method, view.location),
           };
-        },
-        () => {
-          copyBtn?.setAttribute("data-copied", "true");
-          return () => copyBtn?.removeAttribute("data-copied");
-        },
-      );
-
-      const closeCopyBtn = document.getElementById("close-copy");
-      const closeCmdEl = document.getElementById("close-cmd-text");
-      wireCopyAction(
-        closeCopyBtn,
-        () => ({
-          text: closeCmdEl?.textContent?.trim() ?? "",
-          method: "curl",
-          location: "footer",
-          announcement: "Install command copied to clipboard.",
-        }),
-        () => {
-          if (closeCopyBtn) closeCopyBtn.textContent = "Copied";
-          return () => {
-            if (closeCopyBtn) closeCopyBtn.textContent = "Copy";
-          };
-        },
-      );
-
-      // Guarded Write-back interactive trace toggle
-      const traceTabs = document.querySelectorAll(".trace-tab");
-      const tracePanels = document.querySelectorAll(".trace-panel");
-      const traceExit = document.getElementById("trace-exit");
-      const traceBody = document.getElementById("trace-body");
-      traceTabs.forEach((tab) => {
-        tab.addEventListener("click", () => {
-          const target = tab.getAttribute("data-trace");
-          traceTabs.forEach((t) =>
-            t.setAttribute("aria-selected", t === tab ? "true" : "false"),
-          );
-          tracePanels.forEach((p) => {
-            if (p.getAttribute("data-panel") === target) {
-              p.removeAttribute("hidden");
-            } else {
-              p.setAttribute("hidden", "");
-            }
-          });
-          traceBody?.classList.toggle("trace-panel-video", target === "live");
-          if (traceExit) {
-            if (target === "live") {
-              traceExit.textContent = "Live capture · macOS -> remote Linux Sandbox · exit 124 verified";
-              traceExit.removeAttribute("data-conflict");
-            } else if (target === "conflict") {
-              traceExit.textContent = "Illustrative trace · exit 124 · Local Worktree untouched";
-              traceExit.setAttribute("data-conflict", "true");
-            } else {
-              traceExit.textContent = "Illustrative trace · exit 0 · Write-back applied";
-              traceExit.removeAttribute("data-conflict");
-            }
-          }
         });
       });
 
+      document.querySelectorAll<HTMLButtonElement>("[data-copy-inline]").forEach((btn) => {
+        bindCopyButton(btn, btn, "Failed", () => ({
+          text: btn.getAttribute("data-copy-inline")?.trim() ?? "",
+          announcement: "Command copied to clipboard.",
+        }));
+      });
+
+      // ─── Guarded Write-back Trace Tabs (WAI-ARIA + custom Play/Pause + reduced-motion gate) ───
+      const traceTabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".trace-tab"));
+      const tracePanels = Array.from(document.querySelectorAll<HTMLElement>(".trace-panel"));
+      const traceExit = document.getElementById("trace-exit");
+      const traceBody = document.getElementById("trace-body");
+      const traceVideo = document.getElementById("trace-video") as HTMLVideoElement | null;
+      const tracePlayBtn = document.getElementById("trace-play-toggle");
+      let activeTrace: TraceTab = "live";
+      let userPausedVideo = false;
+
+      function syncPlayButton() {
+        if (!tracePlayBtn || !traceVideo) return;
+        const playing = !traceVideo.paused && !traceVideo.ended;
+        tracePlayBtn.textContent = playing ? "Pause" : "Play";
+        tracePlayBtn.setAttribute("aria-label", playing ? "Pause live recording" : "Play live recording");
+      }
+
+      function toggleVideoPlayback() {
+        if (!traceVideo) return;
+        if (traceVideo.paused) {
+          userPausedVideo = false;
+          void traceVideo.play().then(syncPlayButton).catch(() => {});
+        } else {
+          userPausedVideo = true;
+          traceVideo.pause();
+          syncPlayButton();
+        }
+      }
+
+      tracePlayBtn?.addEventListener("click", toggleVideoPlayback);
+      traceVideo?.addEventListener("click", toggleVideoPlayback);
+      traceVideo?.addEventListener("play", syncPlayButton);
+      traceVideo?.addEventListener("pause", syncPlayButton);
+      syncPlayButton();
+
+      function activateTraceTab(tab: HTMLButtonElement, focusTab = false) {
+        const target = (tab.getAttribute("data-trace") ?? "live") as TraceTab;
+        activeTrace = target;
+        traceTabs.forEach((t) => {
+          const active = t === tab;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+          t.tabIndex = active ? 0 : -1;
+        });
+        tracePanels.forEach((p) => {
+          if (p.getAttribute("data-panel") === target) {
+            p.removeAttribute("hidden");
+            replayClass(p, "is-panel-settling");
+          } else {
+            p.setAttribute("hidden", "");
+          }
+        });
+        traceBody?.classList.toggle("trace-panel-video", target === "live");
+        if (tracePlayBtn) {
+          if (target === "live") tracePlayBtn.removeAttribute("hidden");
+          else tracePlayBtn.setAttribute("hidden", "");
+        }
+        if (traceVideo && target !== "live") {
+          traceVideo.pause();
+        }
+        if (traceExit) {
+          if (target === "live") {
+            traceExit.textContent =
+              "Live capture · macOS arm64 → remote Linux x86_64 · exit 124 verified";
+            traceExit.removeAttribute("data-conflict");
+          } else if (target === "conflict") {
+            traceExit.textContent = "Illustrative trace · exit 124 · Local Worktree untouched";
+            traceExit.setAttribute("data-conflict", "true");
+          } else {
+            traceExit.textContent = "Illustrative trace · exit 0 · Write-back applied";
+            traceExit.removeAttribute("data-conflict");
+          }
+        }
+        trackTraceTabSwitched(target);
+        if (focusTab) tab.focus();
+      }
+
+      wireRovingTablist(traceTabs, activateTraceTab);
+
+      // ─── Section 4 CoW Snapshot Fork Draw (progressive, always visible by default) ───
+      const strataDiagram = document.getElementById("strata-diagram");
+      if (strataDiagram && typeof IntersectionObserver !== "undefined" && !reducedMotionQuery.matches) {
+        const strataObserver = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                strataDiagram.classList.add("is-fork-draw");
+                strataObserver.disconnect();
+              }
+            }
+          },
+          { threshold: 0.12 },
+        );
+        strataObserver.observe(strataDiagram);
+      }
+
+      if (traceVideo && typeof IntersectionObserver !== "undefined") {
+        const motionQuery = window.matchMedia("(prefers-reduced-motion: no-preference)");
+        const observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (
+                entry.isIntersecting &&
+                activeTrace === "live" &&
+                motionQuery.matches &&
+                !userPausedVideo
+              ) {
+                void traceVideo.play().then(syncPlayButton).catch(() => {});
+              } else {
+                traceVideo.pause();
+                syncPlayButton();
+              }
+            }
+          },
+          { threshold: 0.12 },
+        );
+        observer.observe(traceVideo);
+      }
+
+      // ─── Cookieless Funnel Attribution Links ───
+      document.querySelectorAll<HTMLAnchorElement>("[data-track-quickstart]").forEach((link) => {
+        link.addEventListener("click", () => {
+          const loc = (link.getAttribute("data-track-quickstart") ?? "hero") as InstallLocation;
+          trackQuickstartClicked(loc);
+        });
+      });
+
+      document.querySelectorAll<HTMLAnchorElement>("[data-track-github]").forEach((link) => {
+        link.addEventListener("click", () => {
+          const loc = (link.getAttribute("data-track-github") ?? "nav") as GithubLocation;
+          trackGithubClicked(loc);
+        });
+      });
+
+      document.querySelectorAll<HTMLAnchorElement>("[data-track-provider]").forEach((link) => {
+        link.addEventListener("click", () => {
+          const provider = link.getAttribute("data-track-provider") ?? "";
+          trackProviderGuideClicked(provider);
+        });
+      });
     </script>
   </body>
 </html>
