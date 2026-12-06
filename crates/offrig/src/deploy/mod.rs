@@ -5,10 +5,13 @@ pub mod cloudflare;
 pub mod fake;
 pub mod wal;
 
+pub use cloudflare::probe::{
+    GatewayReadinessOutcome, PendingTokenResolution, classify_pending_token_probes,
+    describe_probe_outcome,
+};
 pub use wal::{
-    GatewayReadinessOutcome, ManagedGatewayLifecyclePhase, ManagedGatewayRecoveryState,
-    ManagedGatewayWalSnapshot, PartialDeployReason, PendingTokenResolution,
-    classify_pending_token_probes, describe_probe_outcome, inspect_gateway_wal,
+    ManagedGatewayLifecyclePhase, ManagedGatewayRecoveryState, ManagedGatewayWalSnapshot,
+    PartialDeployReason, WalRigConfigState, discover_managed_gateway_rigs, inspect_gateway_wal,
     inspect_gateway_wal_with_config,
 };
 
@@ -401,6 +404,29 @@ impl From<ManagedGatewayStateWire> for ManagedGatewayState {
     }
 }
 
+impl ManagedGatewayState {
+    /// Format the local-removal warning emitted by `offrig rig rm <rig>` when managed
+    /// Gateway state remains persisted on disk.
+    pub fn format_rm_warning(&self, rig_name: &str) -> String {
+        match self.lifecycle_phase {
+            ManagedGatewayLifecyclePhase::DestroyPendingContainer => format!(
+                "Warning: managed Cloudflare Gateway `{}` is partially destroyed \
+                 (Cloudflare Worker deleted; Container cleanup pending); \
+                 run `offrig rig destroy {rig_name} --yes` to finish cleanup.\n",
+                self.worker_name
+            ),
+            ManagedGatewayLifecyclePhase::Active
+            | ManagedGatewayLifecyclePhase::Deploying
+            | ManagedGatewayLifecyclePhase::TlsPendingProvisioned
+            | ManagedGatewayLifecyclePhase::RotatingToken => format!(
+                "Warning: managed Cloudflare Gateway `{}` is still deployed and billing on Cloudflare; \
+                 run `offrig rig destroy {rig_name}` to tear it down.\n",
+                self.worker_name
+            ),
+        }
+    }
+}
+
 /// Managed Gateway drift and WAL recovery summary surfaced by `offrig rig status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ManagedGatewayStatus {
@@ -419,15 +445,95 @@ pub struct ManagedGatewayStatus {
     pub worker_deleted: bool,
 }
 
+impl ManagedGatewayStatus {
+    /// Render the human-readable `Gateway:` status line for `offrig rig status`.
+    pub fn format_status_line(&self, rig_name: &str) -> String {
+        let mut drift_flags = Vec::new();
+        if self.worker_drifted {
+            drift_flags.push("Cloudflare Worker code outdated");
+        }
+        if self.dockerfile_drifted {
+            drift_flags.push("Container image outdated");
+        }
+
+        match &self.recovery_state {
+            ManagedGatewayRecoveryState::PartialDestroy { .. } => format!(
+                "Gateway:     managed (cloudflare_worker={}, half-destroyed; run `offrig rig destroy {rig_name} --yes`)\n",
+                self.worker_name
+            ),
+            ManagedGatewayRecoveryState::PartialDeploy { reason } => {
+                let summary = match reason {
+                    PartialDeployReason::InterruptedDeploy => {
+                        "partial deploy (interrupted before readiness/registration)"
+                    }
+                    PartialDeployReason::MissingManagedToken => {
+                        "partial deploy (managed token missing)"
+                    }
+                    PartialDeployReason::MissingRigConfig => {
+                        "partial deploy (missing Rig config entry)"
+                    }
+                    PartialDeployReason::OrphanedPendingToken => {
+                        "partial deploy (orphaned pending token)"
+                    }
+                };
+                let hint = self
+                    .recovery_state
+                    .recovery_hint(rig_name, "cloudflare")
+                    .unwrap_or_default();
+                format!(
+                    "Gateway:     managed (cloudflare_worker={}, {summary}; {hint})\n",
+                    self.worker_name
+                )
+            }
+            ManagedGatewayRecoveryState::TlsPendingProvisioned { .. } => {
+                let mut flags = vec!["TLS provisioning pending"];
+                flags.extend(drift_flags);
+                let hint = self
+                    .recovery_state
+                    .recovery_hint(rig_name, "cloudflare")
+                    .unwrap_or_default();
+                format!(
+                    "Gateway:     managed (cloudflare_worker={}, {}; {hint})\n",
+                    self.worker_name,
+                    flags.join(", ")
+                )
+            }
+            ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
+                let mut flags = drift_flags;
+                flags.push("interrupted token rotation pending");
+                format!(
+                    "Gateway:     managed (cloudflare_worker={}, {}; run `offrig rig rotate-token {rig_name}`)\n",
+                    self.worker_name,
+                    flags.join(", ")
+                )
+            }
+            ManagedGatewayRecoveryState::Clean | ManagedGatewayRecoveryState::Absent => {
+                if drift_flags.is_empty() {
+                    format!(
+                        "Gateway:     managed (cloudflare_worker={}, up-to-date)\n",
+                        self.worker_name
+                    )
+                } else {
+                    format!(
+                        "Gateway:     managed (cloudflare_worker={}, {}; run `offrig rig upgrade {rig_name}`)\n",
+                        self.worker_name,
+                        drift_flags.join(", ")
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// Resolve the XDG state root for managed **Gateway** metadata, credentials, and temp dirs:
 /// `OFFRIG_STATE_DIR` → `$XDG_STATE_HOME/offrig` → `$HOME/.local/state/offrig`.
 pub fn resolve_state_dir() -> Result<PathBuf, OffrigError> {
     resolve_state_dir_with_env(|k| std::env::var(k).ok())
 }
 
-pub fn resolve_state_dir_with_env<F>(get_env: F) -> Result<PathBuf, OffrigError>
+pub fn resolve_state_dir_with_env<F>(mut get_env: F) -> Result<PathBuf, OffrigError>
 where
-    F: Fn(&str) -> Option<String>,
+    F: FnMut(&str) -> Option<String>,
 {
     if let Some(raw) = get_env(ENV_OFFRIG_STATE_DIR) {
         let trimmed = raw.trim();
@@ -883,8 +989,15 @@ pub fn inspect_managed_gateway_status(
     rig_name: &str,
 ) -> Option<ManagedGatewayStatus> {
     let wal = inspect_gateway_wal(state_dir, None, rig_name).ok()?;
+    inspect_managed_gateway_status_for_wal(&wal)
+}
+
+/// Derive a [`ManagedGatewayStatus`] summary from an already-loaded [`ManagedGatewayWalSnapshot`].
+pub fn inspect_managed_gateway_status_for_wal(
+    wal: &ManagedGatewayWalSnapshot,
+) -> Option<ManagedGatewayStatus> {
     let recovery_state = wal.recovery_state();
-    let state = wal.state?;
+    let state = wal.state.as_ref()?;
     let pending_token_rotation = matches!(
         recovery_state,
         ManagedGatewayRecoveryState::PendingTokenRotation { .. }
@@ -894,9 +1007,9 @@ pub fn inspect_managed_gateway_status(
         ManagedGatewayRecoveryState::PartialDestroy { .. }
     );
     Some(ManagedGatewayStatus {
-        worker_name: state.worker_name,
-        account_id: state.account_id,
-        deployed_bundle_digest: state.gateway_bundle_digest,
+        worker_name: state.worker_name.clone(),
+        account_id: state.account_id.clone(),
+        deployed_bundle_digest: state.gateway_bundle_digest.clone(),
         expected_bundle_digest: cloudflare::bundle::GATEWAY_BUNDLE_DIGEST.to_string(),
         worker_drifted: state.gateway_worker_digest != cloudflare::bundle::GATEWAY_WORKER_DIGEST,
         dockerfile_drifted: state.gateway_dockerfile_digest
@@ -908,7 +1021,7 @@ pub fn inspect_managed_gateway_status(
     })
 }
 
-/// Evaluate read-only check #11 (`managed_gateway`) for `offrig rig doctor`.
+/// Evaluate read-only check #11 (`managed_gateway`) for `offrig rig doctor` on a configured Rig.
 /// Returns `None` when neither `gateways/<rig>.json` nor a pending credential exists
 /// (preserving exact 10-check contracts on unmanaged Cloudflare and non-Cloudflare Rigs).
 pub fn diagnose_managed_gateway(
@@ -916,10 +1029,35 @@ pub fn diagnose_managed_gateway(
     rig: &RigConfig,
     live_image_digest: Option<&str>,
 ) -> Option<crate::commands::rig::DoctorCheck> {
+    diagnose_managed_gateway_inner(
+        state_dir,
+        &rig.name,
+        WalRigConfigState::Present(Box::new(rig.clone())),
+        live_image_digest,
+    )
+}
+
+/// Evaluate read-only `managed_gateway` diagnostics for an **unconfigured** Rig name whose
+/// managed Gateway WAL files exist on disk (e.g. `InterruptedDeploy`, `OrphanedPendingToken`,
+/// `MissingRigConfig`, or `PartialDestroy` after `offrig rig rm`).
+/// Returns `None` when no managed Gateway WAL artifacts exist (`Absent`).
+pub fn diagnose_unconfigured_managed_gateway(
+    state_dir: &Path,
+    rig_name: &str,
+) -> Option<crate::commands::rig::DoctorCheck> {
+    diagnose_managed_gateway_inner(state_dir, rig_name, WalRigConfigState::Missing, None)
+}
+
+fn diagnose_managed_gateway_inner(
+    state_dir: &Path,
+    rig_name: &str,
+    rig_config: WalRigConfigState,
+    live_image_digest: Option<&str>,
+) -> Option<crate::commands::rig::DoctorCheck> {
     use crate::commands::rig::{DoctorCheck, DoctorCheckStatus};
 
-    let state_path = gateway_state_path(state_dir, &rig.name);
-    let wal = match inspect_gateway_wal_with_config(state_dir, Some(rig.clone()), true, &rig.name) {
+    let state_path = gateway_state_path(state_dir, rig_name);
+    let wal = match inspect_gateway_wal_with_config(state_dir, rig_config, rig_name) {
         Ok(w) => w,
         Err(err) => {
             return Some(DoctorCheck {
@@ -927,15 +1065,15 @@ pub fn diagnose_managed_gateway(
                 status: DoctorCheckStatus::Fail,
                 detail: err.to_string(),
                 hint: Some(format!(
-                    "Inspect `{}` or redeploy with `offrig rig deploy {} --provider cloudflare --force`.",
-                    state_path.display(),
-                    rig.name
+                    "Inspect `{}` or redeploy with `offrig rig deploy {rig_name} --provider cloudflare --force`.",
+                    state_path.display()
                 )),
             });
         }
     };
 
     let recovery = wal.recovery_state();
+    let provider = wal.provider_name().to_string();
     let Some(state) = wal.state else {
         return match recovery {
             ManagedGatewayRecoveryState::Absent => None,
@@ -948,7 +1086,7 @@ pub fn diagnose_managed_gateway(
                     "orphaned pending credential `{}` exists without managed Gateway metadata",
                     wal.pending_token_path.display()
                 ),
-                hint: recovery.recovery_hint(&rig.name),
+                hint: recovery.recovery_hint(rig_name, &provider),
             }),
             _ => None,
         };
@@ -963,7 +1101,7 @@ pub fn diagnose_managed_gateway(
                     "managed Cloudflare Gateway `{}` is half-destroyed (Cloudflare Worker deleted; Container application teardown incomplete)",
                     state.worker_name
                 ),
-                hint: recovery.recovery_hint(&rig.name),
+                hint: recovery.recovery_hint(rig_name, &provider),
             });
         }
         ManagedGatewayRecoveryState::PartialDeploy { reason } => {
@@ -978,19 +1116,18 @@ pub fn diagnose_managed_gateway(
                     wal.live_token_path.display()
                 ),
                 PartialDeployReason::MissingRigConfig => format!(
-                    "managed Cloudflare Gateway `{}` metadata exists without a `[rigs.{}]` config entry",
-                    state.worker_name, rig.name
+                    "managed Cloudflare Gateway `{}` metadata exists without a `[rigs.{rig_name}]` config entry",
+                    state.worker_name
                 ),
-                PartialDeployReason::OrphanedPendingToken => format!(
-                    "orphaned pending credential `{}` exists without managed Gateway metadata",
-                    wal.pending_token_path.display()
-                ),
+                PartialDeployReason::OrphanedPendingToken => {
+                    unreachable!("OrphanedPendingToken only arises when state is None")
+                }
             };
             return Some(DoctorCheck {
                 id: "managed_gateway".to_string(),
                 status: DoctorCheckStatus::Fail,
                 detail,
-                hint: recovery.recovery_hint(&rig.name),
+                hint: recovery.recovery_hint(rig_name, &provider),
             });
         }
         ManagedGatewayRecoveryState::Absent
@@ -1037,7 +1174,7 @@ pub fn diagnose_managed_gateway(
                         .to_string(),
                 );
             }
-            if let Some(h) = recovery.recovery_hint(&rig.name) {
+            if let Some(h) = recovery.recovery_hint(rig_name, &provider) {
                 hints.push(h);
             }
         }
@@ -1048,14 +1185,13 @@ pub fn diagnose_managed_gateway(
                     "custom-domain TLS for `{target}` is now reachable, but local state still records `tls_pending_provisioned`"
                 ));
                 hints.push(format!(
-                    "Run `offrig rig deploy {} --provider cloudflare` to finalize state as active.",
-                    rig.name
+                    "Run `offrig rig deploy {rig_name} --provider {provider}` to finalize state as active."
                 ));
             } else {
                 warnings.push(format!(
                     "custom-domain TLS provisioning for `{target}` is still pending (`tls_pending_provisioned`)"
                 ));
-                if let Some(h) = recovery.recovery_hint(&rig.name) {
+                if let Some(h) = recovery.recovery_hint(rig_name, &provider) {
                     hints.push(h);
                 }
             }
@@ -1087,7 +1223,7 @@ pub fn diagnose_managed_gateway(
                     .to_string(),
             ),
         }
-        hints.push(format!("Run `offrig rig upgrade {}`.", rig.name));
+        hints.push(format!("Run `offrig rig upgrade {rig_name}`."));
     }
 
     if let (Some(live), Some(saved)) = (live_image_digest, state.image_ref.as_deref())
@@ -1098,13 +1234,14 @@ pub fn diagnose_managed_gateway(
         ));
         if !hints.iter().any(|h| h.contains("rig upgrade")) {
             hints.push(format!(
-                "Run `offrig rig upgrade {} --force` to resync.",
-                rig.name
+                "Run `offrig rig upgrade {rig_name} --force` to resync."
             ));
         }
     }
 
-    if !matches!(rig.provider, RigProviderConfig::Cloudflare { .. }) {
+    if let Some(rig) = wal.rig_config.as_ref()
+        && !matches!(rig.provider, RigProviderConfig::Cloudflare { .. })
+    {
         warnings.push(format!(
             "managed Cloudflare state exists but Rig `{}` is configured with provider `{}`",
             rig.name,

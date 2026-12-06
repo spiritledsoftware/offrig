@@ -36,6 +36,75 @@ pub struct ActiveSandboxSummary {
     pub state: String,
 }
 
+/// Explicit outcome of polling a deployed **Cloudflare Gateway**'s `/v1/probe` endpoint,
+/// replacing the legacy `(Option<String>, bool)` TLS-pending tuple sentinel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayReadinessOutcome {
+    /// `/v1/probe` returned HTTP 200 with `x-offrig-gateway-version: 1`.
+    Ready { image_digest: Option<String> },
+    /// The Cloudflare Worker was deployed, but custom-domain TLS/DNS provisioning
+    /// did not complete within `OFFRIG_CLOUDFLARE_TLS_TIMEOUT_SECS`.
+    TlsPendingProvisioned {
+        domain: String,
+        timeout_secs: u64,
+        last_reason: String,
+    },
+    /// Readiness verification failed (non-TLS timeout, post-TLS HTTP 401/503/5xx,
+    /// Cloudflare Access denial, or other non-recoverable probe failure).
+    Failed { reason: String },
+}
+
+/// Classification of dual-token liveness probes (`pending` vs `live`) during
+/// interrupted token-rotation recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingTokenResolution {
+    /// Pending token succeeded (`200`) and live token was rejected (`401`):
+    /// promote `.token.pending` after multi-isolate settlement.
+    PromotePending,
+    /// Live token succeeded (`200`) and pending token was rejected (`401`):
+    /// Cloudflare never switched to `.token.pending`; discard it and proceed fresh.
+    DiscardStalePending,
+    /// Gateway state is ambiguous (network/TLS outage, both accepted or both rejected,
+    /// Access denial, or transient HTTP error): keep `.token.pending` intact and fail closed.
+    Ambiguous {
+        pending_summary: String,
+        live_summary: String,
+    },
+}
+
+/// Classify a `(pending_probe, live_probe)` pair into a deterministic
+/// [`PendingTokenResolution`] action.
+pub fn classify_pending_token_probes(
+    pending_probe: &GatewayProbeOutcome,
+    live_probe: &GatewayProbeOutcome,
+) -> PendingTokenResolution {
+    match (pending_probe, live_probe) {
+        (GatewayProbeOutcome::Ready { .. }, GatewayProbeOutcome::Unauthorized) => {
+            PendingTokenResolution::PromotePending
+        }
+        (GatewayProbeOutcome::Unauthorized, GatewayProbeOutcome::Ready { .. }) => {
+            PendingTokenResolution::DiscardStalePending
+        }
+        (pending, live) => PendingTokenResolution::Ambiguous {
+            pending_summary: describe_probe_outcome(pending),
+            live_summary: describe_probe_outcome(live),
+        },
+    }
+}
+
+/// Render a human-readable, secret-free summary of a [`GatewayProbeOutcome`].
+pub fn describe_probe_outcome(outcome: &GatewayProbeOutcome) -> String {
+    match outcome {
+        GatewayProbeOutcome::Ready { .. } => "HTTP 200 Ready".to_string(),
+        GatewayProbeOutcome::Unauthorized => "HTTP 401 Unauthorized".to_string(),
+        GatewayProbeOutcome::NotConfigured => "HTTP 503 Gateway not configured".to_string(),
+        GatewayProbeOutcome::AccessDenied(msg) => format!("Access denied ({msg})"),
+        GatewayProbeOutcome::NotFound => "HTTP 404 Not Found".to_string(),
+        GatewayProbeOutcome::TransientHttp(code, msg) => format!("HTTP {code}: {msg}"),
+        GatewayProbeOutcome::NetworkOrTls(msg) => format!("network/TLS error: {msg}"),
+    }
+}
+
 #[async_trait]
 pub trait GatewayProber: Send + Sync {
     async fn probe(

@@ -1,5 +1,5 @@
 //! Explicit write-ahead-log (WAL) lifecycle and recovery state machine for managed
-//! **Cloudflare Gateways** (per ADR-0017).
+//! **Gateways** (per ADR-0017).
 //!
 //! Consolidates the four persisted local files for a managed Gateway:
 //! 1. Gateway metadata (`$XDG_STATE_HOME/offrig/gateways/<rig>.json`)
@@ -8,19 +8,18 @@
 //! 4. User Rig config (`[rigs.<rig>]` in `config.toml`)
 //!
 //! into explicit persisted ([`ManagedGatewayLifecyclePhase`]) and derived
-//! ([`ManagedGatewayRecoveryState`]) enums, plus explicit readiness
-//! ([`GatewayReadinessOutcome`]) and dual-token recovery ([`PendingTokenResolution`])
-//! outcome enums.
+//! ([`ManagedGatewayRecoveryState`]) enums without leaking provider-specific transport types.
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ResolvedConfig, RigConfig};
-use crate::deploy::cloudflare::probe::GatewayProbeOutcome;
 use crate::deploy::{
-    ManagedGatewayState, gateway_state_path, load_gateway_state, managed_credential_path,
-    pending_credential_path,
+    ManagedGatewayState, credentials_dir, gateway_state_path, gateways_dir, load_gateway_state,
+    managed_credential_path, pending_credential_path,
 };
 use crate::error::OffrigError;
 
@@ -34,7 +33,7 @@ pub enum ManagedGatewayLifecyclePhase {
     /// `wrangler deploy` completed and checkpointed metadata, but readiness verification
     /// and/or local registration (`config.toml` + live token promotion) has not finished.
     Deploying,
-    /// Worker deployed, live token promoted, and Rig registered in `config.toml`,
+    /// Cloudflare Worker deployed, live token promoted, and Rig registered in `config.toml`,
     /// but custom-domain TLS provisioning timed out before `/v1/probe` succeeded.
     TlsPendingProvisioned,
     /// Token rotation is in progress (`.token.pending` persisted before `wrangler secret put`
@@ -71,7 +70,43 @@ pub enum PartialDeployReason {
     MissingManagedToken,
 }
 
-/// Derived four-file WAL recovery classification for a managed Cloudflare Gateway.
+/// Explicit state of `[rigs.<rig>]` in `config.toml` within a [`ManagedGatewayWalSnapshot`].
+#[derive(Debug, Clone)]
+pub enum WalRigConfigState {
+    /// Caller did not inspect `config.toml` (for example, `inspect_managed_gateway_status`
+    /// called for a Rig already resolved from config).
+    Unchecked,
+    /// `config.toml` was inspected and has no `[rigs.<rig>]` entry.
+    Missing,
+    /// `config.toml` contains `[rigs.<rig>]`.
+    Present(Box<RigConfig>),
+}
+
+impl WalRigConfigState {
+    pub fn as_ref(&self) -> Option<&RigConfig> {
+        match self {
+            Self::Present(cfg) => Some(cfg),
+            Self::Unchecked | Self::Missing => None,
+        }
+    }
+
+    pub fn into_option(self) -> Option<RigConfig> {
+        match self {
+            Self::Present(cfg) => Some(*cfg),
+            Self::Unchecked | Self::Missing => None,
+        }
+    }
+
+    pub fn is_present(&self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+/// Derived four-file WAL recovery classification for a managed Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ManagedGatewayRecoveryState {
@@ -97,35 +132,35 @@ pub enum ManagedGatewayRecoveryState {
 
 impl ManagedGatewayRecoveryState {
     /// Short deterministic recovery command/guidance for lifecycle errors and diagnostics.
-    pub fn recovery_hint(&self, rig_name: &str) -> Option<String> {
+    pub fn recovery_hint(&self, rig_name: &str, provider: &str) -> Option<String> {
         match self {
             Self::Absent | Self::Clean => None,
             Self::TlsPendingProvisioned { .. } => Some(format!(
                 "Check TLS readiness with `offrig rig doctor {rig_name}` or re-run \
-                 `offrig rig deploy {rig_name} --provider cloudflare` to finalize state once ready."
+                 `offrig rig deploy {rig_name} --provider {provider}` to finalize state once ready."
             )),
             Self::PartialDeploy {
                 reason: PartialDeployReason::InterruptedDeploy,
             } => Some(format!(
-                "Re-run `offrig rig deploy {rig_name} --provider cloudflare` to resume readiness \
+                "Re-run `offrig rig deploy {rig_name} --provider {provider}` to resume readiness \
                  and registration, or run `offrig rig destroy {rig_name} --yes` to tear it down."
             )),
             Self::PartialDeploy {
                 reason: PartialDeployReason::OrphanedPendingToken,
             } => Some(format!(
-                "Re-run `offrig rig deploy {rig_name} --provider cloudflare` to clean up the \
+                "Re-run `offrig rig deploy {rig_name} --provider {provider}` to clean up the \
                  orphaned pending token and finish deploying."
             )),
             Self::PartialDeploy {
                 reason: PartialDeployReason::MissingRigConfig,
             } => Some(format!(
-                "Run `offrig rig deploy {rig_name} --provider cloudflare --force` to re-register, \
-                 or `offrig rig destroy {rig_name} --yes` to tear down the deployed Cloudflare Gateway."
+                "Run `offrig rig deploy {rig_name} --provider {provider} --force` to re-register, \
+                 or `offrig rig destroy {rig_name} --yes` to tear down the deployed Gateway."
             )),
             Self::PartialDeploy {
                 reason: PartialDeployReason::MissingManagedToken,
             } => Some(format!(
-                "Managed token file is missing; re-run `offrig rig deploy {rig_name} --provider cloudflare --force` \
+                "Managed token file is missing; re-run `offrig rig deploy {rig_name} --provider {provider} --force` \
                  to provision a fresh token or `offrig rig destroy {rig_name} --yes --force` to tear down."
             )),
             Self::PendingTokenRotation { .. } => Some(format!(
@@ -138,7 +173,7 @@ impl ManagedGatewayRecoveryState {
     }
 }
 
-/// Consolidated four-file snapshot of a managed Cloudflare Gateway's persisted local state.
+/// Consolidated four-file snapshot of a managed Gateway's persisted local state.
 #[derive(Debug, Clone)]
 pub struct ManagedGatewayWalSnapshot {
     pub rig_name: String,
@@ -146,13 +181,20 @@ pub struct ManagedGatewayWalSnapshot {
     pub live_token_path: PathBuf,
     pub pending_token_path: PathBuf,
     pub state: Option<ManagedGatewayState>,
-    pub rig_config: Option<RigConfig>,
-    pub config_checked: bool,
+    pub rig_config: WalRigConfigState,
     pub has_live_token: bool,
     pub has_pending_token: bool,
 }
 
 impl ManagedGatewayWalSnapshot {
+    /// Provider name for this WAL snapshot (`state.provider` when present, defaulting to `"cloudflare"`).
+    pub fn provider_name(&self) -> &str {
+        self.state
+            .as_ref()
+            .map(|s| s.provider.as_str())
+            .unwrap_or("cloudflare")
+    }
+
     /// Derive the explicit [`ManagedGatewayRecoveryState`] from all four persisted files.
     pub fn recovery_state(&self) -> ManagedGatewayRecoveryState {
         let Some(ref state) = self.state else {
@@ -188,7 +230,7 @@ impl ManagedGatewayWalSnapshot {
                         has_pending_file: true,
                     };
                 }
-                if self.config_checked && self.rig_config.is_none() {
+                if self.rig_config.is_missing() {
                     return ManagedGatewayRecoveryState::PartialDeploy {
                         reason: PartialDeployReason::MissingRigConfig,
                     };
@@ -222,22 +264,24 @@ pub fn inspect_gateway_wal(
     config_path: Option<&Path>,
     rig_name: &str,
 ) -> Result<ManagedGatewayWalSnapshot, OffrigError> {
-    let (rig_config, config_checked) = match config_path {
+    let rig_config = match config_path {
         Some(path) => {
             let cfg = load_user_config_allowing_missing(path)?;
-            (cfg.rigs.get(rig_name).cloned(), true)
+            match cfg.rigs.get(rig_name).cloned() {
+                Some(rig) => WalRigConfigState::Present(Box::new(rig)),
+                None => WalRigConfigState::Missing,
+            }
         }
-        None => (None, false),
+        None => WalRigConfigState::Unchecked,
     };
-    inspect_gateway_wal_with_config(state_dir, rig_config, config_checked, rig_name)
+    inspect_gateway_wal_with_config(state_dir, rig_config, rig_name)
 }
 
-/// Inspect the managed Gateway state and credential files alongside an already-loaded
-/// optional [`RigConfig`].
+/// Inspect the managed Gateway state and credential files alongside an already-determined
+/// [`WalRigConfigState`].
 pub fn inspect_gateway_wal_with_config(
     state_dir: &Path,
-    rig_config: Option<RigConfig>,
-    config_checked: bool,
+    rig_config: WalRigConfigState,
     rig_name: &str,
 ) -> Result<ManagedGatewayWalSnapshot, OffrigError> {
     let state_path = gateway_state_path(state_dir, rig_name);
@@ -257,79 +301,40 @@ pub fn inspect_gateway_wal_with_config(
         pending_token_path,
         state,
         rig_config,
-        config_checked,
         has_live_token,
         has_pending_token,
     })
 }
 
-/// Explicit outcome of polling a deployed **Cloudflare Gateway**'s `/v1/probe` endpoint,
-/// replacing the legacy `(Option<String>, bool)` TLS-pending tuple sentinel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GatewayReadinessOutcome {
-    /// `/v1/probe` returned HTTP 200 with `x-offrig-gateway-version: 1`.
-    Ready { image_digest: Option<String> },
-    /// The Cloudflare Worker was deployed, but custom-domain TLS certificate provisioning
-    /// did not complete within `OFFRIG_CLOUDFLARE_TLS_TIMEOUT_SECS`.
-    TlsPendingProvisioned {
-        domain: String,
-        timeout_secs: u64,
-        last_reason: String,
-    },
-    /// Readiness verification failed (non-custom-domain timeout, Cloudflare Access denial,
-    /// or other non-recoverable probe failure).
-    Failed { reason: String },
-}
-
-/// Classification of dual-token liveness probes (`pending` vs `live`) during
-/// interrupted token-rotation recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PendingTokenResolution {
-    /// Pending token succeeded (`200`) and live token was rejected (`401`):
-    /// promote `.token.pending` after multi-isolate settlement.
-    PromotePending,
-    /// Live token succeeded (`200`) and pending token was rejected (`401`):
-    /// Cloudflare never switched to `.token.pending`; discard it and proceed fresh.
-    DiscardStalePending,
-    /// Gateway state is ambiguous (network/TLS outage, both accepted or both rejected,
-    /// Access denial, or transient HTTP error): keep `.token.pending` intact and fail closed.
-    Ambiguous {
-        pending_summary: String,
-        live_summary: String,
-    },
-}
-
-/// Classify a `(pending_probe, live_probe)` pair into a deterministic
-/// [`PendingTokenResolution`] action.
-pub fn classify_pending_token_probes(
-    pending_probe: &GatewayProbeOutcome,
-    live_probe: &GatewayProbeOutcome,
-) -> PendingTokenResolution {
-    match (pending_probe, live_probe) {
-        (GatewayProbeOutcome::Ready { .. }, GatewayProbeOutcome::Unauthorized) => {
-            PendingTokenResolution::PromotePending
+/// Discover every Rig name that has persisted managed Gateway state (`gateways/<rig>.json`)
+/// or an orphaned pending credential (`credentials/<rig>.cloudflare.token.pending`) on disk.
+pub fn discover_managed_gateway_rigs(state_dir: &Path) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(gateways_dir(state_dir)) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str()
+                && let Some(rig) = name.strip_suffix(".json")
+                && !rig.is_empty()
+                && !rig.starts_with('.')
+            {
+                names.insert(rig.to_string());
+            }
         }
-        (GatewayProbeOutcome::Unauthorized, GatewayProbeOutcome::Ready { .. }) => {
-            PendingTokenResolution::DiscardStalePending
+    }
+    if let Ok(entries) = fs::read_dir(credentials_dir(state_dir)) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str()
+                && let Some(rig) = name.strip_suffix(".cloudflare.token.pending")
+                && !rig.is_empty()
+                && !rig.starts_with('.')
+            {
+                names.insert(rig.to_string());
+            }
         }
-        (pending, live) => PendingTokenResolution::Ambiguous {
-            pending_summary: describe_probe_outcome(pending),
-            live_summary: describe_probe_outcome(live),
-        },
     }
-}
-
-/// Render a human-readable, secret-free summary of a [`GatewayProbeOutcome`].
-pub fn describe_probe_outcome(outcome: &GatewayProbeOutcome) -> String {
-    match outcome {
-        GatewayProbeOutcome::Ready { .. } => "HTTP 200 Ready".to_string(),
-        GatewayProbeOutcome::Unauthorized => "HTTP 401 Unauthorized".to_string(),
-        GatewayProbeOutcome::NotConfigured => "HTTP 503 Gateway not configured".to_string(),
-        GatewayProbeOutcome::AccessDenied(msg) => format!("Access denied ({msg})"),
-        GatewayProbeOutcome::NotFound => "HTTP 404 Not Found".to_string(),
-        GatewayProbeOutcome::TransientHttp(code, msg) => format!("HTTP {code}: {msg}"),
-        GatewayProbeOutcome::NetworkOrTls(msg) => format!("network/TLS error: {msg}"),
-    }
+    names.into_iter().collect()
 }
 
 pub(crate) fn load_user_config_allowing_missing(

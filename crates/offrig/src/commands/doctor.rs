@@ -10,11 +10,16 @@ use serde::Serialize;
 use crate::cli::DoctorArgs;
 use crate::commands::rig::{
     DoctorCheck, DoctorCheckStatus, RigDoctorReport, collect_all_rigs,
-    diagnose_dangling_default_rig, diagnose_rig, format_rig_doctor_section,
+    diagnose_dangling_default_rig, diagnose_rig_with_state_dir,
+    diagnose_unconfigured_managed_gateway_rig, format_rig_doctor_section,
 };
 use crate::config::{ResolvedConfig, RigConfig};
 use crate::daemon::client::query_daemon_status;
 use crate::daemon::{DaemonConfig, is_pid_lock_held};
+use crate::deploy::{
+    diagnose_unconfigured_managed_gateway, discover_managed_gateway_rigs,
+    resolve_state_dir_with_env,
+};
 use crate::error::OffrigError;
 use crate::provider::sidecar::{
     ENV_CACHE_DIR, ENV_WORKER_BIN, SidecarChecksumStatus, SidecarLocateError, SidecarOrigin,
@@ -81,10 +86,19 @@ where
     // EXCEPT `--rig <NAME>` must fail fast on unknown Rig even under `--offline`.
     let (config_result, config_check) = check_user_config(cwd, &mut env_lookup);
 
+    let state_dir = resolve_state_dir_with_env(|k| env_lookup(k)).ok();
+
     if let Some(ref target_rig) = args.rig
         && let Ok(ref cfg) = config_result
+        && let Err(err) = cfg.resolve_rig(target_rig)
     {
-        cfg.resolve_rig(target_rig)?;
+        let has_managed_wal = state_dir
+            .as_deref()
+            .and_then(|dir| diagnose_unconfigured_managed_gateway(dir, target_rig))
+            .is_some();
+        if !has_managed_wal {
+            return Err(err);
+        }
     }
 
     let mut workstation: Vec<DoctorCheck> = Vec::with_capacity(7);
@@ -133,12 +147,56 @@ where
     if !args.offline
         && let Ok(ref cfg) = config_result
     {
-        let (selected, dangling_default) = select_rigs_for_doctor(cfg, args)?;
-        if let Some(dangling) = dangling_default {
-            rigs.push(diagnose_dangling_default_rig(&dangling));
-        }
-        for rig in selected {
-            rigs.push(diagnose_rig(cfg, &rig, runtime_env, ssh_bin).await?);
+        if let Some(ref target_rig) = args.rig
+            && cfg.resolve_rig(target_rig).is_err()
+        {
+            if let Some(dir) = state_dir.as_deref()
+                && let Some(check) = diagnose_unconfigured_managed_gateway(dir, target_rig)
+            {
+                rigs.push(diagnose_unconfigured_managed_gateway_rig(
+                    target_rig, dir, check,
+                ));
+            }
+        } else {
+            let (selected, dangling_default) = select_rigs_for_doctor(cfg, args)?;
+            let configured_names: std::collections::HashSet<String> =
+                selected.iter().map(|r| r.name.clone()).collect();
+            if let Some(dangling) = dangling_default {
+                if let Some(dir) = state_dir.as_deref()
+                    && let Some(check) = diagnose_unconfigured_managed_gateway(dir, &dangling)
+                {
+                    rigs.push(diagnose_unconfigured_managed_gateway_rig(
+                        &dangling, dir, check,
+                    ));
+                } else {
+                    rigs.push(diagnose_dangling_default_rig(&dangling));
+                }
+            }
+            for rig in selected {
+                rigs.push(
+                    diagnose_rig_with_state_dir(
+                        cfg,
+                        &rig,
+                        runtime_env,
+                        ssh_bin,
+                        state_dir.as_deref(),
+                    )
+                    .await?,
+                );
+            }
+            if args.rig.is_none()
+                && let Some(dir) = state_dir.as_deref()
+            {
+                for rig_name in discover_managed_gateway_rigs(dir) {
+                    if !configured_names.contains(&rig_name)
+                        && let Some(check) = diagnose_unconfigured_managed_gateway(dir, &rig_name)
+                    {
+                        rigs.push(diagnose_unconfigured_managed_gateway_rig(
+                            &rig_name, dir, check,
+                        ));
+                    }
+                }
+            }
         }
     }
 

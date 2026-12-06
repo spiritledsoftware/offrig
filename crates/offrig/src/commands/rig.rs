@@ -22,12 +22,13 @@ use crate::config::{
 };
 use crate::daemon::client::best_effort_invalidate_sandbox;
 use crate::deploy::cloudflare::CloudflareGatewayDeployer;
+use crate::deploy::wal::load_user_config_allowing_missing;
 use crate::deploy::{
     DeployOutcome, DeployRequest, DestroyOutcome, DestroyRequest, GatewayDeployer,
-    ManagedGatewayLifecyclePhase, ManagedGatewayRecoveryState, ManagedGatewayStatus,
-    PartialDeployReason, RotateTokenOutcome, RotateTokenRequest, UpgradeOutcome, UpgradeRequest,
-    diagnose_managed_gateway, inspect_managed_gateway_status, load_gateway_state,
-    resolve_state_dir,
+    ManagedGatewayStatus, RotateTokenOutcome, RotateTokenRequest, UpgradeOutcome, UpgradeRequest,
+    WalRigConfigState, diagnose_managed_gateway, diagnose_unconfigured_managed_gateway,
+    discover_managed_gateway_rigs, inspect_gateway_wal_with_config, inspect_managed_gateway_status,
+    inspect_managed_gateway_status_for_wal, load_gateway_state, resolve_state_dir,
 };
 use crate::error::OffrigError;
 use crate::progress::{ProgressSink, StderrProgressSink};
@@ -369,25 +370,7 @@ pub async fn run_rig_with_state_dir(
             if let Some(dir) = state_dir
                 && let Ok(Some(state)) = load_gateway_state(dir, name)
             {
-                match state.lifecycle_phase {
-                    ManagedGatewayLifecyclePhase::DestroyPendingContainer => {
-                        out.push_str(&format!(
-                            "Warning: managed Cloudflare Gateway `{}` is partially destroyed (Cloudflare Worker deleted; Container cleanup pending); \
-                             run `offrig rig destroy {name} --yes` to finish cleanup.\n",
-                            state.worker_name
-                        ));
-                    }
-                    ManagedGatewayLifecyclePhase::Active
-                    | ManagedGatewayLifecyclePhase::Deploying
-                    | ManagedGatewayLifecyclePhase::TlsPendingProvisioned
-                    | ManagedGatewayLifecyclePhase::RotatingToken => {
-                        out.push_str(&format!(
-                            "Warning: managed Cloudflare Gateway `{}` is still deployed and billing on Cloudflare; \
-                             run `offrig rig destroy {name}` to tear it down.\n",
-                            state.worker_name
-                        ));
-                    }
-                }
+                out.push_str(&state.format_rm_warning(name));
             }
             Ok(RigCommandOutcome {
                 output: out,
@@ -728,16 +711,6 @@ pub async fn run_rig_lifecycle_with_deployer(
             "expected `deploy`, `upgrade`, `rotate-token`, or `destroy` subcommand".into(),
         )),
     }
-}
-
-fn load_user_config_allowing_missing(config_path: &Path) -> Result<ResolvedConfig, OffrigError> {
-    if !config_path.exists() {
-        return Ok(ResolvedConfig::default());
-    }
-    let path_str = config_path.to_string_lossy().into_owned();
-    ResolvedConfig::load_user_only_with_env(|k| {
-        (k == crate::config::ENV_OFFRIG_CONFIG).then(|| path_str.clone())
-    })
 }
 
 pub(crate) fn collect_all_rigs(cfg: &ResolvedConfig) -> Vec<(RigConfig, bool)> {
@@ -1933,24 +1906,65 @@ async fn build_rig_status_envelope(
         .default_rig
         .clone()
         .unwrap_or_else(|| "local".to_string());
-    let selected_rigs: Vec<RigConfig> = if all {
-        collect_all_rigs(cfg).into_iter().map(|(r, _)| r).collect()
-    } else {
-        let rig_name = name.unwrap_or(default_rig.as_str());
-        vec![cfg.resolve_rig(rig_name)?]
-    };
-
-    let mut entries = Vec::with_capacity(selected_rigs.len());
+    let mut entries = Vec::new();
     let mut all_reachable = true;
 
-    for rig in selected_rigs {
-        let is_default = rig.name == default_rig;
-        let entry =
-            probe_single_rig_status(&rig, is_default, runtime_env, ssh_bin, state_dir).await;
-        if !entry.reachable {
-            all_reachable = false;
+    if all {
+        let selected_rigs: Vec<RigConfig> =
+            collect_all_rigs(cfg).into_iter().map(|(r, _)| r).collect();
+        let configured_names: std::collections::HashSet<String> =
+            selected_rigs.iter().map(|r| r.name.clone()).collect();
+        for rig in selected_rigs {
+            let is_default = rig.name == default_rig;
+            let entry =
+                probe_single_rig_status(&rig, is_default, runtime_env, ssh_bin, state_dir).await;
+            if !entry.reachable {
+                all_reachable = false;
+            }
+            entries.push(entry);
         }
-        entries.push(entry);
+        if let Some(dir) = state_dir {
+            for rig_name in discover_managed_gateway_rigs(dir) {
+                if !configured_names.contains(&rig_name)
+                    && let Some(entry) = build_unconfigured_managed_gateway_status_entry(
+                        dir,
+                        &rig_name,
+                        rig_name == default_rig,
+                    )
+                {
+                    all_reachable = false;
+                    entries.push(entry);
+                }
+            }
+        }
+    } else {
+        let rig_name = name.unwrap_or(default_rig.as_str());
+        match cfg.resolve_rig(rig_name) {
+            Ok(rig) => {
+                let is_default = rig.name == default_rig;
+                let entry =
+                    probe_single_rig_status(&rig, is_default, runtime_env, ssh_bin, state_dir)
+                        .await;
+                if !entry.reachable {
+                    all_reachable = false;
+                }
+                entries.push(entry);
+            }
+            Err(err) => {
+                if let Some(dir) = state_dir
+                    && let Some(entry) = build_unconfigured_managed_gateway_status_entry(
+                        dir,
+                        rig_name,
+                        rig_name == default_rig,
+                    )
+                {
+                    all_reachable = false;
+                    entries.push(entry);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
 
     let exit_code = if all_reachable { 0 } else { 125 };
@@ -2030,101 +2044,7 @@ async fn run_rig_status(
             ));
         }
         if let Some(ref gw) = e.managed_gateway {
-            match &gw.recovery_state {
-                ManagedGatewayRecoveryState::PartialDestroy { .. } => {
-                    out.push_str(&format!(
-                        "Gateway:     managed (cloudflare_worker={}, half-destroyed; run `offrig rig destroy {} --yes`)\n",
-                        gw.worker_name, e.name
-                    ));
-                }
-                ManagedGatewayRecoveryState::PartialDeploy { reason } => {
-                    let (summary, hint) = match reason {
-                        PartialDeployReason::InterruptedDeploy => (
-                            "partial deploy (interrupted before readiness/registration)",
-                            format!(
-                                "run `offrig rig deploy {} --provider cloudflare` or `offrig rig destroy {} --yes`",
-                                e.name, e.name
-                            ),
-                        ),
-                        PartialDeployReason::MissingManagedToken => (
-                            "partial deploy (managed token missing)",
-                            format!(
-                                "run `offrig rig deploy {} --provider cloudflare --force` or `offrig rig destroy {} --yes --force`",
-                                e.name, e.name
-                            ),
-                        ),
-                        PartialDeployReason::MissingRigConfig => (
-                            "partial deploy (missing Rig config entry)",
-                            format!(
-                                "run `offrig rig deploy {} --provider cloudflare --force` or `offrig rig destroy {} --yes`",
-                                e.name, e.name
-                            ),
-                        ),
-                        PartialDeployReason::OrphanedPendingToken => (
-                            "partial deploy (orphaned pending token)",
-                            format!("run `offrig rig deploy {} --provider cloudflare`", e.name),
-                        ),
-                    };
-                    out.push_str(&format!(
-                        "Gateway:     managed (cloudflare_worker={}, {}; {hint})\n",
-                        gw.worker_name, summary
-                    ));
-                }
-                ManagedGatewayRecoveryState::TlsPendingProvisioned { .. } => {
-                    let mut flags = vec!["TLS provisioning pending"];
-                    if gw.worker_drifted {
-                        flags.push("Cloudflare Worker code outdated");
-                    }
-                    if gw.dockerfile_drifted {
-                        flags.push("Container image outdated");
-                    }
-                    out.push_str(&format!(
-                        "Gateway:     managed (cloudflare_worker={}, {}; check with `offrig rig doctor {}` or run `offrig rig deploy {} --provider cloudflare`)\n",
-                        gw.worker_name,
-                        flags.join(", "),
-                        e.name,
-                        e.name
-                    ));
-                }
-                ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
-                    let mut flags = Vec::new();
-                    if gw.worker_drifted {
-                        flags.push("Cloudflare Worker code outdated");
-                    }
-                    if gw.dockerfile_drifted {
-                        flags.push("Container image outdated");
-                    }
-                    flags.push("interrupted token rotation pending");
-                    out.push_str(&format!(
-                        "Gateway:     managed (cloudflare_worker={}, {}; run `offrig rig rotate-token {}`)\n",
-                        gw.worker_name,
-                        flags.join(", "),
-                        e.name
-                    ));
-                }
-                ManagedGatewayRecoveryState::Clean | ManagedGatewayRecoveryState::Absent => {
-                    let mut flags = Vec::new();
-                    if gw.worker_drifted {
-                        flags.push("Cloudflare Worker code outdated");
-                    }
-                    if gw.dockerfile_drifted {
-                        flags.push("Container image outdated");
-                    }
-                    if flags.is_empty() {
-                        out.push_str(&format!(
-                            "Gateway:     managed (cloudflare_worker={}, up-to-date)\n",
-                            gw.worker_name
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "Gateway:     managed (cloudflare_worker={}, {}; run `offrig rig upgrade {}`)\n",
-                            gw.worker_name,
-                            flags.join(", "),
-                            e.name
-                        ));
-                    }
-                }
-            }
+            out.push_str(&gw.format_status_line(&e.name));
         }
         if let Some(ref err) = e.error {
             out.push_str(&format!("Error:       {err}\n"));
@@ -2223,6 +2143,120 @@ async fn probe_single_rig_status(
     }
 }
 
+fn build_unconfigured_managed_gateway_status_entry(
+    state_dir: &Path,
+    rig_name: &str,
+    is_default: bool,
+) -> Option<RigStatusEntry> {
+    let wal = match inspect_gateway_wal_with_config(state_dir, WalRigConfigState::Missing, rig_name)
+    {
+        Ok(w) => w,
+        Err(err) => {
+            return Some(RigStatusEntry {
+                name: rig_name.to_string(),
+                provider: "cloudflare".to_string(),
+                endpoint: "unconfigured".to_string(),
+                is_default,
+                reachable: false,
+                latency_ms: None,
+                arch: None,
+                runtime_kind: None,
+                runtime_version: None,
+                rootless: None,
+                supports_dind: None,
+                supports_host_docker: None,
+                supports_resize: None,
+                allow_host_docker: false,
+                max_cpu: None,
+                max_memory_mib: None,
+                max_disk_mib: None,
+                sandboxes: None,
+                snapshots: None,
+                managed_gateway: None,
+                error: Some(err.to_string()),
+            });
+        }
+    };
+    let recovery = wal.recovery_state();
+    let hint = recovery.recovery_hint(rig_name, wal.provider_name())?;
+    let managed_gateway = inspect_managed_gateway_status_for_wal(&wal);
+    let provider = wal.provider_name().to_string();
+    let endpoint = wal
+        .state
+        .as_ref()
+        .map(|s| s.url.clone())
+        .unwrap_or_else(|| "unconfigured".to_string());
+    Some(RigStatusEntry {
+        name: rig_name.to_string(),
+        provider,
+        endpoint,
+        is_default,
+        reachable: false,
+        latency_ms: None,
+        arch: None,
+        runtime_kind: None,
+        runtime_version: None,
+        rootless: None,
+        supports_dind: None,
+        supports_host_docker: None,
+        supports_resize: None,
+        allow_host_docker: false,
+        max_cpu: None,
+        max_memory_mib: None,
+        max_disk_mib: None,
+        sandboxes: None,
+        snapshots: None,
+        managed_gateway,
+        error: Some(hint),
+    })
+}
+
+/// Build a diagnostic report for an unconfigured Rig that still has managed Gateway WAL
+/// state on disk (for example `InterruptedDeploy`, `OrphanedPendingToken`, `MissingRigConfig`,
+/// or `PartialDestroy` after `offrig rig rm`).
+pub fn diagnose_unconfigured_managed_gateway_rig(
+    rig_name: &str,
+    state_dir: &Path,
+    managed_check: DoctorCheck,
+) -> RigDoctorReport {
+    let wal = inspect_gateway_wal_with_config(state_dir, WalRigConfigState::Missing, rig_name).ok();
+    let provider = wal
+        .as_ref()
+        .map(|w| w.provider_name().to_string())
+        .unwrap_or_else(|| "cloudflare".to_string());
+    let endpoint = wal
+        .as_ref()
+        .and_then(|w| w.state.as_ref().map(|s| s.url.clone()))
+        .unwrap_or_else(|| "unconfigured".to_string());
+    let mut checks = Vec::with_capacity(11);
+    checks.push(DoctorCheck {
+        id: "config_valid".to_string(),
+        status: DoctorCheckStatus::Warn,
+        detail: format!("`[rigs.{rig_name}]` is not registered in config.toml"),
+        hint: managed_check.hint.clone(),
+    });
+    for id in [
+        "provider_supported",
+        "ssh_binary",
+        "ssh_connectivity",
+        "ssh_socket_tunnel",
+        "daemon_reachable",
+        "arch_supported",
+        "worker_sidecar",
+        "docker_modes",
+        "runtime_compatibility",
+    ] {
+        checks.push(DoctorCheck {
+            id: id.to_string(),
+            status: DoctorCheckStatus::Warn,
+            detail: "skipped (Rig is not registered in config.toml)".to_string(),
+            hint: None,
+        });
+    }
+    checks.push(managed_check);
+    RigDoctorReport::from_checks(rig_name.to_string(), provider, endpoint, checks)
+}
+
 /// Produce the 10-check failure report for a dangling `default_rig` reference.
 pub fn diagnose_dangling_default_rig(rig_name: &str) -> RigDoctorReport {
     let mut checks = Vec::with_capacity(10);
@@ -2274,12 +2308,21 @@ async fn run_rig_doctor(
         .unwrap_or_else(|| "local".to_string());
     let rig_name = name.unwrap_or(default_rig.as_str());
 
-    // Keep dangling `default_rig` diagnostic-friendly in `rig doctor` (flagging it in
-    // `config_valid` instead of aborting before emitting `RigDoctorEnvelope`).
+    // Keep dangling `default_rig` and unconfigured managed Gateway WAL states diagnostic-friendly
+    // in `rig doctor` instead of aborting with a bare unknown-Rig error.
     let report = match cfg.resolve_rig(rig_name) {
         Ok(rig) => diagnose_rig_with_state_dir(cfg, &rig, runtime_env, ssh_bin, state_dir).await?,
-        Err(_) if name.is_none() => diagnose_dangling_default_rig(rig_name),
-        Err(err) => return Err(err),
+        Err(err) => {
+            if let Some(dir) = state_dir
+                && let Some(check) = diagnose_unconfigured_managed_gateway(dir, rig_name)
+            {
+                diagnose_unconfigured_managed_gateway_rig(rig_name, dir, check)
+            } else if name.is_none() {
+                diagnose_dangling_default_rig(rig_name)
+            } else {
+                return Err(err);
+            }
+        }
     };
     finish_doctor_report(report, json)
 }
