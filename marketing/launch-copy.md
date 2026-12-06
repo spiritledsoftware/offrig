@@ -396,62 +396,91 @@ Provider setup commands:
 
 Submit Tuesday, Wednesday, or Thursday between 8:30 and 9:30 AM Eastern Time on https://news.ycombinator.com/submit, then post the first comment right after submitting.
 
-Title: `Show HN: offrig, a Rust CLI to offload local builds to remote Sandboxes`
+Title: `Show HN: offrig – keep coding agents local, offload cargo/pnpm builds to any Linux box or microVM`
 
 URL: `https://github.com/spiritledsoftware/offrig`
 
 First comment:
 
-> I built offrig v0.8.0, an MIT-licensed Rust CLI, because running `cargo test` and `pnpm build` across parallel git Worktrees on my laptop kept exhausting RAM, while moving to cloud coding agents or cloud IDEs broke my local editor, dotfiles, keys, and MCP servers.
+> I built offrig (MIT, Rust, v0.8.0) because running 4 to 8 local coding agents across git worktrees kept pegging my MacBook's RAM, while moving agents to cloud sandboxes broke local MCP servers, `.env` files, and forced shipping provider auth tokens into remote containers.
 >
-> offrig keeps your local Worktree as the source of truth and moves only heavy command execution onto snapshotted remote Sandboxes. There is no hosted control plane.
+> The split is simple: keep Claude Code, Codex, your editor, keys, and git history on your laptop, and offload only heavy builds and tests (`offrig cargo test`, `offrig pnpm build`) to a Linux box over SSH/Tailscale or a cloud microVM. There is no hosted control plane or paid tier.
 >
-> Architecture:
+> A few concrete numbers from the live 22s terminal demo at the top of the README (macOS arm64 laptop -> remote Linux x86_64 sandbox):
 >
-> - `offrig` is the local CLI and a lazily started per-user Local daemon that holds warm Rig connections, monitors active Worktrees, and forwards TCP ports over `yamux` via `-p` and `-R`.
-> - `offrigd` is a static Linux musl Worker binary for `x86_64` and `aarch64`. The CLI verifies its SHA-256 checksum and copies it into each remote Sandbox. Over one multiplexed stream, `offrigd` runs delta sync, Write-back tracking, PTY and pipe execution, cgroup v2 memory guards, and pre-snapshot `ctime` secret scans. It excludes `bollard`, `reqwest`, and `notify` to stay small.
-> - `offrig-protocol` defines the shared wire protocol.
+> - First-time lockfile dependency snapshot: 5.4s; per-worktree sandbox fork: 3.3s.
+> - Warm `offrig cargo test`: 0.81s wall time, ~2% local CPU. `target/` and `node_modules/` stay remote so your laptop disk and RAM stay flat.
+> - Local edit safety: if you edit a synced file locally while a remote formatter or build modifies it, write-back aborts with exit code `124` and leaves your local file untouched (`offrig sync pull --conflict=keep-local` or `--force` to reconcile).
 >
-> How a Run works:
+> How it works under the hood:
 >
-> 1. offrig detects `mise.toml` and lockfiles, merges them under `offrig.toml`, and caches a Base Snapshot and a lockfile-keyed Deps Snapshot. Heavy directories such as `target/`, `node_modules/`, and `.venv/` stay inside the remote Snapshot as Remote-only paths.
-> 2. Each local git Worktree forks its own persistent copy-on-write Sandbox from the warm Deps Snapshot so parallel Worktrees skip cold installs and avoid lock contention.
-> 3. Running `offrig cargo test` pushes local file deltas, streams stdout, stderr, or PTY output with exit-code parity, and applies guarded Write-back on exit. If you edited a synced file locally during the Run, offrig aborts Write-back with exit code 124 and leaves your local Worktree unchanged.
+> - `offrig` (CLI + lazily started local daemon) holds warm connections, tracks worktree deltas, and forwards TCP ports over `yamux` (`-p` / `-R`).
+> - `offrigd` is a small static Linux musl worker (`x86_64` and `aarch64`, SHA-256 verified before copy) that runs delta sync, PTY/pipe streaming with exit-code parity, cgroup v2 memory guards, and pre-snapshot `ctime` secret scans. It excludes `bollard`, `reqwest`, and `notify` to stay tiny.
+> - Checked-in `offrig.toml` files are treated as untrusted: they cannot execute local secret resolvers, escape the worktree root via `sync.include`, or mount host Docker sockets without explicit opt-in in `~/.config/offrig/config.toml`. On providers whose VM snapshots capture full RAM + disk (like InstaVM Firecracker microVMs), shared dependency snapshots fail closed if you configure secrets.
+> - One `Provider` trait (verified by a shared contract conformance suite) supports SSH/Tailscale Linux hosts (using `ssh -W` socket forwarding with `-F /dev/null` and `--` separators), local Docker/OrbStack/Podman, a self-hosted Cloudflare Containers Gateway (`offrig rig deploy`), Daytona, Modal, E2B, Boat, Fly Sprites, and InstaVM.
+> - Also ships load-aware PATH shims (`offrig shim install cargo pnpm` runs locally when idle and spills remotely under load, falling back locally if offline) and a 19-tool stdio MCP server (`offrig mcp`).
 >
-> Security boundaries I treated as non-negotiable:
+> Trade-offs up front: offrig is not a continuous bidirectional file sync daemon and not meant for laptop-off phone coding. Your local worktree stays the source of truth and drives runs.
 >
-> - A checked-in `offrig.toml` cannot execute local secret resolver commands, escape the Worktree root via `sync.include`, or mount host Docker sockets without user-local opt-in.
-> - On disk-only Providers, `offrigd` runs a pre-snapshot `ctime` scan for injected secrets. On Providers whose VM snapshots capture memory plus disk, such as InstaVM Firecracker microVMs, shared Deps Snapshots fail closed if you configure secrets or git credentials.
-> - SSH-backed Providers isolate their own `0600` ed25519 keypairs with `-F /dev/null` and enforce `--` option separators.
+> Live terminal demo & docs: https://offrig.dev
 >
-> One `Provider` trait, backed by a shared contract conformance suite, supports local Docker, OrbStack, Podman, SSH, Daytona, Boat, a self-hosted Cloudflare Containers Gateway deployed via `offrig rig deploy`, Modal, E2B, Fly Sprites, and InstaVM. The CLI also includes load-aware PATH Shims via `offrig shim`, a 19-tool stdio MCP server via `offrig mcp`, and a native self-updater via `offrig update`.
->
-> offrig is not a continuous bidirectional file sync daemon and it is not built for laptop-off phone workflows. It syncs deltas per Run and writes back on normal exit so your local Worktree stays the source of truth.
->
-> Docs and internals: https://offrig.dev/docs/?ref=hn and https://offrig.dev/docs/internals/?ref=hn
->
-> I would appreciate feedback on two areas: whether exit 124 plus `offrig sync pull --conflict` matches what you expect for Write-back conflicts, and which sandbox Providers you rely on that should sit behind the trait next.
+> Would love feedback on two things: does aborting with `exit 124` on mid-run local edit conflicts feel like the right default, and if you already offload builds to a home Linux box over Tailscale, what friction made previous tools fail for you?
 
 ---
 
 ## Borrowed channels and Provider co-marketing outreach
 
-Use permissionless co-marketing from the `co-marketing` skill. The integration and dedicated docs page are already live, so you are handing the Provider team finished work that helps their users right away. Keep DMs short and concrete.
+Use permissionless co-marketing from the `co-marketing` skill. Attach `marketing/out/offrig-terminal-demo.mp4` (298 KB, 22s real live capture) to every DM or post. Each pitch below is tailored to real traffic signals from PostHog (`cloudflare` #1, `sprites` #2, `instavm` #3) and our live Daytona recording.
 
-### X DM or email to Provider founders and DevRel
-
-Targets include `@instavm_io`, `@boatdotdev`, `@namespacelabs` with `@20thr` and `@niklasgehlen` on issue 63, Modal, E2B, Daytona, Fly.io, and Cloudflare Containers.
+### 1. Cloudflare Containers (`@CloudflareDev` / Containers PM & DevRel)
 
 > Hey [Name],
 >
-> I built offrig, an MIT-licensed Rust CLI that offloads local `cargo test`, `pnpm build`, and Claude Code or Codex MCP commands onto snapshotted remote Sandboxes while keeping the developer's git Worktree local.
+> I built offrig, an MIT Rust CLI that keeps Claude Code/Codex, keys, and git worktrees local while offloading heavy `cargo test` and `pnpm build` runs onto remote sandboxes.
 >
-> We shipped a live-verified [Provider Name] Provider and docs page:
-> https://offrig.dev/docs/providers/[provider]/
+> We shipped a self-hosted Cloudflare Containers Gateway you can stand up in one command (`offrig rig deploy edge --provider cloudflare`), and Cloudflare is already our #1 most-visited provider guide:
+> https://offrig.dev/docs/providers/cloudflare/
 >
-> One detail your users might like: [1 concrete Provider-specific detail, such as "it maps our Base Snapshot and Deps Snapshot hierarchy onto InstaVM Firecracker snapshots and guards memory-plus-disk secret capture" or "it runs boat.dev KVM microVMs with no_env enabled by default"].
+> Attached a 22s live terminal clip (zero voiceover). No ask, just thought your team or the Containers Discord might enjoy seeing a real local-first CLI running on top of Cloudflare Containers.
 >
-> I can send over a 16-second demo clip or co-write a short guide if you want to share it with [Provider Name] users. No ask otherwise, just wanted to share what we built on top of your API.
+> Ian
+
+### 2. Daytona (`@daytonaio` / Ivan Burazin / DevRel)
+
+> Hey [Name],
+>
+> I built offrig, an MIT Rust CLI that keeps coding agents, auth, and git worktrees on your laptop while offloading heavy builds/tests onto remote sandboxes with copy-on-write dependency snapshots and `exit 124` write-back conflict protection.
+>
+> The live 22s terminal demo at the top of our GitHub README (attached) was recorded running directly against Daytona (`0.81s` warm `cargo test` from macOS arm64 -> Daytona Linux x86_64, `target/` kept remote):
+> https://offrig.dev/docs/providers/daytona/
+>
+> Happy to share the short clip or a quick walkthrough if you want to highlight it for Daytona users.
+>
+> Ian
+
+### 3. InstaVM (`@instavm_io`)
+
+> Hey [Name],
+>
+> A Reddit user (`badhiyahai`) asked us for InstaVM Firecracker microVMs in offrig so they could build one OCI base image, cache deps once, and fork across parallel git worktrees. We researched, live-tested, and shipped the InstaVM provider the same day:
+> https://offrig.dev/docs/providers/instavm/
+>
+> One security detail your users might appreciate: since Firecracker snapshots capture VM memory as well as disk, offrig fails closed on shared dependency snapshots whenever local secrets or git credentials are configured.
+>
+> Attached a 22s live terminal recording of offrig in action. Let me know if you want to share it with InstaVM folks or if anything in our docs page needs a tweak.
+>
+> Ian
+
+### 4. Fly.io Sprites (`@flydotio` / Sprites team)
+
+> Hey [Name],
+>
+> I built offrig, an MIT Rust CLI that keeps coding agents, keys, and local git worktrees on your laptop and offloads heavy `cargo test` / `pnpm build` commands to remote sandboxes.
+>
+> Sprites is already our #2 most-visited cloud provider guide (`offrig rig add sprites --provider sprites`):
+> https://offrig.dev/docs/providers/sprites/
+>
+> Scale-to-zero Firecracker microVMs pair really cleanly with our load-aware PATH shims (commands stay local when your laptop is idle and spill to Sprites under parallel agent load). Attached a 22s live terminal clip in case it's useful to share with Sprites users.
 >
 > Ian
 

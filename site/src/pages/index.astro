@@ -852,6 +852,18 @@ const providers = [
         display: none;
       }
 
+      .trace-panel-video {
+        padding: 0;
+        background: #0a0c10;
+      }
+
+      .trace-video {
+        display: block;
+        width: 100%;
+        height: auto;
+        border-radius: 0 0 5px 5px;
+      }
+
       .trace-prompt {
         color: var(--riso-cobalt);
         font-weight: 600;
@@ -1509,6 +1521,13 @@ const providers = [
                   role="tab"
                   class="trace-tab"
                   aria-selected="true"
+                  data-trace="live"
+                >Live recording</button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="trace-tab"
+                  aria-selected="false"
                   data-trace="clean"
                 >Clean Run (exit 0)</button>
                 <button
@@ -1519,11 +1538,25 @@ const providers = [
                   data-trace="conflict"
                 >Conflict Guard (exit 124)</button>
               </div>
-              <span class="trace-exit" id="trace-exit">Illustrative trace · exit 0 · Write-back applied</span>
+              <span class="trace-exit" id="trace-exit">Live capture · macOS -> remote Linux Sandbox · exit 124 verified</span>
             </div>
 
-            <div class="trace-body">
-              <div class="trace-panel" data-panel="clean">
+            <div class="trace-body trace-panel-video" id="trace-body">
+              <div class="trace-panel" data-panel="live">
+                <video
+                  class="trace-video"
+                  src="/terminal-demo.mp4"
+                  autoplay
+                  loop
+                  muted
+                  playsinline
+                  controls
+                  preload="metadata"
+                  aria-label="Live terminal recording of offrig offloading cargo test from macOS to a remote Linux Sandbox and aborting Write-back with exit 124 on a local edit conflict"
+                ></video>
+              </div>
+
+              <div class="trace-panel" data-panel="clean" hidden>
                 <div><span class="trace-prompt">$</span> offrig cargo test -p offrig-protocol</div>
                 <div class="trace-dim">offrig: rig=box sandbox=feat-sync (Deps Snapshot warm)</div>
                 <div class="trace-dim">offrig: pushed local Worktree delta to Sandbox</div>
@@ -1764,6 +1797,7 @@ const providers = [
       const traceTabs = document.querySelectorAll(".trace-tab");
       const tracePanels = document.querySelectorAll(".trace-panel");
       const traceExit = document.getElementById("trace-exit");
+      const traceBody = document.getElementById("trace-body");
       traceTabs.forEach((tab) => {
         tab.addEventListener("click", () => {
           const target = tab.getAttribute("data-trace");
@@ -1777,8 +1811,12 @@ const providers = [
               p.setAttribute("hidden", "");
             }
           });
+          traceBody?.classList.toggle("trace-panel-video", target === "live");
           if (traceExit) {
-            if (target === "conflict") {
+            if (target === "live") {
+              traceExit.textContent = "Live capture · macOS -> remote Linux Sandbox · exit 124 verified";
+              traceExit.removeAttribute("data-conflict");
+            } else if (target === "conflict") {
               traceExit.textContent = "Illustrative trace · exit 124 · Local Worktree untouched";
               traceExit.setAttribute("data-conflict", "true");
             } else {
