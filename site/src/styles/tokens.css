@@ -44,6 +44,11 @@
   --riso-focus-on-cobalt: #f8f9fc;
   --riso-selection-bg: rgba(27, 77, 255, 0.18);
   --riso-selection-fg: #101319;
+  /* Motion curve & duration tokens */
+  --ease-print: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 140ms;
+  --dur-state: 220ms;
+  --dur-focal: 520ms;
 }
 
 :root[data-theme="dark"] {
@@ -115,11 +120,13 @@ a {
   summary,
   details,
   svg,
+  svg *,
   [class*="sl-"],
   [class*="offrig-"],
   .copy button,
   .feedback {
-    transition: none !important;
     animation: none !important;
+    transition-property: color, background-color, border-color, opacity !important;
+    transition-duration: 90ms !important;
   }
 }
