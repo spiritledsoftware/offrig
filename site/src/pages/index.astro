@@ -39,7 +39,7 @@ const quickstartSteps = [
   {
     step: "1",
     title: "Install locally",
-    note: "Single static Rust CLI with bundled Linux Worker.",
+    note: "Rust CLI with bundled static Linux Worker.",
     cmd: "brew install spiritledsoftware/tap/offrig",
   },
   {
@@ -2250,20 +2250,7 @@ const structuredData = {
         }
       }
 
-      @media (prefers-reduced-motion: reduce) {
-        .r-quickstart-cta,
-        .install-tab,
-        .trace-tab,
-        .trace-play-btn,
-        .copy-btn,
-        .mini-copy-btn,
-        .theme-toggle,
-        .close-copy,
-        .close-cta,
-        .close-cta-secondary {
-          transition: none;
-        }
-      }
+      /* Motion suppression handled cleanly in shared tokens.css */
     </style>
   </head>
   <body>
@@ -2393,7 +2380,7 @@ const structuredData = {
                     <span aria-hidden="true">→</span>
                   </a>
                   <a href="#proof" class="hero-proof-link">
-                    <span>Watch live run</span>
+                    <span>Watch live Run</span>
                     <span aria-hidden="true">↓</span>
                   </a>
                 </div>
@@ -2417,11 +2404,6 @@ const structuredData = {
             >
               <noscript>
                 <picture>
-                  <source
-                    media="(prefers-color-scheme: dark)"
-                    type="image/webp"
-                    srcset="/plates/hero-diagram-dark.webp"
-                  />
                   <source type="image/webp" srcset="/plates/hero-diagram.webp" />
                   <img
                     src="/plates/hero-diagram.png"
@@ -2429,6 +2411,7 @@ const structuredData = {
                     aria-hidden="true"
                     width="1024"
                     height="1024"
+                    fetchpriority="high"
                   />
                 </picture>
               </noscript>
@@ -2910,12 +2893,12 @@ acme-api > tail -n 1 src/lib.rs
                 <li><strong>Load-aware Shims</strong> with automatic pre-start local fallback when offline</li>
               </ul>
               <div class="bridge-cmd-row">
-                <code class="bridge-cmd">offrig skill install &amp;&amp; offrig mcp</code>
+                <code class="bridge-cmd">npx add-mcp "offrig mcp" --name offrig &amp;&amp; offrig skill install</code>
                 <button
                   type="button"
                   class="mini-copy-btn"
-                  data-copy-inline="offrig skill install && offrig mcp"
-                  aria-label="Copy MCP setup command"
+                  data-copy-inline='npx add-mcp "offrig mcp" --name offrig && offrig skill install'
+                  aria-label="Copy MCP and skill setup command"
                 >Copy</button>
               </div>
               <div class="bridge-links">

@@ -107,14 +107,19 @@ a {
 
 @media (prefers-reduced-motion: reduce) {
   html {
-    scroll-behavior: auto;
+    scroll-behavior: auto !important;
   }
 
   a,
   button,
   summary,
-  details {
-    transition: none;
-    animation: none;
+  details,
+  svg,
+  [class*="sl-"],
+  [class*="offrig-"],
+  .copy button,
+  .feedback {
+    transition: none !important;
+    animation: none !important;
   }
 }
