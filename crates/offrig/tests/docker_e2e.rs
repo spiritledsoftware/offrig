@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bollard::query_parameters::InspectImageOptions;
 use offrig::cli::{
     JsonMode, RigAddArgs, RigCommand, RigProviderArg, RunArgs, SandboxCommand, SnapBuildTarget,
     SnapCommand,
@@ -91,6 +92,14 @@ fn load_isolated_config(worktree_root: &Path) -> ResolvedConfig {
         (k == ENV_OFFRIG_CONFIG).then(|| "/dev/null".to_string())
     })
     .unwrap()
+}
+
+async fn connect_negotiated(transport: &dyn DockerTransport) -> Result<bollard::Docker, String> {
+    let docker = transport
+        .connect(std::time::Duration::from_secs(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    docker.negotiate_version().await.map_err(|e| e.to_string())
 }
 
 #[tokio::test]
@@ -432,12 +441,9 @@ memory_mib = 256
         );
 
         // Inspect committed Deps image via bollard to confirm Cmd does NOT contain `offrigd`.
-        let docker = transport
-            .connect(std::time::Duration::from_secs(10))
-            .await
-            .map_err(|e| e.to_string())?;
+        let docker = connect_negotiated(transport.as_ref()).await?;
         let inspected_deps = docker
-            .inspect_image(&deps_snaps[0].tag)
+            .inspect_image(&deps_snaps[0].tag, None::<InspectImageOptions>)
             .await
             .map_err(|e| e.to_string())?;
         let cmd_joined = inspected_deps
@@ -919,12 +925,12 @@ async fn docker_host_mode_non_root_compose_env_and_snapshot_hygiene_m4a() {
     .await;
 
     // Inspect committed image directly via bollard to verify User + env hygiene.
-    let docker = transport
-        .connect(std::time::Duration::from_secs(10))
-        .await
-        .unwrap();
+    let docker = connect_negotiated(transport.as_ref()).await.unwrap();
     let img_inspect = docker
-        .inspect_image(&format!("offrig/saved:{saved_name}"))
+        .inspect_image(
+            &format!("offrig/saved:{saved_name}"),
+            None::<InspectImageOptions>,
+        )
         .await;
 
     // Cleanup Sandbox and Saved Snapshot before asserting.
@@ -1040,10 +1046,7 @@ async fn docker_dind_nested_container_restart_and_volume_reclaim_m4a() {
     .await;
 
     // Record anonymous `/var/lib/docker` volume name from container mounts before stopping/deleting.
-    let docker = transport
-        .connect(std::time::Duration::from_secs(10))
-        .await
-        .unwrap();
+    let docker = connect_negotiated(transport.as_ref()).await.unwrap();
     let sbs = provider
         .list_sandboxes(&SandboxFilter {
             worktree_hash: Some(layout.worktree_hash.clone()),

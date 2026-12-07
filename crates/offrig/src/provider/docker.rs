@@ -8,14 +8,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bollard::container::LogOutput;
+use bollard::container::{LogOutput, StartContainerResult, StopContainerResult};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerUpdateBody, HostConfig};
 use bollard::query_parameters::{
     BuildImageOptionsBuilder, CommitContainerOptionsBuilder, CreateContainerOptionsBuilder,
-    CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder, ListContainersOptionsBuilder,
-    ListImagesOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
-    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder, InspectImageOptions,
+    ListContainersOptionsBuilder, ListImagesOptionsBuilder, RemoveContainerOptionsBuilder,
+    RemoveImageOptionsBuilder, StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{API_DEFAULT_VERSION, Docker, body_full, body_try_stream};
 use bytes::Bytes;
@@ -316,11 +316,29 @@ impl DockerProvider {
 
     async fn connect_and_negotiate(&self, timeout: Duration) -> Result<Docker, ProviderError> {
         let raw = self.transport.connect(timeout).await?;
-        let fallback = raw.clone();
-        match tokio::time::timeout(self.probe_timeout, raw.negotiate_version()).await {
-            Ok(Ok(negotiated)) => Ok(negotiated),
-            _ => Ok(fallback),
-        }
+        // Propagate negotiation errors so `OnceCell<Docker>` never caches an unnegotiated
+        // `API_DEFAULT_VERSION` client that older daemons would permanently reject with HTTP 400.
+        tokio::time::timeout(self.probe_timeout, raw.negotiate_version())
+            .await
+            .map_err(|_| ProviderError::Timeout {
+                limit: "docker_probe_timeout",
+                timeout_secs: self.probe_timeout.as_secs(),
+                env_var: ENV_DOCKER_TIMEOUT_SECS,
+            })?
+            .map_err(|err| {
+                if matches!(err, bollard::errors::Error::RequestTimeoutError) {
+                    ProviderError::Timeout {
+                        limit: "docker_probe_timeout",
+                        timeout_secs: self.probe_timeout.as_secs(),
+                        env_var: ENV_DOCKER_TIMEOUT_SECS,
+                    }
+                } else {
+                    ProviderError::DaemonUnreachable(self.append_transport_diag(format!(
+                        "failed negotiating Docker API version at {}: {err}",
+                        self.transport.endpoint_description()
+                    )))
+                }
+            })
     }
 
     async fn control(&self) -> Result<&Docker, ProviderError> {
@@ -475,7 +493,10 @@ impl DockerProvider {
         image: &str,
     ) -> Result<Option<String>, ProviderError> {
         let control = self.control().await?;
-        match control.inspect_image(image).await {
+        match control
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(inspected) => return Ok(inspected.config.and_then(|c| c.user)),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
@@ -515,7 +536,7 @@ impl DockerProvider {
             })??;
 
         let inspected = control
-            .inspect_image(image)
+            .inspect_image(image, None::<InspectImageOptions>)
             .await
             .map_err(|err| self.map_control_err("failed inspecting pulled Base Snapshot", err))?;
         Ok(inspected.config.and_then(|c| c.user))
@@ -534,7 +555,10 @@ impl DockerProvider {
         let raw_tag = base_intermediate_tag(arch, raw_hash);
 
         if !force_rebuild {
-            match control.inspect_image(&raw_tag).await {
+            match control
+                .inspect_image(&raw_tag, None::<InspectImageOptions>)
+                .await
+            {
                 Ok(existing) => {
                     let user = existing.config.and_then(|c| c.user);
                     return Ok((raw_tag, user));
@@ -593,9 +617,12 @@ impl DockerProvider {
                 env_var: ENV_BUILD_TIMEOUT_SECS,
             })??;
 
-        let inspected = control.inspect_image(&raw_tag).await.map_err(|err| {
-            self.map_control_err("failed inspecting built intermediate image", err)
-        })?;
+        let inspected = control
+            .inspect_image(&raw_tag, None::<InspectImageOptions>)
+            .await
+            .map_err(|err| {
+                self.map_control_err("failed inspecting built intermediate image", err)
+            })?;
         Ok((raw_tag, inspected.config.and_then(|c| c.user)))
     }
 
@@ -961,7 +988,10 @@ impl Provider for DockerProvider {
         }
         let control = self.control().await?;
         let tag = base_snapshot_tag(spec.arch, &spec.env_hash);
-        match control.inspect_image(&tag).await {
+        match control
+            .inspect_image(&tag, None::<InspectImageOptions>)
+            .await
+        {
             Ok(existing) => {
                 let id = existing.id.unwrap_or_else(|| tag.clone());
                 Ok(Some(SnapshotRef {
@@ -1086,7 +1116,7 @@ impl Provider for DockerProvider {
         }
 
         let inspected = control
-            .inspect_image(&tag)
+            .inspect_image(&tag, None::<InspectImageOptions>)
             .await
             .map_err(|err| self.map_control_err("failed inspecting built Base Snapshot", err))?;
 
@@ -1119,7 +1149,10 @@ impl Provider for DockerProvider {
         let parent_image_ref = container.image.as_deref().or(c_cfg.image.as_deref());
 
         let (parent_entrypoint, parent_cmd, parent_user) = if let Some(img_ref) = parent_image_ref {
-            match control.inspect_image(img_ref).await {
+            match control
+                .inspect_image(img_ref, None::<InspectImageOptions>)
+                .await
+            {
                 Ok(img) => {
                     let ic = img.config.unwrap_or_default();
                     (ic.entrypoint, ic.cmd, ic.user)
@@ -1235,7 +1268,7 @@ impl Provider for DockerProvider {
 
         let previous_saved_id = if meta.kind == SnapshotKind::Saved {
             control
-                .inspect_image(&full_tag)
+                .inspect_image(&full_tag, None::<InspectImageOptions>)
                 .await
                 .ok()
                 .and_then(|img| img.id)
@@ -1458,9 +1491,12 @@ impl Provider for DockerProvider {
             } else {
                 req.snapshot.id.0.as_str()
             };
-            let inspected = control.inspect_image(img_ref).await.map_err(|err| {
-                self.map_control_err("failed inspecting Snapshot image user", err)
-            })?;
+            let inspected = control
+                .inspect_image(img_ref, None::<InspectImageOptions>)
+                .await
+                .map_err(|err| {
+                    self.map_control_err("failed inspecting Snapshot image user", err)
+                })?;
             inspected
                 .config
                 .and_then(|c| c.user)
@@ -1649,10 +1685,7 @@ impl Provider for DockerProvider {
         self.inject_worker_stopped(&id.0, &sidecar).await?;
         let control = self.control().await?;
         match control.start_container(&id.0, None).await {
-            Ok(()) => {}
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 304, ..
-            }) => {}
+            Ok(StartContainerResult::Started | StartContainerResult::AlreadyStarted) => {}
             Err(err) => return Err(self.map_control_err("failed starting Sandbox", err)),
         }
 
@@ -1744,11 +1777,8 @@ impl Provider for DockerProvider {
         let grace = if is_dind { 10 } else { 5 };
         let opts = StopContainerOptionsBuilder::default().t(grace).build();
         match control.stop_container(&id.0, Some(opts)).await {
-            Ok(()) => Ok(()),
-            // Docker returns 304 Not Modified when container is already stopped; keep idempotent.
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 304, ..
-            }) => Ok(()),
+            // Docker returns 304 Not Modified (`AlreadyStopped`) when already stopped; keep idempotent.
+            Ok(StopContainerResult::Stopped | StopContainerResult::AlreadyStopped) => Ok(()),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => Err(ProviderError::SandboxNotFound(id.0.clone())),
@@ -2181,5 +2211,56 @@ mod tests {
         let (_, mem2, swap2) = DockerProvider::compute_docker_limits(&res, false);
         assert_eq!(mem2, Some(2048 * 1024 * 1024));
         assert_eq!(swap2, None);
+    }
+
+    #[tokio::test]
+    async fn negotiation_failure_does_not_poison_cached_control_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2u8 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = r#"{"ApiVersion":"1.41"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let transport = Arc::new(LocalDockerTransport::from_endpoint(
+            LocalDockerEndpoint::Http(format!("http://{addr}")),
+        ));
+        let provider = DockerProvider::new(transport).unwrap();
+
+        let err = provider.negotiated_client_version().await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::DaemonUnreachable(_)),
+            "expected DaemonUnreachable on transient negotiation failure, got {err:?}"
+        );
+
+        let version = provider.negotiated_client_version().await.unwrap();
+        assert_eq!(
+            version,
+            bollard::ClientVersion {
+                major_version: 1,
+                minor_version: 41,
+            }
+        );
+
+        server.await.unwrap();
     }
 }
