@@ -496,7 +496,7 @@ impl SandboxInfo {
 ///
 /// # Shared Contract Expectations
 ///
-/// Every concrete `*Provider` implementation is verified against the shared conformance
+/// Hosted `*Provider` implementations are verified against the shared conformance
 /// suite (`crates/offrig/tests/common/provider_conformance.rs`) and must uphold these invariants:
 ///
 /// - **`probe`**: `RigCapabilities::supports_shared_snapshots` must equal

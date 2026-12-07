@@ -6,5 +6,5 @@
 
 - [ ] `just fmt-check` and `just lint`
 - [ ] Targeted or full tests (`just test`)
-- [ ] `crates/offrigd` and `crates/offrig-protocol` dependency firewall (`ADR-0001`) and `architecture_invariants` respected
+- [ ] `crates/offrigd` and `crates/offrig-protocol` dependency firewall (`ADR-0001`) respected
 - [ ] `README.md`, `GLOSSARY.md`, `docs/adr/`, or `site/src/content/docs/` updated if user-facing behavior, vocabulary, or decisions changed

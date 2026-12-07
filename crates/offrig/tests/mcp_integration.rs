@@ -1,6 +1,5 @@
 //! End-to-end protocol, `FakeProvider` + real Unix-socket `BoundDaemonServer` integration,
-//! redaction/truncation/cancellation/exit-code-matrix, and compiled-binary subprocess smoke
-//! tests for `offrig mcp` and `offrig skill` (`ADR-0021`).
+//! and redaction/truncation/cancellation/exit-code-matrix tests for `offrig mcp` (`ADR-0021`).
 
 mod common;
 

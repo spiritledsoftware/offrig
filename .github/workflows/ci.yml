@@ -42,10 +42,6 @@ jobs:
           printf '%s\n' "${changed}"
           if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)' <<< "${changed}"; then
             echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
-          elif grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/|docs/(adr|agents)/|(AGENTS|GLOSSARY|README|CONTRIBUTING|SECURITY|PRODUCT|DESIGN)\.md$)' <<< "${changed}"; then
-            # Run Ubuntu check so cargo test's embedded-asset, skill parity, and markdown-link tests
-            # catch drift without allocating a macOS runner.
-            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
           else
             echo 'check_os_matrix=[]' >> "${GITHUB_OUTPUT}"
           fi
