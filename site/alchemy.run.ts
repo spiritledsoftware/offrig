@@ -74,6 +74,19 @@ export default Alchemy.Stack(
       },
     });
 
+    if (isProd) {
+      yield* Cloudflare.Worker("PostHogProxy", {
+        name: "offrig-dev-posthog-proxy",
+        main: "./workers/posthog-proxy.ts",
+        routes: [
+          {
+            pattern: `${PROD_DOMAIN}/_o/*`,
+            zoneName: PROD_DOMAIN,
+          },
+        ],
+      });
+    }
+
     return {
       url: site.url,
     };

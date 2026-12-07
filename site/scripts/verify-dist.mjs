@@ -285,4 +285,115 @@ assert.equal(
   "extractAllowedRef must ignore non-ref query params",
 );
 
-console.log("verify-dist: all static artifacts, install.sh parity, telemetry gates, robots.txt, and llms endpoints verified.");
+// Verify first-party PostHog reverse proxy security & privacy invariants directly against workers/posthog-proxy.ts.
+const proxyMod = await import(resolve(siteDir, "workers/posthog-proxy.ts"));
+{
+  let upstreamCalls = 0;
+  const recordingFetch = async (input, init) => {
+    upstreamCalls += 1;
+    return new Response(JSON.stringify({ status: 1, url: String(input), headers: Object.fromEntries(new Headers(init?.headers).entries()) }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Set-Cookie": "ph_evil=1; Path=/",
+      },
+    });
+  };
+
+  // GPC / DNT headers must short-circuit with 204 and zero upstream requests.
+  for (const [headerName, headerVal] of [
+    ["Sec-GPC", "1"],
+    ["DNT", "1"],
+  ]) {
+    const res = await proxyMod.handlePostHogProxyRequest(
+      new Request("https://offrig.dev/_o/e/?ver=1", {
+        method: "POST",
+        headers: { Origin: "https://offrig.dev", [headerName]: headerVal },
+        body: "{}",
+      }),
+      recordingFetch,
+    );
+    assert.equal(res.status, 204, `${headerName}=1 must return 204`);
+  }
+  assert.equal(upstreamCalls, 0, "GPC/DNT requests must never reach upstream PostHog");
+
+  // Non-offrig.dev Origin must be rejected on POST.
+  const badOriginRes = await proxyMod.handlePostHogProxyRequest(
+    new Request("https://offrig.dev/_o/e/", {
+      method: "POST",
+      headers: { Origin: "https://evil.example" },
+      body: "{}",
+    }),
+    recordingFetch,
+  );
+  assert.equal(badOriginRes.status, 403, "foreign Origin POST must be rejected");
+
+  // Disallowed methods and unknown / traversal paths must be rejected.
+  const badMethodRes = await proxyMod.handlePostHogProxyRequest(
+    new Request("https://offrig.dev/_o/e/", { method: "DELETE" }),
+    recordingFetch,
+  );
+  assert.equal(badMethodRes.status, 405, "DELETE must return 405");
+
+  for (const badPath of [
+    "/_o/admin",
+    "/_o/../secret",
+    "/_o/%2e%2e/e/",
+    "/_o/static/a%2fb.js",
+    "/_o/static/../secret",
+    "/_o//e/",
+    "/not-proxy/e/",
+  ]) {
+    const res = await proxyMod.handlePostHogProxyRequest(
+      new Request(`https://offrig.dev${badPath}`, {
+        method: "POST",
+        headers: { Origin: "https://offrig.dev" },
+        body: "{}",
+      }),
+      recordingFetch,
+    );
+    assert.equal(res.status, 404, `${badPath} must return 404`);
+  }
+  assert.equal(upstreamCalls, 0, "rejected requests must never call upstream");
+
+  // Valid POST /_o/e/ must forward to us.i.posthog.com with sensitive headers stripped & Set-Cookie removed.
+  const okPost = await proxyMod.handlePostHogProxyRequest(
+    new Request("https://offrig.dev/_o/e/?ip=0&ver=1.456.7", {
+      method: "POST",
+      headers: {
+        Origin: "https://offrig.dev",
+        "Content-Type": "application/json",
+        "User-Agent": "TestBrowser/1.0",
+        Cookie: "session=secret",
+        Authorization: "Bearer topsecret",
+        "Cf-Connecting-Ip": "203.0.113.42",
+        "X-Forwarded-For": "203.0.113.42",
+      },
+      body: '{"event":"$pageview"}',
+    }),
+    recordingFetch,
+  );
+  assert.equal(okPost.status, 200);
+  assert.equal(okPost.headers.get("set-cookie"), null, "upstream Set-Cookie must be stripped");
+  assert.equal(okPost.headers.get("cache-control"), "no-store");
+  assert.equal(okPost.headers.get("access-control-allow-origin"), "https://offrig.dev");
+  const echoed = await okPost.json();
+  assert.equal(echoed.url, "https://us.i.posthog.com/e/?ip=0&ver=1.456.7");
+  assert.equal(echoed.headers.cookie, undefined, "Cookie must not be forwarded");
+  assert.equal(echoed.headers.authorization, undefined, "Authorization must not be forwarded");
+  assert.equal(echoed.headers["cf-connecting-ip"], undefined, "Cf-Connecting-Ip must not be forwarded");
+  assert.equal(echoed.headers["x-forwarded-for"], undefined, "X-Forwarded-For must not be forwarded");
+  assert.equal(echoed.headers["user-agent"], "TestBrowser/1.0");
+
+  // Valid GET /_o/static/... must route to us-assets.i.posthog.com.
+  const okGet = await proxyMod.handlePostHogProxyRequest(
+    new Request("https://offrig.dev/_o/static/array.js", { method: "GET" }),
+    recordingFetch,
+  );
+  assert.equal(okGet.status, 200);
+  const echoedGet = await okGet.json();
+  assert.equal(echoedGet.url, "https://us-assets.i.posthog.com/static/array.js");
+  assert.equal(upstreamCalls, 2);
+}
+
+console.log("verify-dist: all static artifacts, install.sh parity, telemetry gates, proxy invariants, robots.txt, and llms endpoints verified.");

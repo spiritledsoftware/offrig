@@ -27,7 +27,7 @@ enabled = false
 
 - **Inspect before sending:** run `offrig telemetry preview` to print the exact scrubbed PostHog and Sentry JSON payloads for your machine (makes zero network requests and writes nothing to disk).
 - **Rotate your anonymous ID:** run `offrig telemetry reset-id` to generate a fresh random UUIDv4 and clear any queued events.
-- **Website (`offrig.dev`):** enable **Global Privacy Control (GPC)** or **Do Not Track (DNT)** in your browser; when set, `offrig.dev` makes zero third-party telemetry requests.
+- **Website (`offrig.dev`):** enable **Global Privacy Control (GPC)** or **Do Not Track (DNT)** in your browser; when set, `offrig.dev` skips loading telemetry scripts completely and its first-party relay also drops requests carrying `Sec-GPC: 1` or `DNT: 1` with `204 No Content`.
 
 ## Automatic opt-out & consent precedence
 
@@ -78,5 +78,5 @@ The `offrigd` **Worker** binary running inside remote **Sandboxes** has zero HTT
 
 On production `https://offrig.dev` only (disabled on localhost and PR previews, and completely skipped before loading any SDK when browser **GPC** or **DNT** is enabled):
 
-- **PostHog (`posthog-js/dist/module.no-external`):** deferred until browser idle, cookieless (`persistence: "memory"`), `person_profiles: "never"`, no autocapture, no session replay, no surveys, no remote CDN script loading. Emits only sanitized `$pageview` (`origin + pathname`, query and hash stripped, with an optional allowlisted `?ref=` campaign tag matching `/^[a-z0-9-]{1,32}$/`) and narrow landing-page funnel events (`install_command_copied`, `install_tab_switched`, `quickstart_clicked`, `github_clicked`, `provider_guide_clicked`, `trace_tab_switched`).
+- **PostHog (`posthog-js/dist/module.no-external`):** deferred until browser idle, cookieless (`persistence: "memory"`), `person_profiles: "never"`, `advanced_disable_flags: true`, no autocapture, no session replay, no surveys, no remote CDN script loading. Events are sent through a first-party Cloudflare Worker relay at `https://offrig.dev/_o/` that honors `Sec-GPC` and `DNT` at the edge, enforces `Origin: https://offrig.dev`, strips cookies, auth headers, and client IP headers before forwarding to `us.i.posthog.com`, and emits only sanitized `$pageview` (`origin + pathname`, query and hash stripped, with an optional allowlisted `?ref=` campaign tag matching `/^[a-z0-9-]{1,32}$/`) and narrow landing-page funnel events (`install_command_copied`, `install_tab_switched`, `quickstart_clicked`, `github_clicked`, `provider_guide_clicked`, `trace_tab_switched`).
 - **Sentry (`@sentry/browser`):** uncaught JavaScript errors only (PII collection disabled via `dataCollection` — no user info, cookies, HTTP headers/bodies, or query parameters — no tracing or session replay, and query strings and hashes stripped in `beforeSend`).

@@ -29,7 +29,8 @@ interface QueuedEvent {
   properties: Record<string, unknown>;
 }
 
-const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
+const DEFAULT_POSTHOG_HOST = "https://offrig.dev/_o";
+const DEFAULT_POSTHOG_UI_HOST = "https://us.posthog.com";
 const PROD_HOSTNAME = "offrig.dev";
 const MAX_QUEUED_EVENTS = 16;
 
@@ -147,7 +148,7 @@ export function scheduleSiteTelemetryInit(): void {
   if (typeof window.requestIdleCallback === "function") {
     window.requestIdleCallback(run, { timeout: 2500 });
   } else {
-    window.setTimeout(run, 1200);
+    window.setTimeout(run, 300);
   }
 }
 
@@ -187,8 +188,10 @@ export async function initSiteTelemetry(): Promise<void> {
       const posthog = mod.default;
       posthog.init(posthogKey, {
         api_host: posthogHost,
+        ui_host: DEFAULT_POSTHOG_UI_HOST,
         persistence: "memory",
         disable_external_dependency_loading: true,
+        advanced_disable_flags: true,
         person_profiles: "never",
         autocapture: false,
         capture_pageview: false,
