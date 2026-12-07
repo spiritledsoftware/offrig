@@ -316,11 +316,29 @@ impl DockerProvider {
 
     async fn connect_and_negotiate(&self, timeout: Duration) -> Result<Docker, ProviderError> {
         let raw = self.transport.connect(timeout).await?;
-        let fallback = raw.clone();
-        match tokio::time::timeout(self.probe_timeout, raw.negotiate_version()).await {
-            Ok(Ok(negotiated)) => Ok(negotiated),
-            _ => Ok(fallback),
-        }
+        // Propagate negotiation errors so `OnceCell<Docker>` never caches an unnegotiated
+        // `API_DEFAULT_VERSION` client that older daemons would permanently reject with HTTP 400.
+        tokio::time::timeout(self.probe_timeout, raw.negotiate_version())
+            .await
+            .map_err(|_| ProviderError::Timeout {
+                limit: "docker_probe_timeout",
+                timeout_secs: self.probe_timeout.as_secs(),
+                env_var: ENV_DOCKER_TIMEOUT_SECS,
+            })?
+            .map_err(|err| {
+                if matches!(err, bollard::errors::Error::RequestTimeoutError) {
+                    ProviderError::Timeout {
+                        limit: "docker_probe_timeout",
+                        timeout_secs: self.probe_timeout.as_secs(),
+                        env_var: ENV_DOCKER_TIMEOUT_SECS,
+                    }
+                } else {
+                    ProviderError::DaemonUnreachable(self.append_transport_diag(format!(
+                        "failed negotiating Docker API version at {}: {err}",
+                        self.transport.endpoint_description()
+                    )))
+                }
+            })
     }
 
     async fn control(&self) -> Result<&Docker, ProviderError> {
@@ -2193,5 +2211,56 @@ mod tests {
         let (_, mem2, swap2) = DockerProvider::compute_docker_limits(&res, false);
         assert_eq!(mem2, Some(2048 * 1024 * 1024));
         assert_eq!(swap2, None);
+    }
+
+    #[tokio::test]
+    async fn negotiation_failure_does_not_poison_cached_control_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2u8 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = r#"{"ApiVersion":"1.41"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let transport = Arc::new(LocalDockerTransport::from_endpoint(
+            LocalDockerEndpoint::Http(format!("http://{addr}")),
+        ));
+        let provider = DockerProvider::new(transport).unwrap();
+
+        let err = provider.negotiated_client_version().await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::DaemonUnreachable(_)),
+            "expected DaemonUnreachable on transient negotiation failure, got {err:?}"
+        );
+
+        let version = provider.negotiated_client_version().await.unwrap();
+        assert_eq!(
+            version,
+            bollard::ClientVersion {
+                major_version: 1,
+                minor_version: 41,
+            }
+        );
+
+        server.await.unwrap();
     }
 }
