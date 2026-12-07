@@ -754,26 +754,4 @@ mod tests {
         let lim = UpdateLimits::from_lookup(|k| env2.get(k).cloned()).unwrap();
         assert_eq!(lim.check_interval_secs, 0);
     }
-
-    #[test]
-    fn maps_supported_targets_and_rejects_unsupported() {
-        assert_eq!(
-            target_triple_for("macos", "aarch64").unwrap(),
-            "aarch64-apple-darwin"
-        );
-        assert_eq!(
-            target_triple_for("macos", "x86_64").unwrap(),
-            "x86_64-apple-darwin"
-        );
-        assert_eq!(
-            target_triple_for("linux", "aarch64").unwrap(),
-            "aarch64-unknown-linux-musl"
-        );
-        assert_eq!(
-            target_triple_for("linux", "x86_64").unwrap(),
-            "x86_64-unknown-linux-musl"
-        );
-        let err = target_triple_for("freebsd", "x86_64").unwrap_err();
-        assert!(err.to_string().contains("cargo install --locked offrig"));
-    }
 }

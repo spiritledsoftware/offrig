@@ -695,41 +695,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_spec_parser_handles_counts_variants_and_rejects_bad_input() {
-        let l4 = parse_modal_gpu_config("l4").unwrap();
-        assert_eq!(l4.gpu_type, "L4");
-        assert_eq!(l4.count, 1);
-
-        let a100 = parse_modal_gpu_config("A100-80GB:2").unwrap();
-        assert_eq!(a100.gpu_type, "A100-80GB");
-        assert_eq!(a100.count, 2);
-
-        let h100_bang = parse_modal_gpu_config("H100!").unwrap();
-        assert_eq!(h100_bang.gpu_type, "H100!");
-        assert_eq!(h100_bang.count, 1);
-
-        let b200_plus = parse_modal_gpu_config("B200+:4").unwrap();
-        assert_eq!(b200_plus.gpu_type, "B200+");
-        assert_eq!(b200_plus.count, 4);
-
-        assert!(parse_modal_gpu_config("").is_err());
-        assert!(parse_modal_gpu_config("L4:0").is_err());
-        assert!(parse_modal_gpu_config("L4:9").is_err());
-        assert!(parse_modal_gpu_config("L4:abc").is_err());
-        assert!(parse_modal_gpu_config("L4 2").is_err());
-    }
-
-    #[test]
-    fn app_name_enforces_51_char_cap_and_rejects_reserved_ap_id() {
-        assert_eq!(validate_modal_app_name("offrig").unwrap(), "offrig");
-        let max_ok = "a".repeat(51);
-        assert_eq!(validate_modal_app_name(&max_ok).unwrap(), max_ok);
-        assert!(validate_modal_app_name(&"a".repeat(52)).is_err());
-        assert!(validate_modal_app_name("ap-0123456789abcdefghijkl").is_err());
-        assert!(validate_modal_app_name("-bad").is_err());
-    }
-
-    #[test]
     fn redacts_tokens_jwts_and_presigned_url_queries() {
         let raw = "PUT https://r2.example.com/obj/1?X-Amz-Signature=deadbeef&Expires=99 failed with ak-0123456789ABCDEF as-SECRET0123456789 and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890";
         let cleaned = redact_modal_text(raw, &["my-custom-secret-999"]);

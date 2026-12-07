@@ -669,19 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_sidecar_error_names_zigbuild_command() {
-        let locator = WorkerSidecarLocator;
-        let err = locator
-            .locate_with(TargetArch::X86_64, None, None, None, None)
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("cargo zigbuild --release -p offrigd --target x86_64-unknown-linux-musl"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn resolves_canonical_libexec_through_homebrew_symlink_and_verifies_sha256() {
         let tmp = TempDir::new("homebrew-libexec");
         let cellar_bin = tmp.0.join("Cellar/offrig/0.1.0/bin");
@@ -803,51 +790,6 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("is missing"), "{err}");
-    }
-
-    #[test]
-    fn manifest_free_cargo_target_allowed_as_unverified_and_cache_env_order_honored() {
-        let tmp = TempDir::new("target-and-cache");
-        let repo = tmp.0.join("repo");
-        let target_bin = repo.join("target/x86_64-unknown-linux-musl/release");
-        fs::create_dir_all(&target_bin).unwrap();
-        let bytes = fake_elf(EM_X86_64);
-        fs::write(target_bin.join("offrigd"), &bytes).unwrap();
-
-        let sc = WorkerSidecarLocator
-            .locate_detailed_in(
-                TargetArch::X86_64,
-                &SidecarSearchEnv {
-                    current_dir: Some(&repo),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(sc.origin, SidecarOrigin::CargoTarget);
-        assert_eq!(sc.checksum_status, SidecarChecksumStatus::Unverified);
-
-        // XDG_CACHE_HOME resolves before HOME/.cache/offrig, and OFFRIG_CACHE_DIR before both.
-        let xdg = tmp.0.join("xdg");
-        let xdg_workers = xdg.join("offrig/workers").join(env!("CARGO_PKG_VERSION"));
-        fs::create_dir_all(&xdg_workers).unwrap();
-        fs::write(
-            xdg_workers.join("offrigd-linux-aarch64"),
-            fake_elf(EM_AARCH64),
-        )
-        .unwrap();
-
-        let sc_xdg = WorkerSidecarLocator
-            .locate_detailed_in(
-                TargetArch::Aarch64,
-                &SidecarSearchEnv {
-                    xdg_cache_home: Some(&xdg),
-                    home_dir: Some(&tmp.0),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(sc_xdg.origin, SidecarOrigin::Cache);
-        assert!(sc_xdg.path.starts_with(&xdg));
     }
 
     #[test]

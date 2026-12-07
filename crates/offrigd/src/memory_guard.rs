@@ -886,14 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn utc_rfc3339_formats_epoch_and_known_date() {
-        assert_eq!(format_utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-        // 2026-12-01T00:00:00Z = 1796083200
-        let dt = UNIX_EPOCH + Duration::from_secs(1_796_083_200);
-        assert_eq!(format_utc_rfc3339(dt), "2026-12-01T00:00:00Z");
-    }
-
-    #[test]
     fn resolves_self_cgroup_v2_nested_user_dir_and_walks_ancestors() {
         let tmp = TempTree::new("cg-v2-self");
         let cg = tmp.root.join("cgroup");

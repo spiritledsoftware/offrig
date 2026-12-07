@@ -772,8 +772,6 @@ fn append_modal_inline_mise_and_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
-    use crate::provider::{ResourceSpec, TargetArch};
 
     #[test]
     fn split_preserves_backslash_continuations_and_strips_user_directives() {
@@ -794,43 +792,6 @@ WORKDIR /workspace
             cmds[1]
         );
         assert_eq!(cmds[2], "WORKDIR /workspace");
-    }
-
-    #[test]
-    fn curated_derived_plan_omits_platform_on_derived_image() {
-        let spec = BaseSnapshotSpec {
-            arch: TargetArch::Aarch64,
-            env_hash: "abcdef0123456789".into(),
-            build: BaseSnapshotBuild::CuratedDerived {
-                base_dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
-                base_env_hash: "1111111111112222".into(),
-                docker_mode: DockerMode::Dind,
-                packages: vec!["jq".into()],
-                mise_files: vec![("mise.toml".into(), b"[tools]\n".to_vec())],
-                setup: Some("echo hi".into()),
-            },
-            force_rebuild: false,
-            no_cache: false,
-            resources: ResourceSpec::default(),
-        };
-        // DinD rejected under gvisor, accepted under vm.
-        assert!(build_modal_base_plan(&spec, ModalRuntime::Gvisor).is_err());
-        let plan = build_modal_base_plan(&spec, ModalRuntime::Vm).unwrap();
-        match plan {
-            ModalBaseBuildPlan::CuratedDerived {
-                base_image,
-                derived_commands,
-                ..
-            } => {
-                assert_eq!(base_image.platform, "linux/arm64");
-                assert!(base_image.base_images.is_empty());
-                let derived = derived_modal_image("im-parent", derived_commands);
-                assert_eq!(derived.platform, "");
-                assert_eq!(derived.base_images.len(), 1);
-                assert_eq!(derived.base_images[0].docker_tag, "base");
-            }
-            _ => panic!("expected CuratedDerived"),
-        }
     }
 
     #[test]

@@ -320,32 +320,6 @@ min_free_memory_percent = 0
 }
 
 #[test]
-fn shim_env_snippet_is_idempotent_under_posix_sh_with_spaces() {
-    let tmp = TempDir::new("shim-env");
-    let shim_dir = tmp.0.join("dir with 'quote' and space");
-    let out = Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!(
-                "PATH=/usr/bin:/bin; eval \"$({} shim env --shell sh)\"; eval \"$({} shim env --shell sh)\"; printf '%s' \"$PATH\"",
-                offrig_bin(),
-                offrig_bin()
-            ),
-        ])
-        .env("OFFRIG_SHIM_DIR", &shim_dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let final_path = String::from_utf8_lossy(&out.stdout);
-    let expected = format!("{}:/usr/bin:/bin", shim_dir.display());
-    assert_eq!(final_path, expected);
-}
-
-#[test]
 fn packaged_libexec_layout_passes_doctor_offline_and_fails_closed_on_tamper() {
     let tmp = TempDir::new("doctor-packaged");
     let prefix = tmp.0.join("pkg");

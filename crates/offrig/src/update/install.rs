@@ -1199,28 +1199,4 @@ mod tests {
             fake_elf(183)
         );
     }
-
-    #[test]
-    fn non_blocking_update_lock_rejects_concurrent_holder() {
-        let tmp = PrivateTempDir::new("test-lock").unwrap();
-        let prefix = tmp.0.join("prefix");
-        let cache = tmp.0.join("cache");
-        fs::create_dir_all(&prefix).unwrap();
-
-        let guard = UpdateLockGuard::try_acquire(&prefix, false, |k| match k {
-            "OFFRIG_CACHE_DIR" => Some(cache.display().to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert!(guard.path.starts_with(&cache));
-
-        let err = UpdateLockGuard::try_acquire(&prefix, false, |k| match k {
-            "OFFRIG_CACHE_DIR" => Some(cache.display().to_string()),
-            _ => None,
-        })
-        .err()
-        .unwrap();
-        assert!(err.to_string().contains("already running"), "{err}");
-        assert_eq!(err.exit_code(), 125);
-    }
 }

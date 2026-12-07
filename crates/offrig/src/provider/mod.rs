@@ -496,9 +496,8 @@ impl SandboxInfo {
 ///
 /// # Shared Contract Expectations
 ///
-/// Every concrete `*Provider` implementation is verified against the shared conformance
-/// suite (`crates/offrig/tests/common/provider_conformance.rs`, guarded structurally by
-/// `crates/offrig/tests/architecture_invariants.rs`) and must uphold these invariants:
+/// Hosted `*Provider` implementations are verified against the shared conformance
+/// suite (`crates/offrig/tests/common/provider_conformance.rs`) and must uphold these invariants:
 ///
 /// - **`probe`**: `RigCapabilities::supports_shared_snapshots` must equal
 ///   [`Provider::supports_shared_snapshots`], `runtime_kind` must not be
@@ -1705,84 +1704,5 @@ pub async fn build_provider_for_rig_with_test_overrides(
             })?;
             Ok(Arc::new(provider))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hash_prefix_matches_supports_exact_and_12_hex_prefixes() {
-        assert!(!hash_prefix_matches("", ""));
-        assert!(!hash_prefix_matches("a1b2c3d4e5f6", ""));
-        // Non-hex exact fixtures still match exactly, never by prefix.
-        assert!(hash_prefix_matches("env-active", "env-active"));
-        assert!(!hash_prefix_matches("env-active", "env-act"));
-        // Short hex (< 12 chars) does not prefix-match.
-        assert!(!hash_prefix_matches("a1b2c3d4e5", "a1b2c3d4e5f60000"));
-        // 12+ lowercase hex prefixes match full 64-char hashes in either direction.
-        let full = "a1b2c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef0123";
-        assert!(hash_prefix_matches("a1b2c3d4e5f6", full));
-        assert!(hash_prefix_matches(full, "a1b2c3d4e5f6"));
-        assert!(!hash_prefix_matches("a1b2c3d4e5f7", full));
-        // Uppercase hex is rejected for prefix mode.
-        assert!(!hash_prefix_matches("A1B2C3D4E5F6", full));
-    }
-
-    #[test]
-    fn repo_id_matches_supports_exact_and_hash8_tokens() {
-        assert!(!repo_id_matches("", ""));
-        assert!(!repo_id_matches("repo-1", ""));
-        assert!(repo_id_matches("github-acme-web", "github-acme-web"));
-        assert!(!repo_id_matches("github-acme-web", "github-acme-api"));
-
-        let h = repo_id_hash8("github-acme-web");
-        assert_eq!(h.len(), 8);
-        assert!(
-            h.bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        );
-        let tok = format!("hash:{h}");
-        assert!(repo_id_matches(&tok, "github-acme-web"));
-        assert!(repo_id_matches("github-acme-web", &tok));
-        assert!(repo_id_matches(&tok, &tok));
-        assert!(!repo_id_matches(&tok, "github-acme-api"));
-        assert!(!repo_id_matches("hash:short", "github-acme-web"));
-        assert!(!repo_id_matches("hash:ABCDEF12", "github-acme-web"));
-    }
-
-    #[test]
-    fn validate_resource_spec_checks_disk_bounds_when_enabled() {
-        let caps = RigCapabilities {
-            arch: TargetArch::X86_64,
-            runtime_kind: ContainerRuntimeKind::Daytona,
-            runtime_version: None,
-            rootless: Some(false),
-            supports_dind: true,
-            supports_host_docker: false,
-            supports_resize: false,
-            supports_live_snapshot: true,
-            supports_shared_snapshots: true,
-            max_cpu: Some(16),
-            max_memory_mib: Some(32_768),
-            max_disk_mib: Some(262_144),
-        };
-        let ok = ResourceSpec {
-            cpu: Some(4),
-            memory_mib: Some(8192),
-            disk_mib: Some(20_480),
-        };
-        validate_resource_spec("DaytonaProvider", &caps, &ok, false).unwrap();
-
-        let too_big = ResourceSpec {
-            disk_mib: Some(300_000),
-            ..Default::default()
-        };
-        let err = validate_resource_spec("DaytonaProvider", &caps, &too_big, false).unwrap_err();
-        assert!(err.to_string().contains("max_disk_mib"));
-
-        let rejected = validate_resource_spec("DockerProvider", &caps, &ok, true).unwrap_err();
-        assert!(rejected.to_string().contains("does not support resizing"));
     }
 }

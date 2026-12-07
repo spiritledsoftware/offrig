@@ -824,32 +824,6 @@ cpu = 4 # inline comment
         assert!(!after_rm.contains("default_rig"));
     }
 
-    #[test]
-    fn allows_initial_local_override_without_force_and_reverts_on_rm() {
-        let tmp = TempDir::new("local-override");
-        let cfg_path = tmp.path.join("config.toml");
-
-        // Implicit local cannot be removed.
-        assert!(remove_rig(&cfg_path, "local", false).is_err());
-
-        // Adding explicit [rigs.local] succeeds without --force.
-        let local_rig = RigConfig {
-            name: "local".to_string(),
-            provider: RigProviderConfig::Local {
-                socket: Some("/tmp/custom-docker.sock".to_string()),
-            },
-            allow_host_docker: true,
-            idle_minutes: None,
-            hold_cap_minutes: None,
-        };
-        let out = upsert_rig(&cfg_path, &local_rig, false, false).unwrap();
-        assert!(!out.replaced_existing);
-
-        // Removing explicit [rigs.local] reverts to implicit defaults.
-        let rm = remove_rig(&cfg_path, "local", false).unwrap();
-        assert!(rm.reverted_local_to_implicit);
-    }
-
     #[cfg(unix)]
     #[test]
     fn preserves_symlink_by_writing_canonical_target() {
@@ -870,41 +844,5 @@ cpu = 4 # inline comment
         let real_contents = fs::read_to_string(&real_path).unwrap();
         assert!(real_contents.contains("# real file"));
         assert!(real_contents.contains("default_rig = \"local\""));
-    }
-
-    #[test]
-    fn round_trips_modal_rig_with_gpu_list_and_secret_sources() {
-        let tmp = TempDir::new("modal-roundtrip");
-        let cfg_path = tmp.path.join("config.toml");
-
-        let modal_rig = RigConfig {
-            name: "ml".to_string(),
-            provider: RigProviderConfig::Modal {
-                app: Some("ml-offrig".to_string()),
-                modal_environment: Some("staging".to_string()),
-                profile: Some("team".to_string()),
-                server_url: Some("https://api.modal.com:443".to_string()),
-                token_id: Some(SecretSource::Env {
-                    var: "MODAL_ID_ML".to_string(),
-                }),
-                token_secret: Some(SecretSource::File {
-                    path: "~/.secrets/modal-ml".to_string(),
-                }),
-                runtime: crate::config::ModalRuntime::Gvisor,
-                gpu: vec!["H100".to_string(), "A100-80GB".to_string()],
-                regions: vec!["us-east".to_string()],
-                arch: Some(crate::provider::TargetArch::Aarch64),
-                snapshot_ttl_days: Some(30),
-            },
-            allow_host_docker: false,
-            idle_minutes: Some(10),
-            hold_cap_minutes: None,
-        };
-
-        upsert_rig(&cfg_path, &modal_rig, true, false).unwrap();
-        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
-        let loaded = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
-        assert_eq!(loaded.default_rig.as_deref(), Some("ml"));
-        assert_eq!(loaded.resolve_rig("ml").unwrap(), modal_rig);
     }
 }

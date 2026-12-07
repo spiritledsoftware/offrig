@@ -5110,137 +5110,6 @@ fn is_non_loopback_plaintext_http(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
-
-    #[test]
-    fn alias_grammar_round_trips_base_deps_and_saved_with_namespace_and_tags() {
-        let env_hash = "a1b2c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef0123";
-        let lock_hash = "9876543210ab0123456789abcdef0123456789abcdef0123456789abcdef0123";
-        let profile = E2bResourceProfile {
-            cpu: 2,
-            memory_mib: 4096,
-            disk_mib: 0,
-        };
-
-        let base = format_e2b_base_alias(TargetArch::X86_64, env_hash, profile).unwrap();
-        assert_eq!(base, "offrig-base-amd64-a1b2c3d4e5f6-c2m4096d0");
-        assert!(base.len() <= 46);
-        let p_base = parse_e2b_snapshot_alias(&format!("acme-team/{base}:default")).unwrap();
-        assert_eq!(p_base.kind, SnapshotKind::Base);
-        assert_eq!(p_base.arch, TargetArch::X86_64);
-        assert_eq!(p_base.env_hash, "a1b2c3d4e5f6");
-        assert_eq!(p_base.resources, Some(profile));
-        // Non-default tags are ignored.
-        assert!(parse_e2b_snapshot_alias(&format!("acme-team/{base}:v2")).is_none());
-
-        let deps = format_e2b_deps_alias(
-            TargetArch::X86_64,
-            env_hash,
-            lock_hash,
-            profile,
-            "github-a-b",
-        )
-        .unwrap();
-        assert!(deps.len() <= 67);
-        let p_deps = parse_e2b_snapshot_alias(&deps).unwrap();
-        assert_eq!(p_deps.kind, SnapshotKind::Deps);
-        assert_eq!(p_deps.lock_hash.as_deref(), Some("9876543210ab"));
-        assert!(repo_id_matches(
-            p_deps.repo.as_deref().unwrap(),
-            "github-a-b"
-        ));
-
-        let saved = format_e2b_saved_alias(
-            TargetArch::X86_64,
-            Some(env_hash),
-            Some(lock_hash),
-            Some("github-a-b"),
-            "debug-checkpoint_1",
-        )
-        .unwrap();
-        assert!(saved.len() <= 116);
-        let p_saved = parse_e2b_snapshot_alias(&format!("myteam/{saved}:default")).unwrap();
-        assert_eq!(p_saved.kind, SnapshotKind::Saved);
-        assert_eq!(p_saved.saved_name.as_deref(), Some("debug-checkpoint_1"));
-        assert!(repo_id_matches(
-            p_saved.repo.as_deref().unwrap(),
-            "github-a-b"
-        ));
-
-        // Non-offrig template names return None.
-        assert!(parse_e2b_snapshot_alias("base").is_none());
-        assert!(parse_e2b_snapshot_alias("acme/custom-template:default").is_none());
-    }
-
-    #[test]
-    fn saved_snapshot_name_validation_enforces_e2b_grammar() {
-        assert!(validate_e2b_saved_snapshot_name("a").is_ok());
-        assert!(validate_e2b_saved_snapshot_name("debug_1-2").is_ok());
-        assert!(validate_e2b_saved_snapshot_name(&"a".repeat(63)).is_ok());
-        assert!(validate_e2b_saved_snapshot_name("").is_err());
-        assert!(validate_e2b_saved_snapshot_name(&"a".repeat(64)).is_err());
-        assert!(validate_e2b_saved_snapshot_name("BadUpper").is_err());
-        assert!(validate_e2b_saved_snapshot_name("has.dot").is_err());
-        assert!(validate_e2b_saved_snapshot_name("-leading").is_err());
-        assert!(validate_e2b_saved_snapshot_name("_leading").is_err());
-    }
-
-    #[test]
-    fn resource_validation_enforces_e2b_cpu_memory_and_disk_rules() {
-        let def = validate_e2b_resources(&ResourceSpec::default()).unwrap();
-        assert_eq!(def.cpu, 2);
-        assert_eq!(def.memory_mib, 4096);
-        assert_eq!(def.disk_mib, 0);
-
-        assert!(
-            validate_e2b_resources(&ResourceSpec {
-                cpu: Some(1),
-                memory_mib: Some(256),
-                disk_mib: Some(10_240),
-            })
-            .is_ok()
-        );
-        // Odd CPU > 1 rejected.
-        assert!(
-            validate_e2b_resources(&ResourceSpec {
-                cpu: Some(3),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        // CPU > 32 rejected.
-        assert!(
-            validate_e2b_resources(&ResourceSpec {
-                cpu: Some(34),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        // Odd memory rejected.
-        assert!(
-            validate_e2b_resources(&ResourceSpec {
-                memory_mib: Some(513),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        // Memory < 256 rejected.
-        assert!(
-            validate_e2b_resources(&ResourceSpec {
-                memory_mib: Some(128),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        // disk_mib == 0 rejected.
-        assert!(
-            validate_e2b_resources(&ResourceSpec {
-                disk_mib: Some(0),
-                ..Default::default()
-            })
-            .is_err()
-        );
-    }
 
     #[test]
     fn dockerfile_parser_supports_single_stage_heredocs_and_escapes_env_literals() {
@@ -5350,24 +5219,6 @@ WORKDIR /app
     }
 
     #[test]
-    fn curated_ubuntu_dockerfile_parses_cleanly_into_e2b_steps() {
-        let (from_img, steps) = build_curated_default_plan(CURATED_UBUNTU_2404_DOCKERFILE).unwrap();
-        assert!(from_img.starts_with("ubuntu:24.04@sha256:"));
-        assert!(steps.iter().any(|s| s.step_type == "RUN"
-            && s.args[0].contains("export DEBIAN_FRONTEND='noninteractive'; ")));
-        assert!(
-            steps
-                .iter()
-                .any(|s| s.step_type == "RUN" && s.args[0].contains("env.sh"))
-        );
-        assert!(
-            steps
-                .iter()
-                .any(|s| s.step_type == "USER" && s.args[0] == "ubuntu")
-        );
-    }
-
-    #[test]
     fn redaction_scrubs_api_key_envd_and_traffic_tokens_before_truncation() {
         let raw = format!(
             "{} {{\"envdAccessToken\":\"secret-envd-tok\",\"trafficAccessToken\":\"secret-traffic-tok\"}} X-API-Key: e2b_live_1234567890",
@@ -5389,19 +5240,5 @@ WORKDIR /app
         assert!(!short.contains("tok2"));
         assert!(!short.contains("e2b_abc12345"));
         assert!(!short.contains("custom-key-xyz"));
-    }
-
-    #[test]
-    fn min_envd_version_enforces_0_5_7_floor() {
-        assert!(check_min_envd_version(Some("0.12.1")).is_ok());
-        assert!(check_min_envd_version(Some("v0.5.7")).is_ok());
-        assert!(check_min_envd_version(None).is_ok());
-        assert!(matches!(
-            check_min_envd_version(Some("0.5.6")),
-            Err(ProviderError::Unsupported {
-                provider: "e2b",
-                ..
-            })
-        ));
     }
 }

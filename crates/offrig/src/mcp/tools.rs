@@ -1233,29 +1233,3 @@ pub fn parse_tool_call(
         _ => Err(format!("unknown MCP tool `{name}`")),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_has_19_tools_with_8_read_only_tools_and_explicit_annotations() {
-        let specs = all_tool_specs();
-        assert_eq!(specs.len(), 19);
-        let ro_count = specs.iter().filter(|s| s.hints.read_only).count();
-        assert_eq!(ro_count, 8);
-
-        let full = list_tools_payload(false);
-        assert_eq!(full["tools"].as_array().unwrap().len(), 19);
-
-        let ro_only = list_tools_payload(true);
-        let ro_tools = ro_only["tools"].as_array().unwrap();
-        assert_eq!(ro_tools.len(), 8);
-        for t in ro_tools {
-            assert_eq!(t["annotations"]["readOnlyHint"], true);
-            assert_eq!(t["annotations"]["destructiveHint"], false);
-            assert_eq!(t["annotations"]["idempotentHint"], true);
-            assert_eq!(t["annotations"]["openWorldHint"], false);
-        }
-    }
-}

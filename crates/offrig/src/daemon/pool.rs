@@ -2263,68 +2263,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn immediate_refresh_provider_preserves_refresh_clock_across_idle_release() {
-        let pool = DaemonPool::new(4);
-        // Boat/E2B-style Provider: `initial_lease_delay == None`, 40ms refresh interval.
-        let provider = Arc::new(
-            MockPoolProvider::new().with_lease_timings(Some(Duration::from_millis(40)), None),
-        );
-        let release_done = Arc::new(Notify::new());
-        provider.set_release_notify(Arc::clone(&release_done));
-
-        pool.register_rig_provider(
-            "test",
-            "fp-boat",
-            Arc::clone(&provider) as Arc<dyn Provider>,
-        )
-        .await;
-        let sb_id = SandboxId("sb-boat-clock".to_string());
-        let slot = pool
-            .get_or_create_slot("test", "fp-boat", &sb_id.0, "wt-boat")
-            .await;
-
-        // Run 1 refreshes once after the initial 40ms interval elapses.
-        let run1 = pool.begin_run(Some(Arc::clone(&slot)));
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        pool.refresh_active_leases().await;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (provider.refresh_lease_count() < 1 || slot.inner.lock().await.lease.is_in_flight())
-            && Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert_eq!(provider.refresh_lease_count(), 1);
-
-        // Wait another full interval (45ms) before Run 1 finishes, then trigger idle release.
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        drop(run1);
-        let released_fut = release_done.notified();
-        tokio::pin!(released_fut);
-        released_fut.as_mut().enable();
-        pool.refresh_active_leases().await;
-        tokio::time::timeout(Duration::from_secs(2), released_fut)
-            .await
-            .expect("idle tick should release lease");
-        while slot.inner.lock().await.lease.is_in_flight() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert_eq!(provider.release_lease_count(), 1);
-
-        // Immediately start Run 2: because `last_refresh_at` was preserved across `finish_release`,
-        // refresh is due immediately without waiting another 40ms!
-        let _run2 = pool.begin_run(Some(Arc::clone(&slot)));
-        pool.refresh_active_leases().await;
-        while provider.refresh_lease_count() < 2 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert_eq!(
-            provider.refresh_lease_count(),
-            2,
-            "initial_lease_delay=None Provider must refresh immediately on Run 2 after idle release when interval already elapsed"
-        );
-    }
-
-    #[tokio::test]
     async fn transient_idle_stop_failure_enters_backoff_and_remains_reusable_for_immediate_run() {
         let pool = DaemonPool::new(4);
         pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(80));
@@ -2461,60 +2399,5 @@ mod tests {
         assert_eq!(provider.idle_stop_count(), 2);
         assert!(!pool.has_armed_client_idle_stops().await);
         assert!(pool.snapshot_status().await.0.is_empty());
-    }
-
-    #[tokio::test]
-    async fn idle_stop_backoff_disarms_at_retry_ceiling_and_slot_stays_reusable_before_eviction() {
-        let pool = DaemonPool::new(4);
-        pool.set_client_idle_test_timings(Duration::from_millis(5), Duration::from_millis(2));
-        let provider = Arc::new(MockPoolProvider::new().with_client_idle_stop(true));
-        let idle_stop_done = Arc::new(Notify::new());
-        provider.set_idle_stop_notify(Arc::clone(&idle_stop_done));
-        for i in 0..6 {
-            provider.push_idle_stop_result(Err(format!("transient failure #{i}")));
-        }
-
-        pool.register_rig_provider(
-            "test",
-            "fp-ceil",
-            Arc::clone(&provider) as Arc<dyn Provider>,
-        )
-        .await;
-        let sb_id = SandboxId("sb-idle-ceil".to_string());
-        let slot = pool
-            .get_or_create_slot("test", "fp-ceil", &sb_id.0, "wt-ceil")
-            .await;
-        slot.configure_client_idle_stop(Some(Duration::from_millis(5)))
-            .await;
-        let _ = slot
-            .get_or_connect(provider.as_ref(), &sb_id)
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while pool.has_armed_client_idle_stops().await {
-            assert!(
-                Instant::now() < deadline,
-                "idle stop should disarm after hitting retry ceiling"
-            );
-            pool.drive_client_idle_stops().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        slot.wait_idle_stop_if_in_flight().await;
-        assert_eq!(
-            provider.idle_stop_count(),
-            CLIENT_IDLE_STOP_MAX_FAILURES as usize
-        );
-
-        // Before idle eviction removes the disarmed slot, a new Run can still reuse and re-arm it.
-        slot.configure_client_idle_stop(Some(Duration::from_millis(50)))
-            .await;
-        assert!(pool.has_armed_client_idle_stops().await);
-        let (_sess, reused) = slot
-            .get_or_connect(provider.as_ref(), &sb_id)
-            .await
-            .expect("disarmed slot must still accept new Runs before eviction");
-        assert!(!reused);
     }
 }

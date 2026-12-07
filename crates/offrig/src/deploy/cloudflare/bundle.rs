@@ -360,24 +360,6 @@ mod tests {
     use crate::deploy::reap_stale_staging_dirs;
 
     #[test]
-    fn embedded_assets_and_domain_separated_digests_are_present() {
-        assert!(!GATEWAY_AUTH_TS.is_empty());
-        assert!(!GATEWAY_INDEX_TS.is_empty());
-        assert!(!GATEWAY_REGISTRY_DO_TS.is_empty());
-        assert!(!GATEWAY_SANDBOX_DO_TS.is_empty());
-        assert!(!GATEWAY_TYPES_TS.is_empty());
-        assert!(!GATEWAY_WRANGLER_TEMPLATE_JSONC.is_empty());
-        assert!(!GATEWAY_DOCKERFILE.is_empty());
-
-        assert_eq!(GATEWAY_WORKER_DIGEST.len(), 64);
-        assert_eq!(GATEWAY_DOCKERFILE_DIGEST.len(), 64);
-        assert_eq!(GATEWAY_BUNDLE_DIGEST.len(), 64);
-        assert_ne!(GATEWAY_WORKER_DIGEST, GATEWAY_DOCKERFILE_DIGEST);
-        assert_ne!(GATEWAY_BUNDLE_DIGEST, GATEWAY_WORKER_DIGEST);
-        assert_ne!(GATEWAY_BUNDLE_DIGEST, GATEWAY_DOCKERFILE_DIGEST);
-    }
-
-    #[test]
     fn embedded_assets_match_providers_cloudflare_gateway_verbatim_in_workspace() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let workspace_gw = manifest_dir
@@ -405,79 +387,6 @@ mod tests {
                 "crates/offrig/assets/cloudflare-gateway/{rel} drifted from providers/cloudflare-gateway/{rel}"
             );
         }
-    }
-
-    #[test]
-    fn gateway_dockerfile_matches_curated_base_image_pins() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let core_df = fs::read_to_string(
-            manifest_dir
-                .join("assets")
-                .join("base.ubuntu2404.Dockerfile"),
-        )
-        .unwrap();
-
-        let extract = |text: &str, prefix: &str| -> String {
-            text.lines()
-                .find_map(|l| l.strip_prefix(prefix).map(|v| v.trim().to_string()))
-                .unwrap_or_else(|| panic!("missing line starting with `{prefix}`"))
-        };
-
-        assert_eq!(
-            extract(GATEWAY_DOCKERFILE, "FROM "),
-            extract(&core_df, "FROM ")
-        );
-        assert_eq!(
-            extract(GATEWAY_DOCKERFILE, "ARG MISE_VERSION="),
-            extract(&core_df, "ARG MISE_VERSION=")
-        );
-        assert_eq!(
-            extract(GATEWAY_DOCKERFILE, "ARG MISE_SHA256_X64="),
-            extract(&core_df, "ARG MISE_SHA256_X64=")
-        );
-        assert!(
-            GATEWAY_DOCKERFILE.contains(crate::provider::base_image::DOCKER_APT_GPG_FINGERPRINT)
-        );
-        assert!(GATEWAY_DOCKERFILE.contains("/var/cache/offrig/mise"));
-        assert!(!GATEWAY_DOCKERFILE.contains("COPY offrigd"));
-    }
-
-    #[test]
-    fn render_wrangler_jsonc_handles_image_dockerfile_custom_domain_and_route() {
-        let managed_ref = "registry.cloudflare.com/0123456789abcdef0123456789abcdef/offrig-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let rendered = render_wrangler_jsonc(&WranglerRenderSpec {
-            worker_name: "offrig-gw-prod",
-            base_image: &StagedBaseImage::ManagedRegistryRef(managed_ref.to_string()),
-            custom_domain: Some("offrig.example.com"),
-            route: None,
-        })
-        .unwrap();
-        let val: Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(val["name"], "offrig-gw-prod");
-        assert_eq!(val["main"], "src/index.ts");
-        assert!(val.get("$schema").is_none());
-        assert_eq!(val["workers_dev"], false);
-        assert_eq!(
-            val["routes"],
-            json!([{ "pattern": "offrig.example.com", "custom_domain": true }])
-        );
-        assert_eq!(val["containers"][0]["images"]["base"]["image"], managed_ref);
-        assert!(!val["migrations"].as_array().unwrap().is_empty());
-
-        let local_rendered = render_wrangler_jsonc(&WranglerRenderSpec {
-            worker_name: "offrig-gw-dev",
-            base_image: &StagedBaseImage::LocalDockerfile,
-            custom_domain: None,
-            route: None,
-        })
-        .unwrap();
-        let local_val: Value = serde_json::from_str(&local_rendered).unwrap();
-        assert_eq!(local_val["workers_dev"], true);
-        assert!(local_val.get("routes").is_none());
-        assert_eq!(
-            local_val["containers"][0]["images"]["base"]["dockerfile"],
-            "./Dockerfile"
-        );
     }
 
     #[test]

@@ -1,9 +1,8 @@
 //! Shared `Provider` trait contract conformance suite (`#39`).
 //!
-//! Every concrete `*Provider` in `crates/offrig/src/provider/` must be wired into
+//! Hosted `*Provider` implementations in `crates/offrig/src/provider/` are wired into
 //! [`run_provider_conformance_suite`] with explicit turbofish syntax
-//! (`run_provider_conformance_suite::<XxxProvider, _>(&fixture).await`), guarded
-//! structurally by `crates/offrig/tests/architecture_invariants.rs`.
+//! (`run_provider_conformance_suite::<XxxProvider, _>(&fixture).await`).
 
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
@@ -126,7 +125,7 @@ fn derived_hash64(run_tag: &str, label: &str) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Canonical typed entrypoint enforcing the shared [`Provider`] contract across all concrete
+/// Canonical typed entrypoint enforcing the shared [`Provider`] contract across hosted
 /// implementations.
 ///
 /// Tracks every created Sandbox and Snapshot and performs unconditional reverse-order cleanup

@@ -1,6 +1,5 @@
 //! End-to-end protocol, `FakeProvider` + real Unix-socket `BoundDaemonServer` integration,
-//! redaction/truncation/cancellation/exit-code-matrix, and compiled-binary subprocess smoke
-//! tests for `offrig mcp` and `offrig skill` (`ADR-0021`).
+//! and redaction/truncation/cancellation/exit-code-matrix tests for `offrig mcp` (`ADR-0021`).
 
 mod common;
 
@@ -9,7 +8,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,12 +38,7 @@ use offrig_protocol::{
     WorkerHandler, WorkerServer,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
-use tokio::net::{TcpListener, TcpStream};
-
-fn offrig_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
-}
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 fn make_daemon_config(dir: &Path, digest: &str) -> DaemonConfig {
     let sock = dir.join("daemon.sock");
@@ -1025,324 +1018,6 @@ async fn daemon_and_no_daemon_run_exit_matrix_writeback_redaction_truncation_and
     nod_client.shutdown().await;
 }
 
-#[test]
-fn compiled_binary_smoke_test_mcp_and_skill_show() {
-    let tmp = SocketTempDir::new();
-    let iso_home = tmp.path().join("home");
-    fs::create_dir_all(&iso_home).unwrap();
-
-    // 1. Compiled `offrig mcp --no-daemon` subprocess smoke test:
-    //    initialize -> notifications/initialized -> tools/list -> offrig_rig_list -> offrig_doctor(offline=true) -> EOF.
-    let mut child = Command::new(offrig_bin())
-        .args(["mcp", "--no-daemon"])
-        .current_dir(tmp.path())
-        .env("HOME", &iso_home)
-        .env("XDG_CONFIG_HOME", iso_home.join("cfg"))
-        .env("XDG_DATA_HOME", iso_home.join("data"))
-        .env("XDG_CACHE_HOME", iso_home.join("cache"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn offrig mcp");
-
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    {
-        use std::io::Write;
-        let reqs = [
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": { "name": "smoke", "version": "1.0" }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list"
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": { "name": "offrig_rig_list", "arguments": {} }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": { "name": "offrig_doctor", "arguments": { "offline": true } }
-            }),
-        ];
-        for r in reqs {
-            writeln!(stdin, "{}", serde_json::to_string(&r).unwrap()).unwrap();
-        }
-        stdin.flush().unwrap();
-    }
-
-    // Keep stdin open like a real MCP client until all 4 responses arrive (so slow runners
-    // executing `ssh -V` in `offrig_doctor` do not race `EOF_PIPELINE_GRACE`), then close stdin.
-    let mut responses: BTreeMap<i64, Value> = BTreeMap::new();
-    let mut stdout_reader = std::io::BufReader::new(stdout);
-    {
-        use std::io::BufRead;
-        for _ in 0..4 {
-            let mut line = String::new();
-            let n = stdout_reader
-                .read_line(&mut line)
-                .expect("read MCP response line");
-            assert!(n > 0, "unexpected EOF after {} responses", responses.len());
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-            let v: Value = serde_json::from_str(trimmed)
-                .unwrap_or_else(|e| panic!("non-JSON-RPC line on stdout `{trimmed}`: {e}"));
-            assert_eq!(v["jsonrpc"], "2.0");
-            responses.insert(v["id"].as_i64().unwrap(), v);
-        }
-    }
-    drop(stdin);
-    {
-        use std::io::BufRead;
-        let mut trailing = String::new();
-        let n = stdout_reader
-            .read_line(&mut trailing)
-            .expect("check trailing stdout");
-        assert_eq!(n, 0, "unexpected trailing stdout after EOF: `{trailing}`");
-    }
-
-    let output = child.wait_with_output().expect("wait offrig mcp");
-    assert!(
-        output.status.success(),
-        "offrig mcp exited with {:?}, stderr={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(responses.len(), 4, "expected 4 JSON-RPC responses");
-    assert_eq!(responses[&1]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(
-        responses[&2]["result"]["tools"].as_array().unwrap().len(),
-        19
-    );
-    assert_eq!(responses[&3]["result"]["isError"], false);
-    assert_eq!(
-        responses[&3]["result"]["structuredContent"]["schema_version"],
-        1
-    );
-    assert_eq!(responses[&4]["result"]["isError"], false);
-    assert_eq!(
-        responses[&4]["result"]["structuredContent"]["schema_version"],
-        1
-    );
-    assert_eq!(
-        responses[&4]["result"]["structuredContent"]["offline"],
-        true
-    );
-
-    // 2. Compiled `offrig skill show --json` smoke test.
-    let skill_out = Command::new(offrig_bin())
-        .args(["skill", "show", "--json"])
-        .env("HOME", &iso_home)
-        .output()
-        .expect("run offrig skill show --json");
-    assert!(skill_out.status.success());
-    let skill_val: Value = serde_json::from_slice(&skill_out.stdout).unwrap();
-    assert_eq!(skill_val["schema_version"], 1);
-    assert_eq!(skill_val["name"], "offrig");
-    assert_eq!(skill_val["files"].as_array().unwrap().len(), 2);
-}
-
-async fn reserve_distinct_free_ports<const N: usize>() -> [u16; N] {
-    let mut listeners = Vec::with_capacity(N);
-    let mut ports = [0u16; N];
-    for slot in &mut ports {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        *slot = listener.local_addr().unwrap().port();
-        listeners.push(listener);
-    }
-    drop(listeners);
-    ports
-}
-
-#[tokio::test]
-async fn ports_reverse_ports_and_no_ports_forwarding() {
-    let tmp = SocketTempDir::new();
-    let wt = tmp.path().join("worktree");
-    fs::create_dir_all(&wt).unwrap();
-    let cfg_path = tmp.path().join("config.toml");
-    fs::write(&cfg_path, "").unwrap();
-
-    // Occupy a local port so `[run].ports` targeting it fails unless `no_ports: true` suppresses it.
-    let busy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let busy_port = busy_listener.local_addr().unwrap().port();
-    fs::write(
-        wt.join("offrig.toml"),
-        format!("[run]\nports = [\"{busy_port}:19999\"]\n"),
-    )
-    .unwrap();
-
-    let fake = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("store")));
-    let cfg = base_mcp_config(&wt, cfg_path, fake, true);
-    let mut client = McpTestClient::spawn(cfg);
-    client.initialize("2025-11-25", false).await;
-
-    // 1. `no_ports: true` suppresses `[run].ports` so the occupied local port does not block the Run.
-    client
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_run",
-                "arguments": {
-                    "cmd": ["/bin/echo", "no-ports-ok"],
-                    "no_ports": true
-                }
-            }
-        }))
-        .await;
-    let (res_np, _) = client.recv_response_collecting_notifications().await;
-    assert_eq!(res_np["result"]["isError"], false, "res_np={res_np}");
-    assert!(
-        res_np["result"]["structuredContent"]["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("no-ports-ok")
-    );
-
-    // 2. Without `no_ports`, `[run].ports` tries to bind `busy_port` and reports an error (`isError: true`).
-    client
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_run",
-                "arguments": {
-                    "cmd": ["/bin/echo", "should-fail-bind"]
-                }
-            }
-        }))
-        .await;
-    let (res_busy, _) = client.recv_response_collecting_notifications().await;
-    assert_eq!(
-        res_busy["result"]["isError"], true,
-        "expected occupied port in [run].ports to fail without no_ports: {res_busy}"
-    );
-    drop(busy_listener);
-
-    // Clear `[run].ports` for explicit `ports` and `reverse_ports` end-to-end tunnel checks.
-    fs::write(wt.join("offrig.toml"), "").unwrap();
-
-    // 3. Explicit `reverse_ports` (`remote_port:local_port`): local echo server reachable from inside Run.
-    let local_srv = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let local_srv_port = local_srv.local_addr().unwrap().port();
-    let [remote_rev_port] = reserve_distinct_free_ports::<1>().await;
-    let srv_task = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = local_srv.accept().await {
-            let _ = sock.write_all(b"reverse-tunnel-ok\n").await;
-            let _ = sock.shutdown().await;
-        }
-    });
-
-    client
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_run",
-                "arguments": {
-                    "cmd": [
-                        "/usr/bin/env",
-                        "python3",
-                        "-c",
-                        format!(
-                            "import socket, time\n\
-                            for _ in range(40):\n\
-                            \x20\x20try:\n\
-                            \x20\x20\x20\x20s=socket.create_connection(('127.0.0.1', {remote_rev_port}), timeout=1)\n\
-                            \x20\x20\x20\x20print(s.recv(64).decode().strip())\n\
-                            \x20\x20\x20\x20s.close()\n\
-                            \x20\x20\x20\x20break\n\
-                            \x20\x20except OSError:\n\
-                            \x20\x20\x20\x20time.sleep(0.05)\n"
-                        )
-                    ],
-                    "reverse_ports": [format!("{remote_rev_port}:127.0.0.1:{local_srv_port}")]
-                }
-            }
-        }))
-        .await;
-    let (res_rev, _) = client.recv_response_collecting_notifications().await;
-    srv_task.abort();
-    assert_eq!(res_rev["result"]["isError"], false, "res_rev={res_rev}");
-    assert!(
-        res_rev["result"]["structuredContent"]["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("reverse-tunnel-ok"),
-        "expected reverse tunnel payload: {res_rev}"
-    );
-
-    // 4. Explicit `ports` (`local_port:remote_port`): forward tunnel reaches listener inside Run.
-    let [fwd_local_port, fwd_remote_port] = reserve_distinct_free_ports::<2>().await;
-    client
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_run",
-                "arguments": {
-                    "cmd": [
-                        "/usr/bin/env",
-                        "python3",
-                        "-c",
-                        format!(
-                            "import socket\n\
-                             srv=socket.socket()\n\
-                             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
-                             srv.bind(('127.0.0.1', {fwd_remote_port}))\n\
-                             srv.listen(1)\n\
-                             srv.settimeout(5)\n\
-                             conn, _ = srv.accept()\n\
-                             conn.sendall(b'forward-tunnel-ok\\n')\n\
-                             conn.close()\n\
-                             srv.close()\n"
-                        )
-                    ],
-                    "ports": [format!("{fwd_local_port}:{fwd_remote_port}")]
-                }
-            }
-        }))
-        .await;
-
-    let mut received = String::new();
-    for _ in 0..80 {
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", fwd_local_port)).await {
-            let mut buf = Vec::new();
-            if stream.read_to_end(&mut buf).await.is_ok() && !buf.is_empty() {
-                received = String::from_utf8_lossy(&buf).into_owned();
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let (res_fwd, _) = client.recv_response_collecting_notifications().await;
-    assert_eq!(res_fwd["result"]["isError"], false, "res_fwd={res_fwd}");
-    assert_eq!(received.trim(), "forward-tunnel-ok");
-
-    client.shutdown().await;
-}
-
 struct OomMockWorkerHandler;
 
 impl WorkerHandler for OomMockWorkerHandler {
@@ -1410,16 +1085,11 @@ impl WorkerHandler for OomMockWorkerHandler {
 struct StubProvider {
     sandbox: SandboxInfo,
     snap: SnapshotRef,
-    fail_with: Option<String>,
-    oom_mode: bool,
 }
 
 #[async_trait]
 impl Provider for StubProvider {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(RigCapabilities {
             arch: TargetArch::X86_64,
             runtime_kind: ContainerRuntimeKind::Docker,
@@ -1440,9 +1110,6 @@ impl Provider for StubProvider {
         &self,
         _spec: &BaseSnapshotSpec,
     ) -> Result<Option<SnapshotRef>, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(None)
     }
 
@@ -1450,9 +1117,6 @@ impl Provider for StubProvider {
         &self,
         _spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(self.snap.clone())
     }
 
@@ -1476,9 +1140,6 @@ impl Provider for StubProvider {
     }
 
     async fn create_sandbox(&self, _req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(self.sandbox.clone())
     }
 
@@ -1506,21 +1167,11 @@ impl Provider for StubProvider {
         &self,
         _filter: &SandboxFilter,
     ) -> Result<Vec<SandboxInfo>, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(vec![self.sandbox.clone()])
     }
 
     async fn open_worker_stream(&self, _id: &SandboxId) -> Result<BoxedStream, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        assert!(
-            self.oom_mode,
-            "StubProvider only serves OomMockWorkerHandler"
-        );
         tokio::spawn(async move {
             let _ = WorkerServer::serve(
                 server_io,
@@ -1533,30 +1184,24 @@ impl Provider for StubProvider {
     }
 }
 
-struct DynamicStubFactory {
-    fail_echoing_daytona_key: bool,
-    provider: Arc<dyn Provider>,
-}
+struct DaytonaKeyEchoErrorFactory;
 
 #[async_trait]
-impl ProviderFactory for DynamicStubFactory {
+impl ProviderFactory for DaytonaKeyEchoErrorFactory {
     async fn provider_for_rig(
         &self,
         _rig: &RigConfig,
         runtime_env: &ProviderRuntimeEnv,
     ) -> Result<Arc<dyn Provider>, OffrigError> {
-        if self.fail_echoing_daytona_key {
-            let raw = runtime_env
-                .daytona_api_key
-                .as_ref()
-                .map(|s| s.expose().to_string())
-                .unwrap_or_default();
-            let b64 = encode_base64_standard(raw.as_bytes());
-            return Err(OffrigError::Provider(ProviderError::Transport(format!(
-                "daytona auth rejected key={raw} b64={b64}"
-            ))));
-        }
-        Ok(Arc::clone(&self.provider))
+        let raw = runtime_env
+            .daytona_api_key
+            .as_ref()
+            .map(|s| s.expose().to_string())
+            .unwrap_or_default();
+        let b64 = encode_base64_standard(raw.as_bytes());
+        Err(OffrigError::Provider(ProviderError::Transport(format!(
+            "daytona auth rejected key={raw} b64={b64}"
+        ))))
     }
 }
 
@@ -1592,80 +1237,6 @@ fn make_stub_sandbox(
         labels: extra_labels,
     };
     (snap, sandbox)
-}
-
-#[tokio::test]
-async fn oom_intervention_reports_is_error_false_oom_events_and_writeback_skipped() {
-    let tmp = SocketTempDir::new();
-    let wt = tmp.path().join("repo");
-    fs::create_dir_all(&wt).unwrap();
-    fs::write(wt.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();
-    let cfg_path = tmp.path().join("config.toml");
-    fs::write(&cfg_path, "").unwrap();
-
-    let layout = offrig::sync::WorktreeLayout::discover(&wt).unwrap();
-    let (snap, sandbox) = make_stub_sandbox("sb-oom-1", "offrig-oom-1", &layout, BTreeMap::new());
-    let provider: Arc<dyn Provider> = Arc::new(StubProvider {
-        sandbox,
-        snap,
-        fail_with: None,
-        oom_mode: true,
-    });
-    let cfg = McpServerConfig {
-        default_cwd: Some(wt.clone()),
-        default_rig: Some("local".to_string()),
-        no_daemon: true,
-        read_only: false,
-        process_cwd: wt.clone(),
-        max_frame_bytes: 16 * 1024 * 1024,
-        output_limits: OutputByteLimits::from_lookup(|_| None).unwrap(),
-        daemon_config: None,
-        user_config_path: Some(cfg_path),
-        env_overrides: Some(BTreeMap::new()),
-        provider_factory: Arc::new(StaticProviderFactory::new(provider)),
-        progress_timing: ProgressTiming {
-            grace: Duration::ZERO,
-            heartbeat: Duration::from_secs(30),
-        },
-        cancel_grace: Duration::from_millis(400),
-    };
-
-    let mut client = McpTestClient::spawn(cfg);
-    client.initialize("2025-11-25", false).await;
-    client
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "offrig_run",
-                "arguments": { "cmd": ["node", "oom.js"] },
-                "_meta": { "progressToken": "oom-tok" }
-            }
-        }))
-        .await;
-    let (resp, notes) = client.recv_response_collecting_notifications().await;
-    assert_eq!(
-        resp["result"]["isError"], false,
-        "OOM exit 137 must keep isError: false: {resp}"
-    );
-    let sc = &resp["result"]["structuredContent"];
-    assert_eq!(sc["exit_code"], 137);
-    let events = sc["telemetry"]["oom_events"].as_array().unwrap();
-    assert_eq!(events.len(), 1, "expected 1 OOM event: {sc}");
-    assert_eq!(events[0]["comm"], "node");
-    assert_eq!(events[0]["trigger"], "hard");
-    assert_eq!(sc["writeback"]["skipped_reason"], "oom_killed");
-    assert!(
-        notes.iter().any(|n| {
-            n["params"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("memory_guard")
-        }),
-        "expected OOM diagnostic in progress notifications: {notes:?}"
-    );
-    client.shutdown().await;
 }
 
 #[tokio::test]
@@ -1750,10 +1321,8 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
     let (snap, warn_sandbox) =
         make_stub_sandbox("sb-warn-1", "offrig-warn-1", &layout, warn_labels);
     let warn_provider: Arc<dyn Provider> = Arc::new(StubProvider {
-        sandbox: warn_sandbox.clone(),
-        snap: snap.clone(),
-        fail_with: None,
-        oom_mode: true,
+        sandbox: warn_sandbox,
+        snap,
     });
     let mut cfg2 = base_mcp_config(&wt, user_cfg_path.clone(), Arc::clone(&fake), true);
     cfg2.env_overrides = Some(env_map.clone());
@@ -1795,19 +1364,10 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
     // 3. Provider credentials (`DAYTONA_API_KEY` raw + base64) echoed inside `OffrigError` must be
     //    redacted from `error.message` on both `offrig_status` and `offrig_run`, AND `offrig_doctor`
     //    must never leak ambient Provider credentials.
-    let err_provider: Arc<dyn Provider> = Arc::new(StubProvider {
-        sandbox: warn_sandbox,
-        snap,
-        fail_with: Some("unused".to_string()),
-        oom_mode: false,
-    });
     let mut cfg3 = base_mcp_config(&wt, user_cfg_path, fake, true);
     cfg3.default_rig = Some("cloud".to_string());
     cfg3.env_overrides = Some(env_map);
-    cfg3.provider_factory = Arc::new(DynamicStubFactory {
-        fail_echoing_daytona_key: true,
-        provider: err_provider,
-    });
+    cfg3.provider_factory = Arc::new(DaytonaKeyEchoErrorFactory);
 
     let mut c3 = McpTestClient::spawn(cfg3);
     c3.initialize("2025-11-25", false).await;

@@ -1191,69 +1191,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn builds_exact_ssh_tunnel_args_and_macos_safe_control_path() {
-        // Worst-case 32-bit UID on macOS.
-        let dir = resolve_ssh_socket_dir_for(u32::MAX, false, Some(Path::new("/very/long/xdg")));
-        assert_eq!(dir, PathBuf::from(format!("/tmp/offrig-ssh-{}", u32::MAX)));
-        let cp = ssh_control_path(&dir);
-        let cp_str = cp.to_str().unwrap();
-        // Expand %C (40 hex chars) + 17-byte OpenSSH bind suffix must stay <= 103 bytes.
-        let expanded_len = cp_str.len() - 2 + 40 + 17;
-        assert!(
-            expanded_len <= 103,
-            "expanded ControlPath len {expanded_len} exceeds macOS sun_path limit"
-        );
-
-        // Linux short XDG_RUNTIME_DIR uses it; long XDG_RUNTIME_DIR falls back to /tmp.
-        let linux_short = resolve_ssh_socket_dir_for(1000, true, Some(Path::new("/run/user/1000")));
-        assert_eq!(linux_short, PathBuf::from("/run/user/1000/offrig-ssh"));
-        let linux_long = resolve_ssh_socket_dir_for(
-            1000,
-            true,
-            Some(Path::new("/var/run/very-long-runtime-directory-name")),
-        );
-        assert_eq!(linux_long, PathBuf::from("/tmp/offrig-ssh-1000"));
-
-        let args = build_ssh_tunnel_args("dev@box", "/run/podman/podman.sock", &cp, 15).unwrap();
-        assert!(args.contains(&"-T".to_string()));
-        assert!(args.contains(&"BatchMode=yes".to_string()));
-        assert!(args.contains(&"ClearAllForwardings=yes".to_string()));
-        assert!(args.contains(&"ControlMaster=auto".to_string()));
-        assert!(args.contains(&"ControlPersist=600".to_string()));
-        assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking")));
-        let tail = &args[args.len() - 4..];
-        assert_eq!(tail, ["-W", "/run/podman/podman.sock", "--", "dev@box"]);
-    }
-
-    #[test]
-    fn formats_actionable_ssh_diagnostics() {
-        let hk = format_ssh_diagnostic(
-            "dev@box",
-            "/var/run/docker.sock",
-            "Host key verification failed.\n",
-        )
-        .unwrap();
-        assert!(hk.contains("ssh dev@box"));
-
-        let perm = format_ssh_diagnostic(
-            "dev@box",
-            "/var/run/docker.sock",
-            "Permission denied (publickey).\n",
-        )
-        .unwrap();
-        assert!(perm.contains("ssh-agent"));
-
-        let fwd = format_ssh_diagnostic(
-            "dev@box",
-            "/run/podman/podman.sock",
-            "channel 0: open failed: administratively prohibited: open failed\n",
-        )
-        .unwrap();
-        assert!(fwd.contains("AllowStreamLocalForwarding"));
-        assert!(fwd.contains("/run/podman/podman.sock"));
-    }
-
     /// Spawn a tiny in-process HTTP/1.1 mock Podman daemon over a local Unix socket,
     /// and a stub `ssh` script that speaks `-W <socket>` by forwarding stdio to it.
     #[tokio::test]

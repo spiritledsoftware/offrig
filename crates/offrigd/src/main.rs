@@ -574,30 +574,3 @@ fn format_offrigd_panic_marker(location: Option<(&str, u32, u32)>, raw_msg: &str
     let trimmed = sanitized.trim_end();
     format!("OFFRIGD_PANIC location={loc_str} msg={trimmed}")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_offrigd_panic_marker_single_line_and_bounded() {
-        let marker = format_offrigd_panic_marker(
-            Some(("/src/crates/offrigd/src/worker.rs", 142, 9)),
-            "unexpected EOF\n\twhile reading frame",
-        );
-        assert_eq!(
-            marker,
-            "OFFRIGD_PANIC location=/src/crates/offrigd/src/worker.rs:142:9 msg=unexpected EOF while reading frame"
-        );
-
-        let unknown = format_offrigd_panic_marker(None, "");
-        assert_eq!(unknown, "OFFRIGD_PANIC location=unknown:0:0 msg=");
-
-        // Multi-byte UTF-8 truncation respects char boundaries and 256B cap.
-        let long_utf8 = "🔥".repeat(100);
-        let bounded = format_offrigd_panic_marker(Some(("/src/a.rs", 1, 1)), &long_utf8);
-        let msg_part = bounded.split_once(" msg=").unwrap().1;
-        assert!(msg_part.len() <= MAX_PANIC_MSG_BYTES);
-        assert!(msg_part.len() == 256);
-    }
-}

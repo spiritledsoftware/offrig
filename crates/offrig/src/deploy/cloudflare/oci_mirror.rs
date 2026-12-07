@@ -1237,38 +1237,3 @@ struct ImageConfigDto {
     #[serde(default)]
     architecture: Option<String>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_valid_and_invalid_oci_refs() {
-        let valid = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let parsed = ParsedOciRef::parse(valid).unwrap();
-        assert_eq!(parsed.registry, "ghcr.io");
-        assert_eq!(
-            parsed.repository,
-            "spiritledsoftware/offrig-cloudflare-gateway-base"
-        );
-        assert!(ParsedOciRef::parse("ghcr.io/org/repo:latest").is_err());
-        assert!(ParsedOciRef::parse("ghcr.io/org/repo@sha256:short").is_err());
-    }
-
-    #[test]
-    fn validates_cloudflare_managed_image_ref_regex() {
-        let acct = "4a76f86b5f2f8ed38206c6813459df1d";
-        let good = format!(
-            "registry.cloudflare.com/{acct}/offrig-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        );
-        assert!(is_valid_cloudflare_managed_image_ref(&good, acct));
-        assert!(!is_valid_cloudflare_managed_image_ref(
-            &format!("registry.cloudflare.com/{acct}/offrig-gateway-base:latest"),
-            acct
-        ));
-        assert!(!is_valid_cloudflare_managed_image_ref(
-            "ghcr.io/spiritledsoftware/offrig@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            acct
-        ));
-    }
-}

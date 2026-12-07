@@ -144,7 +144,6 @@ Official release binaries collect minimal, anonymous CLI usage and crash telemet
 - **[`offrig.dev/docs`](https://offrig.dev/docs/)** — user guides, **Provider** setup, CLI & configuration reference, and [`/llms.txt`](https://offrig.dev/llms.txt) for coding agents
 - [`GLOSSARY.md`](GLOSSARY.md) — canonical domain vocabulary
 - [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0024`)
-- [`crates/offrig/tests/architecture_invariants.rs`](crates/offrig/tests/architecture_invariants.rs) — executable checks for crate dependency firewall, deep-module `Provider` seam, CLI vocabulary, local trust boundary, and limit diagnostics
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope
 - [`AGENTS.md`](AGENTS.md) — concise repository guidance for coding agents

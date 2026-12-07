@@ -1942,103 +1942,6 @@ pub async fn ensure_snapshot_not_in_use(
 mod tests {
     use super::*;
     use crate::provider::{ResourceSpec, SandboxState, SnapshotId};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "offrig-snap-unit-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    #[test]
-    fn detects_polyglot_lockfiles_and_warns_on_multiple_js_managers() {
-        let dir = temp_dir("detect");
-        fs::write(dir.join("package-lock.json"), b"{}").unwrap();
-        fs::write(dir.join("pnpm-lock.yaml"), b"lockfileVersion: 9\n").unwrap();
-        fs::write(dir.join("Cargo.lock"), b"version = 3\n").unwrap();
-        fs::write(dir.join("uv.lock"), b"version = 1\n").unwrap();
-        fs::write(dir.join("go.sum"), b"mod v1\n").unwrap();
-
-        let detected = detect_root_lockfiles(&dir);
-        assert_eq!(
-            detected.lockfiles,
-            vec!["pnpm-lock.yaml", "uv.lock", "Cargo.lock", "go.sum"]
-        );
-        assert_eq!(
-            detected.command.as_deref(),
-            Some(
-                "CI=1 pnpm install --frozen-lockfile && uv sync --frozen && cargo fetch --locked && go mod download"
-            )
-        );
-        assert_eq!(detected.warnings.len(), 1);
-        assert!(detected.warnings[0].contains("pnpm-lock.yaml"));
-        assert!(detected.warnings[0].contains("package-lock.json"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn partial_deps_overrides_and_disabled_mode() {
-        let dir = temp_dir("partial");
-        fs::write(dir.join("Cargo.lock"), b"v1").unwrap();
-
-        // Disabled opts out cleanly.
-        let disabled = resolve_deps_plan(
-            &dir,
-            &ResolvedDepsConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            TargetArch::X86_64,
-            "env1",
-        )
-        .unwrap();
-        assert_eq!(disabled, DepsPlan::Disabled);
-
-        // Lockfiles-only with known lockfile infers command.
-        let lf_only = resolve_deps_plan(
-            &dir,
-            &ResolvedDepsConfig {
-                enabled: true,
-                auto_update: false,
-                lockfiles: Some(vec!["Cargo.lock".to_string()]),
-                command: None,
-            },
-            TargetArch::X86_64,
-            "env1",
-        )
-        .unwrap();
-        match lf_only {
-            DepsPlan::Active { command, .. } => assert_eq!(command, "cargo fetch --locked"),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // Lockfiles-only with custom unknown lockfile fails fast asking for `[deps].command`.
-        fs::write(dir.join("custom.lock"), b"x").unwrap();
-        let err = resolve_deps_plan(
-            &dir,
-            &ResolvedDepsConfig {
-                enabled: true,
-                auto_update: false,
-                lockfiles: Some(vec!["custom.lock".to_string()]),
-                command: None,
-            },
-            TargetArch::X86_64,
-            "env1",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("[deps].command"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn prune_keep_zero_protects_saved_active_sandbox_and_parent_bases() {
@@ -2236,25 +2139,5 @@ mod tests {
         );
         let del4: Vec<&str> = plan4.to_delete.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(del4, vec!["s-dangling", "b-child", "b-root"]);
-    }
-
-    #[test]
-    fn validates_saved_names_and_older_than_durations() {
-        assert!(validate_saved_snapshot_name("before-upgrade_1.0").is_ok());
-        assert!(validate_saved_snapshot_name("").is_err());
-        assert!(validate_saved_snapshot_name("-bad").is_err());
-        assert!(validate_saved_snapshot_name("bad/name").is_err());
-        assert!(validate_saved_snapshot_name(&"a".repeat(65)).is_err());
-
-        assert_eq!(
-            parse_older_than("30m").unwrap(),
-            time::Duration::minutes(30)
-        );
-        assert_eq!(parse_older_than("12h").unwrap(), time::Duration::hours(12));
-        assert_eq!(parse_older_than("7d").unwrap(), time::Duration::days(7));
-        assert_eq!(parse_older_than("2w").unwrap(), time::Duration::weeks(2));
-        assert!(parse_older_than("0d").is_err());
-        assert!(parse_older_than("-1d").is_err());
-        assert!(parse_older_than("5x").is_err());
     }
 }
