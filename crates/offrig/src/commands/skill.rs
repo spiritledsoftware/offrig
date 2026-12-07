@@ -604,3 +604,34 @@ fn write_file_atomic_0644(dest: &Path, bytes: &[u8]) -> Result<(), OffrigError> 
         OffrigError::Io(err)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_skill_matches_workspace_skills_offrig_byte_for_byte() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_skill = manifest_dir
+            .join("..")
+            .join("..")
+            .join("skills")
+            .join("offrig");
+        if !workspace_skill.exists() {
+            // Packaged crates.io tarball outside monorepo.
+            return;
+        }
+        for f in BUNDLED_SKILL_FILES {
+            let live = fs::read_to_string(workspace_skill.join(f.path)).unwrap_or_else(|e| {
+                panic!("missing canonical skills/offrig/{}: {e}", f.path);
+            });
+            assert_eq!(
+                f.content, live,
+                "crates/offrig/assets/skills/offrig/{} drifted from skills/offrig/{}",
+                f.path, f.path
+            );
+            assert_eq!(blake3::hash(live.as_bytes()).to_hex().as_str(), f.blake3);
+        }
+        assert_eq!(SKILL_BUNDLE_DIGEST.len(), 64);
+    }
+}

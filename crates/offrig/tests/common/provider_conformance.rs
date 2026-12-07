@@ -125,7 +125,7 @@ fn derived_hash64(run_tag: &str, label: &str) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Canonical typed entrypoint enforcing the shared [`Provider`] contract across all concrete
+/// Canonical typed entrypoint enforcing the shared [`Provider`] contract across hosted
 /// implementations.
 ///
 /// Tracks every created Sandbox and Snapshot and performs unconditional reverse-order cleanup

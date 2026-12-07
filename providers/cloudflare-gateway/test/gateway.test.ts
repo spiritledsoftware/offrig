@@ -960,6 +960,40 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     expect(bootRec.state).toBe("stopped");
     expect(bootRec.last_stop_warning).toBeNull();
   });
+
+  it("rejects shell-injection fields on POST /supervisor before exec", async () => {
+    const h = createHarness();
+    h.registry.createSandbox({
+      id: "sb-sup-inj",
+      name: "offrig-sup-inj",
+      kind: "sandbox",
+      state: "running",
+      env_hash: "env1",
+      lock_hash: "",
+      worktree_hash: "wt-sup-inj",
+      arch: "x86_64",
+      created_at: new Date().toISOString(),
+      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+      docker_mode: "off",
+      source_snapshot_id: "snap-base",
+    });
+    const entry = h.getOrCreateSandbox("sb-sup-inj");
+    entry.container.running = true;
+
+    const badRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-sup-inj/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idle_minutes: "10; rm -rf /" }),
+      }),
+      h.env,
+    );
+    expect(badRes.status).toBe(400);
+    expect(entry.container.execCalls).toHaveLength(0);
+  });
 });
 
 // ---------------------------------------------------------------------------

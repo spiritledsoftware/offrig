@@ -1,7 +1,7 @@
 //! Offline contract test suite for `ModalProvider`, pure-Rust `tonic 0.14` gRPC control plane,
 //! Task Command Router (TCR) `BoxedStream` transport with 120s idle stdin resume, 3-layer
-//! Named Image + Volume v2 catalog, V2/V1 GPU routing, **Local daemon** 7-slot `credential_tag`
-//! rotation, and `offrig rig add/ls/status/doctor --provider modal` (`#44`, `#39`, `ADR-0018`).
+//! Named Image + Volume v2 catalog, unattended-exit reconciliation, mid-flight rollback, and
+//! shared conformance (`#44`, `#39`, `ADR-0018`).
 //!
 //! Uses an in-process HTTP/2 mock Modal gRPC server (`h2::server::handshake`, zero `tonic`
 //! server/axum dependencies in `Cargo.lock`) plus an HTTP/1.1 mock presigned blob store,

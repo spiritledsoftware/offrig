@@ -1,6 +1,5 @@
-//! Offline contract test suite for `BoatProvider`, 63-char `/saved-snapshots` grammar,
-//! active-hold lease refresh, isolated SSH keypair + per-stream `hostKey` pinning,
-//! **Local daemon** credential handoff & key rotation, and `offrig rig` CLI / `doctor`
+//! Offline contract test suite for `BoatProvider`, active-hold lease refresh,
+//! isolated SSH keypair + per-stream `hostKey` pinning, and shared conformance
 //! (`SPI-1495`, `ADR-0016`).
 //!
 //! Uses a zero-extra-dependency in-process mock `boat.dev` HTTP/1.1 server

@@ -1,4 +1,4 @@
-//! End-to-end loopback HTTP, Local daemon handshake, skill drift, and passive cache
+//! End-to-end loopback HTTP, origin guard, checksum/archive safety, and redirect redaction
 //! integration tests for `offrig update` (`ADR-0022`).
 
 mod common;

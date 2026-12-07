@@ -360,6 +360,36 @@ mod tests {
     use crate::deploy::reap_stale_staging_dirs;
 
     #[test]
+    fn embedded_assets_match_providers_cloudflare_gateway_verbatim_in_workspace() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_gw = manifest_dir
+            .join("..")
+            .join("..")
+            .join("providers")
+            .join("cloudflare-gateway");
+        if !workspace_gw.exists() {
+            // Packaged crates.io tarball outside monorepo.
+            return;
+        }
+        let pairs: &[(&str, &str)] = &[
+            ("src/auth.ts", GATEWAY_AUTH_TS),
+            ("src/index.ts", GATEWAY_INDEX_TS),
+            ("src/registry-do.ts", GATEWAY_REGISTRY_DO_TS),
+            ("src/sandbox-do.ts", GATEWAY_SANDBOX_DO_TS),
+            ("src/types.ts", GATEWAY_TYPES_TS),
+            ("wrangler.jsonc", GATEWAY_WRANGLER_TEMPLATE_JSONC),
+            ("Dockerfile", GATEWAY_DOCKERFILE),
+        ];
+        for (rel, embedded) in pairs {
+            let live = fs::read_to_string(workspace_gw.join(rel)).unwrap();
+            assert_eq!(
+                *embedded, live,
+                "crates/offrig/assets/cloudflare-gateway/{rel} drifted from providers/cloudflare-gateway/{rel}"
+            );
+        }
+    }
+
+    #[test]
     fn staging_dir_enforces_private_modes_scrubs_secrets_and_reaps_dead_pids() {
         let state_dir = std::env::temp_dir().join(format!(
             "offrig-staging-unit-{}-{}",

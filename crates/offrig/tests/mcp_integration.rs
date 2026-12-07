@@ -1085,16 +1085,11 @@ impl WorkerHandler for OomMockWorkerHandler {
 struct StubProvider {
     sandbox: SandboxInfo,
     snap: SnapshotRef,
-    fail_with: Option<String>,
-    oom_mode: bool,
 }
 
 #[async_trait]
 impl Provider for StubProvider {
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(RigCapabilities {
             arch: TargetArch::X86_64,
             runtime_kind: ContainerRuntimeKind::Docker,
@@ -1115,9 +1110,6 @@ impl Provider for StubProvider {
         &self,
         _spec: &BaseSnapshotSpec,
     ) -> Result<Option<SnapshotRef>, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(None)
     }
 
@@ -1125,9 +1117,6 @@ impl Provider for StubProvider {
         &self,
         _spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(self.snap.clone())
     }
 
@@ -1151,9 +1140,6 @@ impl Provider for StubProvider {
     }
 
     async fn create_sandbox(&self, _req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(self.sandbox.clone())
     }
 
@@ -1181,21 +1167,11 @@ impl Provider for StubProvider {
         &self,
         _filter: &SandboxFilter,
     ) -> Result<Vec<SandboxInfo>, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         Ok(vec![self.sandbox.clone()])
     }
 
     async fn open_worker_stream(&self, _id: &SandboxId) -> Result<BoxedStream, ProviderError> {
-        if let Some(ref msg) = self.fail_with {
-            return Err(ProviderError::Transport(msg.clone()));
-        }
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        assert!(
-            self.oom_mode,
-            "StubProvider only serves OomMockWorkerHandler"
-        );
         tokio::spawn(async move {
             let _ = WorkerServer::serve(
                 server_io,
@@ -1208,30 +1184,24 @@ impl Provider for StubProvider {
     }
 }
 
-struct DynamicStubFactory {
-    fail_echoing_daytona_key: bool,
-    provider: Arc<dyn Provider>,
-}
+struct DaytonaKeyEchoErrorFactory;
 
 #[async_trait]
-impl ProviderFactory for DynamicStubFactory {
+impl ProviderFactory for DaytonaKeyEchoErrorFactory {
     async fn provider_for_rig(
         &self,
         _rig: &RigConfig,
         runtime_env: &ProviderRuntimeEnv,
     ) -> Result<Arc<dyn Provider>, OffrigError> {
-        if self.fail_echoing_daytona_key {
-            let raw = runtime_env
-                .daytona_api_key
-                .as_ref()
-                .map(|s| s.expose().to_string())
-                .unwrap_or_default();
-            let b64 = encode_base64_standard(raw.as_bytes());
-            return Err(OffrigError::Provider(ProviderError::Transport(format!(
-                "daytona auth rejected key={raw} b64={b64}"
-            ))));
-        }
-        Ok(Arc::clone(&self.provider))
+        let raw = runtime_env
+            .daytona_api_key
+            .as_ref()
+            .map(|s| s.expose().to_string())
+            .unwrap_or_default();
+        let b64 = encode_base64_standard(raw.as_bytes());
+        Err(OffrigError::Provider(ProviderError::Transport(format!(
+            "daytona auth rejected key={raw} b64={b64}"
+        ))))
     }
 }
 
@@ -1351,10 +1321,8 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
     let (snap, warn_sandbox) =
         make_stub_sandbox("sb-warn-1", "offrig-warn-1", &layout, warn_labels);
     let warn_provider: Arc<dyn Provider> = Arc::new(StubProvider {
-        sandbox: warn_sandbox.clone(),
-        snap: snap.clone(),
-        fail_with: None,
-        oom_mode: true,
+        sandbox: warn_sandbox,
+        snap,
     });
     let mut cfg2 = base_mcp_config(&wt, user_cfg_path.clone(), Arc::clone(&fake), true);
     cfg2.env_overrides = Some(env_map.clone());
@@ -1396,19 +1364,10 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
     // 3. Provider credentials (`DAYTONA_API_KEY` raw + base64) echoed inside `OffrigError` must be
     //    redacted from `error.message` on both `offrig_status` and `offrig_run`, AND `offrig_doctor`
     //    must never leak ambient Provider credentials.
-    let err_provider: Arc<dyn Provider> = Arc::new(StubProvider {
-        sandbox: warn_sandbox,
-        snap,
-        fail_with: Some("unused".to_string()),
-        oom_mode: false,
-    });
     let mut cfg3 = base_mcp_config(&wt, user_cfg_path, fake, true);
     cfg3.default_rig = Some("cloud".to_string());
     cfg3.env_overrides = Some(env_map);
-    cfg3.provider_factory = Arc::new(DynamicStubFactory {
-        fail_echoing_daytona_key: true,
-        provider: err_provider,
-    });
+    cfg3.provider_factory = Arc::new(DaytonaKeyEchoErrorFactory);
 
     let mut c3 = McpTestClient::spawn(cfg3);
     c3.initialize("2025-11-25", false).await;

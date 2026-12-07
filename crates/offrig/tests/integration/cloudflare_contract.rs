@@ -1,6 +1,6 @@
 //! Offline contract test suite for `CloudflareProvider`, `tokio-tungstenite` `BoxedStream`
-//! transport, **Local daemon** 3-secret `credential_tag` rotation, `offrig rig add/status/doctor`,
-//! and sticky `dev.offrig.last_stop_warning` delivery (`SPI-1494`, `ADR-0017`).
+//! transport, sticky `dev.offrig.last_stop_warning` delivery, and shared conformance
+//! (`SPI-1494`, `ADR-0017`).
 //!
 //! Uses an in-process mock **Cloudflare Gateway** (`tokio::net::TcpListener` multiplexing
 //! HTTP/1.1 REST and `tokio-tungstenite` WebSocket upgrades) that bridges WebSocket binary

@@ -1,7 +1,6 @@
 //! Offline contract test suite for `E2bProvider`, `e2b_connect` Connect-RPC streaming,
-//! cold/warm `offrigd` bootstrap over raw HTTP/1.1 `POST /files`, `memory: false` one-to-many
-//! Snapshots, `Provider::tracks_disk_resources` drift detection, **Local daemon** `credential_tag`
-//! rotation, and `offrig rig add/ls/rm/status/doctor --provider e2b` (`ADR-0019`, #43, #39).
+//! cold/warm `offrigd` bootstrap over raw HTTP/1.1 `POST /files`, pause/resume 409 recovery,
+//! single-flight 401 refresh, and shared conformance (`ADR-0019`, #43, #39).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

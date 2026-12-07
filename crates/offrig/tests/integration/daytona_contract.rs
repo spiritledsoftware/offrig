@@ -1,5 +1,5 @@
 //! Offline contract test suite for `DaytonaProvider`, `SecretResolver`, inline Dockerfile
-//! composition, **Local daemon** credential handoff & key rotation, and `offrig rig` CLI
+//! composition, **Local daemon** credential handoff & key rotation, and shared conformance
 //! (`SPI-1474`, `ADR-0013`).
 //!
 //! Uses a zero-extra-dependency in-process mock Daytona HTTP/1.1 server (`tokio::net::TcpListener`)

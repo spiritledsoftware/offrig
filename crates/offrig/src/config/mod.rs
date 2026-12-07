@@ -4958,6 +4958,31 @@ mod tests {
         let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
         assert!(err.to_string().contains("offrig.toml:2:"), "err={err}");
 
+        // Checked-in [update] and [telemetry] rejected (user-global only).
+        for snippet in [
+            "[update]\nnotify = false\n",
+            "[telemetry]\nenabled = false\n",
+        ] {
+            fs::write(repo.join("offrig.toml"), snippet).unwrap();
+            let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+            assert!(err.to_string().contains("offrig.toml:1:"), "err={err}");
+        }
+
+        // offrig.local.toml also rejects [update] and [telemetry].
+        fs::write(repo.join("offrig.toml"), "").unwrap();
+        for snippet in [
+            "[update]\nnotify = false\n",
+            "[telemetry]\nenabled = false\n",
+        ] {
+            fs::write(repo.join("offrig.local.toml"), snippet).unwrap();
+            let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+            assert!(
+                err.to_string().contains("offrig.local.toml:1:"),
+                "err={err}"
+            );
+        }
+        let _ = fs::remove_file(repo.join("offrig.local.toml"));
+
         // Escaping sync.include rejected BEFORE `!` cancellation.
         fs::write(
             repo.join("offrig.toml"),

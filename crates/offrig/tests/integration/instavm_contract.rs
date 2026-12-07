@@ -1,9 +1,7 @@
 //! Offline contract test suite for `InstaVmProvider`, memory+disk Snapshot trust boundary
 //! (`ADR-0005` / `ADR-0014` / `ADR-0024`), isolated ed25519 SSH `exec` Worker streams,
-//! `resume` `vm_id` rotation & cross-process self-healing, `snapshot_volume_transition`,
-//! `429`/`403` handling, `disk_mib` drift, `docker = "dind"`, `rig add`/`status`/`doctor`,
-//! `credential_tag` rotation, and the 4-step day-one parallel-fork acceptance flow driving
-//! a real host `offrigd worker` over `yamux`.
+//! `resume` `vm_id` rotation & cross-process self-healing, shared conformance, and the
+//! 4-step day-one parallel-fork acceptance flow driving a real host `offrigd worker` over `yamux`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

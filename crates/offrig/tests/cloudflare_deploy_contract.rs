@@ -292,17 +292,6 @@ async fn spawn_mock_dest_registry(
     Arc<Mutex<MockDestRegistryState>>,
     tokio::task::JoinHandle<()>,
 ) {
-    spawn_mock_dest_registry_with_limits(min_chunk_bytes, None).await
-}
-
-async fn spawn_mock_dest_registry_with_limits(
-    min_chunk_bytes: usize,
-    max_chunk_bytes: Option<usize>,
-) -> (
-    String,
-    Arc<Mutex<MockDestRegistryState>>,
-    tokio::task::JoinHandle<()>,
-) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://127.0.0.1:{}", addr.port());
@@ -356,14 +345,10 @@ async fn spawn_mock_dest_registry_with_limits(
                         .insert(uid.clone(), MockUploadSession::default());
                     let loc = format!("{path}{uid}");
                     let min_str = min_chunk_bytes.to_string();
-                    let max_str = max_chunk_bytes.map(|m| m.to_string());
-                    let mut resp_headers = vec![
+                    let resp_headers = vec![
                         ("Location", loc.as_str()),
                         ("oci-chunk-min-length", min_str.as_str()),
                     ];
-                    if let Some(ref max_val) = max_str {
-                        resp_headers.push(("oci-chunk-max-length", max_val.as_str()));
-                    }
                     write_http_response(&mut stream, 202, &resp_headers, b"").await;
                     return;
                 }
@@ -372,14 +357,13 @@ async fn spawn_mock_dest_registry_with_limits(
                     let uid = path.rsplit('/').next().unwrap().to_string();
                     // Enforce Cloudflare R2 multipart upload invariants:
                     // every non-final PATCH must equal the established part size `P`
-                    // (`min_chunk_bytes <= P <= max_chunk_bytes`), and the final PATCH must
+                    // (`min_chunk_bytes <= P`), and the final PATCH must
                     // satisfy `1 <= len <= P` with no further PATCHes after a short final chunk.
                     let range_err = {
                         let mut g = state.lock().unwrap();
                         let len = body.len();
                         let session = g.uploads.entry(uid).or_default();
                         let invalid = len == 0
-                            || max_chunk_bytes.is_some_and(|max| len > max)
                             || session.saw_short_final_chunk
                             || match session.first_chunk_len {
                                 Some(part_size) => {
