@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/spiritledsoftware/offrig/compare/v0.10.0...v0.10.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sprites:** bypass Rust cargo wrapper collision and document fm2_ tokens ([#111](https://github.com/spiritledsoftware/offrig/issues/111)) ([7456f21](https://github.com/spiritledsoftware/offrig/commit/7456f21de3a4800a164bc18d81bbd1ae590582ad))
+
 ## [0.10.0](https://github.com/spiritledsoftware/offrig/compare/v0.9.0...v0.10.0) (2026-12-06)
 
 
