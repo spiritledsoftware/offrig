@@ -92,8 +92,59 @@ const SPRITE_WORKER_PATH: &str = "/usr/local/bin/offrigd";
 const SPRITE_WORKER_STAGING_PATH: &str = "/usr/local/bin/.offrigd.new";
 const SPRITE_UPLOAD_TMP_PATH: &str = "/tmp/offrigd.upload";
 const SPRITE_ENV_SH_PATH: &str = "/usr/local/lib/offrig/env.sh";
+const SPRITE_ENV_SH_MARKER: &str = "# offrig-sprite-env-v2";
 const SPRITE_UID_GID: &str = "1001:1001";
 const SPRITE_TASK_NAME: &str = "offrig-active";
+
+/// Persisted Sprite runtime environment sourced by login shells (`/etc/profile.d/offrig.sh`)
+/// and non-interactive worker streams (`try_open_warm_stream`).
+///
+/// Fly Sprites preinstalls Rust under `/.sprite/languages/rust/{cargo/bin,rustup}` and exposes
+/// wrappers in `/.sprite/bin/{cargo,rustc,rustdoc,rustfmt,rustup}` that execute
+/// `"$CARGO_HOME/bin/$(basename "$0")"`. Setting `CARGO_HOME=/var/cache/offrig/cargo` without
+/// putting `/.sprite/languages/rust/cargo/bin` ahead of `/.sprite/bin` (and defaulting
+/// `RUSTUP_HOME` to `/.sprite/languages/rust/rustup`) breaks those wrappers with exit 127.
+const SPRITE_ENV_SH: &str = "\
+# offrig-sprite-env-v2
+export OFFRIG_IN_SANDBOX=1
+export CARGO_HOME=/var/cache/offrig/cargo
+export NPM_CONFIG_CACHE=/var/cache/offrig/npm
+export PNPM_HOME=/var/cache/offrig/pnpm
+export UV_CACHE_DIR=/var/cache/offrig/uv
+export PIP_CACHE_DIR=/var/cache/offrig/pip
+export GOMODCACHE=/var/cache/offrig/go/pkg/mod
+export MISE_DATA_DIR=/var/cache/offrig/mise
+export MISE_TRUSTED_CONFIG_PATHS=/workspace
+if [ -z \"${RUSTUP_HOME:-}\" ] && [ -d /.sprite/languages/rust/rustup ]; then
+  export RUSTUP_HOME=/.sprite/languages/rust/rustup
+fi
+if [ -d /.sprite/languages/rust/cargo/bin ]; then
+  case \":${PATH:-}:\" in
+    *\":/.sprite/languages/rust/cargo/bin:\"*\":/.sprite/bin:\"*) ;;
+    *\":/.sprite/bin:\"*) PATH=\"/.sprite/languages/rust/cargo/bin${PATH:+:$PATH}\" ;;
+    *\":/.sprite/languages/rust/cargo/bin:\"*) ;;
+    *) PATH=\"/.sprite/languages/rust/cargo/bin${PATH:+:$PATH}\" ;;
+  esac
+fi
+case \":${PATH:-}:\" in
+  *\":/var/cache/offrig/cargo/bin:\"*) ;;
+  *) PATH=\"/var/cache/offrig/cargo/bin${PATH:+:$PATH}\" ;;
+esac
+export PATH=\"/var/cache/offrig/mise/shims:${HOME:-/home/sprite}/.local/bin${PATH:+:$PATH}\"
+";
+
+fn sprite_base_bootstrap_preamble() -> String {
+    format!(
+        "set -eu\n\
+         sudo mkdir -p /workspace /var/cache/offrig /var/lib/offrig /run/offrig /usr/local/lib/offrig\n\
+         sudo chown {SPRITE_UID_GID} /workspace /var/cache/offrig /var/lib/offrig\n\
+         cat <<'OFFRIG_ENV_EOF' | sudo tee {SPRITE_ENV_SH_PATH} >/dev/null\n\
+         {SPRITE_ENV_SH}\
+         OFFRIG_ENV_EOF\n\
+         sudo chmod 0644 {SPRITE_ENV_SH_PATH}\n\
+         sudo ln -sf {SPRITE_ENV_SH_PATH} /etc/profile.d/offrig.sh\n"
+    )
+}
 
 const LBL_MANAGED: &str = "offrig:managed";
 const LBL_KIND: &str = "offrig:kind";
@@ -529,12 +580,7 @@ impl SpritesProvider {
             .unwrap_or_default();
 
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            let flyv1_hint = if self.config.token.expose().trim_start().starts_with("FlyV1") {
-                " (detected a Fly.io `FlyV1` macaroon; Fly Sprites requires a Sprites API token \
-                 `<org>/<id>/<secret>` from https://sprites.dev/account or `sprite auth`)"
-            } else {
-                ""
-            };
+            let flyv1_hint = sprites_flyv1_hint(self.config.token.expose());
             return ProviderError::DaemonUnreachable(format!(
                 "Fly Sprites authentication failed on {op} (HTTP {}): {redacted_msg}{flyv1_hint}; \
                  check `{}` (`SPRITES_TOKEN` or `[rigs.{}].token`){req_suffix}",
@@ -1340,8 +1386,10 @@ impl SpritesProvider {
         let bootstrap = format!(
             "if [ -x {SPRITE_WORKER_PATH} ] && \
              [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" = {} ] && \
+             [ -f {SPRITE_ENV_SH_PATH} ] && \
+             grep -qxF {} {SPRITE_ENV_SH_PATH} 2>/dev/null && \
              {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} >/dev/null 2>&1; then \
-               [ -f {SPRITE_ENV_SH_PATH} ] && . {SPRITE_ENV_SH_PATH}; \
+               . {SPRITE_ENV_SH_PATH}; \
                printf 'OFFRIG_STREAM_GO\\n' >&2; \
                exec {SPRITE_WORKER_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig; \
              else \
@@ -1349,6 +1397,7 @@ impl SpritesProvider {
                exit 42; \
              fi",
             shell_quote(fingerprint),
+            shell_quote(SPRITE_ENV_SH_MARKER),
         );
 
         let ws = self
@@ -1557,22 +1606,21 @@ impl SpritesProvider {
         let dind_timeout = self.limits.dind.as_secs();
         // Atomic same-directory rename (`install` -> `mv -f`) and restart supervisor whenever
         // the installed `offrigd` binary changed OR `probe-supervisor` is not ready.
+        let preamble = sprite_base_bootstrap_preamble();
         let setup_cmd = format!(
-            "set -eu; \
-             sudo mkdir -p /workspace /var/cache/offrig /var/lib/offrig /run/offrig; \
-             sudo chown {SPRITE_UID_GID} /workspace /var/cache/offrig /var/lib/offrig; \
-             UPGRADED=0; \
-             if [ ! -x {SPRITE_WORKER_PATH} ] || [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" != {} ]; then \
-               sudo install -m 0755 {SPRITE_UPLOAD_TMP_PATH} {SPRITE_WORKER_STAGING_PATH}; \
-               sudo mv -f {SPRITE_WORKER_STAGING_PATH} {SPRITE_WORKER_PATH}; \
-               UPGRADED=1; \
-             fi; \
-             rm -f {SPRITE_UPLOAD_TMP_PATH}; \
-             if [ \"$UPGRADED\" = \"1\" ] || ! {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} >/dev/null 2>&1; then \
-               sudo pkill -x offrigd 2>/dev/null || true; \
-               sudo rm -f {SPRITE_SUPERVISOR_SOCKET}; \
-               sudo setsid {SPRITE_WORKER_PATH} supervisor --background{dind_flag} --socket-user {SPRITE_UID_GID} </dev/null >/tmp/offrig-supervisor.log 2>&1 & \
-               {SPRITE_WORKER_PATH} wait-ready --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --timeout-secs {dind_timeout}; \
+            "{preamble}\
+             UPGRADED=0\n\
+             if [ ! -x {SPRITE_WORKER_PATH} ] || [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" != {} ]; then\n\
+               sudo install -m 0755 {SPRITE_UPLOAD_TMP_PATH} {SPRITE_WORKER_STAGING_PATH}\n\
+               sudo mv -f {SPRITE_WORKER_STAGING_PATH} {SPRITE_WORKER_PATH}\n\
+               UPGRADED=1\n\
+             fi\n\
+             rm -f {SPRITE_UPLOAD_TMP_PATH}\n\
+             if [ \"$UPGRADED\" = \"1\" ] || ! {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} >/dev/null 2>&1; then\n\
+               sudo pkill -x offrigd 2>/dev/null || true\n\
+               sudo rm -f {SPRITE_SUPERVISOR_SOCKET}\n\
+               sudo setsid {SPRITE_WORKER_PATH} supervisor --background{dind_flag} --socket-user {SPRITE_UID_GID} </dev/null >/tmp/offrig-supervisor.log 2>&1 &\n\
+               {SPRITE_WORKER_PATH} wait-ready --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --timeout-secs {dind_timeout}\n\
              fi",
             shell_quote(fingerprint),
         );
@@ -1628,25 +1676,7 @@ impl SpritesProvider {
             }
         }
 
-        let mut script = format!(
-            "set -eu\n\
-             sudo mkdir -p /workspace /var/cache/offrig /var/lib/offrig /run/offrig /usr/local/lib/offrig\n\
-             sudo chown {SPRITE_UID_GID} /workspace /var/cache/offrig /var/lib/offrig\n\
-             cat <<'OFFRIG_ENV_EOF' | sudo tee {SPRITE_ENV_SH_PATH} >/dev/null\n\
-             export OFFRIG_IN_SANDBOX=1\n\
-             export CARGO_HOME=/var/cache/offrig/cargo\n\
-             export NPM_CONFIG_CACHE=/var/cache/offrig/npm\n\
-             export PNPM_HOME=/var/cache/offrig/pnpm\n\
-             export UV_CACHE_DIR=/var/cache/offrig/uv\n\
-             export PIP_CACHE_DIR=/var/cache/offrig/pip\n\
-             export GOMODCACHE=/var/cache/offrig/go/pkg/mod\n\
-             export MISE_DATA_DIR=/var/cache/offrig/mise\n\
-             export MISE_TRUSTED_CONFIG_PATHS=/workspace\n\
-             export PATH=\"/var/cache/offrig/mise/shims:$HOME/.local/bin:$PATH\"\n\
-             OFFRIG_ENV_EOF\n\
-             sudo chmod 0644 {SPRITE_ENV_SH_PATH}\n\
-             sudo ln -sf {SPRITE_ENV_SH_PATH} /etc/profile.d/offrig.sh\n"
-        );
+        let mut script = sprite_base_bootstrap_preamble();
 
         let effective_docker = recipe.map(|r| r.docker_mode).unwrap_or(req.docker_mode);
         if effective_docker == DockerMode::Dind {
@@ -2789,6 +2819,16 @@ fn parse_ws_text_error(txt: &str) -> Option<String> {
     None
 }
 
+fn sprites_flyv1_hint(token: &str) -> &'static str {
+    if token.trim_start().starts_with("FlyV1") {
+        " (detected a Fly.io `FlyV1` macaroon; Fly Sprites requires a Sprites API token \
+         (`fm2_...` without any `FlyV1 ` prefix, or legacy `<org>/<id>/<secret>`) from \
+         https://sprites.dev/account or `sprite auth`)"
+    } else {
+        ""
+    }
+}
+
 fn map_ws_connect_error(
     config: &SpritesProviderConfig,
     sprite_name: &str,
@@ -2800,8 +2840,9 @@ fn map_ws_connect_error(
             return ProviderError::SandboxNotFound(sprite_name.to_string());
         }
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let flyv1_hint = sprites_flyv1_hint(config.token.expose());
             return ProviderError::DaemonUnreachable(format!(
-                "Fly Sprites WebSocket authentication failed (HTTP {}); check `{}` (`SPRITES_TOKEN` or `[rigs.{}].token`)",
+                "Fly Sprites WebSocket authentication failed (HTTP {}){flyv1_hint}; check `{}` (`SPRITES_TOKEN` or `[rigs.{}].token`)",
                 status.as_u16(),
                 config.token_descriptor,
                 config.rig_name

@@ -13,10 +13,10 @@ The `sprites` **Provider** runs **Sandboxes** inside hardware-isolated Firecrack
 
 ## Add a Fly Sprites Rig
 
-Create a Sprites API token (`<org>/<id>/<secret>`) at [sprites.dev/account](https://sprites.dev/account) (note: Fly.io `FlyV1` macaroons cannot be passed directly to `api.sprites.dev`):
+Create a Sprites API token at [sprites.dev/account](https://sprites.dev/account) or via `sprite auth`. Tokens use either the current `fm2_...` format (without any `FlyV1 ` prefix) or the legacy `<org>/<id>/<secret>` (`org-slug/org-id/token-id/token-value`) format. General Fly.io `FlyV1` macaroons (including `FlyV1 fm2_...`) are rejected with HTTP 401 by `api.sprites.dev`:
 
 ```bash
-export SPRITES_TOKEN="my-org/..."
+export SPRITES_TOKEN="fm2_..." # or legacy "<org>/<id>/<secret>"
 
 offrig rig add sprites --provider sprites \
   --token-env SPRITES_TOKEN \

@@ -1422,6 +1422,348 @@ async fn daemon_pool_refresh_active_leases_active_run_guard_invalidation_and_fai
     let _ = std::fs::remove_dir_all(&wt_dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn provisioned_env_sh_bypasses_sprite_cargo_wrapper_and_preserves_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let srv = MockSpritesServer::start("tok-12345").await;
+    let tmp = tempfile_dir("sprites-env-sh");
+    let fake_worker = tmp.join("offrigd");
+    std::fs::write(&fake_worker, b"\x7fELFfake-worker-binary-bytes").unwrap();
+
+    let prov = SpritesProvider::new(SpritesProviderConfig {
+        rig_name: "sprites-test".into(),
+        api_url: srv.base_url.clone(),
+        token: SecretValue::new("tok-12345".into()),
+        token_descriptor: "env:SPRITES_TOKEN".into(),
+        worker_bin: Some(fake_worker),
+        lease_initial_delay_override: None,
+        lease_refresh_override: None,
+        idle_session_ttl_override: None,
+    })
+    .unwrap();
+    let base_ref = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "1122334455667788".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: String::new(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&sample_create_req(
+            base_ref,
+            SandboxKind::Sandbox,
+            "666666666666",
+        ))
+        .await
+        .unwrap();
+
+    let extract_env_sh = |script: &str| -> String {
+        let start_marker =
+            "cat <<'OFFRIG_ENV_EOF' | sudo tee /usr/local/lib/offrig/env.sh >/dev/null\n";
+        let start = script
+            .find(start_marker)
+            .expect("env.sh heredoc start marker missing")
+            + start_marker.len();
+        let end = script[start..]
+            .find("\nOFFRIG_ENV_EOF\n")
+            .expect("env.sh heredoc end marker missing");
+        script[start..start + end].to_string()
+    };
+
+    let provision_script = srv
+        .state
+        .lock()
+        .unwrap()
+        .exec_commands
+        .iter()
+        .find(|(_, cmd)| cmd.contains("/usr/local/lib/offrig/env.sh"))
+        .map(|(_, cmd)| cmd.clone())
+        .expect("create_sandbox must write /usr/local/lib/offrig/env.sh");
+    let env_sh = extract_env_sh(&provision_script);
+    let marker = env_sh
+        .lines()
+        .next()
+        .expect("env.sh must start with a version marker line");
+    assert!(
+        marker.starts_with("# offrig-sprite-env-v"),
+        "expected env.sh version marker, got `{marker}`"
+    );
+
+    // Cold worker setup also installs the exact same `env.sh` and the warm-stream probe gates on
+    // its version marker so pre-fix warm Sprites heal automatically on next connection.
+    srv.state.lock().unwrap().exec_commands.clear();
+    let _stream = prov.open_worker_stream(&sb.id).await.unwrap();
+    {
+        let st = srv.state.lock().unwrap();
+        let warm_cmd = st
+            .exec_commands
+            .iter()
+            .find(|(_, cmd)| cmd.contains("OFFRIG_STREAM_GO"))
+            .map(|(_, cmd)| cmd.as_str())
+            .expect("open_worker_stream must invoke warm probe");
+        assert!(
+            warm_cmd.contains(marker),
+            "warm stream gate must verify env.sh version marker `{marker}`"
+        );
+        let cold_setup_cmd = st
+            .exec_commands
+            .iter()
+            .find(|(_, cmd)| cmd.contains("/tmp/offrigd.upload"))
+            .map(|(_, cmd)| cmd.as_str())
+            .expect("cold open_worker_stream must run supervisor/worker setup");
+        assert_eq!(
+            extract_env_sh(cold_setup_cmd),
+            env_sh,
+            "cold worker setup must install the exact same env.sh as create_sandbox"
+        );
+    }
+
+    // Simulate Fly Sprites' real filesystem layout in a temp directory:
+    // - `<root>/.sprite/bin/cargo`: the stock wrapper that fails when CARGO_HOME=/var/cache/offrig/cargo
+    // - `<root>/.sprite/languages/rust/cargo/bin/cargo`: the real preinstalled binary
+    // - `<root>/.sprite/languages/rust/rustup`: the preinstalled rustup home
+    let sprite_root = tmp.join("sprite");
+    let sprite_bin = sprite_root.join("bin");
+    let rust_cargo_bin = sprite_root.join("languages/rust/cargo/bin");
+    let rust_rustup = sprite_root.join("languages/rust/rustup");
+    let home_dir = tmp.join("home");
+    std::fs::create_dir_all(&sprite_bin).unwrap();
+    std::fs::create_dir_all(&rust_cargo_bin).unwrap();
+    std::fs::create_dir_all(&rust_rustup).unwrap();
+    std::fs::create_dir_all(home_dir.join(".local/bin")).unwrap();
+
+    let failing_wrapper = sprite_bin.join("cargo");
+    std::fs::write(
+        &failing_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             export RUSTUP_HOME=\"${{RUSTUP_HOME:-{}}}\"\n\
+             export CARGO_HOME=\"${{CARGO_HOME:-{}}}\"\n\
+             exec \"$CARGO_HOME/bin/$(basename \"$0\")\" \"$@\"\n",
+            rust_rustup.display(),
+            sprite_root.join("languages/rust/cargo").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&failing_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let real_cargo = rust_cargo_bin.join("cargo");
+    std::fs::write(
+        &real_cargo,
+        "#!/bin/sh\nprintf 'real-cargo|%s|%s\\n' \"${CARGO_HOME:-}\" \"${RUSTUP_HOME:-}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&real_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let localized_env_sh = env_sh.replace("/.sprite", &sprite_root.display().to_string());
+    let env_sh_path = tmp.join("env.sh");
+    std::fs::write(&env_sh_path, &localized_env_sh).unwrap();
+
+    let run_sh = |script: &str, path: &str, extra_env: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-eu", "-c", script])
+            .env_clear()
+            .env("HOME", &home_dir)
+            .env("PATH", path);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "shell snippet failed (exit={:?}, stderr={})",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let initial_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        home_dir.join(".local/bin").display(),
+        sprite_bin.display()
+    );
+
+    // 1. Default Sprite invocation: `cargo` hits preinstalled toolchain, NOT the failing wrapper,
+    //    preserves `CARGO_HOME=/var/cache/offrig/cargo`, and defaults `RUSTUP_HOME`.
+    let default_out = run_sh(
+        &format!(". '{}' && cargo", env_sh_path.display()),
+        &initial_path,
+        &[],
+    );
+    assert_eq!(
+        default_out,
+        format!(
+            "real-cargo|/var/cache/offrig/cargo|{}",
+            rust_rustup.display()
+        )
+    );
+
+    // 2. Explicit `RUSTUP_HOME` is preserved rather than overwritten.
+    let custom_out = run_sh(
+        &format!(
+            ". '{}' && printf '%s\\n' \"$RUSTUP_HOME\"",
+            env_sh_path.display()
+        ),
+        &initial_path,
+        &[("RUSTUP_HOME", "/custom/rustup")],
+    );
+    assert_eq!(custom_out, "/custom/rustup");
+
+    // 3. PATH precedence and idempotency across repeated sourcing:
+    //    mise shims > $HOME/.local/bin > /var/cache/offrig/cargo/bin > /.sprite/languages/rust/cargo/bin > /.sprite/bin.
+    let final_path = run_sh(
+        &format!(
+            ". '{p}' && . '{p}' && printf '%s\\n' \"$PATH\"",
+            p = env_sh_path.display()
+        ),
+        &initial_path,
+        &[],
+    );
+    let entries: Vec<&str> = final_path.split(':').collect();
+    let idx = |needle: &str| {
+        entries
+            .iter()
+            .position(|e| *e == needle)
+            .unwrap_or_else(|| panic!("expected `{needle}` in PATH `{final_path}`"))
+    };
+    let mise_idx = idx("/var/cache/offrig/mise/shims");
+    let local_bin_str = home_dir.join(".local/bin").display().to_string();
+    let local_idx = idx(&local_bin_str);
+    let cargo_cache_bin_idx = idx("/var/cache/offrig/cargo/bin");
+    let rust_bin_str = rust_cargo_bin.display().to_string();
+    let rust_bin_idx = idx(&rust_bin_str);
+    let sprite_bin_str = sprite_bin.display().to_string();
+    let sprite_bin_idx = idx(&sprite_bin_str);
+    assert!(mise_idx < local_idx);
+    assert!(local_idx < cargo_cache_bin_idx);
+    assert!(cargo_cache_bin_idx < rust_bin_idx);
+    assert!(rust_bin_idx < sprite_bin_idx);
+    assert_eq!(
+        entries.iter().filter(|e| **e == rust_bin_str).count(),
+        1,
+        "preinstalled rust bin must not be duplicated on repeated sourcing"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| **e == "/var/cache/offrig/cargo/bin")
+            .count(),
+        1,
+        "/var/cache/offrig/cargo/bin must not be duplicated on repeated sourcing"
+    );
+
+    // 4. Inverted incoming PATH (`/.sprite/bin` ahead of `/.sprite/languages/rust/cargo/bin`)
+    //    is repaired so preinstalled `cargo` still wins over the wrapper, and stays idempotent.
+    let inverted_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        sprite_bin.display(),
+        rust_cargo_bin.display()
+    );
+    let inverted_out = run_sh(
+        &format!(". '{p}' && . '{p}' && cargo", p = env_sh_path.display()),
+        &inverted_path,
+        &[],
+    );
+    assert_eq!(
+        inverted_out,
+        format!(
+            "real-cargo|/var/cache/offrig/cargo|{}",
+            rust_rustup.display()
+        )
+    );
+
+    // 5. When `/.sprite/languages/rust` is absent, `RUSTUP_HOME` stays unset and no phantom dir is added.
+    let missing_root = tmp.join("no-sprite");
+    let missing_env_sh = env_sh.replace("/.sprite", &missing_root.display().to_string());
+    let missing_env_sh_path = tmp.join("env-missing.sh");
+    std::fs::write(&missing_env_sh_path, &missing_env_sh).unwrap();
+    let missing_stdout = run_sh(
+        &format!(
+            ". '{}' && printf '%s|%s\\n' \"${{RUSTUP_HOME:-UNSET}}\" \"$PATH\"",
+            missing_env_sh_path.display()
+        ),
+        "/usr/bin:/bin",
+        &[],
+    );
+    let (rustup_val, missing_path) = missing_stdout.split_once('|').unwrap();
+    assert_eq!(rustup_val, "UNSET");
+    assert!(!missing_path.contains("languages/rust/cargo/bin"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn auth_errors_guide_flyv1_to_fm2_and_legacy_tokens_without_leaking_secrets() {
+    let assert_flyv1_hint_without_leak = |err: ProviderError, secret_fragment: &str| {
+        assert!(matches!(err, ProviderError::DaemonUnreachable(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("FlyV1"), "expected FlyV1 hint in `{msg}`");
+        assert!(msg.contains("fm2_"), "expected fm2_ format hint in `{msg}`");
+        assert!(
+            msg.contains("<org>/<id>/<secret>"),
+            "expected legacy token format hint in `{msg}`"
+        );
+        assert!(
+            msg.contains("https://sprites.dev/account"),
+            "expected account URL in `{msg}`"
+        );
+        assert!(
+            !msg.contains(secret_fragment),
+            "error message must never leak token secret: `{msg}`"
+        );
+    };
+
+    let valid_fm2 = "fm2_valid_sprites_token_secret_98765";
+    let srv = MockSpritesServer::start(valid_fm2).await;
+
+    // 1. Valid `fm2_...` token authenticates cleanly.
+    let ok_prov = srv.provider(valid_fm2);
+    ok_prov
+        .probe()
+        .await
+        .expect("valid fm2_ token must pass probe");
+
+    // 2. Fly.io `FlyV1 fm2_...` macaroon gets a 401 hint naming both `fm2_...` and legacy
+    //    `<org>/<id>/<secret>` formats while never leaking the token secret.
+    let secret_fragment = "fm2_macaroon_secret_should_not_leak";
+    let flyv1_prov = srv.provider(&format!("FlyV1 {secret_fragment}"));
+    let err = flyv1_prov.probe().await.unwrap_err();
+    assert_flyv1_hint_without_leak(err, secret_fragment);
+
+    // 3. Invalid plain `fm2_...` token gets a clean 401 error WITHOUT the false-positive FlyV1 hint.
+    let bad_fm2 = "fm2_revoked_secret_should_not_leak";
+    let bad_prov = srv.provider(bad_fm2);
+    let bad_err = bad_prov.probe().await.unwrap_err();
+    assert!(matches!(bad_err, ProviderError::DaemonUnreachable(_)));
+    let bad_msg = bad_err.to_string();
+    assert!(
+        !bad_msg.contains("FlyV1"),
+        "plain fm2_ token must not trigger FlyV1 macaroon hint: `{bad_msg}`"
+    );
+    assert!(
+        !bad_msg.contains(bad_fm2),
+        "error message must never leak token secret: `{bad_msg}`"
+    );
+
+    // 4. WebSocket 401 with `FlyV1` macaroon also surfaces the updated hint without leaking secrets.
+    let ws_err = flyv1_prov
+        .refresh_lease(&offrig::provider::SandboxId("offrig-sb-dummy".into()))
+        .await
+        .unwrap_err();
+    assert_flyv1_hint_without_leak(ws_err, secret_fragment);
+}
+
 fn tempfile_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "offrig-{prefix}-{}-{}",
