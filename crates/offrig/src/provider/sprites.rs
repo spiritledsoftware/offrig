@@ -92,6 +92,7 @@ const SPRITE_WORKER_PATH: &str = "/usr/local/bin/offrigd";
 const SPRITE_WORKER_STAGING_PATH: &str = "/usr/local/bin/.offrigd.new";
 const SPRITE_UPLOAD_TMP_PATH: &str = "/tmp/offrigd.upload";
 const SPRITE_ENV_SH_PATH: &str = "/usr/local/lib/offrig/env.sh";
+const SPRITE_ENV_SH_MARKER: &str = "# offrig-sprite-env-v2";
 const SPRITE_UID_GID: &str = "1001:1001";
 const SPRITE_TASK_NAME: &str = "offrig-active";
 
@@ -104,6 +105,7 @@ const SPRITE_TASK_NAME: &str = "offrig-active";
 /// putting `/.sprite/languages/rust/cargo/bin` ahead of `/.sprite/bin` (and defaulting
 /// `RUSTUP_HOME` to `/.sprite/languages/rust/rustup`) breaks those wrappers with exit 127.
 const SPRITE_ENV_SH: &str = "\
+# offrig-sprite-env-v2
 export OFFRIG_IN_SANDBOX=1
 export CARGO_HOME=/var/cache/offrig/cargo
 export NPM_CONFIG_CACHE=/var/cache/offrig/npm
@@ -118,6 +120,8 @@ if [ -z \"${RUSTUP_HOME:-}\" ] && [ -d /.sprite/languages/rust/rustup ]; then
 fi
 if [ -d /.sprite/languages/rust/cargo/bin ]; then
   case \":${PATH:-}:\" in
+    *\":/.sprite/languages/rust/cargo/bin:\"*\":/.sprite/bin:\"*) ;;
+    *\":/.sprite/bin:\"*) PATH=\"/.sprite/languages/rust/cargo/bin${PATH:+:$PATH}\" ;;
     *\":/.sprite/languages/rust/cargo/bin:\"*) ;;
     *) PATH=\"/.sprite/languages/rust/cargo/bin${PATH:+:$PATH}\" ;;
   esac
@@ -129,9 +133,12 @@ esac
 export PATH=\"/var/cache/offrig/mise/shims:${HOME:-/home/sprite}/.local/bin${PATH:+:$PATH}\"
 ";
 
-fn sprite_env_sh_install_snippet() -> String {
+fn sprite_base_bootstrap_preamble() -> String {
     format!(
-        "cat <<'OFFRIG_ENV_EOF' | sudo tee {SPRITE_ENV_SH_PATH} >/dev/null\n\
+        "set -eu\n\
+         sudo mkdir -p /workspace /var/cache/offrig /var/lib/offrig /run/offrig /usr/local/lib/offrig\n\
+         sudo chown {SPRITE_UID_GID} /workspace /var/cache/offrig /var/lib/offrig\n\
+         cat <<'OFFRIG_ENV_EOF' | sudo tee {SPRITE_ENV_SH_PATH} >/dev/null\n\
          {SPRITE_ENV_SH}\
          OFFRIG_ENV_EOF\n\
          sudo chmod 0644 {SPRITE_ENV_SH_PATH}\n\
@@ -1379,8 +1386,10 @@ impl SpritesProvider {
         let bootstrap = format!(
             "if [ -x {SPRITE_WORKER_PATH} ] && \
              [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" = {} ] && \
+             [ -f {SPRITE_ENV_SH_PATH} ] && \
+             grep -qxF {} {SPRITE_ENV_SH_PATH} 2>/dev/null && \
              {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} >/dev/null 2>&1; then \
-               [ -f {SPRITE_ENV_SH_PATH} ] && . {SPRITE_ENV_SH_PATH}; \
+               . {SPRITE_ENV_SH_PATH}; \
                printf 'OFFRIG_STREAM_GO\\n' >&2; \
                exec {SPRITE_WORKER_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig; \
              else \
@@ -1388,6 +1397,7 @@ impl SpritesProvider {
                exit 42; \
              fi",
             shell_quote(fingerprint),
+            shell_quote(SPRITE_ENV_SH_MARKER),
         );
 
         let ws = self
@@ -1596,12 +1606,9 @@ impl SpritesProvider {
         let dind_timeout = self.limits.dind.as_secs();
         // Atomic same-directory rename (`install` -> `mv -f`) and restart supervisor whenever
         // the installed `offrigd` binary changed OR `probe-supervisor` is not ready.
-        let env_sh_install = sprite_env_sh_install_snippet();
+        let preamble = sprite_base_bootstrap_preamble();
         let setup_cmd = format!(
-            "set -eu\n\
-             sudo mkdir -p /workspace /var/cache/offrig /var/lib/offrig /run/offrig /usr/local/lib/offrig\n\
-             sudo chown {SPRITE_UID_GID} /workspace /var/cache/offrig /var/lib/offrig\n\
-             {env_sh_install}\
+            "{preamble}\
              UPGRADED=0\n\
              if [ ! -x {SPRITE_WORKER_PATH} ] || [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" != {} ]; then\n\
                sudo install -m 0755 {SPRITE_UPLOAD_TMP_PATH} {SPRITE_WORKER_STAGING_PATH}\n\
@@ -1669,13 +1676,7 @@ impl SpritesProvider {
             }
         }
 
-        let env_sh_install = sprite_env_sh_install_snippet();
-        let mut script = format!(
-            "set -eu\n\
-             sudo mkdir -p /workspace /var/cache/offrig /var/lib/offrig /run/offrig /usr/local/lib/offrig\n\
-             sudo chown {SPRITE_UID_GID} /workspace /var/cache/offrig /var/lib/offrig\n\
-             {env_sh_install}"
-        );
+        let mut script = sprite_base_bootstrap_preamble();
 
         let effective_docker = recipe.map(|r| r.docker_mode).unwrap_or(req.docker_mode);
         if effective_docker == DockerMode::Dind {
