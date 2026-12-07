@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bollard::query_parameters::InspectImageOptions;
 use offrig::cli::{
     JsonMode, RigAddArgs, RigCommand, RigProviderArg, RunArgs, SandboxCommand, SnapBuildTarget,
     SnapCommand,
@@ -437,7 +438,7 @@ memory_mib = 256
             .await
             .map_err(|e| e.to_string())?;
         let inspected_deps = docker
-            .inspect_image(&deps_snaps[0].tag)
+            .inspect_image(&deps_snaps[0].tag, None::<InspectImageOptions>)
             .await
             .map_err(|e| e.to_string())?;
         let cmd_joined = inspected_deps
@@ -924,7 +925,10 @@ async fn docker_host_mode_non_root_compose_env_and_snapshot_hygiene_m4a() {
         .await
         .unwrap();
     let img_inspect = docker
-        .inspect_image(&format!("offrig/saved:{saved_name}"))
+        .inspect_image(
+            &format!("offrig/saved:{saved_name}"),
+            None::<InspectImageOptions>,
+        )
         .await;
 
     // Cleanup Sandbox and Saved Snapshot before asserting.
