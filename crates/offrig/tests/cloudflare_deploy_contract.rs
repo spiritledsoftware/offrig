@@ -1,6 +1,6 @@
 //! Deterministic offline contract tests for **SPI-1498** (`offrig rig deploy|upgrade|rotate-token|destroy`,
-//! pure-Rust `OciMirror`, `ProcessWranglerRunner`, `rotate-token` edge settlement, resumable `destroy`,
-//! and managed `rig status`/`doctor`/`rm`).
+//! pure-Rust `OciMirror`, `ProcessWranglerRunner`, `rotate-token` edge settlement, WAL crash recovery,
+//! and resumable `destroy`).
 
 use std::collections::HashMap;
 use std::fs;

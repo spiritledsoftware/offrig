@@ -4958,28 +4958,40 @@ mod tests {
         let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
         assert!(err.to_string().contains("offrig.toml:2:"), "err={err}");
 
-        // Checked-in [update] and [telemetry] rejected (user-global only).
-        for snippet in [
-            "[update]\nnotify = false\n",
-            "[telemetry]\nenabled = false\n",
-        ] {
-            fs::write(repo.join("offrig.toml"), snippet).unwrap();
-            let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
-            assert!(err.to_string().contains("offrig.toml:1:"), "err={err}");
-        }
+        // Checked-in [git] rejected (prevents untrusted repos from authorizing host git creds).
+        fs::write(
+            repo.join("offrig.toml"),
+            "[git]\ncredential_hosts = [\"github.com\"]\n",
+        )
+        .unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        assert!(err.to_string().contains("offrig.toml:1:"), "err={err}");
 
-        // offrig.local.toml also rejects [update] and [telemetry].
-        fs::write(repo.join("offrig.toml"), "").unwrap();
-        for snippet in [
-            "[update]\nnotify = false\n",
-            "[telemetry]\nenabled = false\n",
-        ] {
-            fs::write(repo.join("offrig.local.toml"), snippet).unwrap();
-            let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
-            assert!(
-                err.to_string().contains("offrig.local.toml:1:"),
-                "err={err}"
-            );
+        // CLI `--secret` accepts names only and never echoes inline secret values.
+        let secret_err = validate_cli_secret_name("NPM_TOKEN=ghp_super_secret_999").unwrap_err();
+        assert!(
+            !secret_err.to_string().contains("ghp_super_secret_999"),
+            "secret_err={secret_err}"
+        );
+        assert!(validate_cli_secret_name("NPM_TOKEN").is_ok());
+
+        // [update] and [telemetry] are user-global only (rejected in both repo and local TOML).
+        for (filename, reset_repo) in [("offrig.toml", false), ("offrig.local.toml", true)] {
+            if reset_repo {
+                fs::write(repo.join("offrig.toml"), "").unwrap();
+            }
+            for snippet in [
+                "[update]\nnotify = false\n",
+                "[telemetry]\nenabled = false\n",
+            ] {
+                fs::write(repo.join(filename), snippet).unwrap();
+                let err =
+                    ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("{filename}:1:")),
+                    "err={err}"
+                );
+            }
         }
         let _ = fs::remove_file(repo.join("offrig.local.toml"));
 

@@ -1,6 +1,4 @@
 //! M5 end-to-end & integration tests (`SPI-1475`, `ADR-0005`, `ADR-0006`, `ADR-0014`):
-//! - Local-only `[secrets.*]` layering, `[git].credential_hosts`, memory-guard & Hold-cap config,
-//!   `--secret` validation, env/secret collision rejection, single-pass resolution, zero-leak redaction
 //! - Pre-snapshot `SecretScan` blocking `offrig snap save` (live + stopped wake/re-stop) and
 //!   Layer-1 **Deps Snapshot** builds (no bypass), plus `--allow-secrets` override
 //! - Bidirectional `0x04` ephemeral git credentials (`--no-daemon` and `DaemonGitCredentialBridge`),
