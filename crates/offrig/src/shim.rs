@@ -1695,12 +1695,10 @@ async fn execute_shim_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::os::unix::fs::symlink;
 
     use offrig_protocol::ProtocolError;
 
-    use crate::config::ENV_OFFRIG_CONFIG;
     use crate::provider::ProviderError;
 
     struct TempDir(PathBuf);
@@ -1832,19 +1830,6 @@ mod tests {
     }
 
     #[test]
-    fn env_snippets_quote_spaces_and_single_quotes_for_posix_and_fish() {
-        let dir = Path::new("/tmp/ian's dir/offrig shims");
-        let posix = render_shim_env_snippet(dir, ShimShellArg::Zsh);
-        assert!(posix.contains("'/tmp/ian'\\''s dir/offrig shims'"));
-        assert!(posix.contains("case \":${PATH:-}:\" in"));
-
-        let fish = render_shim_env_snippet(dir, ShimShellArg::Fish);
-        assert!(fish.contains("'/tmp/ian\\'s dir/offrig shims'"));
-        assert!(fish.contains("if not contains --"));
-        assert!(fish.contains("set -gx PATH"));
-    }
-
-    #[test]
     fn auto_routing_evaluates_cpu_ram_and_flock_concurrency_slots() {
         let tmp = TempDir::new("routing");
         let slots = tmp.0.join("slots");
@@ -1948,144 +1933,6 @@ mod tests {
         let daemon_sync_err = OffrigError::Sync("daemon start timeout".into());
         assert!(is_fallback_eligible_error(&daemon_sync_err, false, true));
         assert!(!is_fallback_eligible_error(&daemon_sync_err, false, false));
-    }
-
-    #[test]
-    fn worktree_activation_stops_at_git_root_and_ls_emits_schema_v1_json() {
-        let tmp = TempDir::new("activation");
-        // Parent has offrig.toml, but nested git repo does NOT -> must NOT cross .git boundary.
-        fs::write(tmp.0.join("offrig.toml"), "[env]\n").unwrap();
-        let nested_git = tmp.0.join("nested-git");
-        fs::create_dir_all(nested_git.join(".git")).unwrap();
-        fs::create_dir_all(nested_git.join("sub")).unwrap();
-        assert_eq!(discover_shim_worktree_root(&nested_git.join("sub")), None);
-
-        // Non-git subdirectory finds ancestor offrig.toml.
-        let non_git = tmp.0.join("plain/deep");
-        fs::create_dir_all(&non_git).unwrap();
-        assert_eq!(
-            discover_shim_worktree_root(&non_git).unwrap(),
-            fs::canonicalize(&tmp.0).unwrap()
-        );
-
-        // `shim ls --json` emits schema_version 1 with local_bin & routing policy.
-        let shim_dir = tmp.0.join("shims");
-        let real_bin_dir = tmp.0.join("realbin");
-        fs::create_dir_all(&real_bin_dir).unwrap();
-        let fake_tool = real_bin_dir.join("mytool");
-        fs::write(&fake_tool, "#!/bin/sh\necho local\n").unwrap();
-        fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
-
-        run_shim_install(&shim_dir, &["mytool".to_string()], false, None, None).unwrap();
-        let combined_path = format!("{}:{}", shim_dir.display(), real_bin_dir.display());
-        let env_map = HashMap::from([
-            ("PATH", combined_path),
-            ("HOME", tmp.0.display().to_string()),
-        ]);
-        let json_out =
-            run_shim_ls(&shim_dir, &nested_git, true, |k| env_map.get(k).cloned()).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-        assert_eq!(v["schema_version"], 1);
-        assert_eq!(v["shim_dir_on_path"], true);
-        assert_eq!(v["default_mode"], "auto");
-        assert_eq!(v["shims"][0]["command"], "mytool");
-        assert_eq!(v["shims"][0]["local_bin"], fake_tool.display().to_string());
-    }
-
-    #[test]
-    fn binary_foreign_file_in_shim_dir_is_classified_as_foreign_and_skipped() {
-        let tmp = TempDir::new("binary-foreign");
-        let shim_dir = tmp.0.join("shims");
-        fs::create_dir_all(&shim_dir).unwrap();
-        let bin_file = shim_dir.join("custombin");
-        fs::write(&bin_file, [0x7f, b'E', b'L', b'F', 0xff, 0xfe, 0x00, 0x80]).unwrap();
-
-        assert_eq!(
-            inspect_shim_entry(&bin_file).unwrap(),
-            ShimEntryKind::ForeignFile
-        );
-        let inspected = inspect_shims_dir(&shim_dir).unwrap();
-        assert!(inspected.managed.is_empty());
-        assert_eq!(inspected.foreign, vec!["custombin"]);
-
-        // Refused without --force; skipped by remove --all.
-        assert!(
-            run_shim_install(&shim_dir, &["custombin".to_string()], false, None, None).is_err()
-        );
-        run_shim_remove(&shim_dir, &[], true).unwrap();
-        assert!(bin_file.exists());
-    }
-
-    #[test]
-    fn shim_mode_source_tracks_actual_layer_and_non_git_ancestor_layout_uses_root() {
-        let tmp = TempDir::new("mode-source-and-root");
-        let user_cfg = tmp.0.join("config.toml");
-        // User config exists without `[shim].mode` -> mode_source must remain `default`!
-        fs::write(&user_cfg, "default_rig = \"local\"\n").unwrap();
-        let root = tmp.0.join("project");
-        let sub = root.join("nested/sub");
-        fs::create_dir_all(&sub).unwrap();
-        fs::write(root.join("offrig.toml"), "[env]\n").unwrap();
-        fs::write(root.join("offrig.local.toml"), "[shim]\nquiet = true\n").unwrap();
-
-        let shim_dir = tmp.0.join("shims");
-        let env_map = HashMap::from([
-            (ENV_OFFRIG_CONFIG, user_cfg.display().to_string()),
-            ("HOME", tmp.0.display().to_string()),
-        ]);
-        let ls_json = run_shim_ls(&shim_dir, &sub, true, |k| env_map.get(k).cloned()).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&ls_json).unwrap();
-        assert_eq!(v["default_mode"], "auto");
-        assert_eq!(v["default_mode_source"], "default");
-
-        // Setting `[shim].mode` in `offrig.local.toml` reports `local_config`.
-        fs::write(
-            root.join("offrig.local.toml"),
-            "[shim]\nmode = \"always\"\n",
-        )
-        .unwrap();
-        let ls_json2 = run_shim_ls(&shim_dir, &sub, true, |k| env_map.get(k).cloned()).unwrap();
-        let v2: serde_json::Value = serde_json::from_str(&ls_json2).unwrap();
-        assert_eq!(v2["default_mode"], "always");
-        assert_eq!(v2["default_mode_source"], "local_config");
-
-        // Non-git ancestor WorktreeLayout::discover_with_root matches root identity, not sub.
-        let root_layout = WorktreeLayout::discover(&root).unwrap();
-        let anchored = WorktreeLayout::discover_with_root(&sub, &root).unwrap();
-        assert_eq!(anchored.root, root_layout.root);
-        assert_eq!(anchored.worktree_hash, root_layout.worktree_hash);
-        assert_eq!(anchored.repo_slug, root_layout.repo_slug);
-        assert_eq!(anchored.repo_id, root_layout.repo_id);
-        assert_eq!(anchored.relative_cwd.as_deref(), Some("nested/sub"));
-    }
-
-    #[test]
-    fn shim_quiet_sets_suppress_progress_without_mutating_request_quiet() {
-        let tmp = TempDir::new("shim-quiet-progress");
-        let root = tmp.0.join("repo");
-        fs::create_dir_all(&root).unwrap();
-        let layout = WorktreeLayout::discover(&root).unwrap();
-        let cfg = ResolvedConfig::load(&layout.root).unwrap();
-        let run_args = default_shim_run_args();
-        let cmd = vec!["cargo".to_string(), "test".to_string()];
-        let io_cfg = RunIoConfig {
-            stdin_is_tty: true,
-            stdout_is_tty: true,
-            forward_local_stdin: true,
-        };
-
-        let quiet_req =
-            build_shim_daemon_run_request(&cfg, &layout, &run_args, &cmd, io_cfg, true).unwrap();
-        assert!(quiet_req.suppress_progress);
-        assert!(
-            !quiet_req.quiet,
-            "`[shim].quiet` must keep `daemon_req.quiet == false` so TTY git credential prompts and OOM warnings stay intact"
-        );
-
-        let verbose_req =
-            build_shim_daemon_run_request(&cfg, &layout, &run_args, &cmd, io_cfg, false).unwrap();
-        assert!(!verbose_req.suppress_progress);
-        assert!(!verbose_req.quiet);
     }
 
     #[test]

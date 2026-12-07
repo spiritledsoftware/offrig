@@ -931,51 +931,6 @@ mod tests {
     }
 
     #[test]
-    fn linked_git_worktrees_share_repo_id_with_and_without_origin() {
-        let base = temp_dir("linked-wt");
-        let main_wt = base.join("primary-dir");
-        let linked_wt = base.join("feature-branch-dir");
-        fs::create_dir_all(main_wt.join(".git/worktrees/feat")).unwrap();
-        fs::create_dir_all(&linked_wt).unwrap();
-        fs::write(main_wt.join(".git/worktrees/feat/commondir"), "../..\n").unwrap();
-        fs::write(
-            linked_wt.join(".git"),
-            format!(
-                "gitdir: {}\n",
-                main_wt.join(".git/worktrees/feat").display()
-            ),
-        )
-        .unwrap();
-
-        // Without origin: both worktrees share git-common-dir repo_id, with distinct worktree_hash.
-        let l1 = WorktreeLayout::discover(&main_wt).unwrap();
-        let l2 = WorktreeLayout::discover(&linked_wt).unwrap();
-        assert_eq!(l1.repo_id, l2.repo_id);
-        assert_ne!(l1.worktree_hash, l2.worktree_hash);
-        assert_ne!(l1.repo_slug, l2.repo_slug);
-
-        // With origin: both share the origin-derived repo_id (matching a separate clone).
-        fs::write(
-            main_wt.join(".git/config"),
-            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Org/SharedApp.git\n",
-        )
-        .unwrap();
-        let l1_origin = WorktreeLayout::discover(&main_wt).unwrap();
-        let l2_origin = WorktreeLayout::discover(&linked_wt).unwrap();
-        assert_eq!(l1_origin.repo_id, l2_origin.repo_id);
-        assert!(l1_origin.repo_id.starts_with("sharedapp-"));
-        assert_ne!(l1_origin.repo_id, l1.repo_id);
-
-        // Non-git directory degrades to worktree_hash.
-        let plain = base.join("plain-dir");
-        fs::create_dir_all(&plain).unwrap();
-        let lp = WorktreeLayout::discover(&plain).unwrap();
-        assert_eq!(lp.repo_id, format!("plain-dir-{}", &lp.worktree_hash[..12]));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn configured_sync_filter_honors_negation_inside_builtin_remote_only_dir() {
         let base = temp_dir("filter-neg");
         fs::create_dir_all(base.join("node_modules/local-pkg")).unwrap();

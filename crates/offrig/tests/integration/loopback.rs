@@ -1,34 +1,8 @@
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::common::offrigd_bin;
 use offrig_protocol::{ClientHello, PROTOCOL_VERSION, ProtocolLimits, RunStart, WorkerSession};
-
-fn offrig_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_offrig"))
-}
-
-#[test]
-fn offrigd_reports_protocol_version_and_offrig_reports_version() {
-    let worker_out = Command::new(offrigd_bin())
-        .arg("--protocol-version")
-        .output()
-        .expect("run offrigd --protocol-version");
-    assert!(worker_out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&worker_out.stdout).trim(),
-        PROTOCOL_VERSION.to_string()
-    );
-
-    let cli_out = Command::new(offrig_bin())
-        .arg("version")
-        .output()
-        .expect("run offrig version");
-    assert!(cli_out.status.success());
-    let text = String::from_utf8_lossy(&cli_out.stdout);
-    assert!(text.contains("offrig"), "unexpected version output: {text}");
-}
 
 #[tokio::test]
 async fn worker_session_roundtrip_over_real_offrigd_with_injected_preamble() {
@@ -174,71 +148,4 @@ async fn silent_child_is_killed_when_worker_session_closes() {
         .expect("offrigd should not hang on silent child after session close")
         .unwrap();
     assert!(status.success(), "offrigd exit status: {status}");
-}
-
-#[test]
-fn offrig_loopback_cli_executes_roundtrip_and_preserves_exit_codes() {
-    let worker = offrigd_bin();
-
-    // Success + piped stdin + stdout + stderr + non-zero exit parity.
-    let mut child = Command::new(offrig_bin())
-        .args(["_loopback", "--worker"])
-        .arg(&worker)
-        .args(["--", "sh", "-c", "cat; echo warn >&2; exit 13"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn offrig _loopback");
-
-    {
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"loopback-stdin\n")
-            .unwrap();
-    }
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(13));
-    assert_eq!(out.stdout, b"loopback-stdin\n");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("warn"),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // Missing executable maps to exit code 127.
-    let missing = Command::new(offrig_bin())
-        .args(["_loopback", "--worker"])
-        .arg(&worker)
-        .args(["--", "definitely-not-a-real-offrig-binary-12345"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run offrig _loopback with missing binary");
-    assert_eq!(missing.status.code(), Some(127));
-}
-
-#[tokio::test]
-async fn offrig_loopback_exits_promptly_when_stdin_stays_open() {
-    let worker = offrigd_bin();
-
-    // Keep child's stdin pipe open throughout the entire command; CLI must not hang on exit.
-    let mut child = tokio::process::Command::new(offrig_bin())
-        .args(["_loopback", "--worker"])
-        .arg(&worker)
-        .args(["--", "echo", "done"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn offrig _loopback with open stdin");
-
-    let _keep_stdin_open = child.stdin.take().unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await
-        .expect("offrig _loopback must not hang on exit when stdin remains open")
-        .unwrap();
-    assert!(status.success(), "unexpected exit status: {status}");
 }

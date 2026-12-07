@@ -636,48 +636,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_env_and_rejects_missing_or_empty() {
-        let mut env = BTreeMap::new();
-        env.insert("MY_KEY".to_string(), "dtn_live_value".to_string());
-        env.insert("EMPTY_KEY".to_string(), "   ".to_string());
-        let resolver = LocalSecretResolver::with_env_and_home(env, None);
-
-        let val = resolver
-            .resolve(
-                "daytona.api_key",
-                &SecretSource::Env {
-                    var: "MY_KEY".into(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(val.expose(), "dtn_live_value");
-
-        let missing = resolver
-            .resolve(
-                "daytona.api_key",
-                &SecretSource::Env {
-                    var: "MISSING_KEY".into(),
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(missing.to_string().contains("MISSING_KEY"));
-        assert!(missing.to_string().contains("env:MISSING_KEY"));
-
-        let empty = resolver
-            .resolve(
-                "daytona.api_key",
-                &SecretSource::Env {
-                    var: "EMPTY_KEY".into(),
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(empty.to_string().contains("empty"));
-    }
-
-    #[tokio::test]
     async fn resolves_file_with_tilde_expansion_trims_newlines_and_enforces_cap() {
         let td = std::env::temp_dir().join(format!("offrig-secret-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&td);

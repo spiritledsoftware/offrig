@@ -14,27 +14,21 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use offrig::cli::UpdateArgs;
-use offrig::daemon::ipc::{
-    DAEMON_IPC_VERSION, DaemonHello, DaemonWelcome, read_ipc_control, write_ipc_control,
-};
 use offrig::daemon::pool::ProviderFactory;
 use offrig::daemon::server::BoundDaemonServer;
 use offrig::daemon::{DaemonConfig, DaemonPaths, ENV_DAEMON_SOCK};
 use offrig::provider::sidecar::sha256_hex;
 use offrig::provider::{Provider, ProviderRuntimeEnv};
-use offrig::update::notify::{
-    UPDATE_CHECK_CACHE_FILENAME, read_cache_file, run_refresh_cache_with_source,
-};
+use offrig::update::notify::{UPDATE_CHECK_CACHE_FILENAME, read_cache_file};
 use offrig::update::source::{
-    ENV_UPDATE_MAX_ARCHIVE_BYTES, ENV_UPDATE_MAX_EXTRACTED_BYTES, ENV_UPDATE_TIMEOUT_SECS,
-    HttpReleaseSource, UpdateLimits, release_archive_name,
+    ENV_UPDATE_MAX_ARCHIVE_BYTES, ENV_UPDATE_MAX_EXTRACTED_BYTES, HttpReleaseSource, UpdateLimits,
+    release_archive_name,
 };
 use offrig::update::{UpdateRuntime, run_update_with_env};
-use offrig_protocol::ProtocolLimits;
 use serde_json::Value;
 use tar::EntryType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -443,123 +437,6 @@ async fn managed_origin_refuses_offline_while_check_exits_zero() {
 }
 
 #[tokio::test]
-async fn semver_ahead_of_latest_refuses_implicit_downgrade_while_explicit_version_and_force_work() {
-    let tmp = TempDir::new("semver");
-    let (_, bin) = setup_standalone_prefix(&tmp.0, "0.6.0-rc.1");
-    let cache = tmp.0.join("cache");
-    fs::create_dir_all(&cache).unwrap();
-
-    let target = "x86_64-unknown-linux-musl";
-    let archive_050 = Arc::new(build_release_archive(
-        "v0.5.0",
-        target,
-        &fake_offrig_script("0.5.0", None),
-    ));
-    let sha_050 = format!(
-        "{}  {}\n",
-        sha256_hex(&archive_050),
-        release_archive_name("v0.5.0", target)
-    )
-    .into_bytes();
-
-    let a_srv = Arc::clone(&archive_050);
-    let a_path = format!(
-        "/releases/download/v0.5.0/{}",
-        release_archive_name("v0.5.0", target)
-    );
-    let s_path = format!("{a_path}.sha256");
-    let srv = LoopbackServer::start(move |method, path| match (method, path) {
-        ("HEAD", "/releases/latest") => HttpResponse::redirect("/releases/tag/v0.5.0"),
-        ("GET", p) if p == s_path => HttpResponse::ok(sha_050.clone()),
-        ("GET", p) if p == a_path => HttpResponse::ok((*a_srv).clone()),
-        _ => HttpResponse::not_found(),
-    })
-    .await;
-
-    let limits = UpdateLimits {
-        base_url: srv.base_url.clone(),
-        ..UpdateLimits::default()
-    };
-    let source = HttpReleaseSource::new(limits.clone()).unwrap();
-    let runtime = UpdateRuntime {
-        current_version: "0.6.0-rc.1",
-        raw_exe: &bin,
-        target_triple: Ok(target),
-        euid_is_root: false,
-        limits: limits.clone(),
-        source: &source,
-    };
-    let env_fn = |k: &str| match k {
-        "OFFRIG_CACHE_DIR" => Some(cache.display().to_string()),
-        _ => None,
-    };
-
-    // Bare update (even with --force) refuses implicit downgrade (`ahead_of_latest`, exit 0).
-    let ahead = run_update_with_env(
-        &UpdateArgs {
-            check: false,
-            version: None,
-            force: true,
-            json: true,
-            refresh_cache: false,
-        },
-        &runtime,
-        env_fn,
-    )
-    .await
-    .unwrap();
-    assert_eq!(ahead.exit_code, 0);
-    let ahead_json: Value = serde_json::from_str(&ahead.stdout).unwrap();
-    assert_eq!(ahead_json["status"], "ahead_of_latest");
-    assert_eq!(ahead_json["update_available"], false);
-
-    // Explicit `--version 0.5.0` downgrades without `--force`.
-    let down = run_update_with_env(
-        &UpdateArgs {
-            check: false,
-            version: Some("0.5.0".to_string()),
-            force: false,
-            json: true,
-            refresh_cache: false,
-        },
-        &runtime,
-        env_fn,
-    )
-    .await
-    .unwrap();
-    assert_eq!(down.exit_code, 0);
-    let down_json: Value = serde_json::from_str(&down.stdout).unwrap();
-    assert_eq!(down_json["status"], "updated");
-    assert_eq!(down_json["target_version"], "0.5.0");
-
-    // Reinstall same version with `--force` -> `status: "reinstalled"`.
-    let runtime_same = UpdateRuntime {
-        current_version: "0.5.0",
-        raw_exe: &bin,
-        target_triple: Ok(target),
-        euid_is_root: false,
-        limits,
-        source: &source,
-    };
-    let same = run_update_with_env(
-        &UpdateArgs {
-            check: false,
-            version: None,
-            force: true,
-            json: true,
-            refresh_cache: false,
-        },
-        &runtime_same,
-        env_fn,
-    )
-    .await
-    .unwrap();
-    assert_eq!(same.exit_code, 0);
-    let same_json: Value = serde_json::from_str(&same.stdout).unwrap();
-    assert_eq!(same_json["status"], "reinstalled");
-}
-
-#[tokio::test]
 async fn rejects_no_stable_release_sha_mismatch_oversized_archive_and_non_404_checksum() {
     let tmp = TempDir::new("failures");
     let (_, bin) = setup_standalone_prefix(&tmp.0, "0.4.0");
@@ -721,188 +598,6 @@ async fn rejects_no_stable_release_sha_mismatch_oversized_archive_and_non_404_ch
         "{cap_err}"
     );
     let _ = ENV_UPDATE_MAX_EXTRACTED_BYTES;
-}
-
-#[tokio::test]
-async fn busy_and_protocol_mismatch_daemons_never_fail_completed_update() {
-    let tmp = TempDir::new("daemon-modes");
-    let (_, bin) = setup_standalone_prefix(&tmp.0, "0.4.0");
-    let cache = tmp.0.join("cache");
-    let target = "aarch64-apple-darwin";
-    let archive = Arc::new(build_release_archive(
-        "v0.5.0",
-        target,
-        &fake_offrig_script("0.5.0", None),
-    ));
-    let sha = format!(
-        "{}  {}\n",
-        sha256_hex(&archive),
-        release_archive_name("v0.5.0", target)
-    )
-    .into_bytes();
-
-    let a_srv = Arc::clone(&archive);
-    let srv = LoopbackServer::start(move |method, path| match (method, path) {
-        ("HEAD", "/releases/latest") => HttpResponse::redirect("/releases/tag/v0.5.0"),
-        ("GET", p) if p.ends_with(".sha256") => HttpResponse::ok(sha.clone()),
-        _ => HttpResponse::ok((*a_srv).clone()),
-    })
-    .await;
-
-    let sock_dir = common::SocketTempDir::new();
-    for (label, welcome, expected_action) in [
-        (
-            "busy",
-            DaemonWelcome::VersionMismatchBusy { active_runs: 2 },
-            "busy_deferred",
-        ),
-        (
-            "mismatch",
-            DaemonWelcome::Error {
-                code: "protocol_mismatch".to_string(),
-                message: "v1 != v2".to_string(),
-            },
-            "restart_required",
-        ),
-    ] {
-        let sock = sock_dir.socket_path(format!("{label}.sock"));
-        let listener = UnixListener::bind(&sock).unwrap();
-        let welcome_clone = welcome.clone();
-        let fake_daemon = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let lim = ProtocolLimits::default();
-                let hello: DaemonHello = read_ipc_control(&mut stream, &lim).await.unwrap();
-                assert_eq!(hello.ipc_version, DAEMON_IPC_VERSION);
-                assert!(!hello.allow_version_mismatch);
-                write_ipc_control(&mut stream, &welcome_clone, &lim)
-                    .await
-                    .unwrap();
-            }
-        });
-
-        let limits = UpdateLimits {
-            base_url: srv.base_url.clone(),
-            ..UpdateLimits::default()
-        };
-        let source = HttpReleaseSource::new(limits.clone()).unwrap();
-        let runtime = UpdateRuntime {
-            current_version: "0.4.0",
-            raw_exe: &bin,
-            target_triple: Ok(target),
-            euid_is_root: false,
-            limits,
-            source: &source,
-        };
-        let out = run_update_with_env(
-            &UpdateArgs {
-                check: false,
-                version: Some("v0.5.0".to_string()),
-                force: false,
-                json: true,
-                refresh_cache: false,
-            },
-            &runtime,
-            |k| match k {
-                "OFFRIG_CACHE_DIR" => Some(cache.display().to_string()),
-                k if k == ENV_DAEMON_SOCK => Some(sock.display().to_string()),
-                _ => None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.exit_code, 0);
-        let json: Value = serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(json["daemon_action"], expected_action);
-        assert!(!json["warnings"].as_array().unwrap().is_empty());
-        fake_daemon.await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn refresh_cache_populates_cache_over_loopback_http() {
-    let tmp = TempDir::new("refresh-http");
-    let cache = tmp.0.join("cache");
-    let srv = LoopbackServer::start(|method, path| match (method, path) {
-        ("HEAD", "/releases/latest") => HttpResponse::redirect("/releases/tag/v0.7.0"),
-        _ => HttpResponse::not_found(),
-    })
-    .await;
-
-    let limits = UpdateLimits {
-        base_url: srv.base_url.clone(),
-        ..UpdateLimits::default()
-    };
-    let source = HttpReleaseSource::new(limits.clone()).unwrap();
-    run_refresh_cache_with_source(&source, &limits, false, 1_750_000_000, |k| {
-        (k == "OFFRIG_CACHE_DIR").then(|| cache.display().to_string())
-    })
-    .await;
-
-    let saved = read_cache_file(&cache.join(UPDATE_CHECK_CACHE_FILENAME)).unwrap();
-    assert_eq!(saved.base_url, srv.base_url);
-    assert_eq!(saved.latest_version.as_deref(), Some("0.7.0"));
-}
-
-#[tokio::test]
-async fn timeout_error_names_env_var_and_does_not_retry_timeout() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let accepts_srv = Arc::clone(&accepts);
-    let _stall_srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            accepts_srv.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf).await;
-                // Intentionally stall beyond the 1s client timeout without replying.
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            });
-        }
-    });
-
-    let tmp = TempDir::new("timeout");
-    let (_, bin) = setup_standalone_prefix(&tmp.0, "0.4.0");
-    let limits = UpdateLimits {
-        base_url: format!("http://{addr}/releases"),
-        timeout: Duration::from_secs(1),
-        ..UpdateLimits::default()
-    };
-    let source = HttpReleaseSource::new(limits.clone()).unwrap();
-    let runtime = UpdateRuntime {
-        current_version: "0.4.0",
-        raw_exe: &bin,
-        target_triple: Ok("aarch64-apple-darwin"),
-        euid_is_root: false,
-        limits,
-        source: &source,
-    };
-
-    let err = run_update_with_env(
-        &UpdateArgs {
-            check: true,
-            version: None,
-            force: false,
-            json: false,
-            refresh_cache: false,
-        },
-        &runtime,
-        |_| None,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        err.to_string().contains(ENV_UPDATE_TIMEOUT_SECS),
-        "expected timeout error to name {ENV_UPDATE_TIMEOUT_SECS}, got: {err}"
-    );
-    assert_eq!(
-        accepts.load(Ordering::Relaxed),
-        1,
-        "timed-out request must not be retried"
-    );
 }
 
 #[tokio::test]

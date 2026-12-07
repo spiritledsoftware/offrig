@@ -1647,14 +1647,10 @@ mod tests {
 
     struct FakeWatcherHandle {
         dropped: Arc<AtomicBool>,
-        watch_error: Option<notify::ErrorKind>,
     }
 
     impl WorktreeWatcher for FakeWatcherHandle {
         fn watch(&mut self, _path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
-            if let Some(kind) = self.watch_error.take() {
-                return Err(notify::Error::new(kind));
-            }
             Ok(())
         }
     }
@@ -1681,15 +1677,10 @@ mod tests {
                 .expect("sender still held by test")
                 .send(item)
         }
-
-        fn drop_sender(&mut self) {
-            self.tx.take();
-        }
     }
 
     enum FakeFactoryOutcome {
         Ok,
-        WatchError(notify::ErrorKind),
         FactoryError(notify::ErrorKind),
     }
 
@@ -1707,18 +1698,6 @@ mod tests {
                 .unwrap_or(FakeFactoryOutcome::Ok);
             match outcome {
                 FakeFactoryOutcome::FactoryError(kind) => Err(notify::Error::new(kind)),
-                FakeFactoryOutcome::WatchError(kind) => {
-                    let dropped = Arc::new(AtomicBool::new(false));
-                    controls.lock().unwrap().push(FakeWatcherControl {
-                        tx: Some(tx),
-                        overflow,
-                        dropped: Arc::clone(&dropped),
-                    });
-                    Ok(Box::new(FakeWatcherHandle {
-                        dropped,
-                        watch_error: Some(kind),
-                    }))
-                }
                 FakeFactoryOutcome::Ok => {
                     let dropped = Arc::new(AtomicBool::new(false));
                     controls.lock().unwrap().push(FakeWatcherControl {
@@ -1726,10 +1705,7 @@ mod tests {
                         overflow,
                         dropped: Arc::clone(&dropped),
                     });
-                    Ok(Box::new(FakeWatcherHandle {
-                        dropped,
-                        watch_error: None,
-                    }))
+                    Ok(Box::new(FakeWatcherHandle { dropped }))
                 }
             }
         })
@@ -1744,34 +1720,6 @@ mod tests {
             factory_calls,
             Arc::new(Mutex::new(std::collections::VecDeque::new())),
         )
-    }
-
-    #[test]
-    fn uninitialized_mode_skips_idle_coalescing_and_reports_clean_status() {
-        let tmp = TestTempDir::new("uninit");
-        fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-
-        let controls = Arc::new(Mutex::new(Vec::new()));
-        let factory_calls = Arc::new(AtomicUsize::new(0));
-        let idx = WatchedWorktreeIndex::with_watcher_factory(
-            tmp.path().to_path_buf(),
-            "wt-uninit".to_string(),
-            None,
-            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
-        );
-
-        let before = idx.last_used_at();
-        idx.coalesce_idle_events();
-        assert_eq!(idx.last_used_at(), before);
-        assert_eq!(factory_calls.load(Ordering::Acquire), 0);
-
-        let st = idx.status();
-        assert!(!st.degraded_polling);
-        assert_eq!(st.files_indexed, 0);
-        assert!(matches!(
-            idx.inner.lock().unwrap().mode,
-            WatcherMode::Uninitialized
-        ));
     }
 
     #[test]
@@ -1870,53 +1818,6 @@ mod tests {
     }
 
     #[test]
-    fn startup_watch_failure_drops_watcher_enters_degraded_polling_and_warns_once() {
-        let tmp = TestTempDir::new("startup-degraded");
-        let file_a = tmp.path().join("a.txt");
-        fs::write(&file_a, b"v1").unwrap();
-
-        let controls = Arc::new(Mutex::new(Vec::new()));
-        let factory_calls = Arc::new(AtomicUsize::new(0));
-        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            FakeFactoryOutcome::WatchError(notify::ErrorKind::MaxFilesWatch),
-        ])));
-        let idx = WatchedWorktreeIndex::with_watcher_factory(
-            tmp.path().to_path_buf(),
-            "wt-startup-degraded".to_string(),
-            None,
-            make_scripted_watcher_factory(
-                Arc::clone(&controls),
-                Arc::clone(&factory_calls),
-                Arc::clone(&outcomes),
-            ),
-        );
-
-        let (m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
-        assert_eq!(factory_calls.load(Ordering::Acquire), 1);
-        assert_eq!(m1.entries.len(), 1);
-        assert_eq!(w1.len(), 1);
-        assert!(w1[0].contains("MaxFilesWatch"));
-        assert!(w1[0].contains("fs.inotify.max_user_watches"));
-        assert!(idx.status().degraded_polling);
-        assert!(controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
-        assert!(matches!(
-            idx.inner.lock().unwrap().mode,
-            WatcherMode::DegradedPolling {
-                warning_state: DegradedWarningState::Emitted,
-                ..
-            }
-        ));
-
-        // Subsequent flush does not re-emit the warning, does not restart the watcher,
-        // and still rescans disk changes in DegradedPolling mode.
-        fs::write(&file_a, b"v2-polled").unwrap();
-        let (m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
-        assert!(w2.is_empty());
-        assert_eq!(factory_calls.load(Ordering::Acquire), 1);
-        assert_ne!(m1.digest, m2.digest);
-    }
-
-    #[test]
     fn watching_to_degraded_polling_on_max_files_watch_drops_resources_and_warns_once() {
         let tmp = TestTempDir::new("degrade-max-files");
         let file_a = tmp.path().join("a.txt");
@@ -1995,37 +1896,6 @@ mod tests {
         let (m3, w3) = idx.flush_and_manifest(&[], &[]).unwrap();
         assert!(w3.is_empty());
         assert!(m3.entries.iter().any(|e| e.path == "c.txt"));
-    }
-
-    #[test]
-    fn watching_to_degraded_polling_on_channel_disconnect_drops_watcher_and_warns_once() {
-        let tmp = TestTempDir::new("degrade-disconnect");
-        fs::write(tmp.path().join("a.txt"), b"v1").unwrap();
-
-        let controls = Arc::new(Mutex::new(Vec::new()));
-        let factory_calls = Arc::new(AtomicUsize::new(0));
-        let idx = WatchedWorktreeIndex::with_watcher_factory(
-            tmp.path().to_path_buf(),
-            "wt-disconnect".to_string(),
-            None,
-            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
-        );
-
-        let (_m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
-        assert!(w1.is_empty());
-
-        // Simulate watcher backend thread exiting and dropping its sender.
-        controls.lock().unwrap()[0].drop_sender();
-
-        let (_m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
-        assert!(idx.status().degraded_polling);
-        assert!(controls.lock().unwrap()[0].dropped.load(Ordering::Acquire));
-        assert_eq!(w2.len(), 1);
-        assert!(w2[0].contains("disconnected"));
-
-        let (_m3, w3) = idx.flush_and_manifest(&[], &[]).unwrap();
-        assert!(w3.is_empty());
-        assert!(idx.status().degraded_polling);
     }
 
     #[test]

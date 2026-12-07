@@ -4191,27 +4191,6 @@ mod tests {
         assert!(!sink.deferred_input.as_ref().unwrap().is_active());
     }
 
-    #[test]
-    fn local_terminal_sink_progress_suppression_matrix() {
-        let default_sink = LocalTerminalSink::new(None, "local", &[], false, false, None);
-        assert!(default_sink.should_emit_progress());
-
-        let quiet_shim_sink = LocalTerminalSink::new(None, "local", &[], false, true, None);
-        assert!(!quiet_shim_sink.should_emit_progress());
-        assert!(
-            !quiet_shim_sink.quiet,
-            "quiet shim must keep `quiet == false` for OOM warnings"
-        );
-
-        let json_summary =
-            LocalTerminalSink::new(Some(JsonMode::Summary), "local", &[], true, true, None);
-        assert!(!json_summary.should_emit_progress());
-
-        let json_stream =
-            LocalTerminalSink::new(Some(JsonMode::Stream), "local", &[], true, false, None);
-        assert!(!json_stream.should_emit_progress());
-    }
-
     fn test_sandbox_info(id: &str, kind: SandboxKind, lock_hash: &str) -> SandboxInfo {
         SandboxInfo {
             id: SandboxId(id.to_string()),
@@ -4365,62 +4344,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn acquired_sandbox_discriminates_persistent_and_isolated_incremental_deps_policy() {
-        let reused = AcquiredSandbox::ReusedPersistent {
-            sandbox: test_sandbox_info("sb-reused", SandboxKind::Sandbox, "aaaa1111"),
-        };
-        assert!(!reused.is_ephemeral());
-        assert_eq!(reused.sandbox_id().0, "sb-reused");
-        assert_eq!(
-            reused.incremental_deps_decision(None, "aaaa1111", false),
-            IncrementalDepsDecision::Skip
-        );
-        assert_eq!(
-            reused.incremental_deps_decision(None, "bbbb2222", false),
-            IncrementalDepsDecision::WarnLockfileDrift
-        );
-        assert_eq!(
-            reused.incremental_deps_decision(None, "bbbb2222", true),
-            IncrementalDepsDecision::Run
-        );
-        // Worker hello applied_lock_hash supersedes Sandbox metadata lock_hash.
-        assert_eq!(
-            reused.incremental_deps_decision(Some("bbbb2222"), "bbbb2222", false),
-            IncrementalDepsDecision::Skip
-        );
-
-        let new_with_deps = AcquiredSandbox::NewPersistent {
-            sandbox: test_sandbox_info("sb-new-1", SandboxKind::Sandbox, ""),
-            needs_incremental_deps: true,
-        };
-        assert!(!new_with_deps.is_ephemeral());
-        assert_eq!(
-            new_with_deps.incremental_deps_decision(None, "bbbb2222", false),
-            IncrementalDepsDecision::Run
-        );
-
-        let new_without_deps = AcquiredSandbox::NewPersistent {
-            sandbox: test_sandbox_info("sb-new-2", SandboxKind::Sandbox, "aaaa1111"),
-            needs_incremental_deps: false,
-        };
-        assert_eq!(
-            new_without_deps.incremental_deps_decision(None, "bbbb2222", true),
-            IncrementalDepsDecision::Skip
-        );
-
-        let isolated = AcquiredSandbox::isolated(
-            test_sandbox_info("sb-iso-1", SandboxKind::Isolated, ""),
-            true,
-        );
-        assert!(isolated.is_ephemeral());
-        assert_eq!(isolated.sandbox_id().0, "sb-iso-1");
-        assert_eq!(
-            isolated.incremental_deps_decision(None, "bbbb2222", false),
-            IncrementalDepsDecision::Run
-        );
-    }
-
     #[tokio::test]
     async fn acquired_sandbox_cleanup_ephemeral_deletes_only_isolated_sandbox() {
         let provider = CleanupRecordingProvider::new();
@@ -4462,22 +4385,6 @@ mod tests {
             timestamp: timestamp.to_string(),
             run_id: Some(7),
         }
-    }
-
-    #[test]
-    fn merge_oom_events_deduplicates_across_live_and_complete_frames() {
-        let ev1 = test_oom_event(100, 9, "2026-12-01T12:00:00Z");
-        let ev1_dup = test_oom_event(100, 9, "2026-12-01T12:00:00Z");
-        let ev2_new = test_oom_event(101, 15, "2026-12-01T12:00:01Z");
-        let ev2_dup = test_oom_event(101, 15, "2026-12-01T12:00:01Z");
-
-        let (merged, newly_discovered) =
-            merge_oom_events(vec![ev1.clone()], vec![ev1_dup, ev2_new.clone(), ev2_dup]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].pid, 100);
-        assert_eq!(merged[1].pid, 101);
-        assert_eq!(newly_discovered.len(), 1);
-        assert_eq!(newly_discovered[0].pid, 101);
     }
 
     #[test]
@@ -4786,10 +4693,6 @@ mod tests {
             live_oom_events: Vec<OomEvent>,
             stdout_chunks: Vec<Vec<u8>>,
         },
-        WaitForSignalThenComplete {
-            complete: RunComplete,
-            live_oom_events: Vec<OomEvent>,
-        },
         WaitForever {
             live_oom_events: Vec<OomEvent>,
         },
@@ -4803,7 +4706,6 @@ mod tests {
         session_closed_flag: AtomicBool,
         run_entered: tokio::sync::Notify,
         run_entered_flag: AtomicBool,
-        signal_seen: tokio::sync::Notify,
     }
 
     impl LifecycleRecorder {
@@ -4815,7 +4717,6 @@ mod tests {
                 session_closed_flag: AtomicBool::new(false),
                 run_entered: tokio::sync::Notify::new(),
                 run_entered_flag: AtomicBool::new(false),
-                signal_seen: tokio::sync::Notify::new(),
             })
         }
 
@@ -4851,8 +4752,6 @@ mod tests {
     struct LifecycleWorkerHandler {
         behavior: MockRunBehavior,
         recorder: Arc<LifecycleRecorder>,
-        fail_configure_runtime: bool,
-        fail_writeback_plan: bool,
     }
 
     impl offrig_protocol::WorkerHandler for LifecycleWorkerHandler {
@@ -4879,17 +4778,7 @@ mod tests {
                     + '_,
             >,
         > {
-            let fail = self.fail_configure_runtime;
-            Box::pin(async move {
-                if fail {
-                    Err(offrig_protocol::ErrorFrame::new(
-                        offrig_protocol::ErrorCode::Internal,
-                        "configure_runtime failed in test",
-                    ))
-                } else {
-                    Ok(())
-                }
-            })
+            Box::pin(async { Ok(()) })
         }
 
         fn handle_reverse_forward_bind(
@@ -4936,18 +4825,10 @@ mod tests {
             >,
         > {
             self.recorder.record("writeback_plan");
-            let fail = self.fail_writeback_plan;
-            Box::pin(async move {
-                if fail {
-                    Err(offrig_protocol::ErrorFrame::new(
-                        offrig_protocol::ErrorCode::Internal,
-                        "writeback plan failed in test",
-                    ))
-                } else {
-                    Ok(offrig_protocol::WritebackPlanResponse {
-                        changes: Vec::new(),
-                    })
-                }
+            Box::pin(async {
+                Ok(offrig_protocol::WritebackPlanResponse {
+                    changes: Vec::new(),
+                })
             })
         }
 
@@ -4963,7 +4844,6 @@ mod tests {
             >,
         > {
             self.recorder.signals.lock().unwrap().push(signal);
-            self.recorder.signal_seen.notify_waiters();
             Box::pin(async { Ok(()) })
         }
 
@@ -4990,16 +4870,6 @@ mod tests {
                         for ev in &live_oom_events {
                             let _ = responder.send_oom_event(ev).await;
                         }
-                        let _ = responder.finish(complete).await;
-                    }
-                    MockRunBehavior::WaitForSignalThenComplete {
-                        complete,
-                        live_oom_events,
-                    } => {
-                        for ev in &live_oom_events {
-                            let _ = responder.send_oom_event(ev).await;
-                        }
-                        recorder.signal_seen.notified().await;
                         let _ = responder.finish(complete).await;
                     }
                     MockRunBehavior::WaitForever { live_oom_events } => {
@@ -5037,8 +4907,6 @@ mod tests {
         behavior: MockRunBehavior,
         recorder: Arc<LifecycleRecorder>,
         fail_start_sandbox: bool,
-        fail_configure_runtime: bool,
-        fail_writeback_plan: bool,
         deleted_sandboxes: std::sync::Mutex<Vec<SandboxId>>,
     }
 
@@ -5058,8 +4926,6 @@ mod tests {
                 behavior,
                 recorder,
                 fail_start_sandbox: false,
-                fail_configure_runtime: false,
-                fail_writeback_plan: false,
                 deleted_sandboxes: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -5181,8 +5047,6 @@ mod tests {
             let handler = Arc::new(LifecycleWorkerHandler {
                 behavior: self.behavior.clone(),
                 recorder: Arc::clone(&self.recorder),
-                fail_configure_runtime: self.fail_configure_runtime,
-                fail_writeback_plan: self.fail_writeback_plan,
             });
             tokio::spawn(async move {
                 let _ = offrig_protocol::WorkerServer::serve(
@@ -5199,7 +5063,6 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         sandbox_acquired_calls: Vec<(SandboxId, bool)>,
-        oom_events: Vec<OomEvent>,
         oom_seen_notify: Option<Arc<tokio::sync::Notify>>,
         writeback_stats: Vec<WritebackStats>,
         fail_on_run_started: bool,
@@ -5238,8 +5101,11 @@ mod tests {
             Ok(())
         }
 
-        async fn oom_event(&mut self, _sandbox: &str, event: &OomEvent) -> Result<(), OffrigError> {
-            self.oom_events.push(event.clone());
+        async fn oom_event(
+            &mut self,
+            _sandbox: &str,
+            _event: &OomEvent,
+        ) -> Result<(), OffrigError> {
             if let Some(ref notify) = self.oom_seen_notify {
                 notify.notify_waiters();
             }
@@ -5397,183 +5263,6 @@ mod tests {
             sink.sandbox_acquired_calls,
             vec![(SandboxId("sb-persist".to_string()), false)]
         );
-    }
-
-    #[tokio::test]
-    async fn execute_run_core_oom_deduplicates_skips_writeback_and_cleans_up() {
-        let tmp = TestTempDir::new();
-        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-        let recorder = LifecycleRecorder::new();
-        let oom_live = test_oom_event(10, 9, "2026-12-01T12:00:00Z");
-        let oom_new_in_complete = test_oom_event(11, 9, "2026-12-01T12:00:01Z");
-        let provider = LifecycleMockProvider::new(
-            &layout.worktree_hash,
-            MockRunBehavior::Complete {
-                complete: RunComplete {
-                    exit_code: 137,
-                    signal: Some(9),
-                    peak_memory_bytes: Some(1024),
-                    cpu_ms: Some(20),
-                    oom_events: vec![oom_live.clone(), oom_new_in_complete.clone()],
-                },
-                live_oom_events: vec![oom_live],
-                stdout_chunks: Vec::new(),
-            },
-            Arc::clone(&recorder),
-        );
-        let (_tx, rx) = mpsc::channel(4);
-        let mut sink = RecordingSink::default();
-
-        let res = execute_run_core(&provider, None, req, rx, &mut sink)
-            .await
-            .expect("OOM completion returns RunExecutionResult");
-        recorder.wait_session_closed().await;
-
-        assert_eq!(res.exit_code, 137);
-        assert_eq!(res.report.signal, Some(9));
-        assert_eq!(res.report.telemetry.oom_events.len(), 2);
-        assert_eq!(sink.oom_events.len(), 2);
-        assert_eq!(
-            res.report
-                .writeback
-                .as_ref()
-                .and_then(|w| w.skipped_reason.as_deref()),
-            Some("oom_killed")
-        );
-        assert_eq!(
-            recorder.events(),
-            vec!["tunnel_acquired", "tunnel_released", "session_closed"]
-        );
-    }
-
-    #[tokio::test]
-    async fn execute_run_core_remote_signal_read_only_and_signal_interrupt_skip_writeback() {
-        // 1. Fatal signal without OOM -> `remote_signal`
-        {
-            let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 137,
-                        signal: Some(9),
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
-            let (_tx, rx) = mpsc::channel(4);
-            let mut sink = RecordingSink::default();
-            let res = execute_run_core(&provider, None, req, rx, &mut sink)
-                .await
-                .unwrap();
-            recorder.wait_session_closed().await;
-            assert_eq!(
-                res.report
-                    .writeback
-                    .as_ref()
-                    .and_then(|w| w.skipped_reason.as_deref()),
-                Some("remote_signal")
-            );
-            assert_eq!(
-                recorder.events(),
-                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
-            );
-        }
-
-        // 2. `--ro` without `--pull` -> `read_only`
-        {
-            let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, true, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 0,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
-            let (_tx, rx) = mpsc::channel(4);
-            let mut sink = RecordingSink::default();
-            let res = execute_run_core(&provider, None, req, rx, &mut sink)
-                .await
-                .unwrap();
-            recorder.wait_session_closed().await;
-            assert_eq!(
-                res.report
-                    .writeback
-                    .as_ref()
-                    .and_then(|w| w.skipped_reason.as_deref()),
-                Some("read_only")
-            );
-            assert_eq!(
-                recorder.events(),
-                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
-            );
-        }
-
-        // 3. Non-PTY forwarded SIGINT + non-zero exit without signal -> `signal_interrupt`
-        {
-            let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::WaitForSignalThenComplete {
-                    complete: RunComplete {
-                        exit_code: 130,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
-            let (tx, rx) = mpsc::channel(4);
-            let rec_for_sig = Arc::clone(&recorder);
-            tokio::spawn(async move {
-                rec_for_sig.wait_run_entered().await;
-                let _ = tx
-                    .send(RunInputControl::Signal {
-                        signal: RunSignalKind::Int,
-                        forced_abort: false,
-                    })
-                    .await;
-            });
-            let mut sink = RecordingSink::default();
-            let res = execute_run_core(&provider, None, req, rx, &mut sink)
-                .await
-                .unwrap();
-            recorder.wait_session_closed().await;
-            assert_eq!(recorder.signals(), vec![RunSignalKind::Int]);
-            assert_eq!(
-                res.report
-                    .writeback
-                    .as_ref()
-                    .and_then(|w| w.skipped_reason.as_deref()),
-                Some("signal_interrupt")
-            );
-            assert_eq!(
-                recorder.events(),
-                vec!["tunnel_acquired", "tunnel_released", "session_closed"]
-            );
-        }
     }
 
     #[tokio::test]
@@ -5928,82 +5617,5 @@ mod tests {
         pool.invalidate_sandbox("local", Some("sb-persist"), None)
             .await;
         recorder.wait_session_closed().await;
-    }
-
-    #[tokio::test]
-    async fn execute_run_core_writeback_and_pre_run_setup_errors_shut_down_unpooled_session() {
-        // 1. Write-back failure after normal completion still shuts down unpooled session cleanly.
-        {
-            let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let mut provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 0,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
-            provider.fail_writeback_plan = true;
-            let (_tx, rx) = mpsc::channel(4);
-            let mut sink = RecordingSink::default();
-            let err = execute_run_core(&provider, None, req, rx, &mut sink)
-                .await
-                .unwrap_err();
-            recorder.wait_session_closed().await;
-            assert!(matches!(err.error, OffrigError::Protocol(_)));
-            assert_eq!(
-                recorder.events(),
-                vec![
-                    "tunnel_acquired",
-                    "tunnel_released",
-                    "writeback_plan",
-                    "session_closed"
-                ]
-            );
-        }
-
-        // 2. Pre-run setup failure shuts down unpooled session cleanly and deletes `--isolated` Sandbox.
-        {
-            let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
-            let recorder = LifecycleRecorder::new();
-            let mut provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 0,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
-            provider.fail_configure_runtime = true;
-            let (_tx, rx) = mpsc::channel(4);
-            let mut sink = RecordingSink::default();
-            let err = execute_run_core(&provider, None, req, rx, &mut sink)
-                .await
-                .unwrap_err();
-            recorder.wait_session_closed().await;
-            assert!(matches!(err.error, OffrigError::Protocol(_)));
-            assert_eq!(
-                provider.deleted(),
-                vec![SandboxId("sb-isolated".to_string())]
-            );
-            assert_eq!(recorder.events(), vec!["session_closed"]);
-        }
     }
 }

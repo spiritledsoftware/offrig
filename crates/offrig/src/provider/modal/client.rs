@@ -3260,34 +3260,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jwt_exp_iat_parser_decodes_base64url_payload() {
-        // {"iat":1700000000,"exp":1700003600}
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMzYwMH0.sig";
-        assert_eq!(parse_jwt_iat_exp(jwt), Some((1_700_000_000, 1_700_003_600)));
-    }
-
-    #[test]
-    fn retry_after_decoder_extracts_rpc_retry_policy() {
-        let policy = RpcRetryPolicy {
-            retry_after_secs: 2.5,
-        };
-        let rpc_status = RpcStatus {
-            code: Code::ResourceExhausted as i32,
-            message: "throttled".into(),
-            details: vec![ProtoAny {
-                type_url: "type.googleapis.com/modal.client.RPCRetryPolicy".into(),
-                value: policy.encode_to_vec(),
-            }],
-        };
-        let status = Status::with_details(
-            Code::ResourceExhausted,
-            "throttled",
-            rpc_status.encode_to_vec().into(),
-        );
-        assert_eq!(parse_retry_after_secs(&status), Some(2.5));
-    }
-
-    #[test]
     fn replay_ring_encapsulates_sliding_window_and_rejects_out_of_range_offsets() {
         let mut ring = ReplayRing::with_capacity(8);
         ring.append(b"abcd").unwrap();

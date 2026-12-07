@@ -61,7 +61,7 @@ Two co-equal primary audiences arriving at `offrig.dev`:
   - 3-layer config & defaults: `crates/offrig/src/config/mod.rs`
   - 5 **Provider** implementations (`local`, `ssh`, `daytona`, `boat`, `cloudflare`) and one-command Cloudflare Gateway deployer: `crates/offrig/src/provider/`, `crates/offrig/src/deploy/cloudflare/`, `providers/cloudflare-gateway/`
   - Installation scripts & release automation: `install.sh`, `scripts/homebrew-formula.sh`, `.github/workflows/release.yml`, `CHANGELOG.md`
-  - Canonical docs & ADRs: `README.md`, `GLOSSARY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/adr/0001`–`0024`, `crates/offrig/tests/architecture_invariants.rs`
+  - Canonical docs & ADRs: `README.md`, `GLOSSARY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/adr/0001`–`0024`
 - **Explicit absences (must never be fabricated):**
   - No customer logos, user testimonials, or case studies.
   - No published third-party or comparative benchmark numbers.

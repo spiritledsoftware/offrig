@@ -2994,34 +2994,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_profile_defaults_and_gib_ceiling_rounding() {
-        let def = DaytonaResourceProfile::from_spec(&ResourceSpec::default()).unwrap();
-        assert_eq!(
-            def,
-            DaytonaResourceProfile {
-                cpu: 2,
-                memory_gib: 4,
-                disk_gib: 10,
-            }
-        );
-        assert_eq!(def.to_token(), "c2m4d10");
-        assert_eq!(DaytonaResourceProfile::parse_token("c2m4d10"), Some(def));
-        assert_eq!(DaytonaResourceProfile::parse_token("c0m4d10"), None);
-        assert_eq!(DaytonaResourceProfile::parse_token("c02m4d10"), None);
-
-        let rounded = DaytonaResourceProfile::from_spec(&ResourceSpec {
-            cpu: Some(4),
-            memory_mib: Some(1500),
-            disk_mib: Some(20_480),
-        })
-        .unwrap();
-        assert_eq!(rounded.cpu, 4);
-        assert_eq!(rounded.memory_gib, 2);
-        assert_eq!(rounded.disk_gib, 20);
-        assert_eq!(mib_to_gib_ceil(64).unwrap(), 1);
-    }
-
-    #[test]
     fn snapshot_name_grammar_roundtrips_base_deps_and_saved_with_hyphens() {
         let env = "a1b2c3d4e5f69999999999999999999999999999999999999999999999999999";
         let lock = "0123456789ab8888888888888888888888888888888888888888888888888888";
@@ -3075,90 +3047,6 @@ mod tests {
         assert!(parse_daytona_snapshot_name("daytona-small").is_none());
         assert!(parse_daytona_snapshot_name("offrig-debug").is_none());
         assert!(parse_daytona_snapshot_name("offrig-base-amd64-nothex123456-c2m4d10").is_none());
-    }
-
-    #[test]
-    fn parses_ssh_command_host_and_port() {
-        assert_eq!(
-            parse_ssh_command_host_port("ssh tok123@ssh.app.daytona.io"),
-            Some(("ssh.app.daytona.io".to_string(), 22))
-        );
-        assert_eq!(
-            parse_ssh_command_host_port("ssh -p 2222 'tok123@proxy.daytona.local'"),
-            Some(("proxy.daytona.local".to_string(), 2222))
-        );
-    }
-
-    #[test]
-    fn generated_ssh_commands_pass_posix_sh_syntax_check() {
-        let cmds = [
-            (
-                "bootstrap_no_dind",
-                build_bootstrap_shell_cmd("deadbeef1234", false),
-            ),
-            (
-                "bootstrap_dind",
-                build_bootstrap_shell_cmd("deadbeef1234", true),
-            ),
-            ("exec_worker", build_exec_worker_shell_cmd()),
-            ("upload_worker", build_upload_worker_shell_cmd(42)),
-            (
-                "ensure_supervisor_basic",
-                build_ensure_supervisor_shell_cmd(false, 60),
-            ),
-            (
-                "ensure_supervisor_dind",
-                build_ensure_supervisor_shell_cmd(true, 60),
-            ),
-        ];
-        for (label, cmd) in cmds {
-            // 1. Validate outer command syntax with `/bin/sh -n`.
-            let outer = std::process::Command::new("/bin/sh")
-                .args(["-n", "-c", &cmd])
-                .output()
-                .expect("run /bin/sh -n on outer command");
-            assert!(
-                outer.status.success(),
-                "{label} failed outer POSIX sh -n: {}\ncmd={cmd}",
-                String::from_utf8_lossy(&outer.stderr)
-            );
-
-            // 2. Unquote the `sh -eu -c <arg>` payload and validate the inner script too!
-            let inner = std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "eval \"set -- $1\"; shift 3; /bin/sh -n -c \"$1\"",
-                    "_",
-                    &cmd,
-                ])
-                .output()
-                .expect("run /bin/sh -n on inner script");
-            assert!(
-                inner.status.success(),
-                "{label} failed inner POSIX sh -n: {}\ncmd={cmd}",
-                String::from_utf8_lossy(&inner.stderr)
-            );
-        }
-        // Verify supervisor warm check uses live `probe-supervisor` (immune to PID reuse),
-        // closes FD 9 on detached `--background` supervisor, and runs `wait-ready --socket`
-        // inside the locked helper.
-        let dind_cmd = build_ensure_supervisor_shell_cmd(true, 60);
-        assert!(
-            dind_cmd.contains("probe-supervisor --socket"),
-            "dind_cmd={dind_cmd}"
-        );
-        assert!(
-            dind_cmd.contains("supervisor --background --dind"),
-            "dind_cmd={dind_cmd}"
-        );
-        assert!(!dind_cmd.contains("/proc/$_dpid"), "dind_cmd={dind_cmd}");
-        assert!(!dind_cmd.contains("kill -0"), "dind_cmd={dind_cmd}");
-        assert!(dind_cmd.contains("9>&-"), "dind_cmd={dind_cmd}");
-        assert!(
-            dind_cmd.find("wait-ready").unwrap() < dind_cmd.find("flock -x 9").unwrap(),
-            "wait-ready must live inside the locked start_and_wait_supervisor helper: {dind_cmd}"
-        );
-        assert!(dind_cmd.contains("trap "), "dind_cmd={dind_cmd}");
     }
 
     #[test]

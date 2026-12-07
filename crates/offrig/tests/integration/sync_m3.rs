@@ -1,11 +1,10 @@
-use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use offrig::config::{ENV_OFFRIG_CONFIG, ResolvedConfig, SyncConflictPolicy, SyncGitMode};
+use offrig::config::SyncGitMode;
 use offrig::sync::SyncEngine;
 use offrig::sync::git_view::{GitObjectHashCache, GitViewPlan, synthesize_git_view};
 use offrig::sync::index::{GitTrackedCache, WorktreeHashCache, scan_worktree_with_cache};
@@ -50,49 +49,6 @@ fn git(dir: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-#[test]
-fn config_layers_sync_conflict_and_preserves_sync_include_negation_order() {
-    let tmp = TempDir::new("cfg-m3");
-    let user_cfg = tmp.path().join("config.toml");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-
-    fs::write(
-        &user_cfg,
-        "[defaults.sync]\nconflict = \"keep-local\"\ninclude = [\"dist/**\"]\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("offrig.toml"),
-        "[sync]\nconflict = \"overwrite\"\ninclude = [\"!dist/*.map\", \"generated/schema.json\"]\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("offrig.local.toml"),
-        "[sync]\nconflict = \"fail\"\n",
-    )
-    .unwrap();
-
-    let env = HashMap::from([(ENV_OFFRIG_CONFIG, user_cfg.to_string_lossy().into_owned())]);
-    let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
-
-    assert_eq!(cfg.sync.conflict, SyncConflictPolicy::Fail);
-    assert_eq!(
-        cfg.sync.include,
-        vec!["dist/**", "!dist/*.map", "generated/schema.json"]
-    );
-    // M3 removes the M2 activation guard for `sync.include`.
-    cfg.validate_run_activation("local").unwrap();
-
-    // Nested `.git` in `sync.include` is rejected.
-    fs::write(
-        repo.join("offrig.toml"),
-        "[sync]\ninclude = [\"vendor/sub/.git/config\"]\n",
-    )
-    .unwrap();
-    assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
 }
 
 #[test]

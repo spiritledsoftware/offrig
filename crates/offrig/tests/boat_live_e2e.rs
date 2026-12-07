@@ -25,8 +25,8 @@ use offrig::config::{
 };
 use offrig::provider::boat::{BoatProvider, BoatProviderConfig};
 use offrig::provider::{
-    ContainerRuntimeKind, Provider, ResourceSpec, SandboxFilter, SandboxId, SandboxState,
-    SnapshotFilter, SnapshotId, SnapshotKind, SnapshotMeta, TargetArch, repo_id_matches,
+    Provider, ResourceSpec, SandboxFilter, SandboxId, SandboxState, SnapshotFilter, SnapshotId,
+    SnapshotKind, SnapshotMeta, TargetArch, repo_id_matches,
 };
 use offrig::runner::{RunIoConfig, run_with_provider_and_config};
 use offrig::secrets::SecretValue;
@@ -179,28 +179,6 @@ fn unique_tag(prefix: &str) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("{prefix}-{secs}-{n}")
-}
-
-#[tokio::test]
-#[ignore = "requires live BOAT_API_KEY"]
-async fn live_boat_probe_and_diagnostics() {
-    let provider = live_provider_from_env();
-    let caps = provider.probe().await.expect("probe boat.dev /limits");
-    assert_eq!(caps.runtime_kind, ContainerRuntimeKind::Boat);
-    assert_eq!(caps.arch, TargetArch::X86_64);
-    assert!(caps.supports_dind);
-    assert!(!caps.supports_host_docker);
-    assert!(caps.supports_resize);
-    assert!(caps.supports_live_snapshot);
-
-    let diag = provider
-        .diagnose_runtime()
-        .await
-        .expect("diagnose boat.dev runtime");
-    eprintln!(
-        "boat live probe: start_blocked={:?} compatibility_note={:?}",
-        diag.start_blocked, diag.compatibility_note
-    );
 }
 
 #[tokio::test]

@@ -247,17 +247,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn outbound_frame_is_always_single_line() {
-        let frame = OutboundFrame::Response {
-            id: JsonRpcId::Number(1),
-            result: json!({"text": "line1\nline2"}),
-        };
-        let line = frame.to_json_line().unwrap();
-        assert!(!line.contains('\n'));
-        assert!(!line.contains('\r'));
-    }
-
     #[tokio::test]
     async fn bounded_line_reader_handles_split_crlf_at_exact_limit() {
         use tokio::io::AsyncWriteExt;

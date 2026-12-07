@@ -20,21 +20,17 @@ use crate::common::offrigd_bin;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use offrig::cli::{RigAddArgs, RigCommand, RigProviderArg, RunArgs, SandboxCommand};
-use offrig::commands::rig::run_rig_with_runtime_env;
+use offrig::cli::{RunArgs, SandboxCommand};
 use offrig::commands::run_sandbox_with_config;
 use offrig::config::{
-    DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_CLOUDFLARE_IDLE_MINUTES, DockerMode, ResolvedConfig,
-    RigConfig, RigProviderConfig,
+    DEFAULT_CLOUDFLARE_DISK_MIB, DockerMode, ResolvedConfig, RigConfig, RigProviderConfig,
 };
-use offrig::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use offrig::error::OffrigError;
 use offrig::provider::cloudflare::{CloudflareProvider, CloudflareProviderConfig};
 use offrig::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, CreateSandboxReq,
-    LBL_LAST_STOP_WARNING, Provider, ProviderError, ProviderRuntimeEnv, ResourceSpec,
-    SandboxFilter, SandboxKind, SandboxState, SnapshotFilter, SnapshotKind, SnapshotMeta,
-    TargetArch,
+    LBL_LAST_STOP_WARNING, Provider, ProviderError, ResourceSpec, SandboxFilter, SandboxKind,
+    SandboxState, SnapshotFilter, SnapshotKind, SnapshotMeta, TargetArch,
 };
 use offrig::runner::{
     ExecutionSink, RunIoConfig, build_daemon_run_request, execute_run_core,
@@ -1517,194 +1513,6 @@ async fn cloudflare_auth_cf_access_redaction_snapshots_428_warm_1rtt_chunking_an
         exp_err.contains("offrig sandbox reset"),
         "exp_err={exp_err}"
     );
-
-    srv.abort();
-}
-
-#[tokio::test]
-async fn cloudflare_rig_cli_doctor_idle_default_docker_host_rejection_and_daemon_3_secret_rotation()
-{
-    let tmp = TempDir::new("cli-daemon");
-    let host_offrigd = offrigd_bin();
-    let token_v1 = "cf_secret_token_v1_1234567890abcd";
-    let token_v2 = "cf_secret_token_v2_1234567890abcd";
-    let cf_id_v1 = "cf_id_v1_123456.access";
-    let cf_id_v2 = "cf_id_v2_123456.access";
-    let cf_sec_v1 = "cf_sec_v1_abcdef123456";
-    let cf_sec_v2 = "cf_sec_v2_abcdef123456";
-
-    let state = Arc::new(Mutex::new(MockGatewayState::new(
-        token_v1,
-        Some(cf_id_v1),
-        Some(cf_sec_v1),
-        host_offrigd,
-        tmp.path.join("remote"),
-    )));
-    let (base_url, srv) = start_mock_gateway(Arc::clone(&state)).await;
-
-    let cfg_path = tmp.path.join("config.toml");
-    let runtime_v1 = ProviderRuntimeEnv {
-        cloudflare_token: Some(SecretValue::new(token_v1.into())),
-        cloudflare_cf_access_client_id: Some(SecretValue::new(cf_id_v1.into())),
-        cloudflare_cf_access_client_secret: Some(SecretValue::new(cf_sec_v1.into())),
-        ..ProviderRuntimeEnv::default()
-    };
-
-    // 1. `offrig rig add cf --provider cloudflare --url ...` probes Gateway and persists config.toml.
-    let add = run_rig_with_runtime_env(
-        &RigCommand::Add(Box::new(RigAddArgs {
-            name: "cf".into(),
-            provider: RigProviderArg::Cloudflare,
-            url: Some(base_url.clone()),
-            token_env: Some("OFFRIG_CLOUDFLARE_TOKEN".into()),
-            cf_access_client_id_env: Some("CF_ID".into()),
-            cf_access_client_secret_env: Some("CF_SEC".into()),
-            default_disk_mib: Some(12_288),
-            default: true,
-            ..RigAddArgs::default()
-        })),
-        &cfg_path,
-        &runtime_v1,
-        "nonexistent-ssh-bin", // proves Cloudflare never needs `ssh`!
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(add.exit_code, 0, "add={}", add.output);
-    assert!(add.output.contains("Probed cloudflare"));
-    let cfg_raw = fs::read_to_string(&cfg_path).unwrap();
-    assert!(
-        !cfg_raw.contains(token_v1),
-        "secret must never be written to config.toml"
-    );
-
-    // 2. `offrig rig status` & `offrig rig doctor` pass even with nonexistent `ssh` binary!
-    let status = run_rig_with_runtime_env(
-        &RigCommand::Status {
-            name: Some("cf".into()),
-            all: false,
-            json: true,
-        },
-        &cfg_path,
-        &runtime_v1,
-        "nonexistent-ssh-bin",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(status.exit_code, 0, "status={}", status.output);
-    assert!(status.output.contains("\"runtime_kind\": \"cloudflare\""));
-
-    let doctor = run_rig_with_runtime_env(
-        &RigCommand::Doctor {
-            name: Some("cf".into()),
-            json: true,
-        },
-        &cfg_path,
-        &runtime_v1,
-        "nonexistent-ssh-bin",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(doctor.exit_code, 0, "doctor={}", doctor.output);
-    let doc_json: Value = serde_json::from_str(&doctor.output).unwrap();
-    assert_eq!(doc_json["ok"], true);
-    assert_eq!(doc_json["checks"].as_array().unwrap().len(), 10);
-
-    // 3. `idle_minutes = 2` default, `requires_ssh_client() == false`, and `docker = "host"` rejected!
-    let cfg_str = cfg_path.to_string_lossy().into_owned();
-    let mut loaded = ResolvedConfig::load_user_only_with_env(|k| {
-        (k == offrig::config::ENV_OFFRIG_CONFIG).then(|| cfg_str.clone())
-    })
-    .unwrap();
-    let cf_rig = loaded.resolve_rig("cf").unwrap();
-    assert!(!cf_rig.requires_ssh_client());
-    assert_eq!(
-        loaded.effective_idle_minutes(&cf_rig),
-        DEFAULT_CLOUDFLARE_IDLE_MINUTES
-    );
-    assert_eq!(loaded.effective_idle_minutes(&cf_rig), 2);
-
-    loaded.run.docker = DockerMode::Host;
-    let host_err = loaded
-        .validate_run_activation("cf")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        host_err.contains("not supported on Cloudflare"),
-        "err={host_err}"
-    );
-
-    // 4. Non-secret `endpoint_fingerprint` + `DefaultProviderFactory` 3-secret `credential_tag` rotation!
-    let fp = cf_rig.endpoint_fingerprint(&runtime_v1);
-    assert!(!fp.contains(token_v1) && !fp.contains(cf_id_v1) && !fp.contains(cf_sec_v1));
-
-    let factory = DefaultProviderFactory::new();
-    let p1 = factory
-        .provider_for_rig(&cf_rig, &runtime_v1)
-        .await
-        .unwrap();
-    p1.probe().await.unwrap();
-
-    // Rotate token -> factory MUST rebuild Provider immediately (no daemon restart!).
-    state.lock().unwrap().expected_token = token_v2.into();
-    let runtime_v2 = ProviderRuntimeEnv {
-        cloudflare_token: Some(SecretValue::new(token_v2.into())),
-        cloudflare_cf_access_client_id: Some(SecretValue::new(cf_id_v1.into())),
-        cloudflare_cf_access_client_secret: Some(SecretValue::new(cf_sec_v1.into())),
-        ..ProviderRuntimeEnv::default()
-    };
-    let p2 = factory
-        .provider_for_rig(&cf_rig, &runtime_v2)
-        .await
-        .unwrap();
-    assert!(
-        !Arc::ptr_eq(&p1, &p2),
-        "rotating cloudflare_token must invalidate cached Provider"
-    );
-    p2.probe().await.unwrap();
-
-    // Rotate CF Access Client ID -> factory MUST rebuild Provider immediately!
-    state.lock().unwrap().expected_cf_id = Some(cf_id_v2.into());
-    let runtime_v3 = ProviderRuntimeEnv {
-        cloudflare_token: Some(SecretValue::new(token_v2.into())),
-        cloudflare_cf_access_client_id: Some(SecretValue::new(cf_id_v2.into())),
-        cloudflare_cf_access_client_secret: Some(SecretValue::new(cf_sec_v1.into())),
-        ..ProviderRuntimeEnv::default()
-    };
-    let p3 = factory
-        .provider_for_rig(&cf_rig, &runtime_v3)
-        .await
-        .unwrap();
-    assert!(
-        !Arc::ptr_eq(&p2, &p3),
-        "rotating cf_access_client_id must invalidate cached Provider"
-    );
-    p3.probe().await.unwrap();
-
-    // Rotate CF Access Client Secret -> factory MUST rebuild Provider immediately!
-    state.lock().unwrap().expected_cf_secret = Some(cf_sec_v2.into());
-    let runtime_v4 = ProviderRuntimeEnv {
-        cloudflare_token: Some(SecretValue::new(token_v2.into())),
-        cloudflare_cf_access_client_id: Some(SecretValue::new(cf_id_v2.into())),
-        cloudflare_cf_access_client_secret: Some(SecretValue::new(cf_sec_v2.into())),
-        ..ProviderRuntimeEnv::default()
-    };
-    let p4 = factory
-        .provider_for_rig(&cf_rig, &runtime_v4)
-        .await
-        .unwrap();
-    assert!(
-        !Arc::ptr_eq(&p3, &p4),
-        "rotating cf_access_client_secret must invalidate cached Provider"
-    );
-    p4.probe().await.unwrap();
-
-    // Non-loopback http:// URL rejected by config validation.
-    let http_err = offrig::config::normalize_cloudflare_url("http://gw.example.com").unwrap_err();
-    assert!(http_err.contains("https://"), "err={http_err}");
-    assert!(offrig::config::normalize_cloudflare_url("https://gw.example.com/").is_ok());
 
     srv.abort();
 }

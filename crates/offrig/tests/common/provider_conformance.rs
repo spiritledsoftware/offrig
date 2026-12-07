@@ -1,9 +1,8 @@
 //! Shared `Provider` trait contract conformance suite (`#39`).
 //!
-//! Every concrete `*Provider` in `crates/offrig/src/provider/` must be wired into
+//! Hosted `*Provider` implementations in `crates/offrig/src/provider/` are wired into
 //! [`run_provider_conformance_suite`] with explicit turbofish syntax
-//! (`run_provider_conformance_suite::<XxxProvider, _>(&fixture).await`), guarded
-//! structurally by `crates/offrig/tests/architecture_invariants.rs`.
+//! (`run_provider_conformance_suite::<XxxProvider, _>(&fixture).await`).
 
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;

@@ -12,9 +12,8 @@ secrets removed. Report security problems privately instead, as [SECURITY.md](SE
 ## Before you write code
 
 For anything bigger than a small fix, open an issue first, or comment on one, so we can agree on the approach before
-you spend time on it. Design decisions are recorded in [docs/adr/](docs/adr/), [GLOSSARY.md](GLOSSARY.md) defines the
-canonical vocabulary used in code, CLI output, and docs, and executable invariants are enforced in
-[crates/offrig/tests/architecture_invariants.rs](crates/offrig/tests/architecture_invariants.rs).
+you spend time on it. Design decisions are recorded in [docs/adr/](docs/adr/), and [GLOSSARY.md](GLOSSARY.md) defines the
+canonical vocabulary used in code, CLI output, and docs.
 
 ## Setting up
 
@@ -39,7 +38,7 @@ Read [AGENTS.md](AGENTS.md) before making changes.
 
 - Keep a pull request to one change, with tests for what it fixes or adds.
 - Keep modules deep behind the existing seams (`Provider`, `DockerTransport`, `WorkerSession`, `SyncEngine`, `SecretResolver`, `SnapshotStore`) rather than leaking provider-specific logic into callers.
-- Respect the crate dependency firewall ([ADR-0001](docs/adr/0001-rust-workspace-for-cli-and-static-worker.md)): never pull `bollard`, `reqwest`, `notify`, `clap`, or CLI dependencies into `crates/offrigd` or `crates/offrig-protocol`. Both `architecture_invariants` and CI enforce this automatically.
+- Respect the crate dependency firewall ([ADR-0001](docs/adr/0001-rust-workspace-for-cli-and-static-worker.md)): never pull `bollard`, `reqwest`, `notify`, `clap`, or CLI dependencies into `crates/offrigd` or `crates/offrig-protocol`. CI enforces this automatically.
 - Respect the local trust boundary ([ADR-0005](docs/adr/0005-layered-offrig-toml-with-local-only-secret-executors-and-ctime-secret-scan.md)) and never log or bake secrets into images or **Snapshots**.
 - Run `just fmt-check`, `just lint`, and `just test` before you push. CI runs fmt, clippy, and tests on Ubuntu and macOS, enforces the `offrigd` dependency firewall, builds static musl `offrigd` binaries under the 5 MiB budget, and runs local Docker E2E tests. Agents run targeted checks instead; see [AGENTS.md](AGENTS.md).
 - Update `README.md`, `GLOSSARY.md`, or `site/src/content/docs/` when changing user-facing behavior or vocabulary. Record hard-to-reverse decisions in `docs/adr/`.

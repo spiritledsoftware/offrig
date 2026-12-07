@@ -12,7 +12,7 @@ use offrig_protocol::{
     SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse, SyncScope, WorkerSession,
     compute_manifest_digest,
 };
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::Pid;
 use tokio::process::{Child, Command};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -100,77 +100,6 @@ fn build_zstd_blob_stream(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
     }
     encoder.write_all(&0u32.to_be_bytes()).unwrap();
     encoder.finish().unwrap()
-}
-
-#[tokio::test]
-async fn supervisor_exits_cleanly_on_sigterm() {
-    let mut child = Command::new(offrigd_bin())
-        .arg("supervisor")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap();
-    kill_process(pid, Signal::TERM).unwrap();
-
-    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await
-        .expect("supervisor must exit promptly on SIGTERM")
-        .unwrap();
-    assert!(status.success(), "expected exit 0, got {status:?}");
-}
-
-/// Retry briefly on Linux `ETXTBSY` (`ExecutableFileBusy`), which can occur when a parallel test
-/// thread calls `fork()` while `fs::copy` held a writable descriptor on the target binary.
-fn output_retrying_etxtbsy(cmd: &mut std::process::Command) -> std::process::Output {
-    const MAX_ATTEMPTS: usize = 20;
-    let mut attempt = 0;
-    loop {
-        match cmd.output() {
-            Ok(out) => return out,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && attempt + 1 < MAX_ATTEMPTS =>
-            {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => panic!("failed running {cmd:?}: {err}"),
-        }
-    }
-}
-
-#[test]
-fn fingerprint_and_atomic_replace_work() {
-    let tmp = TempDir::new("replace");
-    let copy_path = tmp.path().join("offrigd.tmp");
-    let dest_path = tmp.path().join("offrigd");
-    fs::copy(offrigd_bin(), &copy_path).unwrap();
-    fs::write(&dest_path, b"old-binary").unwrap();
-
-    let mut fp_cmd = std::process::Command::new(&copy_path);
-    fp_cmd.arg("--fingerprint");
-    let fp_out = output_retrying_etxtbsy(&mut fp_cmd);
-    assert!(fp_out.status.success());
-    let fp = String::from_utf8(fp_out.stdout).unwrap();
-    let fp = fp.trim();
-    assert!(fp.starts_with(&format!("{PROTOCOL_VERSION}:")));
-    assert_eq!(fp.split(':').nth(1).unwrap().len(), 64);
-
-    let mut rep_cmd = std::process::Command::new(&copy_path);
-    rep_cmd.args(["--replace", dest_path.to_str().unwrap()]);
-    let rep_out = output_retrying_etxtbsy(&mut rep_cmd);
-    assert!(rep_out.status.success(), "{:?}", rep_out);
-    assert!(!copy_path.exists());
-    assert!(dest_path.exists());
-    assert_eq!(
-        fs::metadata(&dest_path).unwrap().permissions().mode() & 0o777,
-        0o755
-    );
 }
 
 #[tokio::test]

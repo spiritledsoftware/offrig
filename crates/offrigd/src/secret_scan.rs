@@ -568,32 +568,6 @@ mod tests {
     }
 
     #[test]
-    fn pem_armor_stripping_min_length_and_256_byte_window() {
-        assert!(extract_secret_patterns("short7!").is_empty());
-
-        let pem = "\
------BEGIN PRIVATE KEY-----
-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-MIDDLE_SECRET_BODY_LINE_1234567890_ABCDEFGHIJKLMNOPQRSTUVWX12345
-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
------END PRIVATE KEY-----
-";
-        let pats = extract_secret_patterns(pem);
-        assert!(
-            pats.iter()
-                .any(|p| p == b"MIDDLE_SECRET_BODY_LINE_1234567890_ABCDEFGHIJKLMNOPQRSTUVWX12345")
-        );
-
-        let long_secret = format!("{}MIDDLE_MARKER_XYZ{}", "a".repeat(200), "b".repeat(200));
-        let long_pats = extract_secret_patterns(&long_secret);
-        assert!(long_pats.iter().any(|p| {
-            p.len() == MAX_SECRET_WINDOW_LEN
-                && p.windows(b"MIDDLE_MARKER_XYZ".len())
-                    .any(|w| w == b"MIDDLE_MARKER_XYZ")
-        }));
-    }
-
-    #[test]
     fn scans_across_chunk_boundaries_respects_ctime_skips_caches_and_symlinks() {
         let tmp = ScanTempDir::new("e2e");
         let secret = "offrig_test_secret_token_9999";

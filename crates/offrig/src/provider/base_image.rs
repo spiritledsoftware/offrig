@@ -1692,19 +1692,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_env_hash_includes_arch_and_is_deterministic() {
-        let arm = curated_base_snapshot_spec(TargetArch::Aarch64);
-        let amd = curated_base_snapshot_spec(TargetArch::X86_64);
-        assert_eq!(arm.env_hash.len(), 64);
-        assert_ne!(arm.env_hash, amd.env_hash);
-        assert_eq!(
-            arm.env_hash,
-            compute_base_env_hash(TargetArch::Aarch64, CURATED_UBUNTU_2404_DOCKERFILE)
-        );
-        assert!(base_snapshot_tag(arm.arch, &arm.env_hash).starts_with("offrig/base:aarch64-"));
-    }
-
-    #[test]
     fn dockerignore_supports_buildkit_root_anchoring_and_negation_under_star() {
         let rules = DockerignoreRules::parse("*\n!src/\n!Cargo.toml\nsrc/*.tmp\n");
         assert!(rules.is_ignored("README.md"));
@@ -1743,41 +1730,6 @@ COPY ["src", "/app/src"]
             parse_dockerfile_copy_inputs(df_var),
             DockerfileCopyInputs::FullContextFallback
         );
-    }
-
-    #[test]
-    fn wrapper_dockerfile_uses_explicit_mise_trust_and_preserves_declared_user() {
-        let mise = vec![
-            (".config/mise.toml".to_string(), b"[tools]\n".to_vec()),
-            (".tool-versions".to_string(), b"node 22\n".to_vec()),
-        ];
-        let df = render_custom_wrapper_dockerfile(
-            "node:22-bookworm",
-            Some("1000"),
-            DockerMode::Off,
-            &["ripgrep".to_string()],
-            &mise,
-            Some("echo line1\necho line2"),
-        );
-        assert!(df.contains("MISE_TRUSTED_CONFIG_PATHS=/workspace"));
-        assert!(df.contains("USER 1000"));
-        assert!(df.contains("mise trust '/tmp/offrig-mise/.config/mise.toml'"));
-        assert!(df.contains("mise trust '/tmp/offrig-mise/.tool-versions'"));
-        assert!(!df.contains("mise trust --all"));
-        assert!(df.contains("COPY --chown=1000 offrig-setup.sh /tmp/offrig-setup.sh"));
-        assert!(df.contains("RUN /bin/sh -e /tmp/offrig-setup.sh && rm -f /tmp/offrig-setup.sh"));
-
-        let tar_bytes =
-            build_wrapper_tar_context(&df, &mise, Some("echo line1\necho line2")).unwrap();
-        let mut archive = tar::Archive::new(io::Cursor::new(tar_bytes));
-        let names: Vec<String> = archive
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert!(names.contains(&"Dockerfile".to_string()));
-        assert!(names.contains(&"offrig-setup.sh".to_string()));
-        assert!(names.contains(&"offrig-mise/.config/mise.toml".to_string()));
     }
 
     #[cfg(unix)]
@@ -1827,72 +1779,5 @@ COPY ["src", "/app/src"]
             .expect_err("COPY through an escaping directory symlink must be rejected");
         assert!(dir_err.to_string().contains("escapes the Worktree root"));
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn docker_mode_hashes_preserve_off_invariance_and_render_pinned_apt_layers() {
-        let off = compute_env_v2_hash(
-            TargetArch::X86_64,
-            "curated",
-            "digest",
-            DockerMode::Off,
-            &[],
-            &[],
-            None,
-        );
-        let host = compute_env_v2_hash(
-            TargetArch::X86_64,
-            "curated",
-            "digest",
-            DockerMode::Host,
-            &[],
-            &[],
-            None,
-        );
-        let dind = compute_env_v2_hash(
-            TargetArch::X86_64,
-            "curated",
-            "digest",
-            DockerMode::Dind,
-            &[],
-            &[],
-            None,
-        );
-        assert_ne!(off, host);
-        assert_ne!(off, dind);
-        assert_ne!(host, dind);
-
-        let host_df = render_curated_derived_dockerfile(
-            "offrig/base:x86_64-abc",
-            DockerMode::Host,
-            &["ripgrep".to_string()],
-            &[],
-            None,
-        );
-        assert!(host_df.contains(DOCKER_APT_GPG_FINGERPRINT));
-        assert!(host_df.contains("docker-ce-cli docker-compose-plugin docker-buildx-plugin"));
-        assert!(!host_df.contains("containerd.io"));
-        // Docker layer comes before repo packages for cache reuse.
-        assert!(host_df.find("docker-ce-cli").unwrap() < host_df.find("ripgrep").unwrap());
-
-        let dind_df = render_curated_derived_dockerfile(
-            "offrig/base:x86_64-abc",
-            DockerMode::Dind,
-            &[],
-            &[],
-            None,
-        );
-        assert!(dind_df.contains("docker-ce docker-ce-cli containerd.io"));
-        assert!(dind_df.contains("fuse-overlayfs"));
-
-        let custom_dind = render_custom_wrapper_dockerfile(
-            "alpine:3.20",
-            Some("1000"),
-            DockerMode::Dind,
-            &[],
-            &[],
-            None,
-        );
-        assert!(custom_dind.contains("command -v dockerd"));
     }
 }

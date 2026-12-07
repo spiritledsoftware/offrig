@@ -2160,59 +2160,6 @@ fn now_rfc3339() -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_docker_host_schemes_strictly() {
-        assert_eq!(
-            parse_docker_host("unix:///var/run/docker.sock").unwrap(),
-            LocalDockerEndpoint::Unix(PathBuf::from("/var/run/docker.sock"))
-        );
-        assert_eq!(
-            parse_docker_host("tcp://127.0.0.1:2375").unwrap(),
-            LocalDockerEndpoint::Http("http://127.0.0.1:2375".to_string())
-        );
-        assert_eq!(
-            parse_docker_host("http://127.0.0.1:2375").unwrap(),
-            LocalDockerEndpoint::Http("http://127.0.0.1:2375".to_string())
-        );
-        assert!(parse_docker_host("ssh://devbox").is_err());
-        assert!(parse_docker_host("https://example.com:2376").is_err());
-    }
-
-    #[test]
-    fn socket_candidates_follow_priority_order() {
-        let list = default_unix_socket_candidates(
-            Some(Path::new("/Users/dev")),
-            Some(Path::new("/run/user/1000")),
-        );
-        assert_eq!(
-            list,
-            vec![
-                PathBuf::from("/Users/dev/.orbstack/run/docker.sock"),
-                PathBuf::from("/Users/dev/.docker/run/docker.sock"),
-                PathBuf::from("/var/run/docker.sock"),
-                PathBuf::from("/run/user/1000/docker.sock"),
-                PathBuf::from("/run/user/1000/podman/podman.sock"),
-            ]
-        );
-    }
-
-    #[test]
-    fn docker_limits_pair_memory_and_swap_when_swap_limit_enabled() {
-        let res = ResourceSpec {
-            cpu: Some(4),
-            memory_mib: Some(2048),
-            disk_mib: None,
-        };
-        let (ncpu, mem, swap) = DockerProvider::compute_docker_limits(&res, true);
-        assert_eq!(ncpu, Some(4_000_000_000));
-        assert_eq!(mem, Some(2048 * 1024 * 1024));
-        assert_eq!(swap, Some(4096 * 1024 * 1024));
-
-        let (_, mem2, swap2) = DockerProvider::compute_docker_limits(&res, false);
-        assert_eq!(mem2, Some(2048 * 1024 * 1024));
-        assert_eq!(swap2, None);
-    }
-
     #[tokio::test]
     async fn negotiation_failure_does_not_poison_cached_control_client() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

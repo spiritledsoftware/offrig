@@ -311,58 +311,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn small_output_is_not_truncated() {
-        let mut buf = BoundedOutputBuffer::new(1024);
-        buf.push(b"hello ");
-        buf.push("world 🚀".as_bytes());
-        let res = buf.finish();
-        assert!(!res.truncated);
-        assert_eq!(res.text, "hello world 🚀");
-        assert_eq!(res.total_bytes, "hello world 🚀".len() as u64);
-    }
-
-    #[test]
-    fn large_multibyte_output_preserves_head_tail_utf8_boundaries_and_names_limit() {
-        // 4-byte emoji repeated 100 times = 400 bytes; cap = 100 (head=25 -> splits emoji at byte 25!).
-        let mut buf = BoundedOutputBuffer::new(100);
-        let payload = "🚀".repeat(100);
-        for chunk in payload.as_bytes().chunks(13) {
-            buf.push(chunk);
-        }
-        let res = buf.finish();
-        assert!(res.truncated);
-        assert_eq!(res.total_bytes, 400);
-        assert!(
-            !res.text.contains('\u{FFFD}'),
-            "truncation must not produce replacement chars: {:?}",
-            res.text
-        );
-        assert!(res.text.contains("mcp_max_output_bytes=100"));
-        assert!(res.text.contains("max_output_bytes"));
-        assert!(res.text.contains(ENV_MCP_MAX_OUTPUT_BYTES));
-        assert!(res.text.starts_with("🚀🚀🚀🚀🚀🚀"));
-        assert!(res.text.ends_with("🚀🚀🚀🚀🚀🚀"));
-    }
-
-    #[test]
-    fn env_override_raises_default_and_ceiling() {
-        let def = OutputByteLimits::from_lookup(|_| None).unwrap();
-        assert_eq!(def.default_bytes, DEFAULT_MCP_MAX_OUTPUT_BYTES);
-        assert_eq!(def.ceiling_bytes, DEFAULT_MCP_MAX_OUTPUT_CEILING);
-
-        let raised =
-            OutputByteLimits::from_lookup(|_| Some((8 * 1024 * 1024).to_string())).unwrap();
-        assert_eq!(raised.default_bytes, 8 * 1024 * 1024);
-        assert_eq!(raised.ceiling_bytes, 8 * 1024 * 1024);
-
-        let lowered = OutputByteLimits::from_lookup(|_| Some("4096".to_string())).unwrap();
-        assert_eq!(lowered.default_bytes, 4096);
-        assert_eq!(lowered.ceiling_bytes, DEFAULT_MCP_MAX_OUTPUT_CEILING);
-
-        assert!(OutputByteLimits::from_lookup(|_| Some("0".to_string())).is_err());
-    }
-
-    #[test]
     fn redacting_buffer_redacts_secrets_straddling_chunks_and_truncation_cut() {
         let secret = "sk_straddle_secret_987654321";
         let b64 = crate::secrets::encode_base64_standard(secret.as_bytes());

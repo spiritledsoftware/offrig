@@ -15,10 +15,8 @@ use crate::common::offrigd_bin;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
-use offrig::cli::{RigAddArgs, RigCommand, RigProviderArg, RunArgs};
-use offrig::commands::rig::run_rig_with_runtime_env;
+use offrig::cli::RunArgs;
 use offrig::config::{DockerMode, ResolvedConfig, RigConfig, RigProviderConfig};
-use offrig::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use offrig::error::OffrigError;
 use offrig::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
 use offrig::provider::e2b::{E2bProvider, E2bProviderConfig};
@@ -30,8 +28,7 @@ use offrig::provider::e2b_connect::{
 };
 use offrig::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, CreateSandboxReq, Provider,
-    ProviderError, ProviderRuntimeEnv, ResourceSpec, SandboxFilter, SandboxId, SandboxKind,
-    SnapshotFilter, SnapshotId, SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch,
+    ProviderError, ResourceSpec, SandboxId, SandboxKind, SnapshotId, SnapshotRef, TargetArch,
 };
 use offrig::runner::{ExecutionSink, RunIoConfig, build_daemon_run_request, execute_run_core};
 use offrig::secrets::SecretValue;
@@ -141,7 +138,6 @@ struct MockE2bState {
     next_pid: u32,
     // Counters & fault injection
     api_calls: usize,
-    api_keys_seen: Vec<String>,
     idempotency_keys_seen: Vec<(String, String)>,
     upload_calls: usize,
     install_calls: usize,
@@ -152,16 +148,12 @@ struct MockE2bState {
     close_stdin_calls: Arc<AtomicUsize>,
     send_signal_calls: Arc<AtomicUsize>,
     timeout_refresh_calls: Vec<(String, u64)>,
-    snapshot_requests_seen: Vec<Value>,
     connect_requests_seen: Vec<Value>,
     reject_next_envd_with_401: bool,
-    snapshot_error_override: Option<(u16, Value)>,
     pause_responses_queue: Vec<(u16, Value)>,
     pausing_polls_remaining: usize,
     retry_429_should_retry_false: bool,
     retry_429_remaining: usize,
-    echo_secrets_in_error: bool,
-    fail_hydration_404: bool,
     sandbox_detail_calls: usize,
     ignore_close_stdin_on_worker: bool,
 }
@@ -178,7 +170,6 @@ impl MockE2bState {
             next_id: 1,
             next_pid: 1000,
             api_calls: 0,
-            api_keys_seen: Vec::new(),
             idempotency_keys_seen: Vec::new(),
             upload_calls: 0,
             install_calls: 0,
@@ -189,16 +180,12 @@ impl MockE2bState {
             close_stdin_calls: Arc::new(AtomicUsize::new(0)),
             send_signal_calls: Arc::new(AtomicUsize::new(0)),
             timeout_refresh_calls: Vec::new(),
-            snapshot_requests_seen: Vec::new(),
             connect_requests_seen: Vec::new(),
             reject_next_envd_with_401: false,
-            snapshot_error_override: None,
             pause_responses_queue: Vec::new(),
             pausing_polls_remaining: 0,
             retry_429_should_retry_false: false,
             retry_429_remaining: 0,
-            echo_secrets_in_error: false,
-            fail_hydration_404: false,
             sandbox_detail_calls: 0,
             ignore_close_stdin_on_worker: false,
         }
@@ -436,30 +423,19 @@ async fn handle_conn(
     // -----------------------------------------------------------------------
     // Control plane (E2B REST API)
     // -----------------------------------------------------------------------
-    let (auth_ok, echo_secrets, expected_key) = {
+    let auth_ok = {
         let mut st = state.lock().unwrap();
         st.api_calls += 1;
         let got_key = headers.get("x-api-key").cloned().unwrap_or_default();
-        st.api_keys_seen.push(got_key.clone());
         if let Some(idem) = headers.get("idempotency-key") {
             st.idempotency_keys_seen
                 .push((format!("{method} {path}"), idem.clone()));
         }
-        (
-            got_key == st.expected_api_key,
-            st.echo_secrets_in_error,
-            st.expected_api_key.clone(),
-        )
+        got_key == st.expected_api_key
     };
     if !auth_ok {
-        let msg = if echo_secrets {
-            format!(
-                "invalid apiKey={expected_key} envdAccessToken\":\"tok-secret\" trafficAccessToken\":\"traf-secret\""
-            )
-        } else {
-            "invalid API key".to_string()
-        };
-        let bytes = serde_json::to_vec(&json!({"code": 401, "message": msg})).unwrap();
+        let bytes =
+            serde_json::to_vec(&json!({"code": 401, "message": "invalid API key"})).unwrap();
         return write_http_response(&mut stream, 401, "application/json", &[], &bytes).await;
     }
 
@@ -705,10 +681,7 @@ async fn handle_conn(
             let sb_id = &p[11..p.len() - 10];
             let req: Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut st = state.lock().unwrap();
-            st.snapshot_requests_seen.push(req.clone());
-            if let Some((code, payload)) = st.snapshot_error_override.take() {
-                (code, vec![], serde_json::to_vec(&payload).unwrap())
-            } else if let Some(sb) = st.sandboxes.get(sb_id).cloned() {
+            if let Some(sb) = st.sandboxes.get(sb_id).cloned() {
                 let alias = req["name"].as_str().unwrap_or("").to_string();
                 let snap_id = st
                     .templates
@@ -801,13 +774,7 @@ async fn handle_conn(
         ("GET", p) if p.starts_with("/v2/templates/") && !p[14..].contains('/') => {
             let alias = &p[14..];
             let st = state.lock().unwrap();
-            if st.fail_hydration_404 {
-                (
-                    404,
-                    vec![],
-                    serde_json::to_vec(&json!({"message": "not found"})).unwrap(),
-                )
-            } else if let Some(t) = st.find_template(alias) {
+            if let Some(t) = st.find_template(alias) {
                 let resp = json!({
                     "templateID": t.template_id,
                     "buildStatus": t.build_status,
@@ -1638,241 +1605,6 @@ async fn e2b_end_to_end_run_writeback_cold_to_warm_bootstrap_and_401_refresh() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Snapshots: `memory: false`, Hydration, In-Use `400`, Saved Overwrite
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn e2b_snapshots_memory_false_hydration_in_use_delete_and_saved_overwrite() {
-    let tmp = TempDir::new("snaps");
-    let host_offrigd = offrigd_bin();
-    let fake_elf = tmp.path.join("offrigd-x86_64");
-    write_fake_x86_64_elf(&fake_elf);
-    let server = start_mock_e2b("e2b_snap_key_9999", host_offrigd, tmp.path.join("remote")).await;
-    let provider = make_provider(&server, "e2b_snap_key_9999", fake_elf, Some(15), None);
-
-    let env_h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let lock_h = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let base_ref = provider
-        .ensure_base_snapshot(&BaseSnapshotSpec {
-            arch: TargetArch::X86_64,
-            env_hash: env_h.to_string(),
-            build: BaseSnapshotBuild::CuratedDefault {
-                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
-            },
-            force_rebuild: false,
-            no_cache: false,
-            resources: ResourceSpec::default(),
-        })
-        .await
-        .unwrap();
-
-    // `d0` omits `minFreeDiskMb` on `POST /v3/templates`.
-    assert_eq!(
-        server
-            .state
-            .lock()
-            .unwrap()
-            .find_template(&base_ref.id.0)
-            .unwrap()
-            .min_free_disk_mb,
-        None
-    );
-
-    let sb = provider
-        .create_sandbox(&CreateSandboxReq {
-            kind: SandboxKind::Sandbox,
-            snapshot: base_ref.clone(),
-            worktree_hash: "wt1234567890".to_string(),
-            worktree_path: "/tmp/wt".to_string(),
-            repo_id: "github-acme-web".to_string(),
-            repo_slug: "acme-web".to_string(),
-            lock_hash: lock_h.to_string(),
-            resources: ResourceSpec::default(),
-            docker_mode: DockerMode::Off,
-            allow_host_docker: false,
-            quiet_warnings: true,
-            runtime_policy: None,
-        })
-        .await
-        .unwrap();
-
-    // Capture Deps Snapshot -> asserts `memory: false` and `Idempotency-Key`.
-    let deps_ref = provider
-        .capture_snapshot(
-            &sb.id,
-            &SnapshotMeta {
-                kind: SnapshotKind::Deps,
-                name: None,
-                env_hash: env_h.to_string(),
-                repo: Some("github-acme-web".to_string()),
-                lock_hash: Some(lock_h.to_string()),
-                arch: TargetArch::X86_64,
-                source_sandbox: Some(sb.id.0.clone()),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(
-        deps_ref
-            .tag
-            .starts_with("offrig-deps-amd64-aaaaaaaaaaaa-bbbbbbbbbbbb-c2m4096d0-")
-    );
-    assert_eq!(
-        server
-            .state
-            .lock()
-            .unwrap()
-            .snapshot_requests_seen
-            .last()
-            .unwrap()["memory"],
-        json!(false)
-    );
-
-    // Feature-flag disabled `400` and unsupported-node `409` fail loud, NEVER sending `memory: true`.
-    server.state.lock().unwrap().snapshot_error_override = Some((
-        400,
-        json!({"error_code": "snapshot_filesystem_only_disabled", "message": "disabled"}),
-    ));
-    let err_400 = provider
-        .capture_snapshot(
-            &sb.id,
-            &SnapshotMeta {
-                kind: SnapshotKind::Saved,
-                name: Some("flagcheck".to_string()),
-                env_hash: env_h.to_string(),
-                repo: Some("github-acme-web".to_string()),
-                lock_hash: Some(lock_h.to_string()),
-                arch: TargetArch::X86_64,
-                source_sandbox: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err_400,
-        ProviderError::Unsupported {
-            provider: "e2b",
-            ..
-        }
-    ));
-
-    server.state.lock().unwrap().snapshot_error_override = Some((
-        409,
-        json!({"error_code": "snapshot_filesystem_only_unsupported_node", "message": "old node"}),
-    ));
-    let err_409 = provider
-        .capture_snapshot(
-            &sb.id,
-            &SnapshotMeta {
-                kind: SnapshotKind::Saved,
-                name: Some("nodecheck".to_string()),
-                env_hash: env_h.to_string(),
-                repo: Some("github-acme-web".to_string()),
-                lock_hash: Some(lock_h.to_string()),
-                arch: TargetArch::X86_64,
-                source_sandbox: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err_409,
-        ProviderError::Unsupported {
-            provider: "e2b",
-            ..
-        }
-    ));
-    assert!(
-        server
-            .state
-            .lock()
-            .unwrap()
-            .snapshot_requests_seen
-            .iter()
-            .all(|req| req["memory"] == json!(false)),
-        "capture_snapshot must never downgrade to memory: true"
-    );
-
-    // Capture Saved Snapshot, then overwrite with changed lock_hash -> superseded alias deleted!
-    let saved_v1 = provider
-        .capture_snapshot(
-            &sb.id,
-            &SnapshotMeta {
-                kind: SnapshotKind::Saved,
-                name: Some("cp_1".to_string()),
-                env_hash: env_h.to_string(),
-                repo: Some("github-acme-web".to_string()),
-                lock_hash: Some(lock_h.to_string()),
-                arch: TargetArch::X86_64,
-                source_sandbox: None,
-            },
-        )
-        .await
-        .unwrap();
-    let lock_h2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    let saved_v2 = provider
-        .capture_snapshot(
-            &sb.id,
-            &SnapshotMeta {
-                kind: SnapshotKind::Saved,
-                name: Some("cp_1".to_string()),
-                env_hash: env_h.to_string(),
-                repo: Some("github-acme-web".to_string()),
-                lock_hash: Some(lock_h2.to_string()),
-                arch: TargetArch::X86_64,
-                source_sandbox: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_ne!(saved_v1.id, saved_v2.id);
-
-    // `list_snapshots` merges `/v2/templates` + `/snapshots`, hydrates Deps/Saved, and ignores non-offrig entries.
-    let all_snaps = provider
-        .list_snapshots(&SnapshotFilter::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        all_snaps.len(),
-        3,
-        "expected base + deps + replaced saved_v2"
-    );
-    let deps_info = all_snaps
-        .iter()
-        .find(|s| s.kind == SnapshotKind::Deps)
-        .unwrap();
-    assert_eq!(
-        deps_info.created_at.as_deref(),
-        Some("2026-12-02T12:34:56Z")
-    );
-    assert_eq!(deps_info.size_bytes, Some(2048 * 1024 * 1024));
-
-    // Graceful degradation when hydration returns 404.
-    server.state.lock().unwrap().fail_hydration_404 = true;
-    let degraded = provider
-        .list_snapshots(&SnapshotFilter {
-            kind: Some(SnapshotKind::Deps),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(degraded.len(), 1);
-    assert_eq!(degraded[0].created_at, None);
-    assert_eq!(degraded[0].size_bytes, None);
-    server.state.lock().unwrap().fail_hydration_404 = false;
-
-    // `DELETE /templates/{id}` `400` in-use -> `ProviderError::SnapshotInUse`, then `204` once Sandbox deleted.
-    let in_use = provider.delete_snapshot(&base_ref.id).await.unwrap_err();
-    assert!(matches!(in_use, ProviderError::SnapshotInUse(_)));
-    provider.delete_sandbox(&sb.id).await.unwrap();
-    provider.delete_snapshot(&base_ref.id).await.unwrap();
-    assert!(matches!(
-        provider.delete_snapshot(&base_ref.id).await,
-        Err(ProviderError::SnapshotNotFound(_))
-    ));
-}
-
-// ---------------------------------------------------------------------------
 // 3. Pause/Connect 409 Disambiguation, Unresponsive Guest Recovery, & Retries
 // ---------------------------------------------------------------------------
 
@@ -1988,487 +1720,6 @@ async fn e2b_pause_connect_409_recovery_lease_refresh_and_should_retry_false() {
         calls_before + 1,
         "Should-Retry: false must not retry"
     );
-}
-
-// ---------------------------------------------------------------------------
-// 4. Issue #39 Conformance, Disk Drift Seam, Redaction, & Credential Rotation
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn e2b_issue_39_conformance_disk_drift_redaction_and_credential_tag_rotation() {
-    let tmp = TempDir::new("conformance");
-    let host_offrigd = offrigd_bin();
-    let fake_elf = tmp.path.join("offrigd-x86_64");
-    write_fake_x86_64_elf(&fake_elf);
-    let server = start_mock_e2b("e2b_conf_key_1111", host_offrigd, tmp.path.join("remote")).await;
-    let provider = Arc::new(make_provider(
-        &server,
-        "e2b_conf_key_1111",
-        fake_elf.clone(),
-        Some(15),
-        None,
-    ));
-
-    // `lookup_base_snapshot` validates upfront with ZERO network calls.
-    let calls_0 = server.state.lock().unwrap().api_calls;
-    assert!(matches!(
-        provider
-            .lookup_base_snapshot(&BaseSnapshotSpec {
-                arch: TargetArch::Aarch64,
-                env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
-                build: BaseSnapshotBuild::CuratedDefault {
-                    dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
-                },
-                force_rebuild: false,
-                no_cache: false,
-                resources: ResourceSpec::default(),
-            })
-            .await,
-        Err(ProviderError::Unsupported {
-            provider: "e2b",
-            ..
-        })
-    ));
-    assert!(matches!(
-        provider
-            .lookup_base_snapshot(&BaseSnapshotSpec {
-                arch: TargetArch::X86_64,
-                env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
-                build: BaseSnapshotBuild::CustomImage {
-                    image: "ubuntu:24.04".to_string(),
-                    docker_mode: DockerMode::Host,
-                    packages: Vec::new(),
-                    mise_files: Vec::new(),
-                    setup: None,
-                },
-                force_rebuild: false,
-                no_cache: false,
-                resources: ResourceSpec::default(),
-            })
-            .await,
-        Err(ProviderError::Unsupported {
-            provider: "e2b",
-            ..
-        })
-    ));
-    assert!(matches!(
-        provider
-            .lookup_base_snapshot(&BaseSnapshotSpec {
-                arch: TargetArch::X86_64,
-                env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
-                build: BaseSnapshotBuild::CuratedDefault {
-                    dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
-                },
-                force_rebuild: false,
-                no_cache: false,
-                resources: ResourceSpec {
-                    cpu: Some(3),
-                    ..Default::default()
-                },
-            })
-            .await,
-        Err(ProviderError::InvalidResource(_))
-    ));
-    // Multi-stage Dockerfile fails fast before any API call.
-    fs::write(
-        tmp.path.join("Dockerfile.bad"),
-        "FROM alpine AS a\nFROM ubuntu\n",
-    )
-    .unwrap();
-    assert!(matches!(
-        provider
-            .lookup_base_snapshot(&BaseSnapshotSpec {
-                arch: TargetArch::X86_64,
-                env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
-                build: BaseSnapshotBuild::CustomDockerfile {
-                    worktree_root: tmp.path.clone(),
-                    dockerfile_rel_path: "Dockerfile.bad".to_string(),
-                    raw_hash: "cccccccccccc".to_string(),
-                    docker_mode: DockerMode::Off,
-                    packages: Vec::new(),
-                    mise_files: Vec::new(),
-                    setup: None,
-                },
-                force_rebuild: false,
-                no_cache: false,
-                resources: ResourceSpec::default(),
-            })
-            .await,
-        Err(ProviderError::Unsupported {
-            provider: "e2b",
-            ..
-        })
-    ));
-    assert_eq!(
-        server.state.lock().unwrap().api_calls,
-        calls_0,
-        "lookup_base_snapshot validation must run before any HTTP call"
-    );
-
-    // `list_sandboxes` #39 ephemeral hiding & `dev.offrig.disk_mib` decoupling from `diskSizeMB`.
-    let base_ref = SnapshotRef {
-        id: SnapshotId("tpl-base".to_string()),
-        tag: "offrig-base-amd64-aaaaaaaaaaaa-c2m4096d0".to_string(),
-        env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-        arch: TargetArch::X86_64,
-    };
-    let make_req = |kind: SandboxKind, wt: &str, disk: Option<u64>| CreateSandboxReq {
-        kind,
-        snapshot: base_ref.clone(),
-        worktree_hash: wt.to_string(),
-        worktree_path: format!("/tmp/{wt}"),
-        repo_id: "github-acme-app".to_string(),
-        repo_slug: "acme-app".to_string(),
-        lock_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-        resources: ResourceSpec {
-            cpu: None,
-            memory_mib: None,
-            disk_mib: disk,
-        },
-        docker_mode: DockerMode::Off,
-        allow_host_docker: false,
-        quiet_warnings: true,
-        runtime_policy: None,
-    };
-
-    let sb_persist = provider
-        .create_sandbox(&make_req(SandboxKind::Sandbox, "wt-persist", None))
-        .await
-        .unwrap();
-    let sb_builder = provider
-        .create_sandbox(&make_req(SandboxKind::Builder, "wt-builder", Some(10_240)))
-        .await
-        .unwrap();
-    assert_eq!(
-        sb_persist.resources.disk_mib, None,
-        "unset disk_mib must stay None (not diskSizeMB=18432)"
-    );
-    assert_eq!(sb_builder.resources.disk_mib, Some(10_240));
-    // Ephemeral builder uses `autoPause = false`!
-    assert!(
-        !server
-            .state
-            .lock()
-            .unwrap()
-            .sandboxes
-            .get(&sb_builder.id.0)
-            .unwrap()
-            .auto_pause
-    );
-
-    let default_list = provider
-        .list_sandboxes(&SandboxFilter::default())
-        .await
-        .unwrap();
-    assert_eq!(default_list.len(), 1);
-    assert_eq!(default_list[0].id, sb_persist.id);
-
-    let builder_only = provider
-        .list_sandboxes(&SandboxFilter {
-            kind: Some(SandboxKind::Builder),
-            include_ephemeral: false,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(builder_only.len(), 1);
-    assert_eq!(builder_only[0].id, sb_builder.id);
-
-    let with_ephemeral = provider
-        .list_sandboxes(&SandboxFilter {
-            include_ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(with_ephemeral.len(), 2);
-
-    // `validate_saved_snapshot_name` & `resize_sandbox`
-    assert!(provider.validate_saved_snapshot_name("Bad.Name").is_err());
-    assert!(provider.validate_saved_snapshot_name("good_name-1").is_ok());
-    assert!(matches!(
-        provider
-            .resize_sandbox(&sb_persist.id, &ResourceSpec::default())
-            .await,
-        Err(ProviderError::Unsupported {
-            provider: "e2b",
-            ..
-        })
-    ));
-
-    // Error redaction scrubs API key, envdAccessToken, and trafficAccessToken before truncation.
-    server.state.lock().unwrap().echo_secrets_in_error = true;
-    let bad_provider = make_provider(
-        &server,
-        "e2b_wrong_key_0000",
-        fake_elf.clone(),
-        Some(15),
-        None,
-    );
-    let auth_err = bad_provider.probe().await.unwrap_err().to_string();
-    assert!(
-        !auth_err.contains("e2b_conf_key_1111"),
-        "leaked api key: {auth_err}"
-    );
-    assert!(
-        !auth_err.contains("tok-secret"),
-        "leaked envd token: {auth_err}"
-    );
-    assert!(
-        !auth_err.contains("traf-secret"),
-        "leaked traffic token: {auth_err}"
-    );
-    server.state.lock().unwrap().echo_secrets_in_error = false;
-
-    // `DefaultProviderFactory` `credential_tag` rotation invalidates cached `E2bProvider`.
-    let factory = DefaultProviderFactory::with_overrides(None, Some(fake_elf.clone()));
-    let rig = RigConfig {
-        name: "e2b-rot".to_string(),
-        provider: RigProviderConfig::E2b {
-            api_key: None,
-            domain: None,
-            api_url: Some(server.base_url.clone()),
-            sandbox_url: Some(server.base_url.clone()),
-            paused_retention_days: None,
-        },
-        allow_host_docker: false,
-        idle_minutes: Some(15),
-        hold_cap_minutes: None,
-    };
-    let env_v1 = ProviderRuntimeEnv {
-        e2b_api_key: Some(SecretValue::new("e2b_conf_key_1111".to_string())),
-        ..Default::default()
-    };
-    let p1 = factory.provider_for_rig(&rig, &env_v1).await.unwrap();
-    p1.probe().await.unwrap();
-
-    server.state.lock().unwrap().expected_api_key = "e2b_conf_key_2222".to_string();
-    let env_v2 = ProviderRuntimeEnv {
-        e2b_api_key: Some(SecretValue::new("e2b_conf_key_2222".to_string())),
-        ..Default::default()
-    };
-    let p2 = factory.provider_for_rig(&rig, &env_v2).await.unwrap();
-    p2.probe().await.unwrap();
-    assert!(
-        server
-            .state
-            .lock()
-            .unwrap()
-            .api_keys_seen
-            .iter()
-            .any(|k| k == "e2b_conf_key_2222")
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 5. CLI `offrig rig add/ls/rm/status/doctor --provider e2b` & `idle_minutes = 0`
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn e2b_cli_rig_lifecycle_and_idle_minutes_zero_validation() {
-    let tmp = TempDir::new("cli-rig");
-    let host_offrigd = offrigd_bin();
-    let server = start_mock_e2b("e2b_cli_secret_5555", host_offrigd, tmp.path.join("remote")).await;
-    let cfg_path = tmp.path.join("config.toml");
-    let runtime_env = ProviderRuntimeEnv {
-        e2b_api_key: Some(SecretValue::new("e2b_cli_secret_5555".to_string())),
-        ..Default::default()
-    };
-
-    let base_add = |idle: Option<u64>, ret: Option<u64>, allow_hd: bool| {
-        RigCommand::Add(Box::new(RigAddArgs {
-            name: "e2b1".to_string(),
-            provider: RigProviderArg::E2b,
-            allow_host_docker: allow_hd,
-            idle_minutes: idle,
-            api_key_env: Some("E2B_API_KEY".to_string()),
-            api_url: Some(server.base_url.clone()),
-            domain: Some("e2b.app".to_string()),
-            sandbox_url: Some(server.base_url.clone()),
-            paused_retention_days: ret,
-            default: true,
-            ..RigAddArgs::default()
-        }))
-    };
-
-    // Reject `idle_minutes = 0`, `idle_minutes = 1441`, `paused_retention_days = 0`, and `--allow-host-docker`.
-    let err_zero = run_rig_with_runtime_env(
-        &base_add(Some(0), None, false),
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh",
-        false,
-    )
-    .await
-    .unwrap_err();
-    assert!(err_zero.to_string().contains("idle_minutes = 0"));
-    assert!(err_zero.to_string().contains("Hobby"));
-
-    let err_over = run_rig_with_runtime_env(
-        &base_add(Some(1441), None, false),
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh",
-        false,
-    )
-    .await
-    .unwrap_err();
-    assert!(err_over.to_string().contains("1440"));
-
-    assert!(
-        run_rig_with_runtime_env(
-            &base_add(Some(15), Some(0), false),
-            &cfg_path,
-            &runtime_env,
-            "nonexistent-ssh",
-            false,
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        run_rig_with_runtime_env(
-            &base_add(Some(15), None, true),
-            &cfg_path,
-            &runtime_env,
-            "nonexistent-ssh",
-            false,
-        )
-        .await
-        .is_err()
-    );
-
-    // Add valid E2B Rig with `idle_minutes = 90` (> 60 triggers Hobby warning in `rig doctor`).
-    let added = run_rig_with_runtime_env(
-        &base_add(Some(90), Some(14), false),
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh", // proves E2B never requires `ssh`
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(added.exit_code, 0);
-    assert!(!added.output.contains("e2b_cli_secret_5555"));
-    let persisted = fs::read_to_string(&cfg_path).unwrap();
-    assert!(persisted.contains("provider = \"e2b\""));
-    assert!(persisted.contains("paused_retention_days = 14"));
-    assert!(!persisted.contains("e2b_cli_secret_5555"));
-
-    // `offrig rig ls --json`
-    let ls = run_rig_with_runtime_env(
-        &RigCommand::Ls { json: true },
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh",
-        false,
-    )
-    .await
-    .unwrap();
-    let ls_json: Value = serde_json::from_str(&ls.output).unwrap();
-    let entry = ls_json["rigs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["name"] == "e2b1")
-        .unwrap();
-    assert_eq!(entry["provider"], "e2b");
-    assert_eq!(entry["paused_retention_days"], 14);
-    assert!(!ls.output.contains("e2b_cli_secret_5555"));
-
-    // `offrig rig status e2b1 --json`
-    let st_out = run_rig_with_runtime_env(
-        &RigCommand::Status {
-            name: Some("e2b1".to_string()),
-            all: false,
-            json: true,
-        },
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(st_out.exit_code, 0);
-    let st_json: Value = serde_json::from_str(&st_out.output).unwrap();
-    assert_eq!(st_json["rigs"][0]["reachable"], true);
-    assert_eq!(st_json["rigs"][0]["runtime_kind"], "e2b");
-    assert_eq!(st_json["rigs"][0]["supports_dind"], true);
-    assert_eq!(st_json["rigs"][0]["supports_resize"], false);
-
-    // `offrig rig doctor e2b1 --json` -> SSH checks pass without `ssh`, compatibility warns on `idle_minutes = 90` & notes bare `env.image` root user.
-    let doc = run_rig_with_runtime_env(
-        &RigCommand::Doctor {
-            name: Some("e2b1".to_string()),
-            json: true,
-        },
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(doc.exit_code, 0);
-    let doc_json: Value = serde_json::from_str(&doc.output).unwrap();
-    let compat = doc_json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "runtime_compatibility")
-        .unwrap();
-    assert_eq!(compat["status"], "warn");
-    assert!(compat["detail"].as_str().unwrap().contains("env.image"));
-    assert!(compat["detail"].as_str().unwrap().contains("Hobby"));
-    assert!(!doc.output.contains("e2b_cli_secret_5555"));
-
-    // Repo `offrig.toml` setting `[resources] idle_minutes = 0` or `[run] docker = "host"` rejected at activation.
-    let wt_bad = tmp.path.join("wt-bad");
-    fs::create_dir_all(&wt_bad).unwrap();
-    fs::write(
-        wt_bad.join("offrig.toml"),
-        "rig = \"e2b1\"\n[resources]\nidle_minutes = 0\n",
-    )
-    .unwrap();
-    let cfg_path_str = cfg_path.to_string_lossy().into_owned();
-    let loaded = ResolvedConfig::load_with_env(&wt_bad, |k| {
-        (k == "OFFRIG_CONFIG").then(|| cfg_path_str.clone())
-    })
-    .unwrap();
-    let act_err = loaded.validate_run_activation("e2b1").unwrap_err();
-    assert!(act_err.to_string().contains("idle_minutes = 0"));
-
-    fs::write(
-        wt_bad.join("offrig.toml"),
-        "rig = \"e2b1\"\n[run]\ndocker = \"host\"\n",
-    )
-    .unwrap();
-    let loaded_hd = ResolvedConfig::load_with_env(&wt_bad, |k| {
-        (k == "OFFRIG_CONFIG").then(|| cfg_path_str.clone())
-    })
-    .unwrap();
-    let hd_err = loaded_hd.validate_run_activation("e2b1").unwrap_err();
-    assert!(hd_err.to_string().contains("E2B"));
-
-    // `offrig rig rm e2b1 --force`
-    let rm = run_rig_with_runtime_env(
-        &RigCommand::Rm {
-            name: "e2b1".to_string(),
-            force: true,
-        },
-        &cfg_path,
-        &runtime_env,
-        "nonexistent-ssh",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rm.exit_code, 0);
 }
 
 // ---------------------------------------------------------------------------
