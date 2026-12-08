@@ -3,7 +3,7 @@
   "name": "io.github.spiritledsoftware/offrig",
   "title": "offrig",
   "description": "Offload coding-agent builds and tests to snapshotted remote sandboxes from local git worktrees.",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "websiteUrl": "https://offrig.dev",
   "repository": {
     "url": "https://github.com/spiritledsoftware/offrig",
@@ -24,7 +24,7 @@
       "registryType": "cargo",
       "registryBaseUrl": "https://crates.io",
       "identifier": "offrig",
-      "version": "0.11.0",
+      "version": "0.11.1",
       "transport": {
         "type": "stdio"
       },
