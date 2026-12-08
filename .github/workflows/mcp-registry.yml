@@ -1,0 +1,104 @@
+name: MCP Registry
+
+# release.yml invokes this workflow after publishing a stable crate release to crates.io:
+# it authenticates to registry.modelcontextprotocol.io with GitHub Actions OIDC
+# (`id-token: write`) and publishes server.json for the tagged release.
+# Dispatch it manually with a published tag (e.g. v0.11.1) to publish or retry.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, such as v0.11.1
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a published release, such as v0.11.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish server.json to Official MCP Registry
+    if: github.repository_owner == 'spiritledsoftware'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag }}
+      MCP_PUBLISHER_VERSION: v1.8.23
+      MCP_PUBLISHER_SHA256: d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+          sparse-checkout: server.json
+          sparse-checkout-cone-mode: false
+
+      - name: Verify server.json, crates.io availability, and registry state
+        id: check
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [ ! -f server.json ]; then
+            echo "::error::server.json not found at ${TAG}"
+            exit 1
+          fi
+
+          manifest_name="$(jq -r '.name' server.json)"
+          manifest_version="$(jq -r '.version' server.json)"
+          pkg_version="$(jq -r '.packages[0].version' server.json)"
+          if [ "${manifest_version}" != "${version}" ] || [ "${pkg_version}" != "${version}" ]; then
+            echo "::error::server.json versions (${manifest_version}, ${pkg_version}) do not match ${version}"
+            exit 1
+          fi
+
+          encoded_name="${manifest_name//\//%2F}"
+          if curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers/${encoded_name}/versions/${version}" >/dev/null 2>&1; then
+            echo "::notice::${manifest_name}@${version} is already published in the Official MCP Registry"
+            echo "already_published=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          ua="offrig release (${GITHUB_REPOSITORY})"
+          crate_ready=0
+          for _ in $(seq 1 18); do
+            if curl -fsS -A "${ua}" "https://crates.io/api/v1/crates/offrig/${version}" >/dev/null 2>&1; then
+              crate_ready=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "${crate_ready}" -ne 1 ]; then
+            echo "::error::offrig ${version} is not yet visible on crates.io"
+            exit 1
+          fi
+          echo "already_published=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Install pinned mcp-publisher
+        if: steps.check.outputs.already_published == 'false'
+        run: |
+          set -euo pipefail
+          url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL "${url}" -o "${RUNNER_TEMP}/mcp-publisher.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  ${RUNNER_TEMP}/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/mcp-publisher.tar.gz" -C "${RUNNER_TEMP}" mcp-publisher
+          install -m 0755 "${RUNNER_TEMP}/mcp-publisher" /usr/local/bin/mcp-publisher
+          mcp-publisher --version
+
+      - name: Authenticate via GitHub OIDC and publish
+        if: steps.check.outputs.already_published == 'false'
+        run: |
+          set -euo pipefail
+          mcp-publisher login github-oidc
+          mcp-publisher publish

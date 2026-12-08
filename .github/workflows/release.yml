@@ -5,7 +5,8 @@ name: Release
 # smoke-tests both macOS targets (aarch64 + x86_64) on a single macOS runner, packages + smoke-tests the
 # Linux archives via install.sh (including `offrig doctor --offline --json`), attests build provenance,
 # uploads the archives + SHA256SUMS + install.sh and publishes the release, then publishes the workspace
-# crates to crates.io and updates spiritledsoftware/homebrew-tap (homebrew.yml).
+# crates to crates.io, updates spiritledsoftware/homebrew-tap (homebrew.yml), and publishes server.json to the
+# Official MCP Registry (mcp-registry.yml).
 # Dispatch it with a tag to finish a release whose run failed. A pull request that touches the release
 # (excluding automated release-please--* bump PRs) only builds, packages, smoke-tests, and validates the Homebrew formula.
 on:
@@ -32,6 +33,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - ".github/workflows/homebrew.yml"
+      - ".github/workflows/mcp-registry.yml"
       - ".github/workflows/release-please.yml"
       - ".github/actions/install-musl-tools/action.yml"
       - "scripts/homebrew-formula.sh"
@@ -656,3 +658,14 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
+
+  mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [prepare, publish, crate]
+    if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.is_prerelease == 'false' && github.repository_owner == 'spiritledsoftware'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/mcp-registry.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
