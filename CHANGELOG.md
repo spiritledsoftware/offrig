@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/spiritledsoftware/offrig/compare/v0.10.1...v0.11.0) (2026-12-07)
+
+
+### Features
+
+* **site:** add first-party Cloudflare Worker PostHog relay ([e210a40](https://github.com/spiritledsoftware/offrig/commit/e210a40d64711c25370000900bc9c0320824d511))
+
 ## [0.10.1](https://github.com/spiritledsoftware/offrig/compare/v0.10.0...v0.10.1) (2026-12-07)
 
 
