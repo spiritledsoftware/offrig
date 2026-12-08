@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/spiritledsoftware/offrig/compare/v0.11.0...v0.11.1) (2026-12-08)
+
+
+### Documentation
+
+* add MCP registry manifests and update launch copy ([1159552](https://github.com/spiritledsoftware/offrig/commit/1159552dc712e46a0740862634982539509371c9))
+
 ## [0.11.0](https://github.com/spiritledsoftware/offrig/compare/v0.10.1...v0.11.0) (2026-12-07)
 
 
