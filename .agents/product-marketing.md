@@ -96,7 +96,7 @@
 - Support / community replies: Warm, fast, concrete, link directly to the relevant doc or GitHub issue.
 - Launch: Pain-first, one clear story per post, real trade-offs stated up front, genuine closing question.
 - Errors / security: Plain, mechanical, names the exact limit and config key.
-- Social (X): Sharp 8-word opening claim, DM-forwardable insight, no links in post 1, no em dashes or AI tells.
+- Social (X): Sharp 8-word opening claim, DM-forwardable insight, put the main `offrig.dev` link directly in post 1 paired with native media (never a bare link card), no em dashes or AI tells.
 **Terms we own:** `offrig`, `Worktree`, `Rig`, `Sandbox`, `Deps Snapshot`, `Write-back`, `Shim`.
 **Never use (and why):** Fabricated benchmarks, unshipped features, customer logos/testimonials we don't have (`PRODUCT.md`), hardcoded Provider counts in headlines (`DESIGN.md`), or SaaS buzzwords (`$unslop`).
 
@@ -130,6 +130,7 @@
 
 | Date | Learning | Evidence | Applies to | Status |
 |------|----------|----------|------------|--------|
+| 2026-12-08 | On X, put the main `offrig.dev` link directly in Post 1 alongside native video/image rather than hiding it in Reply 1. X removed explicit link penalties ([Nieman Lab Oct 2025](https://www.niemanlab.org/2025/10/x-makes-overtures-to-journalists-with-new-feature-designed-to-improve-reach-for-links/), [Nikita Bier / Elon Musk July 2026](https://www.freepressjournal.in/tech/x-product-head-nikita-bier-confirms-link-penalty-removed-over-a-year-ago-tells-mark-zuckerberg-he-can-post-them-directly), [`xai-org/x-algorithm`](https://github.com/xai-org/x-algorithm)), bare link cards still lag in [Buffer data](https://buffer.com/resources/links-on-x/) because outbound clicks aren't scored, and followers of reposting accounts never see Reply 1 in their timeline. | Dec 7 `@flydotio` repost of Fly Sprites clip drove only 3 settled GitHub uniques and 0 `t.co` GitHub referrers when the link sat in a reply. | X, social, co-marketing | active |
 | 2026-12-04 | Fast-flashing full-screen background colors in demo videos trigger negative strobe feedback ("gave me ellipsis"); use steady matte dark ground with crisp motion instead. | Reddit comment (`randomguy3993`) on Wave 1 video post; fixed in `SceneProviderFlash.tsx`. | Video, X, Reddit, Discord | active |
 | 2026-12-04 | `r/rust` removes standalone CLI launch posts under Rule 7 ("No Code Dumps"); use `r/madeinrust`, Monday's `r/rust` "What's everyone working on this week?" megathread, and `This Week in Rust` instead. | Mod removal on Wave 1 `r/rust` post. | Reddit, launch | active |
 | 2026-12-03 | `r/ClaudeAI` modbot requires Showcase posts to explicitly state how Claude / Claude Code helped build the project and how to try it for free (1-hour cooldown before reposting). | `ClaudeAI-mod-bot` removal on criterion (b). | Reddit, launch | active |

@@ -147,6 +147,7 @@ Official release binaries collect minimal, anonymous CLI usage and crash telemet
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope
 - [`AGENTS.md`](AGENTS.md) — concise repository guidance for coding agents
+- MCP Registry: `mcp-name: io.github.spiritledsoftware/offrig`
 
 ## License
 
