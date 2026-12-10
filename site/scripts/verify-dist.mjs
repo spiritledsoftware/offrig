@@ -29,6 +29,7 @@ for (const rel of [
   "llms-full.txt",
   "robots.txt",
   "sitemap-index.xml",
+  "sitemap-0.xml",
   "favicon.svg",
   "og-image.png",
   "plates/hero-diagram.png",
@@ -188,6 +189,52 @@ const robotsTxt = readFileSync(resolve(distDir, "robots.txt"), "utf8");
 assert.ok(
   robotsTxt.includes("Allow: /") && robotsTxt.includes("Sitemap: https://offrig.dev/sitemap-index.xml"),
   "Production robots.txt must allow indexing and reference sitemap-index.xml",
+);
+
+const sitemapIndex = readFileSync(resolve(distDir, "sitemap-index.xml"), "utf8");
+assert.ok(
+  sitemapIndex.includes("<loc>https://offrig.dev/sitemap-0.xml</loc>"),
+  "sitemap-index.xml must reference https://offrig.dev/sitemap-0.xml",
+);
+
+const sitemap0 = readFileSync(resolve(distDir, "sitemap-0.xml"), "utf8");
+assert.ok(
+  !sitemap0.includes("http://offrig.dev"),
+  "sitemap-0.xml must only emit HTTPS URLs",
+);
+assert.ok(
+  !sitemap0.includes("/404"),
+  "sitemap-0.xml must not include the 404 page",
+);
+const sitemapLocs = new Set([...sitemap0.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]));
+assert.ok(sitemapLocs.has("https://offrig.dev/"), "sitemap-0.xml must include landing page");
+
+function walkDocRoutes(dir, baseDir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkDocRoutes(full, baseDir, out);
+    } else if (/\.(md|mdx)$/.test(entry.name)) {
+      const rel = full
+        .slice(baseDir.length + 1)
+        .replace(/\\/g, "/")
+        .replace(/(?:\/|^)index\.(md|mdx)$/, "")
+        .replace(/\.(md|mdx)$/, "");
+      out.push(`https://offrig.dev/${rel ? `${rel}/` : ""}`);
+    }
+  }
+  return out;
+}
+const docsRoot = resolve(siteDir, "src/content/docs");
+for (const docUrl of walkDocRoutes(docsRoot, docsRoot)) {
+  assert.ok(sitemapLocs.has(docUrl), `sitemap-0.xml missing doc route: ${docUrl}`);
+}
+
+const docsIndexHtml = readFileSync(resolve(distDir, "docs/index.html"), "utf8");
+assert.ok(
+  !indexHtml.includes('name="robots" content="noindex') &&
+    !docsIndexHtml.includes('name="robots" content="noindex'),
+  "Production HTML pages must not emit noindex robots meta tags",
 );
 
 // Verify default non-prod builds never bake PostHog keys or Sentry DSNs into built JS assets.

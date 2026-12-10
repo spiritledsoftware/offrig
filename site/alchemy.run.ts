@@ -1,9 +1,12 @@
+import { readFileSync } from "node:fs";
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 
 const PROD_DOMAIN = "offrig.dev";
 const PR_STAGE_RE = /^pr-\d+$/;
+const BASE_HEADERS = readFileSync(new URL("./public/_headers", import.meta.url), "utf8").trimEnd();
+const PREVIEW_HEADERS = `${BASE_HEADERS}\n\n/*\n  X-Robots-Tag: noindex, nofollow\n`;
 
 export default Alchemy.Stack(
   "offrig-site",
@@ -34,6 +37,7 @@ export default Alchemy.Stack(
       prerenderEnvironment: "node",
       assets: {
         notFoundHandling: "404-page",
+        ...(!isProd ? { headers: PREVIEW_HEADERS } : {}),
       },
       domain: isProd
         ? {
@@ -75,6 +79,13 @@ export default Alchemy.Stack(
     });
 
     if (isProd) {
+      const zone = Cloudflare.Zone.Zone.lookup({ name: PROD_DOMAIN });
+      yield* Cloudflare.Zone.Setting("AlwaysUseHttps", {
+        zoneId: zone.zoneId,
+        settingId: "always_use_https",
+        value: "on",
+      });
+
       yield* Cloudflare.Worker("PostHogProxy", {
         name: "offrig-dev-posthog-proxy",
         main: "./workers/posthog-proxy.ts",

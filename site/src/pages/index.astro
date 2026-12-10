@@ -4,6 +4,7 @@ import Telemetry from "../components/Telemetry.astro";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 
+const isProd = Astro.site?.hostname === "offrig.dev";
 const installSkillPath = "/install-offrig/SKILL.md";
 const installSkillUrl = `https://offrig.dev${installSkillPath}`;
 const agentPrompt = `Follow the instructions at ${installSkillUrl} to install and set up offrig.`;
@@ -241,6 +242,7 @@ const structuredData = {
       name="description"
       content="MIT-licensed, provider-agnostic CLI for offloading local developer and coding-agent commands onto snapshotted remote Sandboxes while keeping your local Worktree as the source of truth."
     />
+    {!isProd && <meta name="robots" content="noindex, nofollow" />}
     <link rel="canonical" href="https://offrig.dev/" />
     <link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt" />
     <link

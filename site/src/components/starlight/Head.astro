@@ -1,7 +1,10 @@
 ---
 import Default from "@astrojs/starlight/components/Head.astro";
 import Telemetry from "../Telemetry.astro";
+
+const isProd = Astro.site?.hostname === "offrig.dev";
 ---
 
 <Default><slot /></Default>
+{!isProd && <meta name="robots" content="noindex, nofollow" />}
 <Telemetry />
