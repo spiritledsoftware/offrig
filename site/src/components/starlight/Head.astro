@@ -1,8 +1,9 @@
 ---
 import Default from "@astrojs/starlight/components/Head.astro";
 import Telemetry from "../Telemetry.astro";
+import { isProdSite } from "../../lib/site";
 
-const isProd = Astro.site?.hostname === "offrig.dev";
+const isProd = isProdSite(Astro.site);
 ---
 
 <Default><slot /></Default>

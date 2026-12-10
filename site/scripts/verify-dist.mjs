@@ -132,12 +132,12 @@ assert.equal(
 );
 
 // Enforce DESIGN.md Flat-Print & theme-register rules across site/src/ stylesheets & Astro components.
-function walkStyleSources(dir, out = []) {
+function walkFiles(dir, pattern, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = resolve(dir, entry.name);
     if (entry.isDirectory()) {
-      walkStyleSources(full, out);
-    } else if (/\.(css|astro)$/.test(entry.name)) {
+      walkFiles(full, pattern, out);
+    } else if (pattern.test(entry.name)) {
       out.push(full);
     }
   }
@@ -148,7 +148,7 @@ function stripCssAndHtmlComments(src) {
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/<!--[\s\S]*?-->/g, "");
 }
-for (const file of walkStyleSources(resolve(siteDir, "src"))) {
+for (const file of walkFiles(resolve(siteDir, "src"), /\.(css|astro)$/)) {
   const src = stripCssAndHtmlComments(readFileSync(file, "utf8"));
   assert.ok(
     !/(?<![-\w])box-shadow\s*:(?!\s*none\s*(?:!important\s*)?(?:;|}))/i.test(src),
@@ -209,24 +209,14 @@ assert.ok(
 const sitemapLocs = new Set([...sitemap0.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]));
 assert.ok(sitemapLocs.has("https://offrig.dev/"), "sitemap-0.xml must include landing page");
 
-function walkDocRoutes(dir, baseDir, out = []) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = resolve(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkDocRoutes(full, baseDir, out);
-    } else if (/\.(md|mdx)$/.test(entry.name)) {
-      const rel = full
-        .slice(baseDir.length + 1)
-        .replace(/\\/g, "/")
-        .replace(/(?:\/|^)index\.(md|mdx)$/, "")
-        .replace(/\.(md|mdx)$/, "");
-      out.push(`https://offrig.dev/${rel ? `${rel}/` : ""}`);
-    }
-  }
-  return out;
-}
 const docsRoot = resolve(siteDir, "src/content/docs");
-for (const docUrl of walkDocRoutes(docsRoot, docsRoot)) {
+for (const file of walkFiles(docsRoot, /\.(md|mdx)$/)) {
+  const rel = file
+    .slice(docsRoot.length + 1)
+    .replace(/\\/g, "/")
+    .replace(/(?:\/|^)index\.(md|mdx)$/, "")
+    .replace(/\.(md|mdx)$/, "");
+  const docUrl = `https://offrig.dev/${rel ? `${rel}/` : ""}`;
   assert.ok(sitemapLocs.has(docUrl), `sitemap-0.xml missing doc route: ${docUrl}`);
 }
 
