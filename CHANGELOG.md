@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.2](https://github.com/spiritledsoftware/offrig/compare/v0.11.1...v0.11.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **site:** enforce always_use_https, preview noindex, and sitemap verification ([#116](https://github.com/spiritledsoftware/offrig/issues/116)) ([44cb782](https://github.com/spiritledsoftware/offrig/commit/44cb782ba95c3a534e4e89c5cff44a1614512084))
+
 ## [0.11.1](https://github.com/spiritledsoftware/offrig/compare/v0.11.0...v0.11.1) (2026-12-08)
 
 
