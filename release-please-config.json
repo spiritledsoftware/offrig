@@ -24,6 +24,16 @@
     ".": {
       "package-name": "offrig",
       "changelog-path": "CHANGELOG.md",
+      "exclude-paths": [
+        "site",
+        "marketing",
+        "docs",
+        "skills/install-offrig",
+        "scripts",
+        ".github",
+        ".agents",
+        ".impeccable"
+      ],
       "extra-files": [
         {
           "type": "toml",

@@ -10,6 +10,16 @@ name: release-please
 on:
   push:
     branches: [main]
+    # Keep in sync with packages["."]["exclude-paths"] in release-please-config.json
+    # (.github is excluded there too, but left un-ignored here so workflow edits still run).
+    paths-ignore:
+      - "site/**"
+      - "marketing/**"
+      - "docs/**"
+      - "skills/install-offrig/**"
+      - "scripts/**"
+      - ".agents/**"
+      - ".impeccable/**"
 
 permissions: {}
 
