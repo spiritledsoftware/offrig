@@ -10,6 +10,13 @@ name: release-please
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "site/**"
+      - "marketing/**"
+      - "docs/**"
+      - "skills/install-offrig/**"
+      - ".agents/**"
+      - ".impeccable/**"
 
 permissions: {}
 
