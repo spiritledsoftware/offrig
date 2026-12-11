@@ -133,6 +133,17 @@ pub(crate) enum LeaseRefreshOutcome {
     ReleaseNow,
 }
 
+/// Action required by the caller after an in-flight `Provider::release_lease` completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseReleaseOutcome {
+    /// Transitioned cleanly to `Unacquired`; no follow-up refresh required.
+    Settled,
+    /// A Run or tunnel became active while `release_lease` was in flight; transitioned to
+    /// `Refreshing` (`was_acquired: false`) and caller now owns invoking
+    /// `Provider::refresh_lease` followed by `finish_refresh_ok` or `finish_refresh_err`.
+    RefreshNow,
+}
+
 /// Action required by the caller during permanent slot shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LeaseShutdownAction {
@@ -172,6 +183,7 @@ pub(crate) enum LeaseState {
     },
     Releasing {
         last_refresh_at: Instant,
+        retry_at: Option<Instant>,
     },
 }
 
@@ -256,13 +268,22 @@ impl LeaseState {
     /// invoking `Provider::release_lease` followed by [`Self::finish_release`].
     pub(crate) fn on_idle(&mut self) -> bool {
         match *self {
-            Self::Acquired { last_refresh_at }
-            | Self::Backoff {
+            Self::Acquired { last_refresh_at } => {
+                *self = Self::Releasing {
+                    last_refresh_at,
+                    retry_at: None,
+                };
+                true
+            }
+            Self::Backoff {
                 last_refresh_at,
+                retry_at,
                 was_acquired: true,
-                ..
             } => {
-                *self = Self::Releasing { last_refresh_at };
+                *self = Self::Releasing {
+                    last_refresh_at,
+                    retry_at: Some(retry_at),
+                };
                 true
             }
             Self::Backoff {
@@ -296,7 +317,10 @@ impl LeaseState {
             } => {
                 let last_refresh_at = *last_refresh_at;
                 if has_provider {
-                    *self = Self::Releasing { last_refresh_at };
+                    *self = Self::Releasing {
+                        last_refresh_at,
+                        retry_at: None,
+                    };
                     LeaseShutdownAction::ReleaseNow
                 } else {
                     *self = Self::Unacquired { last_refresh_at };
@@ -339,6 +363,7 @@ impl LeaseState {
                 if is_shutting_down || release_on_complete || !is_active {
                     *self = Self::Releasing {
                         last_refresh_at: now,
+                        retry_at: None,
                     };
                     LeaseRefreshOutcome::ReleaseNow
                 } else {
@@ -368,7 +393,10 @@ impl LeaseState {
             } => {
                 if is_shutting_down || release_on_complete || !is_active {
                     if was_acquired {
-                        *self = Self::Releasing { last_refresh_at };
+                        *self = Self::Releasing {
+                            last_refresh_at,
+                            retry_at: Some(now + retry_backoff),
+                        };
                         LeaseRefreshOutcome::ReleaseNow
                     } else {
                         *self = Self::Unacquired { last_refresh_at };
@@ -387,11 +415,92 @@ impl LeaseState {
         }
     }
 
+    /// Abort a pending `Refreshing` transition before `Provider::refresh_lease` is invoked
+    /// when shutdown started or the slot became idle before the RPC launched.
+    pub(crate) fn abort_refresh_if_unneeded(
+        &mut self,
+        is_shutting_down: bool,
+        is_active: bool,
+    ) -> Option<LeaseRefreshOutcome> {
+        if let Self::Refreshing {
+            last_refresh_at,
+            was_acquired,
+            release_on_complete,
+        } = *self
+            && (is_shutting_down || release_on_complete || !is_active)
+        {
+            if was_acquired {
+                *self = Self::Releasing {
+                    last_refresh_at,
+                    retry_at: None,
+                };
+                return Some(LeaseRefreshOutcome::ReleaseNow);
+            }
+            *self = Self::Unacquired { last_refresh_at };
+            return Some(LeaseRefreshOutcome::Settled);
+        }
+        None
+    }
+
+    /// Abort a pending `Releasing` transition before `Provider::release_lease` is invoked when
+    /// a Run or tunnel became active and the slot is not shutting down.
+    ///
+    /// Restores [`LeaseState::Backoff`] (when a retry cooldown was pending) or
+    /// [`LeaseState::Acquired`] with the preserved `last_refresh_at` and returns `true`
+    /// when the release was aborted; returns `false` when the caller should proceed with
+    /// `Provider::release_lease`.
+    pub(crate) fn abort_release_if_active(
+        &mut self,
+        is_shutting_down: bool,
+        is_active: bool,
+    ) -> bool {
+        if is_shutting_down || !is_active {
+            return false;
+        }
+        if let Self::Releasing {
+            last_refresh_at,
+            retry_at,
+        } = *self
+        {
+            *self = match retry_at {
+                Some(retry_at) => Self::Backoff {
+                    last_refresh_at,
+                    retry_at,
+                    was_acquired: true,
+                },
+                None => Self::Acquired { last_refresh_at },
+            };
+            return true;
+        }
+        false
+    }
+
     /// Complete an in-flight `Provider::release_lease` call.
-    pub(crate) fn finish_release(&mut self) {
-        if let Self::Releasing { last_refresh_at } = *self {
+    ///
+    /// When a Run or tunnel became active while `release_lease` was in flight and the slot is
+    /// not shutting down, transitions directly to [`LeaseState::Refreshing`] (`was_acquired: false`)
+    /// and returns [`LeaseReleaseOutcome::RefreshNow`] so the active Run regains a valid lease
+    /// immediately without waiting for the next refresh interval.
+    pub(crate) fn finish_release(
+        &mut self,
+        is_shutting_down: bool,
+        is_active: bool,
+    ) -> LeaseReleaseOutcome {
+        if let Self::Releasing {
+            last_refresh_at, ..
+        } = *self
+        {
+            if !is_shutting_down && is_active {
+                *self = Self::Refreshing {
+                    last_refresh_at,
+                    was_acquired: false,
+                    release_on_complete: false,
+                };
+                return LeaseReleaseOutcome::RefreshNow;
+            }
             *self = Self::Unacquired { last_refresh_at };
         }
+        LeaseReleaseOutcome::Settled
     }
 }
 
@@ -684,13 +793,17 @@ mod tests {
         assert_eq!(
             lease,
             LeaseState::Releasing {
-                last_refresh_at: t_ok
+                last_refresh_at: t_ok,
+                retry_at: None,
             }
         );
 
         // A second shutdown while releasing must wait rather than trigger a duplicate release.
         assert_eq!(lease.on_shutdown(true), LeaseShutdownAction::WaitInFlight);
-        lease.finish_release();
+        assert_eq!(
+            lease.finish_release(true, true),
+            LeaseReleaseOutcome::Settled
+        );
         assert!(!lease.is_in_flight());
         assert_eq!(
             lease,
@@ -727,10 +840,14 @@ mod tests {
         assert_eq!(
             lease,
             LeaseState::Releasing {
-                last_refresh_at: t_refresh
+                last_refresh_at: t_refresh,
+                retry_at: None,
             }
         );
-        lease.finish_release();
+        assert_eq!(
+            lease.finish_release(false, false),
+            LeaseReleaseOutcome::Settled
+        );
         assert_eq!(
             lease,
             LeaseState::Unacquired {
@@ -790,7 +907,10 @@ mod tests {
             LeaseRefreshOutcome::Settled
         );
         assert!(lease.on_idle());
-        lease.finish_release();
+        assert_eq!(
+            lease.finish_release(false, false),
+            LeaseReleaseOutcome::Settled
+        );
 
         // New Run at t=100s (well past `interval` since last refresh at t=15s) must still wait
         // `initial_delay` (15s) after its new `active_since`.
