@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustix::fs::{FlockOperation, flock};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use crate::config::{
@@ -13,6 +14,7 @@ use crate::config::{
     validate_user_config_text,
 };
 use crate::error::OffrigError;
+use crate::flock::FlockGuard;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -49,49 +51,45 @@ pub fn upsert_rig(
 ) -> Result<UpsertRigOutcome, OffrigError> {
     validate_rig_name(&rig.name).map_err(OffrigError::Config)?;
 
-    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+    edit_config_locked(config_path, |doc| {
+        let already_exists = doc
+            .get("rigs")
+            .and_then(Item::as_table_like)
+            .is_some_and(|rigs| rigs.contains_key(&rig.name));
 
-    let already_exists = doc
-        .get("rigs")
-        .and_then(Item::as_table_like)
-        .is_some_and(|rigs| rigs.contains_key(&rig.name));
+        if already_exists && !force {
+            return Err(OffrigError::Config(format!(
+                "Rig `{}` already exists in `{}` (pass `--force` to overwrite)",
+                rig.name,
+                config_path.display()
+            )));
+        }
 
-    if already_exists && !force {
-        return Err(OffrigError::Config(format!(
-            "Rig `{}` already exists in `{}` (pass `--force` to overwrite)",
-            rig.name,
-            config_path.display()
-        )));
-    }
-
-    if !doc.contains_key("rigs") {
-        let mut rigs_table = Table::new();
+        if !doc.contains_key("rigs") {
+            let mut rigs_table = Table::new();
+            rigs_table.set_implicit(true);
+            doc["rigs"] = Item::Table(rigs_table);
+        }
+        let rigs_table = doc["rigs"].as_table_mut().ok_or_else(|| {
+            OffrigError::Config(format!(
+                "`{}`: expected `[rigs]` to be a TOML table",
+                config_path.display()
+            ))
+        })?;
         rigs_table.set_implicit(true);
-        doc["rigs"] = Item::Table(rigs_table);
-    }
-    let rigs_table = doc["rigs"].as_table_mut().ok_or_else(|| {
-        OffrigError::Config(format!(
-            "`{}`: expected `[rigs]` to be a TOML table",
-            config_path.display()
-        ))
-    })?;
-    rigs_table.set_implicit(true);
 
-    let rig_table = build_rig_table(rig);
-    rigs_table.insert(&rig.name, Item::Table(rig_table));
+        let rig_table = build_rig_table(rig);
+        rigs_table.insert(&rig.name, Item::Table(rig_table));
 
-    if set_default {
-        doc["default_rig"] = value(rig.name.as_str());
-    }
+        if set_default {
+            doc["default_rig"] = value(rig.name.as_str());
+        }
 
-    let rendered = doc.to_string();
-    validate_user_config_text(config_path, &rendered)?;
-    write_config_atomically(config_path, rendered.as_bytes())?;
-
-    Ok(UpsertRigOutcome {
-        path: config_path.to_path_buf(),
-        replaced_existing: already_exists,
-        default_set: set_default,
+        Ok(UpsertRigOutcome {
+            path: config_path.to_path_buf(),
+            replaced_existing: already_exists,
+            default_set: set_default,
+        })
     })
 }
 
@@ -108,55 +106,51 @@ pub fn remove_rig(
 ) -> Result<RemoveRigOutcome, OffrigError> {
     validate_rig_name(name).map_err(OffrigError::Config)?;
 
-    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+    edit_config_locked(config_path, |doc| {
+        let exists = doc
+            .get("rigs")
+            .and_then(Item::as_table_like)
+            .is_some_and(|rigs| rigs.contains_key(name));
 
-    let exists = doc
-        .get("rigs")
-        .and_then(Item::as_table_like)
-        .is_some_and(|rigs| rigs.contains_key(name));
-
-    if !exists {
-        if name == "local" {
-            return Err(OffrigError::Config(
-                "Rig `local` is built-in (implicit) and has no explicit `[rigs.local]` override to remove"
-                    .to_string(),
-            ));
-        }
-        return Err(OffrigError::Config(format!(
-            "Rig `{name}` is not configured in `{}`",
-            config_path.display()
-        )));
-    }
-
-    let current_default = doc
-        .get("default_rig")
-        .and_then(Item::as_str)
-        .map(str::to_owned);
-
-    let mut cleared_default = false;
-    if current_default.as_deref() == Some(name) {
-        if !force {
+        if !exists {
+            if name == "local" {
+                return Err(OffrigError::Config(
+                    "Rig `local` is built-in (implicit) and has no explicit `[rigs.local]` override to remove"
+                        .to_string(),
+                ));
+            }
             return Err(OffrigError::Config(format!(
-                "Rig `{name}` is currently the active `default_rig` (pass `--force` to remove it \
-                 and reset `default_rig` to `local`, or run `offrig rig default <other>` first)"
+                "Rig `{name}` is not configured in `{}`",
+                config_path.display()
             )));
         }
-        doc.remove("default_rig");
-        cleared_default = true;
-    }
 
-    if let Some(rigs_table) = doc.get_mut("rigs").and_then(Item::as_table_mut) {
-        rigs_table.remove(name);
-    }
+        let current_default = doc
+            .get("default_rig")
+            .and_then(Item::as_str)
+            .map(str::to_owned);
 
-    let rendered = doc.to_string();
-    validate_user_config_text(config_path, &rendered)?;
-    write_config_atomically(config_path, rendered.as_bytes())?;
+        let mut cleared_default = false;
+        if current_default.as_deref() == Some(name) {
+            if !force {
+                return Err(OffrigError::Config(format!(
+                    "Rig `{name}` is currently the active `default_rig` (pass `--force` to remove it \
+                     and reset `default_rig` to `local`, or run `offrig rig default <other>` first)"
+                )));
+            }
+            doc.remove("default_rig");
+            cleared_default = true;
+        }
 
-    Ok(RemoveRigOutcome {
-        path: config_path.to_path_buf(),
-        reverted_local_to_implicit: name == "local",
-        cleared_default,
+        if let Some(rigs_table) = doc.get_mut("rigs").and_then(Item::as_table_mut) {
+            rigs_table.remove(name);
+        }
+
+        Ok(RemoveRigOutcome {
+            path: config_path.to_path_buf(),
+            reverted_local_to_implicit: name == "local",
+            cleared_default,
+        })
     })
 }
 
@@ -164,33 +158,29 @@ pub fn remove_rig(
 pub fn set_default_rig(config_path: &Path, name: &str) -> Result<SetDefaultOutcome, OffrigError> {
     validate_rig_name(name).map_err(OffrigError::Config)?;
 
-    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+    edit_config_locked(config_path, |doc| {
+        let exists = doc
+            .get("rigs")
+            .and_then(Item::as_table_like)
+            .is_some_and(|rigs| rigs.contains_key(name));
 
-    let exists = doc
-        .get("rigs")
-        .and_then(Item::as_table_like)
-        .is_some_and(|rigs| rigs.contains_key(name));
+        if name != "local" && !exists {
+            return Err(OffrigError::Config(format!(
+                "cannot set default Rig to unknown Rig `{name}` (run `offrig rig ls` or `offrig rig add {name} ...` first)"
+            )));
+        }
 
-    if name != "local" && !exists {
-        return Err(OffrigError::Config(format!(
-            "cannot set default Rig to unknown Rig `{name}` (run `offrig rig ls` or `offrig rig add {name} ...` first)"
-        )));
-    }
+        let previous_default = doc
+            .get("default_rig")
+            .and_then(Item::as_str)
+            .map(str::to_owned);
 
-    let previous_default = doc
-        .get("default_rig")
-        .and_then(Item::as_str)
-        .map(str::to_owned);
+        doc["default_rig"] = value(name);
 
-    doc["default_rig"] = value(name);
-
-    let rendered = doc.to_string();
-    validate_user_config_text(config_path, &rendered)?;
-    write_config_atomically(config_path, rendered.as_bytes())?;
-
-    Ok(SetDefaultOutcome {
-        path: config_path.to_path_buf(),
-        previous_default,
+        Ok(SetDefaultOutcome {
+            path: config_path.to_path_buf(),
+            previous_default,
+        })
     })
 }
 
@@ -210,87 +200,83 @@ pub fn set_telemetry_config(
     enable: bool,
     scope: TelemetryChannelScope,
 ) -> Result<ResolvedTelemetryConfig, OffrigError> {
-    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+    edit_config_locked(config_path, |doc| {
+        let current = {
+            let existing_table = doc.get("telemetry").and_then(Item::as_table_like);
+            ResolvedTelemetryConfig::from_raw(
+                existing_table
+                    .and_then(|t| t.get("enabled"))
+                    .and_then(Item::as_bool),
+                existing_table
+                    .and_then(|t| t.get("usage"))
+                    .and_then(Item::as_bool),
+                existing_table
+                    .and_then(|t| t.get("errors"))
+                    .and_then(Item::as_bool),
+            )
+        };
 
-    let current = {
-        let existing_table = doc.get("telemetry").and_then(Item::as_table_like);
-        ResolvedTelemetryConfig::from_raw(
-            existing_table
-                .and_then(|t| t.get("enabled"))
-                .and_then(Item::as_bool),
-            existing_table
-                .and_then(|t| t.get("usage"))
-                .and_then(Item::as_bool),
-            existing_table
-                .and_then(|t| t.get("errors"))
-                .and_then(Item::as_bool),
-        )
-    };
-
-    let next = match (enable, scope) {
-        (true, TelemetryChannelScope::All) => ResolvedTelemetryConfig {
-            enabled: true,
-            usage: true,
-            errors: true,
-        },
-        (true, TelemetryChannelScope::UsageOnly) => ResolvedTelemetryConfig {
-            enabled: true,
-            usage: true,
-            errors: false,
-        },
-        (true, TelemetryChannelScope::ErrorsOnly) => ResolvedTelemetryConfig {
-            enabled: true,
-            usage: false,
-            errors: true,
-        },
-        (false, TelemetryChannelScope::All) => ResolvedTelemetryConfig {
-            enabled: false,
-            usage: false,
-            errors: false,
-        },
-        (false, TelemetryChannelScope::UsageOnly) => {
-            let errors = current.errors;
-            ResolvedTelemetryConfig {
-                enabled: errors,
-                usage: false,
-                errors,
-            }
-        }
-        (false, TelemetryChannelScope::ErrorsOnly) => {
-            let usage = current.usage;
-            ResolvedTelemetryConfig {
-                enabled: usage,
-                usage,
+        let next = match (enable, scope) {
+            (true, TelemetryChannelScope::All) => ResolvedTelemetryConfig {
+                enabled: true,
+                usage: true,
+                errors: true,
+            },
+            (true, TelemetryChannelScope::UsageOnly) => ResolvedTelemetryConfig {
+                enabled: true,
+                usage: true,
                 errors: false,
+            },
+            (true, TelemetryChannelScope::ErrorsOnly) => ResolvedTelemetryConfig {
+                enabled: true,
+                usage: false,
+                errors: true,
+            },
+            (false, TelemetryChannelScope::All) => ResolvedTelemetryConfig {
+                enabled: false,
+                usage: false,
+                errors: false,
+            },
+            (false, TelemetryChannelScope::UsageOnly) => {
+                let errors = current.errors;
+                ResolvedTelemetryConfig {
+                    enabled: errors,
+                    usage: false,
+                    errors,
+                }
             }
+            (false, TelemetryChannelScope::ErrorsOnly) => {
+                let usage = current.usage;
+                ResolvedTelemetryConfig {
+                    enabled: usage,
+                    usage,
+                    errors: false,
+                }
+            }
+        };
+
+        if !doc.contains_key("telemetry") {
+            doc["telemetry"] = Item::Table(Table::new());
         }
-    };
+        let table = doc["telemetry"].as_table_mut().ok_or_else(|| {
+            OffrigError::Config(format!(
+                "`{}`: expected `[telemetry]` to be a TOML table",
+                config_path.display()
+            ))
+        })?;
 
-    if !doc.contains_key("telemetry") {
-        doc["telemetry"] = Item::Table(Table::new());
-    }
-    let table = doc["telemetry"].as_table_mut().ok_or_else(|| {
-        OffrigError::Config(format!(
-            "`{}`: expected `[telemetry]` to be a TOML table",
-            config_path.display()
-        ))
-    })?;
+        if !next.enabled {
+            table["enabled"] = value(false);
+            table.remove("usage");
+            table.remove("errors");
+        } else {
+            table["enabled"] = value(true);
+            table["usage"] = value(next.usage);
+            table["errors"] = value(next.errors);
+        }
 
-    if !next.enabled {
-        table["enabled"] = value(false);
-        table.remove("usage");
-        table.remove("errors");
-    } else {
-        table["enabled"] = value(true);
-        table["usage"] = value(next.usage);
-        table["errors"] = value(next.errors);
-    }
-
-    let rendered = doc.to_string();
-    validate_user_config_text(config_path, &rendered)?;
-    write_config_atomically(config_path, rendered.as_bytes())?;
-
-    Ok(next)
+        Ok(next)
+    })
 }
 
 fn build_rig_table(rig: &RigConfig) -> Table {
@@ -621,16 +607,110 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf, OffrigError> {
     )))
 }
 
-fn write_config_atomically(config_path: &Path, bytes: &[u8]) -> Result<(), OffrigError> {
+/// Serialize a read-modify-write cycle on `config_path` behind an exclusive advisory
+/// `flock` on the adjacent `<resolved_target>.lock` file so concurrent mutations cannot
+/// lose updates across atomic `rename()` replacements.
+fn edit_config_locked<T, F>(config_path: &Path, edit: F) -> Result<T, OffrigError>
+where
+    F: FnOnce(&mut DocumentMut) -> Result<T, OffrigError>,
+{
     let target = resolve_write_target(config_path)?;
+    if let Ok(meta) = fs::metadata(&target)
+        && meta.is_dir()
+    {
+        return Err(OffrigError::Config(format!(
+            "{}:1:1: expected a configuration file, found a directory",
+            config_path.display()
+        )));
+    }
+
+    let _lock = acquire_config_lock(&target)?;
+    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+    let outcome = edit(&mut doc)?;
+
+    let rendered = doc.to_string();
+    validate_user_config_text(config_path, &rendered)?;
+    write_config_atomically(&target, rendered.as_bytes())?;
+
+    Ok(outcome)
+}
+
+fn lock_path_for(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_config_lock(target: &Path) -> Result<FlockGuard, OffrigError> {
     let parent = target.parent().ok_or_else(|| {
         OffrigError::Config(format!(
             "configuration path `{}` has no parent directory",
             target.display()
         ))
     })?;
+    if !parent.as_os_str().is_empty() {
+        ensure_private_dir(parent)?;
+    }
 
-    ensure_private_dir(parent)?;
+    let lock_path = lock_path_for(target);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(OffrigError::Config(format!(
+            "refusing to open symlinked configuration lock file `{}`",
+            lock_path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(&lock_path).map_err(|err| {
+        OffrigError::Config(format!(
+            "failed opening configuration lock file `{}`: {err}",
+            lock_path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+
+    loop {
+        match flock(&file, FlockOperation::LockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => {
+                return Err(OffrigError::Config(format!(
+                    "failed acquiring configuration lock `{}`: {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+
+    Ok(FlockGuard::from_locked_file(file))
+}
+
+fn write_config_atomically(target: &Path, bytes: &[u8]) -> Result<(), OffrigError> {
+    let parent = target.parent().ok_or_else(|| {
+        OffrigError::Config(format!(
+            "configuration path `{}` has no parent directory",
+            target.display()
+        ))
+    })?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ensure_private_dir(parent)?;
+        parent
+    };
 
     let file_name = target
         .file_name()
@@ -681,7 +761,7 @@ fn write_config_atomically(config_path: &Path, bytes: &[u8]) -> Result<(), Offri
     }
     drop(file);
 
-    if let Err(err) = fs::rename(&tmp_path, &target) {
+    if let Err(err) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(OffrigError::Config(format!(
             "failed replacing configuration file `{}`: {err}",
@@ -844,5 +924,122 @@ cpu = 4 # inline comment
         let real_contents = fs::read_to_string(&real_path).unwrap();
         assert!(real_contents.contains("# real file"));
         assert!(real_contents.contains("default_rig = \"local\""));
+    }
+
+    #[test]
+    fn concurrent_mutations_preserve_all_updates() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tmp = TempDir::new("concurrent");
+        let cfg_path = tmp.path.join("config.toml");
+
+        let ephemeral = RigConfig {
+            name: "ephemeral".to_string(),
+            provider: RigProviderConfig::Ssh {
+                host: "dev@ephemeral.example".to_string(),
+                socket: None,
+            },
+            allow_host_docker: false,
+            idle_minutes: None,
+            hold_cap_minutes: None,
+        };
+        upsert_rig(&cfg_path, &ephemeral, false, false).unwrap();
+
+        const UPSERT_WORKERS: usize = 12;
+        let barrier = Arc::new(Barrier::new(UPSERT_WORKERS + 3));
+        let mut handles = Vec::with_capacity(UPSERT_WORKERS + 3);
+
+        for i in 0..UPSERT_WORKERS {
+            let path = cfg_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let rig = RigConfig {
+                    name: format!("rig-{i}"),
+                    provider: RigProviderConfig::Ssh {
+                        host: format!("dev@rig-{i}.example"),
+                        socket: None,
+                    },
+                    allow_host_docker: false,
+                    idle_minutes: Some(15),
+                    hold_cap_minutes: None,
+                };
+                barrier.wait();
+                upsert_rig(&path, &rig, false, false).unwrap();
+            }));
+        }
+
+        {
+            let path = cfg_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                remove_rig(&path, "ephemeral", false).unwrap();
+            }));
+        }
+
+        {
+            let path = cfg_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                set_telemetry_config(&path, true, TelemetryChannelScope::ErrorsOnly).unwrap();
+            }));
+        }
+
+        {
+            let path = cfg_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                set_default_rig(&path, "local").unwrap();
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let loaded = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+
+        for i in 0..UPSERT_WORKERS {
+            let name = format!("rig-{i}");
+            assert!(
+                loaded.resolve_rig(&name).is_ok(),
+                "lost concurrent upsert for `{name}`"
+            );
+        }
+        assert!(
+            loaded.resolve_rig("ephemeral").is_err(),
+            "lost concurrent remove_rig for `ephemeral`"
+        );
+        assert_eq!(
+            loaded.default_rig.as_deref(),
+            Some("local"),
+            "lost concurrent set_default_rig"
+        );
+        assert_eq!(
+            loaded.telemetry,
+            ResolvedTelemetryConfig {
+                enabled: true,
+                usage: false,
+                errors: true,
+            },
+            "lost concurrent set_telemetry_config"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600);
+            let lock_mode = fs::metadata(lock_path_for(&cfg_path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600);
+        }
     }
 }
