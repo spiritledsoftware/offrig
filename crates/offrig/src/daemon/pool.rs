@@ -680,6 +680,9 @@ type SlotMap = HashMap<(String, String, String), Arc<PooledSlot>>;
 pub struct DaemonPool {
     max_watches: usize,
     slots: Arc<Mutex<SlotMap>>,
+    /// Keys whose Sandbox was recently stopped by client idle-stop; consumed by the next
+    /// fresh slot created for that key so `get_or_connect` transparently restarts it.
+    idle_stopped_keys: Arc<StdMutex<std::collections::HashSet<(String, String, String)>>>,
     rig_providers: Mutex<HashMap<(String, String), Arc<dyn Provider>>>,
     watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
     git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
@@ -699,6 +702,7 @@ impl DaemonPool {
         Self {
             max_watches: max_watches.max(1),
             slots: Arc::new(Mutex::new(HashMap::new())),
+            idle_stopped_keys: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             rig_providers: Mutex::new(HashMap::new()),
             watches: Mutex::new(HashMap::new()),
             git_caches: Mutex::new(HashMap::new()),
@@ -836,6 +840,7 @@ impl DaemonPool {
 
             let slot_clone = Arc::clone(&slot);
             let slots_map = Arc::clone(&self.slots);
+            let idle_stopped_keys = Arc::clone(&self.idle_stopped_keys);
             tokio::spawn(async move {
                 let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
                 let slot_key = (
@@ -879,6 +884,18 @@ impl DaemonPool {
 
                     match provider.stop_sandbox_on_idle(&sandbox_id).await {
                         Ok(()) | Err(crate::provider::ProviderError::SandboxNotFound(_)) => {
+                            let should_shutdown = {
+                                let map = slots_map.lock().await;
+                                map.get(&slot_key)
+                                    .is_some_and(|current| Arc::ptr_eq(current, &slot_clone))
+                                    && slot_clone.active_runs() == 0
+                                    && slot_clone.active_tunnels() == 0
+                            };
+                            if should_shutdown {
+                                slot_clone
+                                    .shutdown_with_provider(Some(provider.as_ref()))
+                                    .await;
+                            }
                             let removed = {
                                 let mut map = slots_map.lock().await;
                                 if let Some(current) = map.get(&slot_key)
@@ -887,16 +904,15 @@ impl DaemonPool {
                                     && slot_clone.active_tunnels() == 0
                                 {
                                     map.remove(&slot_key);
+                                    idle_stopped_keys
+                                        .lock()
+                                        .expect("idle stopped keys mutex")
+                                        .insert(slot_key.clone());
                                     true
                                 } else {
                                     false
                                 }
                             };
-                            if removed {
-                                slot_clone
-                                    .shutdown_with_provider(Some(provider.as_ref()))
-                                    .await;
-                            }
                             {
                                 let mut inner = slot_clone.inner.lock().await;
                                 inner.idle_stop.finish_succeeded(removed);
@@ -1169,14 +1185,14 @@ impl DaemonPool {
         );
         let mut waited_for_idle_stop = false;
         loop {
-            let stopping = {
+            let stopping: Arc<PooledSlot> = 'lookup: {
                 let mut guard = self.slots.lock().await;
-                let mut existing_stopping = None;
                 if let Some(existing) = guard.get(&key) {
                     let inner = existing.inner.lock().await;
                     if inner.idle_stop.is_stopping() {
-                        existing_stopping = Some(Arc::clone(existing));
-                    } else if !inner.session.is_shutting_down() {
+                        break 'lookup Arc::clone(existing);
+                    }
+                    if !inner.session.is_shutting_down() {
                         let slot = Arc::clone(existing);
                         // Register the Run while still holding `slots` and `inner` so neither
                         // `evict_idle` nor `drive_client_idle_stops` can transition this slot
@@ -1192,26 +1208,27 @@ impl DaemonPool {
                         return (slot, run_guard);
                     }
                 }
-                if existing_stopping.is_none() {
-                    let slot = Arc::new(PooledSlot::new(
-                        rig.to_string(),
-                        endpoint_fingerprint.to_string(),
-                        sandbox_id.to_string(),
-                        worktree_hash.to_string(),
-                        Arc::clone(&self.tunnels),
-                        Arc::clone(&self.git_bridge),
-                        waited_for_idle_stop,
-                    ));
-                    guard.insert(key.clone(), Arc::clone(&slot));
-                    let run_guard = register_run.then(|| self.begin_run(Some(Arc::clone(&slot))));
-                    return (slot, run_guard);
-                }
-                existing_stopping
+                let needs_start = waited_for_idle_stop
+                    || self
+                        .idle_stopped_keys
+                        .lock()
+                        .expect("idle stopped keys mutex")
+                        .remove(&key);
+                let slot = Arc::new(PooledSlot::new(
+                    rig.to_string(),
+                    endpoint_fingerprint.to_string(),
+                    sandbox_id.to_string(),
+                    worktree_hash.to_string(),
+                    Arc::clone(&self.tunnels),
+                    Arc::clone(&self.git_bridge),
+                    needs_start,
+                ));
+                guard.insert(key, Arc::clone(&slot));
+                let run_guard = register_run.then(|| self.begin_run(Some(Arc::clone(&slot))));
+                return (slot, run_guard);
             };
-            if let Some(slot) = stopping {
-                waited_for_idle_stop = true;
-                slot.wait_idle_stop_if_in_flight().await;
-            }
+            waited_for_idle_stop = true;
+            stopping.wait_idle_stop_if_in_flight().await;
         }
     }
 
