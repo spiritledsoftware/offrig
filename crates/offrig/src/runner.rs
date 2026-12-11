@@ -3848,6 +3848,8 @@ pub async fn execute_forward_core_with_timing(
         .await?;
     }
 
+    // Pin the slot against concurrent `evict_idle` during setup until `acquire_leases`
+    // takes over via `active_tunnels() > 0`.
     let (slot, setup_run_guard, session, tunnels, sandbox_key) = if let Some(ref p) = pool {
         let (slot, setup_guard) = p
             .get_or_create_slot_for_run(

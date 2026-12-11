@@ -1391,22 +1391,18 @@ impl DaemonPool {
         };
         let expired_slots: Vec<Arc<PooledSlot>> = {
             let mut guard = self.slots.lock().await;
-            let mut to_remove = Vec::new();
-            for (k, slot) in guard.iter() {
+            let keys: Vec<_> = guard.keys().cloned().collect();
+            let mut expired = Vec::new();
+            for k in keys {
+                let Some(slot) = guard.get(&k) else {
+                    continue;
+                };
                 let slot_ttl = providers
                     .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
                     .and_then(|p| p.idle_session_ttl())
                     .map(|t| t.min(watch_ttl))
                     .unwrap_or(watch_ttl);
-                if slot.is_idle_past(slot_ttl).await {
-                    to_remove.push(k.clone());
-                }
-            }
-            let mut expired = Vec::new();
-            for k in to_remove {
-                if let Some(slot) = guard.get(&k)
-                    && slot.active_runs() == 0
-                    && slot.active_tunnels() == 0
+                if slot.is_idle_past(slot_ttl).await
                     && let Some(removed) = guard.remove(&k)
                 {
                     expired.push(removed);
