@@ -107,6 +107,10 @@ impl WorktreeIgnoreMatcher {
         if self.per_dir.contains_key(dir_key) {
             return;
         }
+        if !dir_key.is_empty() && has_non_dir_or_symlink_component(&self.worktree_root, dir_key) {
+            self.per_dir.insert(dir_key.to_string(), (None, None));
+            return;
+        }
         let dir_abs = if dir_key.is_empty() {
             self.worktree_root.clone()
         } else {
@@ -116,6 +120,21 @@ impl WorktreeIgnoreMatcher {
         let oi = load_ignore_file(&dir_abs, ".offrigignore");
         self.per_dir.insert(dir_key.to_string(), (gi, oi));
     }
+}
+
+fn has_non_dir_or_symlink_component(worktree_root: &Path, dir_key: &str) -> bool {
+    let mut cur = worktree_root.to_path_buf();
+    for seg in dir_key.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn load_ignore_file(dir_abs: &Path, file_name: &str) -> Option<Gitignore> {

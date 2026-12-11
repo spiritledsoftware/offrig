@@ -2,7 +2,7 @@
 //! same-filesystem staged apply, pre-commit TOCTOU re-stat, `--ro`, `--pull <glob>`,
 //! `--conflict`, and `offrig sync pull` (`ADR-0004`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
@@ -179,7 +179,6 @@ pub async fn run_writeback(
                 })?;
             }
         }
-        verify_no_local_symlink_ancestors(worktree_root, &change.path)?;
         filtered.push(change);
     }
 
@@ -199,12 +198,26 @@ pub async fn run_writeback(
         });
     }
 
+    // Collect planned deletes so an `UpsertFile`/`UpsertSymlink` replacing a deleted
+    // local symlink ancestor can be inspected without traversing the symlink target.
+    let empty_deletes: HashSet<String> = HashSet::new();
+    let planned_deletes: HashSet<String> = filtered
+        .iter()
+        .filter(|c| matches!(c.kind, WritebackChangeKind::Delete))
+        .map(|c| c.path.clone())
+        .collect();
+
     // Snapshot local state for every candidate path, and find rare Pass B same-(size, mode)
     // collisions requiring targeted `WritebackHashPaths`.
     let mut local_snapshots: HashMap<String, LocalState> = HashMap::with_capacity(filtered.len());
     let mut hash_needed_paths: Vec<String> = Vec::new();
     for change in &filtered {
-        let state = inspect_local_state(worktree_root, &change.path)?;
+        let exempt = if is_symlink_ancestor_replacement_candidate(&change.kind) {
+            &planned_deletes
+        } else {
+            &empty_deletes
+        };
+        let state = inspect_local_state(worktree_root, &change.path, exempt)?;
         if change.in_synced_scope
             && let WritebackChangeKind::UpsertFile {
                 mode,
@@ -241,7 +254,7 @@ pub async fn run_writeback(
     let mut to_apply: Vec<WritebackChange> = Vec::new();
     let mut converged_commits: Vec<WritebackCommitEntry> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
-    let mut approved_deletes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut approved_deletes: HashSet<String> = HashSet::new();
 
     let (delete_changes, non_delete_changes): (Vec<WritebackChange>, Vec<WritebackChange>) =
         filtered
@@ -327,6 +340,18 @@ pub async fn run_writeback(
                 remote_exit_code: opts.remote_exit_code,
             },
         });
+    }
+
+    // Re-verify symlink ancestors against only the `approved_deletes` that will actually
+    // execute in Phase A (e.g., a `--pull` upsert under a symlink whose synced `Delete`
+    // was skipped under `KeepLocal` must still be refused before pulling blobs).
+    for change in &to_apply {
+        let exempt = if is_symlink_ancestor_replacement_candidate(&change.kind) {
+            &approved_deletes
+        } else {
+            &empty_deletes
+        };
+        verify_no_local_symlink_ancestors(worktree_root, &change.path, exempt)?;
     }
 
     // Phase 2: Pull required file blobs into a same-filesystem RAII staging directory.
@@ -465,15 +490,30 @@ enum LocalState {
     Symlink { target: String },
 }
 
-fn inspect_local_state(worktree_root: &Path, rel_path: &str) -> Result<LocalState, OffrigError> {
+fn inspect_local_state(
+    worktree_root: &Path,
+    rel_path: &str,
+    exempt_deletes: &HashSet<String>,
+) -> Result<LocalState, OffrigError> {
     let mut cur = worktree_root.to_path_buf();
+    let mut cur_rel = String::new();
     let parts: Vec<&str> = rel_path.split('/').collect();
     for seg in &parts[..parts.len().saturating_sub(1)] {
         cur.push(seg);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 let ft = meta.file_type();
                 if ft.is_symlink() {
+                    if exempt_deletes.contains(cur_rel.as_str()) {
+                        // Phase A removes this symlink before creating parent dirs;
+                        // stop walking without following its target and treat the nested
+                        // path as locally missing.
+                        return Ok(LocalState::Missing);
+                    }
                     return Err(OffrigError::Sync(format!(
                         "refusing to traverse local symlink ancestor in `{rel_path}`"
                     )));
@@ -599,7 +639,7 @@ fn has_local_file_dir_collision(
     worktree_root: &Path,
     change: &WritebackChange,
     local: &LocalState,
-    approved_deletes: &std::collections::HashSet<String>,
+    approved_deletes: &HashSet<String>,
 ) -> bool {
     // Target itself is a local directory when writing a file or symlink.
     if matches!(
@@ -610,7 +650,7 @@ fn has_local_file_dir_collision(
         return true;
     }
 
-    // Any ancestor component of the target is a local regular file not being deleted in this plan.
+    // Any ancestor component of the target is a local non-directory not being deleted in this plan.
     if matches!(
         change.kind,
         WritebackChangeKind::UpsertFile { .. } | WritebackChangeKind::UpsertSymlink { .. }
@@ -622,34 +662,58 @@ fn has_local_file_dir_collision(
                 cur_rel.push('/');
             }
             cur_rel.push_str(seg);
-            if approved_deletes.contains(cur_rel.as_str()) {
-                continue;
-            }
-            if let Ok(meta) = fs::symlink_metadata(worktree_root.join(&cur_rel))
-                && !meta.file_type().is_dir()
-            {
-                return true;
+            match fs::symlink_metadata(worktree_root.join(&cur_rel)) {
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    if approved_deletes.contains(cur_rel.as_str()) {
+                        // Phase A removes this non-dir (file or symlink) before creating
+                        // parent dirs; stop walking so we never traverse a symlink target.
+                        break;
+                    }
+                    return true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
     }
     false
 }
 
+fn is_symlink_ancestor_replacement_candidate(kind: &WritebackChangeKind) -> bool {
+    matches!(
+        kind,
+        WritebackChangeKind::UpsertFile { .. } | WritebackChangeKind::UpsertSymlink { .. }
+    )
+}
+
 fn verify_no_local_symlink_ancestors(
     worktree_root: &Path,
     rel_path: &str,
+    exempt_deletes: &HashSet<String>,
 ) -> Result<(), OffrigError> {
     let mut cur = worktree_root.to_path_buf();
+    let mut cur_rel = String::new();
     let parts: Vec<&str> = rel_path.split('/').collect();
     for seg in &parts[..parts.len().saturating_sub(1)] {
         cur.push(seg);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
+                if exempt_deletes.contains(cur_rel.as_str()) {
+                    // Phase A removes this symlink before creating parent dirs;
+                    // stop walking immediately so we never traverse its target.
+                    return Ok(());
+                }
                 return Err(OffrigError::Sync(format!(
                     "refusing to traverse local symlink ancestor in `{rel_path}`"
                 )));
             }
-            _ => {}
+            Ok(meta) if !meta.file_type().is_dir() => return Ok(()),
+            Err(_) => return Ok(()),
+            Ok(_) => {}
         }
     }
     Ok(())
@@ -865,8 +929,8 @@ fn apply_staged_changes_atomically(
             // will actually execute in Phase A, catching concurrent local file/dir collisions.
             let mut toctou_conflicts = Vec::new();
             let mut active_changes: Vec<&WritebackChange> = Vec::with_capacity(changes.len());
-            let mut active_deletes: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let empty_deletes: HashSet<String> = HashSet::new();
+            let mut active_deletes: HashSet<String> = HashSet::new();
 
             for change in changes
                 .iter()
@@ -877,8 +941,23 @@ fn apply_staged_changes_atomically(
                         .filter(|c| !matches!(c.kind, WritebackChangeKind::Delete)),
                 )
             {
+                let exempt = if is_symlink_ancestor_replacement_candidate(&change.kind) {
+                    &active_deletes
+                } else {
+                    &empty_deletes
+                };
                 if change.in_synced_scope && policy != SyncConflictPolicy::Overwrite {
-                    let now_state = inspect_local_state(worktree_root, &change.path)?;
+                    let now_state = match inspect_local_state(worktree_root, &change.path, exempt) {
+                        Ok(state) => state,
+                        Err(_)
+                            if is_symlink_ancestor_replacement_candidate(&change.kind)
+                                && has_conflicted_ancestor(&change.path, &toctou_conflicts) =>
+                        {
+                            toctou_conflicts.push(change.path.clone());
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let prev = precheck.get(&change.path).expect("precheck entry exists");
                     let has_dir_collision = has_local_file_dir_collision(
                         worktree_root,
@@ -890,6 +969,8 @@ fn apply_staged_changes_atomically(
                         toctou_conflicts.push(change.path.clone());
                         continue;
                     }
+                } else {
+                    verify_no_local_symlink_ancestors(worktree_root, &change.path, exempt)?;
                 }
                 if matches!(change.kind, WritebackChangeKind::Delete) {
                     active_deletes.insert(change.path.clone());
@@ -910,7 +991,7 @@ fn apply_staged_changes_atomically(
                 if !matches!(change.kind, WritebackChangeKind::Delete) {
                     continue;
                 }
-                verify_no_local_symlink_ancestors(worktree_root, &change.path)?;
+                verify_no_local_symlink_ancestors(worktree_root, &change.path, &empty_deletes)?;
                 let dest = worktree_root.join(&change.path);
                 match fs::symlink_metadata(&dest) {
                     Ok(meta) if !meta.file_type().is_dir() => {
@@ -1011,7 +1092,7 @@ fn apply_staged_changes_atomically(
                 let WritebackChangeKind::Chmod { mode } = change.kind else {
                     continue;
                 };
-                verify_no_local_symlink_ancestors(worktree_root, &change.path)?;
+                verify_no_local_symlink_ancestors(worktree_root, &change.path, &empty_deletes)?;
                 let dest = worktree_root.join(&change.path);
                 let norm_mode = normalize_file_mode(mode);
                 if let Ok(meta) = fs::symlink_metadata(&dest)
@@ -1052,6 +1133,21 @@ fn apply_staged_changes_atomically(
     } else {
         run_inner(None)
     }
+}
+
+fn has_conflicted_ancestor(rel_path: &str, conflicts: &[String]) -> bool {
+    let mut cur = String::new();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if conflicts.iter().any(|c| c == &cur) {
+            return true;
+        }
+    }
+    false
 }
 
 fn local_state_unchanged(prev: &LocalState, now: &LocalState) -> bool {
@@ -1585,8 +1681,9 @@ mod tests {
         let outside = TempWorktree::new("symlink-outside");
         fs::write(outside.path().join("secret"), b"nope").expect("write outside file");
 
+        let empty = HashSet::new();
         symlink(outside.path(), wt.path().join("escape")).expect("create dir symlink");
-        let err = inspect_local_state(wt.path(), "escape/secret")
+        let err = inspect_local_state(wt.path(), "escape/secret", &empty)
             .expect_err("must refuse symlink ancestor pointing to dir");
         assert!(
             matches!(err, OffrigError::Sync(_)),
@@ -1594,11 +1691,228 @@ mod tests {
         );
 
         symlink("loop", wt.path().join("loop")).expect("create cyclic symlink");
-        let err = inspect_local_state(wt.path(), "loop/x")
+        let err = inspect_local_state(wt.path(), "loop/x", &empty)
             .expect_err("must refuse cyclic symlink ancestor");
         assert!(
             matches!(err, OffrigError::Sync(_)),
             "expected OffrigError::Sync, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn writeback_clean_symlink_to_dir_replacement_succeeds() {
+        let wt = TempWorktree::new("symlink-to-dir-clean");
+        let target_dir = wt.path().join("b");
+        fs::create_dir(&target_dir).expect("create target dir b");
+        fs::write(target_dir.join("sentinel"), b"untouched").expect("write sentinel");
+        // Verify `WorktreeIgnoreMatcher` never follows symlink `a -> b` to read `b/.gitignore`.
+        fs::write(target_dir.join(".gitignore"), b"*\n").expect("write target gitignore");
+        symlink("b", wt.path().join("a")).expect("create local symlink a -> b");
+
+        let old_base = SyncEntryKind::Symlink {
+            target: "b".to_string(),
+        };
+        let new_bytes = b"replaced-dir-file".to_vec();
+        let changes = vec![
+            WritebackChange {
+                path: "a".to_string(),
+                kind: WritebackChangeKind::Delete,
+                in_synced_scope: true,
+                synced_base: Some(old_base.clone()),
+            },
+            WritebackChange {
+                path: "a/sub/x".to_string(),
+                kind: WritebackChangeKind::UpsertFile {
+                    mode: 0o644,
+                    size: new_bytes.len() as u64,
+                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
+                },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+        ];
+        let mut blobs = HashMap::new();
+        blobs.insert("a/sub/x".to_string(), (0o644, new_bytes.clone()));
+
+        let mut pre_run = BTreeMap::new();
+        pre_run.insert("a".to_string(), old_base);
+
+        let (session, server) = connect_fake_worker(changes, blobs).await;
+        let outcome = run_writeback(
+            &session,
+            wt.path(),
+            &writeback_opts(SyncConflictPolicy::Fail),
+            Some(&pre_run),
+            None,
+        )
+        .await
+        .expect("clean symlink->dir replacement must succeed");
+
+        match outcome {
+            WritebackOutcome::Completed { stats, .. } => {
+                assert_eq!(stats.files_deleted, 1);
+                assert_eq!(stats.files_written, 1);
+                assert!(stats.conflicts.is_empty());
+            }
+            WritebackOutcome::Conflict { error, .. } => {
+                panic!("unexpected conflict on clean symlink->dir replacement: {error}");
+            }
+        }
+        let a_meta = fs::symlink_metadata(wt.path().join("a")).expect("stat replaced a");
+        assert!(a_meta.file_type().is_dir(), "`a` must be a real directory");
+        assert_eq!(fs::read(wt.path().join("a/sub/x")).unwrap(), new_bytes);
+        assert!(
+            !target_dir.join("sub").exists(),
+            "old symlink target `b` must never be traversed or mutated"
+        );
+        assert_eq!(fs::read(target_dir.join("sentinel")).unwrap(), b"untouched");
+
+        drop(session);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn writeback_unapproved_local_symlink_ancestor_is_refused_without_following() {
+        let new_bytes = b"should-never-escape".to_vec();
+
+        // 1. Untracked local symlink `a -> outside` (no Delete("a") in plan):
+        // must be refused under both Fail and Overwrite without touching `outside`.
+        for policy in [SyncConflictPolicy::Fail, SyncConflictPolicy::Overwrite] {
+            let wt = TempWorktree::new("untracked-symlink-ancestor");
+            let outside = TempWorktree::new("untracked-symlink-outside");
+            symlink(outside.path(), wt.path().join("a")).expect("create untracked symlink a");
+
+            let changes = vec![WritebackChange {
+                path: "a/x".to_string(),
+                kind: WritebackChangeKind::UpsertFile {
+                    mode: 0o644,
+                    size: new_bytes.len() as u64,
+                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
+                },
+                in_synced_scope: true,
+                synced_base: None,
+            }];
+            let mut blobs = HashMap::new();
+            blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
+
+            let (session, server) = connect_fake_worker(changes, blobs).await;
+            let err = run_writeback(
+                &session,
+                wt.path(),
+                &writeback_opts(policy),
+                Some(&BTreeMap::new()),
+                None,
+            )
+            .await
+            .expect_err("unplanned local symlink ancestor must be refused");
+            assert!(
+                matches!(err, OffrigError::Sync(ref msg) if msg.contains("symlink ancestor")),
+                "expected symlink ancestor error for {policy:?}, got {err:?}"
+            );
+            assert!(!outside.path().join("x").exists());
+            assert!(
+                fs::symlink_metadata(wt.path().join("a"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            drop(session);
+            let _ = server.await;
+        }
+
+        // 2. Locally modified symlink `a -> outside` (synced base was `a -> b`) with
+        // Delete("a") + UpsertFile("a/x"): Fail and KeepLocal must preserve local `a`
+        // and never follow it into `outside`.
+        let old_base = SyncEntryKind::Symlink {
+            target: "b".to_string(),
+        };
+        let make_modified_plan = || {
+            let changes = vec![
+                WritebackChange {
+                    path: "a".to_string(),
+                    kind: WritebackChangeKind::Delete,
+                    in_synced_scope: true,
+                    synced_base: Some(old_base.clone()),
+                },
+                WritebackChange {
+                    path: "a/x".to_string(),
+                    kind: WritebackChangeKind::UpsertFile {
+                        mode: 0o644,
+                        size: new_bytes.len() as u64,
+                        blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
+                    },
+                    in_synced_scope: true,
+                    synced_base: None,
+                },
+            ];
+            let mut blobs = HashMap::new();
+            blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
+            let mut pre_run = BTreeMap::new();
+            pre_run.insert("a".to_string(), old_base.clone());
+            (changes, blobs, pre_run)
+        };
+
+        // 2a. Fail: returns Conflict and preserves local symlink `a -> outside`.
+        {
+            let wt = TempWorktree::new("modified-symlink-fail");
+            let outside = TempWorktree::new("modified-symlink-outside-fail");
+            symlink(outside.path(), wt.path().join("a")).expect("create modified symlink a");
+            let (changes, blobs, pre_run) = make_modified_plan();
+            let (session, server) = connect_fake_worker(changes, blobs).await;
+            let outcome = run_writeback(
+                &session,
+                wt.path(),
+                &writeback_opts(SyncConflictPolicy::Fail),
+                Some(&pre_run),
+                None,
+            )
+            .await
+            .expect("modified symlink under Fail must return Ok(Conflict)");
+            match outcome {
+                WritebackOutcome::Conflict { stats, .. } => {
+                    assert_eq!(stats.conflicts, vec!["a", "a/x"]);
+                    assert_eq!(stats.files_written, 0);
+                    assert_eq!(stats.files_deleted, 0);
+                }
+                WritebackOutcome::Completed { .. } => panic!("expected Conflict under Fail"),
+            }
+            assert!(!outside.path().join("x").exists());
+            assert_eq!(fs::read_link(wt.path().join("a")).unwrap(), outside.path());
+            drop(session);
+            let _ = server.await;
+        }
+
+        // 2b. KeepLocal: preserves local symlink `a -> outside` and reports conflicts.
+        {
+            let wt = TempWorktree::new("modified-symlink-keep");
+            let outside = TempWorktree::new("modified-symlink-outside-keep");
+            symlink(outside.path(), wt.path().join("a")).expect("create modified symlink a");
+            let (changes, blobs, pre_run) = make_modified_plan();
+            let (session, server) = connect_fake_worker(changes, blobs).await;
+            let outcome = run_writeback(
+                &session,
+                wt.path(),
+                &writeback_opts(SyncConflictPolicy::KeepLocal),
+                Some(&pre_run),
+                None,
+            )
+            .await
+            .expect("modified symlink under KeepLocal must complete cleanly");
+            match outcome {
+                WritebackOutcome::Completed { stats, .. } => {
+                    assert_eq!(stats.conflicts, vec!["a", "a/x"]);
+                    assert_eq!(stats.files_written, 0);
+                    assert_eq!(stats.files_deleted, 0);
+                }
+                WritebackOutcome::Conflict { error, .. } => {
+                    panic!("KeepLocal should complete without aborting: {error}");
+                }
+            }
+            assert!(!outside.path().join("x").exists());
+            assert_eq!(fs::read_link(wt.path().join("a")).unwrap(), outside.path());
+            drop(session);
+            let _ = server.await;
+        }
     }
 }
