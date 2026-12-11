@@ -510,6 +510,9 @@ fn build_rig_table(rig: &RigConfig) -> Table {
             }
         }
     }
+    if let Some(hold_cap) = rig.hold_cap_minutes {
+        table["hold_cap_minutes"] = value(i64::try_from(hold_cap).unwrap_or(i64::MAX));
+    }
     table
 }
 
@@ -1041,5 +1044,50 @@ cpu = 4 # inline comment
                 & 0o777;
             assert_eq!(lock_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn upsert_rig_round_trips_and_clears_hold_cap_minutes() {
+        let tmp = TempDir::new("hold-cap");
+        let cfg_path = tmp.path.join("config.toml");
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let load = || ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+
+        let mut rig = RigConfig {
+            name: "alpha".to_string(),
+            provider: RigProviderConfig::Local { socket: None },
+            allow_host_docker: false,
+            idle_minutes: Some(30),
+            hold_cap_minutes: Some(60),
+        };
+        upsert_rig(&cfg_path, &rig, false, true).unwrap();
+        assert_eq!(
+            load().resolve_rig("alpha").unwrap().hold_cap_minutes,
+            Some(60)
+        );
+
+        // Explicit `0` (inherit `idle_minutes`) also round-trips.
+        rig.hold_cap_minutes = Some(0);
+        upsert_rig(&cfg_path, &rig, false, true).unwrap();
+        assert_eq!(
+            load().resolve_rig("alpha").unwrap().hold_cap_minutes,
+            Some(0)
+        );
+
+        // Values exceeding TOML's signed 64-bit integer range saturate to `i64::MAX`
+        // rather than wrapping negative and failing config validation.
+        rig.hold_cap_minutes = Some(u64::MAX);
+        upsert_rig(&cfg_path, &rig, false, true).unwrap();
+        assert_eq!(
+            load().resolve_rig("alpha").unwrap().hold_cap_minutes,
+            Some(i64::MAX as u64)
+        );
+
+        // Overwriting with `None` removes `hold_cap_minutes` from the table.
+        rig.hold_cap_minutes = None;
+        upsert_rig(&cfg_path, &rig, false, true).unwrap();
+        assert_eq!(load().resolve_rig("alpha").unwrap().hold_cap_minutes, None);
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw.contains("hold_cap_minutes"), "raw={raw}");
     }
 }
