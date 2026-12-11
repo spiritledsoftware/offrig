@@ -807,7 +807,11 @@ impl DaemonPool {
             }
             let started_stop = {
                 let mut guard = slot.inner.lock().await;
-                if guard.session.is_shutting_down() {
+                if slot.active_runs() > 0 || slot.active_tunnels() > 0 {
+                    slot.touch_activity_now();
+                    guard.idle_stop.reset_backoff_on_activity();
+                    false
+                } else if guard.session.is_shutting_down() {
                     guard.idle_stop.disarm_if_not_stopping();
                     false
                 } else {
@@ -830,41 +834,39 @@ impl DaemonPool {
                     slot_clone.sandbox_id.clone(),
                 );
 
-                // Serialize against concurrent `get_or_connect` while disconnecting the warm stream.
-                // Crucially, this transitions `SessionState` to `Disconnected` (NOT `ShuttingDown`)
+                // Hold `connect_lock` across disconnect, `stop_sandbox_on_idle`, pool removal,
+                // and state transition so concurrent `get_or_connect` / `reconnect_after_transport_error`
+                // cannot open a live WorkerSession while the Sandbox is being stopped.
+                // Crucially, disconnect transitions `SessionState` to `Disconnected` (NOT `ShuttingDown`)
                 // so a transient `stop_sandbox_on_idle` error leaves the slot healthy and reusable.
-                let still_idle = {
-                    let _conn_guard = slot_clone.connect_lock.lock().await;
-                    let (still_due, old_session) = {
-                        let mut guard = slot_clone.inner.lock().await;
-                        let is_active =
-                            slot_clone.active_runs() > 0 || slot_clone.active_tunnels() > 0;
-                        let is_shutting_down = guard.session.is_shutting_down();
-                        let due = guard.idle_stop.confirm_still_due_while_stopping(
-                            slot_clone.effective_idle_elapsed(),
-                            is_active,
-                            is_shutting_down,
-                        );
-                        if due {
-                            let old = guard.session.disconnect().ok().flatten();
-                            (true, old)
-                        } else {
-                            (false, None)
-                        }
-                    };
-                    if still_due {
-                        if let Some(session) = old_session {
-                            let _ = session.shutdown().await;
-                        }
-                        slot_clone
-                            .tunnels
-                            .drop_sandbox_tunnels(&slot_clone.sandbox_key())
-                            .await;
+                //
+                // Lock ordering: `connect_lock` -> `slots` -> `inner` -> leaf `StdMutex`es.
+                let _conn_guard = slot_clone.connect_lock.lock().await;
+                let (still_idle, old_session) = {
+                    let mut guard = slot_clone.inner.lock().await;
+                    let is_active = slot_clone.active_runs() > 0 || slot_clone.active_tunnels() > 0;
+                    let is_shutting_down = guard.session.is_shutting_down();
+                    let due = guard.idle_stop.confirm_still_due_while_stopping(
+                        slot_clone.effective_idle_elapsed(),
+                        is_active,
+                        is_shutting_down,
+                    );
+                    if due {
+                        let old = guard.session.disconnect().ok().flatten();
+                        (true, old)
+                    } else {
+                        (false, None)
                     }
-                    still_due
                 };
-
                 if still_idle {
+                    if let Some(session) = old_session {
+                        let _ = session.shutdown().await;
+                    }
+                    slot_clone
+                        .tunnels
+                        .drop_sandbox_tunnels(&slot_clone.sandbox_key())
+                        .await;
+
                     match provider.stop_sandbox_on_idle(&sandbox_id).await {
                         Ok(()) | Err(crate::provider::ProviderError::SandboxNotFound(_)) => {
                             let removed = {
@@ -927,6 +929,7 @@ impl DaemonPool {
                     }
                 }
 
+                drop(_conn_guard);
                 slot_clone.idle_stop_done.notify_waiters();
             });
         }
@@ -1141,37 +1144,73 @@ impl DaemonPool {
             .unwrap_or(0)
     }
 
-    async fn get_or_create_slot_locked(
+    async fn get_or_create_slot_inner(
         &self,
-        guard: &mut SlotMap,
         rig: &str,
         endpoint_fingerprint: &str,
         sandbox_id: &str,
         worktree_hash: &str,
-    ) -> Arc<PooledSlot> {
+        register_run: bool,
+    ) -> (Arc<PooledSlot>, Option<ActiveRunGuard>) {
         let key = (
             rig.to_string(),
             endpoint_fingerprint.to_string(),
             sandbox_id.to_string(),
         );
-        if let Some(existing) = guard.get(&key) {
-            let shutting_down = existing.inner.lock().await.session.is_shutting_down();
-            if !shutting_down {
-                existing.touch_activity_now();
-                existing.touch_last_used();
-                return Arc::clone(existing);
+        loop {
+            let stopping = {
+                let mut guard = self.slots.lock().await;
+                if let Some(existing) = guard.get(&key) {
+                    let inner = existing.inner.lock().await;
+                    if inner.idle_stop.is_stopping() {
+                        Some(Arc::clone(existing))
+                    } else if !inner.session.is_shutting_down() {
+                        let slot = Arc::clone(existing);
+                        // Register the Run while still holding `slots` and `inner` so neither
+                        // `evict_idle` nor `drive_client_idle_stops` can transition this slot
+                        // into `ShuttingDown` or `Stopping` before `active_runs` is visible.
+                        let run_guard = if register_run {
+                            Some(self.begin_run(Some(Arc::clone(&slot))))
+                        } else {
+                            slot.touch_activity_now();
+                            slot.touch_last_used();
+                            None
+                        };
+                        drop(inner);
+                        return (slot, run_guard);
+                    } else {
+                        drop(inner);
+                        let slot = Arc::new(PooledSlot::new(
+                            rig.to_string(),
+                            endpoint_fingerprint.to_string(),
+                            sandbox_id.to_string(),
+                            worktree_hash.to_string(),
+                            Arc::clone(&self.tunnels),
+                            Arc::clone(&self.git_bridge),
+                        ));
+                        guard.insert(key.clone(), Arc::clone(&slot));
+                        let run_guard =
+                            register_run.then(|| self.begin_run(Some(Arc::clone(&slot))));
+                        return (slot, run_guard);
+                    }
+                } else {
+                    let slot = Arc::new(PooledSlot::new(
+                        rig.to_string(),
+                        endpoint_fingerprint.to_string(),
+                        sandbox_id.to_string(),
+                        worktree_hash.to_string(),
+                        Arc::clone(&self.tunnels),
+                        Arc::clone(&self.git_bridge),
+                    ));
+                    guard.insert(key.clone(), Arc::clone(&slot));
+                    let run_guard = register_run.then(|| self.begin_run(Some(Arc::clone(&slot))));
+                    return (slot, run_guard);
+                }
+            };
+            if let Some(slot) = stopping {
+                slot.wait_idle_stop_if_in_flight().await;
             }
         }
-        let slot = Arc::new(PooledSlot::new(
-            rig.to_string(),
-            endpoint_fingerprint.to_string(),
-            sandbox_id.to_string(),
-            worktree_hash.to_string(),
-            Arc::clone(&self.tunnels),
-            Arc::clone(&self.git_bridge),
-        ));
-        guard.insert(key, Arc::clone(&slot));
-        slot
     }
 
     pub async fn get_or_create_slot(
@@ -1181,20 +1220,15 @@ impl DaemonPool {
         sandbox_id: &str,
         worktree_hash: &str,
     ) -> Arc<PooledSlot> {
-        let mut guard = self.slots.lock().await;
-        self.get_or_create_slot_locked(
-            &mut guard,
-            rig,
-            endpoint_fingerprint,
-            sandbox_id,
-            worktree_hash,
-        )
-        .await
+        self.get_or_create_slot_inner(rig, endpoint_fingerprint, sandbox_id, worktree_hash, false)
+            .await
+            .0
     }
 
     /// Atomically obtain a live pooled slot and register an active **Run** on it while
-    /// holding the pool lock, preventing concurrent [`Self::evict_idle`] ticks from evicting
-    /// the slot before `begin_run` runs.
+    /// holding the pool lock, waiting for any in-flight client idle-stop to settle first and
+    /// preventing concurrent [`Self::evict_idle`] or [`Self::drive_client_idle_stops`] ticks
+    /// from evicting or stopping the slot before `begin_run` runs.
     pub async fn get_or_create_slot_for_run(
         &self,
         rig: &str,
@@ -1202,18 +1236,10 @@ impl DaemonPool {
         sandbox_id: &str,
         worktree_hash: &str,
     ) -> (Arc<PooledSlot>, ActiveRunGuard) {
-        let mut guard = self.slots.lock().await;
-        let slot = self
-            .get_or_create_slot_locked(
-                &mut guard,
-                rig,
-                endpoint_fingerprint,
-                sandbox_id,
-                worktree_hash,
-            )
+        let (slot, run_guard) = self
+            .get_or_create_slot_inner(rig, endpoint_fingerprint, sandbox_id, worktree_hash, true)
             .await;
-        let run_guard = self.begin_run(Some(Arc::clone(&slot)));
-        (slot, run_guard)
+        (slot, run_guard.expect("register_run=true returns guard"))
     }
 
     async fn shutdown_slots_with_providers(
@@ -1575,8 +1601,12 @@ mod tests {
         release_lease_count: usize,
         release_done: Option<Arc<Notify>>,
         uses_client_idle_stop: bool,
+        idle_stop_scripts: VecDeque<LeaseScript>,
         idle_stop_results: VecDeque<Result<(), String>>,
         idle_stop_count: usize,
+        idle_stop_in_flight: bool,
+        open_stream_while_idle_stop_in_flight: bool,
+        sandbox_stopped: bool,
         idle_stop_done: Option<Arc<Notify>>,
     }
 
@@ -1617,6 +1647,28 @@ mod tests {
                 .expect("mock provider mutex")
                 .idle_stop_results
                 .push_back(res);
+        }
+
+        fn push_gated_idle_stop(&self, result: Result<(), String>) -> (Arc<Notify>, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            let gate = Arc::new(Notify::new());
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .idle_stop_scripts
+                .push_back(LeaseScript {
+                    started: Arc::clone(&started),
+                    gate: Arc::clone(&gate),
+                    result,
+                });
+            (started, gate)
+        }
+
+        fn saw_open_stream_during_idle_stop(&self) -> bool {
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .open_stream_while_idle_stop_in_flight
         }
 
         fn set_idle_stop_notify(&self, notify: Arc<Notify>) {
@@ -1759,10 +1811,9 @@ mod tests {
         }
 
         async fn start_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
-            self.state
-                .lock()
-                .expect("mock provider mutex")
-                .start_sandbox_count += 1;
+            let mut st = self.state.lock().expect("mock provider mutex");
+            st.start_sandbox_count += 1;
+            st.sandbox_stopped = false;
             Ok(())
         }
 
@@ -1795,6 +1846,12 @@ mod tests {
         async fn open_worker_stream(&self, _id: &SandboxId) -> Result<BoxedStream, ProviderError> {
             let (manifest_digest, git_manifest_digest) = {
                 let mut st = self.state.lock().expect("mock provider mutex");
+                if st.idle_stop_in_flight {
+                    st.open_stream_while_idle_stop_in_flight = true;
+                }
+                if st.sandbox_stopped {
+                    return Err(ProviderError::Transport("sandbox is stopped".to_string()));
+                }
                 st.open_stream_count += 1;
                 st.next_hellos.pop_front().unwrap_or((None, None))
             };
@@ -1865,11 +1922,31 @@ mod tests {
         }
 
         async fn stop_sandbox_on_idle(&self, _id: &SandboxId) -> Result<(), ProviderError> {
-            let (res, notify) = {
+            let script = {
                 let mut st = self.state.lock().expect("mock provider mutex");
                 st.idle_stop_count += 1;
-                let res = st.idle_stop_results.pop_front().unwrap_or(Ok(()));
-                (res, st.idle_stop_done.clone())
+                st.idle_stop_in_flight = true;
+                st.idle_stop_scripts.pop_front()
+            };
+            let res = if let Some(script) = script {
+                script.started.notify_waiters();
+                script.gate.notified().await;
+                script.result
+            } else {
+                self.state
+                    .lock()
+                    .expect("mock provider mutex")
+                    .idle_stop_results
+                    .pop_front()
+                    .unwrap_or(Ok(()))
+            };
+            let notify = {
+                let mut st = self.state.lock().expect("mock provider mutex");
+                st.idle_stop_in_flight = false;
+                if res.is_ok() {
+                    st.sandbox_stopped = true;
+                }
+                st.idle_stop_done.clone()
             };
             if let Some(n) = notify {
                 n.notify_waiters();
@@ -2519,5 +2596,156 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         evictor.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drive_client_idle_stops_holds_connect_lock_and_serializes_concurrent_run() {
+        let pool = Arc::new(DaemonPool::new(4));
+        pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(50));
+        let provider = Arc::new(MockPoolProvider::new().with_client_idle_stop(true));
+        pool.register_rig_provider(
+            "test",
+            "fp-idle-lock",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-idle-lock".to_string());
+
+        // Phase 1: Successful idle stop in flight vs concurrent `get_or_connect` and
+        // `get_or_create_slot_for_run`.
+        let slot = pool
+            .get_or_create_slot("test", "fp-idle-lock", &sb_id.0, "wt-idle-lock")
+            .await;
+        slot.configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        let (_sess1, reused1) = slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .unwrap();
+        assert!(!reused1);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (stop_started, stop_gate) = provider.push_gated_idle_stop(Ok(()));
+        let started_fut = stop_started.notified();
+        tokio::pin!(started_fut);
+        started_fut.as_mut().enable();
+        pool.drive_client_idle_stops().await;
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("stop_sandbox_on_idle should start");
+
+        // Concurrent direct `get_or_connect` on the stopping slot must block on `connect_lock`.
+        let slot_for_connect = Arc::clone(&slot);
+        let prov_for_connect = Arc::clone(&provider);
+        let sb_for_connect = sb_id.clone();
+        let direct_connect = tokio::spawn(async move {
+            slot_for_connect
+                .get_or_connect(prov_for_connect.as_ref(), &sb_for_connect)
+                .await
+        });
+
+        // Concurrent `get_or_create_slot_for_run` must wait for the in-flight idle stop without
+        // incrementing `active_runs` on the stopping slot.
+        let pool_for_run = Arc::clone(&pool);
+        let sb_for_run = sb_id.0.clone();
+        let start_run = tokio::spawn(async move {
+            pool_for_run
+                .get_or_create_slot_for_run("test", "fp-idle-lock", &sb_for_run, "wt-idle-lock")
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !direct_connect.is_finished(),
+            "get_or_connect must block on connect_lock while stop_sandbox_on_idle is in flight"
+        );
+        assert!(
+            !start_run.is_finished(),
+            "get_or_create_slot_for_run must wait while stop_sandbox_on_idle is in flight"
+        );
+        assert_eq!(
+            slot.active_runs(),
+            0,
+            "active_runs must remain 0 while stop_sandbox_on_idle is executing"
+        );
+        assert!(
+            !provider.saw_open_stream_during_idle_stop(),
+            "open_worker_stream must never be invoked while stop_sandbox_on_idle is in flight"
+        );
+
+        // Complete the idle stop; direct connect on the evicted slot must see ShuttingDown and
+        // `get_or_create_slot_for_run` must receive a fresh slot.
+        stop_gate.notify_waiters();
+        let direct_res = tokio::time::timeout(Duration::from_secs(2), direct_connect)
+            .await
+            .expect("direct get_or_connect should unblock once idle stop completes")
+            .unwrap();
+        assert!(
+            direct_res.is_err(),
+            "evicted slot must reject get_or_connect after successful idle stop"
+        );
+        let (fresh_slot, run_guard) = tokio::time::timeout(Duration::from_secs(2), start_run)
+            .await
+            .expect("get_or_create_slot_for_run should unblock once idle stop completes")
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&slot, &fresh_slot),
+            "Run arriving during a successful idle stop must obtain a fresh slot"
+        );
+        assert_eq!(fresh_slot.active_runs(), 1);
+        provider.start_sandbox(&sb_id).await.unwrap();
+        let (_sess2, reused2) = fresh_slot
+            .get_or_connect(provider.as_ref(), &sb_id)
+            .await
+            .unwrap();
+        assert!(!reused2);
+        drop(run_guard);
+
+        // Phase 2: Transient error from `stop_sandbox_on_idle` releases `connect_lock`,
+        // preserves slot usability, and lets a waiting Run reuse and reconnect cleanly.
+        fresh_slot
+            .configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (err_started, err_gate) =
+            provider.push_gated_idle_stop(Err("transient 503".to_string()));
+        let err_started_fut = err_started.notified();
+        tokio::pin!(err_started_fut);
+        err_started_fut.as_mut().enable();
+        pool.drive_client_idle_stops().await;
+        tokio::time::timeout(Duration::from_secs(2), err_started_fut)
+            .await
+            .expect("second stop_sandbox_on_idle should start");
+
+        let pool_for_run2 = Arc::clone(&pool);
+        let prov_for_run2 = Arc::clone(&provider);
+        let sb_for_run2 = sb_id.clone();
+        let start_run2 = tokio::spawn(async move {
+            let (s, guard) = pool_for_run2
+                .get_or_create_slot_for_run("test", "fp-idle-lock", &sb_for_run2.0, "wt-idle-lock")
+                .await;
+            let (_sess, reused) = s
+                .get_or_connect(prov_for_run2.as_ref(), &sb_for_run2)
+                .await?;
+            Ok::<_, OffrigError>((s, guard, reused))
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !start_run2.is_finished(),
+            "Run must wait while failing stop_sandbox_on_idle is still in flight"
+        );
+        assert_eq!(fresh_slot.active_runs(), 0);
+
+        err_gate.notify_waiters();
+        let (reused_slot, _guard2, reused) =
+            tokio::time::timeout(Duration::from_secs(2), start_run2)
+                .await
+                .expect("waiting Run should complete once failed idle stop releases connect_lock")
+                .unwrap()
+                .expect("slot must remain reusable after transient idle-stop error");
+        assert!(Arc::ptr_eq(&fresh_slot, &reused_slot));
+        assert!(!reused);
+        assert!(!provider.saw_open_stream_during_idle_stop());
     }
 }
