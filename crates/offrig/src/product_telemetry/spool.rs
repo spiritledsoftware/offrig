@@ -606,19 +606,25 @@ pub fn write_spool_records_atomic(
 /// Purge all or channel-scoped records from `telemetry-queue.jsonl` (and any leftover
 /// `telemetry-queue.draining.jsonl`) under `telemetry-flush.lock` → `telemetry-spool.lock`.
 pub fn purge_spool_under_lock(cache_dir: &Path, scope: PurgeScope) -> std::io::Result<usize> {
-    let qpath = queue_path(cache_dir);
-    let dpath = draining_queue_path(cache_dir);
-    if !qpath.exists() && !dpath.exists() {
-        return Ok(0);
+    match fs::symlink_metadata(cache_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
     }
+
     ensure_private_dir_euid(cache_dir).map_err(|err| {
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
     })?;
     let _flush_lock = acquire_blocking_lock(&lock_path(cache_dir))?;
     let _spool_lock = acquire_spool_lock(cache_dir)?;
 
+    let qpath = queue_path(cache_dir);
+    let dpath = draining_queue_path(cache_dir);
     ensure_not_symlink(&qpath)?;
     ensure_not_symlink(&dpath)?;
+    if !is_regular_file(&qpath) && !is_regular_file(&dpath) {
+        return Ok(0);
+    }
 
     let mut records = read_spool_records(&dpath);
     records.extend(read_spool_records(&qpath));
@@ -736,5 +742,91 @@ pub fn should_spawn_detached_flush(
             }
             now_unix.saturating_sub(last) >= FLUSH_COOLDOWN_SECS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "offrig-spool-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn purge_spool_under_lock_rejects_dangling_symlinks_and_handles_absent_or_empty_dir() {
+        let tmp = TestTempDir::new("purge-dangling-symlink");
+
+        // 1. Absent cache_dir returns Ok(0) without creating the directory.
+        let missing_dir = tmp.0.join("missing");
+        assert_eq!(
+            purge_spool_under_lock(&missing_dir, PurgeScope::All).unwrap(),
+            0
+        );
+        assert!(fs::symlink_metadata(&missing_dir).is_err());
+
+        // 2. Empty existing cache_dir returns Ok(0).
+        let cache_dir = tmp.0.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        assert_eq!(
+            purge_spool_under_lock(&cache_dir, PurgeScope::All).unwrap(),
+            0
+        );
+
+        // 3. Dangling symlink at telemetry-queue.jsonl is rejected.
+        let qpath = queue_path(&cache_dir);
+        symlink(cache_dir.join("nonexistent-target"), &qpath).unwrap();
+        let err = purge_spool_under_lock(&cache_dir, PurgeScope::All)
+            .expect_err("dangling queue symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            fs::symlink_metadata(&qpath)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(&qpath).unwrap();
+
+        // 4. Dangling symlink at telemetry-queue.draining.jsonl is rejected.
+        let dpath = draining_queue_path(&cache_dir);
+        symlink(cache_dir.join("nonexistent-draining-target"), &dpath).unwrap();
+        let err = purge_spool_under_lock(&cache_dir, PurgeScope::All)
+            .expect_err("dangling draining symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            fs::symlink_metadata(&dpath)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }
