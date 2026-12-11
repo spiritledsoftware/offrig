@@ -714,8 +714,7 @@ pub async fn execute_snap_list_envelope(
         });
     }
     snaps.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
+        crate::snapshot::compare_created_at_desc(a.created_at.as_deref(), b.created_at.as_deref())
             .then_with(|| a.tag.cmp(&b.tag))
     });
     Ok(SnapListEnvelope {
