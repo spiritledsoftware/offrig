@@ -2,21 +2,48 @@
 //! (`$OFFRIG_STATE_DIR` → `$XDG_STATE_HOME/offrig/telemetry.json` → `~/.local/state/offrig/telemetry.json`)
 //! so cache purges never churn `anonymous_id` or re-trigger the one-time TTY notice (`ADR-0023`).
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::flock::FlockGuard;
 use crate::update::install::ensure_private_dir_euid;
 
 pub const ENV_STATE_DIR: &str = "OFFRIG_STATE_DIR";
 pub const TELEMETRY_STATE_FILENAME: &str = "telemetry.json";
+pub const TELEMETRY_STATE_LOCK_FILENAME: &str = "telemetry-state.lock";
 pub const TELEMETRY_STATE_SCHEMA_VERSION: u32 = 1;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Tracks whether the current thread holds `telemetry-state.lock` so a panic hook
+    /// under `panic = "abort"` cannot self-deadlock by re-locking the same lockfile.
+    static IN_STATE_LOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_state_lock_held_on_current_thread() -> bool {
+    IN_STATE_LOCK.with(Cell::get)
+}
+
+struct StateLockGuard {
+    _flock: FlockGuard,
+}
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        IN_STATE_LOCK.with(|flag| flag.set(false));
+    }
+}
+
+pub fn state_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(TELEMETRY_STATE_LOCK_FILENAME)
+}
 
 /// Persistent anonymous identity & first-run notice state (`telemetry.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,45 +220,119 @@ pub fn write_state_file_atomic(state_dir: &Path, state: &TelemetryState) -> std:
     write_private_file_atomic(state_dir, TELEMETRY_STATE_FILENAME, &payload)
 }
 
+fn acquire_state_lock(state_dir: &Path) -> std::io::Result<StateLockGuard> {
+    if is_state_lock_held_on_current_thread() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "telemetry state lock already held on current thread",
+        ));
+    }
+
+    ensure_private_dir_euid(state_dir).map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+    })?;
+
+    let lock_path = state_lock_path(state_dir);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to open symlinked lock file `{}`",
+                lock_path.display()
+            ),
+        ));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&lock_path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+
+    IN_STATE_LOCK.with(|flag| flag.set(true));
+    Ok(StateLockGuard {
+        _flock: FlockGuard::from_locked_file(file),
+    })
+}
+
+/// Serialize a read-modify-write cycle on `telemetry.json` behind an exclusive advisory
+/// `flock` on `<state_dir>/telemetry-state.lock` (persistent inode, never unlinked on drop).
+fn with_state_lock<T, F>(state_dir: &Path, f: F) -> std::io::Result<T>
+where
+    F: FnOnce() -> std::io::Result<T>,
+{
+    let _lock = acquire_state_lock(state_dir)?;
+    f()
+}
+
 /// Load existing `telemetry.json` or mint and atomically persist a new UUIDv4 state.
 pub fn load_or_init_state(state_dir: &Path, now_unix: i64) -> std::io::Result<TelemetryState> {
-    let path = state_dir.join(TELEMETRY_STATE_FILENAME);
-    if let Ok(Some(existing)) = read_state_file_readonly(&path) {
-        return Ok(existing);
-    }
-    let state = TelemetryState {
-        schema_version: TELEMETRY_STATE_SCHEMA_VERSION,
-        anonymous_id: generate_uuid_v4()?,
-        created_at_unix: now_unix,
-        notice_shown_at_unix: None,
-    };
-    write_state_file_atomic(state_dir, &state)?;
-    Ok(state)
+    with_state_lock(state_dir, || {
+        let path = state_dir.join(TELEMETRY_STATE_FILENAME);
+        if let Ok(Some(existing)) = read_state_file_readonly(&path) {
+            return Ok(existing);
+        }
+        let state = TelemetryState {
+            schema_version: TELEMETRY_STATE_SCHEMA_VERSION,
+            anonymous_id: generate_uuid_v4()?,
+            created_at_unix: now_unix,
+            notice_shown_at_unix: None,
+        };
+        write_state_file_atomic(state_dir, &state)?;
+        Ok(state)
+    })
 }
 
 /// Persist `notice_shown_at_unix = Some(now_unix)`, initializing `telemetry.json` if needed.
 pub fn mark_notice_shown(state_dir: &Path, now_unix: i64) -> std::io::Result<TelemetryState> {
-    let mut state = load_or_init_state(state_dir, now_unix)?;
-    state.notice_shown_at_unix = Some(now_unix);
-    write_state_file_atomic(state_dir, &state)?;
-    Ok(state)
+    with_state_lock(state_dir, || {
+        let path = state_dir.join(TELEMETRY_STATE_FILENAME);
+        let mut state = match read_state_file_readonly(&path) {
+            Ok(Some(existing)) => existing,
+            _ => TelemetryState {
+                schema_version: TELEMETRY_STATE_SCHEMA_VERSION,
+                anonymous_id: generate_uuid_v4()?,
+                created_at_unix: now_unix,
+                notice_shown_at_unix: None,
+            },
+        };
+        state.notice_shown_at_unix = Some(now_unix);
+        write_state_file_atomic(state_dir, &state)?;
+        Ok(state)
+    })
 }
 
 /// Rotate `anonymous_id` to a fresh UUIDv4 while preserving `notice_shown_at_unix`.
 pub fn rotate_anonymous_id(state_dir: &Path, now_unix: i64) -> std::io::Result<TelemetryState> {
-    let path = state_dir.join(TELEMETRY_STATE_FILENAME);
-    let prior_notice = read_state_file_readonly(&path)
-        .ok()
-        .flatten()
-        .and_then(|s| s.notice_shown_at_unix);
-    let state = TelemetryState {
-        schema_version: TELEMETRY_STATE_SCHEMA_VERSION,
-        anonymous_id: generate_uuid_v4()?,
-        created_at_unix: now_unix,
-        notice_shown_at_unix: prior_notice,
-    };
-    write_state_file_atomic(state_dir, &state)?;
-    Ok(state)
+    with_state_lock(state_dir, || {
+        let path = state_dir.join(TELEMETRY_STATE_FILENAME);
+        let prior_notice = read_state_file_readonly(&path)
+            .ok()
+            .flatten()
+            .and_then(|s| s.notice_shown_at_unix);
+        let state = TelemetryState {
+            schema_version: TELEMETRY_STATE_SCHEMA_VERSION,
+            anonymous_id: generate_uuid_v4()?,
+            created_at_unix: now_unix,
+            notice_shown_at_unix: prior_notice,
+        };
+        write_state_file_atomic(state_dir, &state)?;
+        Ok(state)
+    })
 }
 
 fn is_valid_uuid_v4(s: &str) -> bool {

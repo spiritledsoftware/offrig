@@ -309,6 +309,7 @@ fn handle_panic_telemetry(info: &std::panic::PanicHookInfo<'_>) {
     if ACTIVE_COMMAND_IS_FLUSH.load(Ordering::Acquire)
         || ACTIVE_COMMAND_HARD_EXCLUDED.load(Ordering::Acquire)
         || spool::is_spool_lock_held_on_current_thread()
+        || state::is_state_lock_held_on_current_thread()
     {
         return;
     }
