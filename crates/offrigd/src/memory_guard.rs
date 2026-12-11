@@ -407,34 +407,36 @@ impl MemoryGuard {
                 to_escalate.push((pid, key));
             }
         }
+        let mut attempted_escalation = false;
         for (pid, key) in to_escalate {
             self.pending_sigterm.remove(&pid);
-            if let Some(proc_info) = proc_map.get(&pid)
-                && platform.send_signal(pid, Signal::KILL).is_ok()
-            {
-                let (worker_conn_id, run_id) = attribute_run(proc_info, ctx);
-                events.push(AttributedOomEvent {
-                    worker_conn_id,
-                    event: OomEvent {
-                        pid,
-                        comm: proc_info.comm.clone(),
-                        rss_bytes: proc_info.rss_bytes,
-                        limit_bytes: sample.limit_bytes,
-                        used_bytes: sample.used_bytes,
-                        signal: 9,
-                        trigger: if level == OomTrigger::Hard {
-                            OomTrigger::Hard
-                        } else {
-                            OomTrigger::Soft
+            if let Some(proc_info) = proc_map.get(&pid) {
+                attempted_escalation = true;
+                if platform.send_signal(pid, Signal::KILL).is_ok() {
+                    let (worker_conn_id, run_id) = attribute_run(proc_info, ctx);
+                    events.push(AttributedOomEvent {
+                        worker_conn_id,
+                        event: OomEvent {
+                            pid,
+                            comm: proc_info.comm.clone(),
+                            rss_bytes: proc_info.rss_bytes,
+                            limit_bytes: sample.limit_bytes,
+                            used_bytes: sample.used_bytes,
+                            signal: 9,
+                            trigger: if level == OomTrigger::Hard {
+                                OomTrigger::Hard
+                            } else {
+                                OomTrigger::Soft
+                            },
+                            threshold_key: key,
+                            run_id,
+                            timestamp: timestamp.clone(),
                         },
-                        threshold_key: key,
-                        run_id,
-                        timestamp: timestamp.clone(),
-                    },
-                });
+                    });
+                }
             }
         }
-        if !events.is_empty() {
+        if attempted_escalation {
             return events;
         }
 
@@ -698,6 +700,7 @@ mod tests {
         sample: Mutex<Option<MemorySample>>,
         procs: Mutex<Vec<ProcInfo>>,
         signals: Mutex<Vec<(u32, Signal)>>,
+        kill_error: Mutex<Option<Errno>>,
     }
 
     impl FakePlatform {
@@ -706,6 +709,7 @@ mod tests {
                 sample: Mutex::new(Some(sample)),
                 procs: Mutex::new(procs),
                 signals: Mutex::new(Vec::new()),
+                kill_error: Mutex::new(None),
             }
         }
     }
@@ -721,6 +725,11 @@ mod tests {
 
         fn send_signal(&self, pid: u32, signal: Signal) -> Result<(), Errno> {
             self.signals.lock().unwrap().push((pid, signal));
+            if signal == Signal::KILL
+                && let Some(err) = *self.kill_error.lock().unwrap()
+            {
+                return Err(err);
+            }
             Ok(())
         }
 
@@ -1061,6 +1070,71 @@ mod tests {
                 .contains(&(101, Signal::KILL)),
             "transitive ancestor PID 101 of protected PID 200 must never receive SIGKILL"
         );
+    }
+
+    #[test]
+    fn failed_sigkill_escalation_does_not_fall_through_in_same_tick() {
+        let mib = 1024 * 1024;
+        let soft = MemorySample {
+            used_bytes: 930 * mib, // 90.8% -> Soft
+            limit_bytes: 1024 * mib,
+        };
+        let hard = MemorySample {
+            used_bytes: 990 * mib, // 96.7% -> Hard
+            limit_bytes: 1024 * mib,
+        };
+        let ctx = MemoryGuardContext {
+            config: MemoryGuardConfig::default(),
+            protected_pids: HashSet::new(),
+            active_run_pgids: HashMap::new(),
+            active_run_sids: HashMap::new(),
+            dockerd_pid: None,
+        };
+
+        for (label, errno, escalate_hard) in [
+            ("soft grace EPERM", Errno::PERM, false),
+            ("hard EPERM", Errno::PERM, true),
+            ("soft grace ESRCH", Errno::SRCH, false),
+            ("hard ESRCH", Errno::SRCH, true),
+        ] {
+            let platform = FakePlatform::new(
+                soft,
+                vec![
+                    proc_entry(1, 0, 1, "offrigd", 20),
+                    proc_entry(100, 1, 100, "run-a", 400),
+                    proc_entry(101, 1, 101, "run-b", 300),
+                ],
+            );
+            let mut guard = MemoryGuard::new();
+            let t0 = Instant::now();
+
+            // 1. Soft OOM sends SIGTERM to PID 100.
+            let ev1 = guard.step(t0, &platform, &ctx);
+            assert_eq!(ev1.len(), 1, "{label}: initial SIGTERM");
+            assert_eq!(ev1[0].event.pid, 100);
+            assert_eq!(ev1[0].event.signal, 15);
+            platform.signals.lock().unwrap().clear();
+
+            // 2. Inject SIGKILL failure and trigger escalation (grace elapsed or Hard).
+            *platform.kill_error.lock().unwrap() = Some(errno);
+            let t1 = if escalate_hard {
+                *platform.sample.lock().unwrap() = Some(hard);
+                t0 + Duration::from_secs(1)
+            } else {
+                t0 + SIGTERM_ESCALATION_GRACE
+            };
+
+            let ev2 = guard.step(t1, &platform, &ctx);
+            assert!(
+                ev2.is_empty(),
+                "{label}: failed SIGKILL must emit no OomEvent, got {ev2:?}"
+            );
+            assert_eq!(
+                *platform.signals.lock().unwrap(),
+                vec![(100, Signal::KILL)],
+                "{label}: failed SIGKILL must not fall through to signal again in the same tick"
+            );
+        }
     }
 
     #[test]
