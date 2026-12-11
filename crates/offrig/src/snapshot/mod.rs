@@ -674,10 +674,9 @@ impl<'a> SnapshotStore<'a> {
             })
             .await?;
 
-        // Sort newest first (`created_at` desc, tie-break `id` desc).
+        // Sort newest first (parsed RFC3339 `created_at` desc, tie-break `id` desc).
         snaps.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            compare_created_at_desc(a.created_at.as_deref(), b.created_at.as_deref())
                 .then_with(|| b.id.0.cmp(&a.id.0))
         });
 
@@ -1511,6 +1510,20 @@ fn normalize_snapshot_id(id: &str) -> &str {
     id.strip_prefix("sha256:").unwrap_or(id)
 }
 
+fn parse_created_at(raw: Option<&str>) -> Option<OffsetDateTime> {
+    raw.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+}
+
+/// Compare two optional RFC3339 `created_at` timestamps newest-first.
+///
+/// Valid RFC3339 timestamps are compared as UTC instants (handling timezone offsets and
+/// varying fractional-second precisions) and always sort ahead of missing or unparseable
+/// values. Equal instants or two missing/unparseable values fall back deterministically to
+/// descending raw string order.
+pub(crate) fn compare_created_at_desc(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    (parse_created_at(b), b).cmp(&(parse_created_at(a), a))
+}
+
 fn sandbox_references_snapshot(sb: &SandboxInfo, snap: &SnapshotInfo) -> bool {
     let snap_id = normalize_snapshot_id(&snap.id.0);
     let snap_tag = normalize_snapshot_id(&snap.tag);
@@ -1663,12 +1676,7 @@ pub fn plan_prune(
         let Some(cut) = cutoff else {
             return true;
         };
-        let Some(ref created) = s.created_at else {
-            return false;
-        };
-        OffsetDateTime::parse(created, &Rfc3339)
-            .map(|ts| ts < cut)
-            .unwrap_or(false)
+        parse_created_at(s.created_at.as_deref()).is_some_and(|ts| ts < cut)
     };
 
     let mut protected_ids: BTreeSet<String> = BTreeSet::new();
@@ -1708,8 +1716,7 @@ pub fn plan_prune(
     }
     for mut group in deps_groups.into_values() {
         group.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            compare_created_at_desc(a.created_at.as_deref(), b.created_at.as_deref())
                 .then_with(|| b.id.0.cmp(&a.id.0))
         });
         for s in group.into_iter().take(keep_per_repo) {
@@ -2228,5 +2235,52 @@ mod tests {
         assert!(keep_ids.contains(&"sha256:snap2"));
         assert!(keep_ids.contains(&"snap4"));
         assert!(keep_ids.contains(&"sha256:snap3"));
+    }
+
+    #[test]
+    fn plan_prune_sorts_deps_by_parsed_rfc3339_instant() {
+        let now = OffsetDateTime::parse("2026-06-02T00:00:00Z", &Rfc3339).unwrap();
+        let mk_deps = |id: &str, created_at: Option<&str>| SnapshotInfo {
+            id: SnapshotId(id.to_string()),
+            tag: format!("offrig/deps:repo-{id}"),
+            kind: SnapshotKind::Deps,
+            name: None,
+            env_hash: "env-1".to_string(),
+            parent_env_hash: None,
+            repo: Some("repo".to_string()),
+            lock_hash: Some(format!("lock-{id}")),
+            arch: Some(TargetArch::X86_64),
+            created_at: created_at.map(str::to_owned),
+            size_bytes: Some(100),
+            source_sandbox: None,
+            labels: BTreeMap::new(),
+        };
+
+        // Timezone offset case: 10:00Z (10:00 UTC) is newer than 11:30+02:00 (09:30 UTC),
+        // even though "11:30" > "10:00" lexicographically.
+        let tz_snaps = vec![
+            mk_deps("sha256:snap1", Some("2026-06-01T10:00:00Z")),
+            mk_deps("snap2", Some("2026-06-01T11:30:00+02:00")),
+        ];
+        let tz_plan = plan_prune(&tz_snaps, &[], 1, None, None, now);
+        let tz_kept: Vec<&str> = tz_plan.kept.iter().map(|s| s.id.0.as_str()).collect();
+        let tz_del: Vec<&str> = tz_plan.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(tz_kept, vec!["sha256:snap1"]);
+        assert_eq!(tz_del, vec!["snap2"]);
+
+        // Fractional seconds ('.' < 'Z' in ASCII) and missing/unparseable timestamps ('n' > '2').
+        let edge_snaps = vec![
+            mk_deps("snap-whole", Some("2026-06-01T10:00:00Z")),
+            mk_deps("snap-frac", Some("2026-06-01T10:00:00.5Z")),
+            mk_deps("snap-none", None),
+            mk_deps("snap-bad", Some("not-a-timestamp")),
+        ];
+        let edge_plan = plan_prune(&edge_snaps, &[], 1, None, None, now);
+        let edge_kept: Vec<&str> = edge_plan.kept.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(edge_kept, vec!["snap-frac"]);
+
+        let edge_plan2 = plan_prune(&edge_snaps, &[], 2, None, None, now);
+        let edge_kept2: Vec<&str> = edge_plan2.kept.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(edge_kept2, vec!["snap-whole", "snap-frac"]);
     }
 }
