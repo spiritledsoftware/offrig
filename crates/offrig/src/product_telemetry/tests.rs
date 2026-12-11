@@ -400,3 +400,81 @@ fn scrub_message_redacts_base64_encoded_runtime_secrets_and_midline_worker_panic
     );
     assert_eq!(dotted_sibling, "failed reading <path>");
 }
+
+#[test]
+fn state_rmw_concurrent_load_or_init_and_mark_notice_shown_is_serialized() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Barrier};
+
+    use super::state::{
+        TELEMETRY_STATE_FILENAME, TELEMETRY_STATE_LOCK_FILENAME, load_or_init_state,
+        mark_notice_shown, read_state_file_readonly,
+    };
+
+    const ROUNDS: usize = 32;
+    const READERS_PER_ROUND: usize = 4;
+
+    for round in 0..ROUNDS {
+        let tmp = TempDir::new(&format!("state-lock-{round}"));
+        let state_dir = tmp.0.join("state");
+        let barrier = Arc::new(Barrier::new(READERS_PER_ROUND + 1));
+
+        let mut handles = Vec::with_capacity(READERS_PER_ROUND + 1);
+        for _ in 0..READERS_PER_ROUND {
+            let dir = state_dir.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_init_state(&dir, 1_700_000_000).expect("load_or_init_state")
+            }));
+        }
+        {
+            let dir = state_dir.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                mark_notice_shown(&dir, 1_700_000_001).expect("mark_notice_shown")
+            }));
+        }
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker thread panicked"))
+            .collect();
+
+        let expected_id = &results[0].anonymous_id;
+        for st in &results[1..] {
+            assert_eq!(
+                &st.anonymous_id, expected_id,
+                "round {round}: concurrent callers minted distinct anonymous_id values"
+            );
+        }
+
+        let on_disk = read_state_file_readonly(&state_dir.join(TELEMETRY_STATE_FILENAME))
+            .expect("read final telemetry.json")
+            .expect("telemetry.json must exist");
+        assert_eq!(
+            on_disk.anonymous_id, *expected_id,
+            "round {round}: on-disk anonymous_id diverged from callers"
+        );
+        assert_eq!(
+            on_disk.notice_shown_at_unix,
+            Some(1_700_000_001),
+            "round {round}: notice_shown_at_unix was clobbered back to None"
+        );
+
+        let state_mode = fs::symlink_metadata(state_dir.join(TELEMETRY_STATE_FILENAME))
+            .expect("stat telemetry.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(state_mode, 0o600, "telemetry.json must be 0o600");
+
+        let lock_mode = fs::symlink_metadata(state_dir.join(TELEMETRY_STATE_LOCK_FILENAME))
+            .expect("stat telemetry-state.lock")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600, "telemetry-state.lock must be 0o600");
+    }
+}
