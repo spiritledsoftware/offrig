@@ -17,8 +17,8 @@ use tokio::sync::{Mutex, Notify};
 use crate::config::RigConfig;
 use crate::daemon::ipc::PooledSessionStatus;
 use crate::daemon::slot_state::{
-    IdleStopFailureOutcome, IdleStopState, LeaseRefreshOutcome, LeaseShutdownAction, LeaseState,
-    SessionState,
+    IdleStopFailureOutcome, IdleStopState, LeaseRefreshOutcome, LeaseReleaseOutcome,
+    LeaseShutdownAction, LeaseState, SessionState,
 };
 use crate::error::OffrigError;
 use crate::git_cred::DaemonGitCredentialBridge;
@@ -253,6 +253,11 @@ const DEFAULT_CLIENT_IDLE_UNIT: Duration = Duration::from_secs(60);
 const DEFAULT_CLIENT_IDLE_BACKOFF_BASE: Duration = Duration::from_secs(15);
 const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
+enum LeaseDriveStep {
+    Refresh,
+    Release,
+}
+
 struct SlotInner {
     session: SessionState,
     lease: LeaseState,
@@ -379,15 +384,105 @@ impl PooledSlot {
         }
     }
 
+    async fn refresh_lease_and_finish(&self, provider: &dyn Provider) {
+        self.drive_lease_lifecycle(provider, LeaseDriveStep::Refresh)
+            .await;
+    }
+
     async fn release_lease_and_finish(&self, provider: &dyn Provider) {
+        self.drive_lease_lifecycle(provider, LeaseDriveStep::Release)
+            .await;
+    }
+
+    async fn drive_lease_lifecycle(&self, provider: &dyn Provider, mut step: LeaseDriveStep) {
         let sandbox_id = SandboxId(self.sandbox_id.clone());
-        let _ =
-            tokio::time::timeout(LEASE_RELEASE_TIMEOUT, provider.release_lease(&sandbox_id)).await;
-        {
-            let mut guard = self.inner.lock().await;
-            guard.lease.finish_release();
+        let retry_backoff = provider
+            .lease_refresh_interval()
+            .map_or(Duration::from_secs(15), |i| i.min(Duration::from_secs(15)));
+
+        loop {
+            match step {
+                LeaseDriveStep::Refresh => {
+                    let res = provider.refresh_lease(&sandbox_id).await;
+                    let (outcome, err_to_warn) = {
+                        let mut guard = self.inner.lock().await;
+                        let now = Instant::now();
+                        let is_shutting_down = guard.session.is_shutting_down();
+                        let still_active = self.active_runs() > 0 || self.active_tunnels() > 0;
+                        match res {
+                            Ok(()) => (
+                                guard
+                                    .lease
+                                    .finish_refresh_ok(now, is_shutting_down, still_active),
+                                None,
+                            ),
+                            Err(err) => (
+                                guard.lease.finish_refresh_err(
+                                    now,
+                                    retry_backoff,
+                                    is_shutting_down,
+                                    still_active,
+                                ),
+                                Some(err),
+                            ),
+                        }
+                    };
+                    if let Some(err) = err_to_warn {
+                        let mut warn_guard = self.last_lease_warn.lock().expect("lease warn mutex");
+                        if warn_guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                            eprintln!(
+                                "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
+                                sandbox_id.0
+                            );
+                            *warn_guard = Some(Instant::now());
+                        }
+                    }
+                    match outcome {
+                        LeaseRefreshOutcome::Settled => {
+                            self.lease_idle_done.notify_waiters();
+                            return;
+                        }
+                        LeaseRefreshOutcome::ReleaseNow => {
+                            step = LeaseDriveStep::Release;
+                        }
+                    }
+                }
+                LeaseDriveStep::Release => {
+                    let aborted = {
+                        let mut guard = self.inner.lock().await;
+                        let is_shutting_down = guard.session.is_shutting_down();
+                        let is_active = self.active_runs() > 0 || self.active_tunnels() > 0;
+                        guard
+                            .lease
+                            .abort_release_if_active(is_shutting_down, is_active)
+                    };
+                    if aborted {
+                        self.lease_idle_done.notify_waiters();
+                        return;
+                    }
+                    let _ = tokio::time::timeout(
+                        LEASE_RELEASE_TIMEOUT,
+                        provider.release_lease(&sandbox_id),
+                    )
+                    .await;
+                    let outcome = {
+                        let mut guard = self.inner.lock().await;
+                        let is_shutting_down = guard.session.is_shutting_down();
+                        let is_active = self.active_runs() > 0 || self.active_tunnels() > 0;
+                        guard.lease.finish_release(is_shutting_down, is_active)
+                    };
+                    match outcome {
+                        LeaseReleaseOutcome::Settled => {
+                            self.lease_idle_done.notify_waiters();
+                            return;
+                        }
+                        LeaseReleaseOutcome::RefreshNow => {
+                            step = LeaseDriveStep::Refresh;
+                        }
+                    }
+                }
+            }
         }
-        self.lease_idle_done.notify_waiters();
     }
 
     fn effective_idle_elapsed(&self) -> Duration {
@@ -1003,32 +1098,22 @@ impl DaemonPool {
             let Some(interval) = provider.lease_refresh_interval() else {
                 continue;
             };
-            let is_active = slot.active_runs() > 0 || slot.active_tunnels() > 0;
-            if !is_active {
-                {
+            let initial_delay = provider.initial_lease_delay();
+            let step = {
+                let mut guard = slot.inner.lock().await;
+                let is_idle = {
                     let mut active = slot.active_since.lock().expect("active_since mutex");
                     if slot.active_runs() == 0 && slot.active_tunnels() == 0 {
                         *active = None;
+                        true
+                    } else {
+                        false
                     }
-                }
-                let should_release = {
-                    let mut guard = slot.inner.lock().await;
-                    guard.lease.on_idle()
                 };
-                if should_release {
-                    let slot_clone = Arc::clone(&slot);
-                    tokio::spawn(async move {
-                        slot_clone.release_lease_and_finish(provider.as_ref()).await;
-                    });
-                }
-                continue;
-            }
-
-            let initial_delay = provider.initial_lease_delay();
-            let started_refresh = {
-                let mut guard = slot.inner.lock().await;
-                if guard.session.is_shutting_down() {
-                    false
+                if is_idle {
+                    guard.lease.on_idle().then_some(LeaseDriveStep::Release)
+                } else if guard.session.is_shutting_down() {
+                    None
                 } else {
                     let now = Instant::now();
                     guard
@@ -1037,57 +1122,20 @@ impl DaemonPool {
                             let mut active = slot.active_since.lock().expect("active_since mutex");
                             *active.get_or_insert(now)
                         })
+                        .then_some(LeaseDriveStep::Refresh)
                 }
             };
-            if !started_refresh {
+            let Some(step) = step else {
                 continue;
-            }
+            };
 
             let slot_clone = Arc::clone(&slot);
-            let retry_backoff = interval.min(Duration::from_secs(15));
             tokio::spawn(async move {
-                let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
-                let res = provider.refresh_lease(&sandbox_id).await;
-                let (outcome, err_to_warn) = {
-                    let mut guard = slot_clone.inner.lock().await;
-                    let now = Instant::now();
-                    let is_shutting_down = guard.session.is_shutting_down();
-                    let still_active =
-                        slot_clone.active_runs() > 0 || slot_clone.active_tunnels() > 0;
-                    match res {
-                        Ok(()) => (
-                            guard
-                                .lease
-                                .finish_refresh_ok(now, is_shutting_down, still_active),
-                            None,
-                        ),
-                        Err(err) => (
-                            guard.lease.finish_refresh_err(
-                                now,
-                                retry_backoff,
-                                is_shutting_down,
-                                still_active,
-                            ),
-                            Some(err),
-                        ),
+                match step {
+                    LeaseDriveStep::Refresh => {
+                        slot_clone.refresh_lease_and_finish(provider.as_ref()).await;
                     }
-                };
-                if let Some(err) = err_to_warn {
-                    let mut warn_guard =
-                        slot_clone.last_lease_warn.lock().expect("lease warn mutex");
-                    if warn_guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                        eprintln!(
-                            "offrig: warning: failed refreshing Sandbox `{}` lease: {err}",
-                            sandbox_id.0
-                        );
-                        *warn_guard = Some(Instant::now());
-                    }
-                }
-                match outcome {
-                    LeaseRefreshOutcome::Settled => {
-                        slot_clone.lease_idle_done.notify_waiters();
-                    }
-                    LeaseRefreshOutcome::ReleaseNow => {
+                    LeaseDriveStep::Release => {
                         slot_clone.release_lease_and_finish(provider.as_ref()).await;
                     }
                 }
@@ -2767,5 +2815,148 @@ mod tests {
         assert!(Arc::ptr_eq(&fresh_slot, &reused_slot));
         assert!(!reused);
         assert!(!provider.saw_open_stream_during_idle_stop());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_active_leases_and_concurrent_run_aborts_pre_rpc_and_refreshes_post_rpc() {
+        let pool = Arc::new(DaemonPool::new(4));
+        // Long refresh interval ensures a follow-up refresh after mid-RPC activity cannot be
+        // mistaken for a normal periodic tick.
+        let provider = Arc::new(MockPoolProvider::new().with_lease_timings(
+            Some(Duration::from_secs(60)),
+            Some(Duration::from_millis(1)),
+        ));
+        pool.register_rig_provider(
+            "test",
+            "fp-lease-toctou",
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await;
+        let sb_id = SandboxId("sb-lease-toctou".to_string());
+        let slot = pool
+            .get_or_create_slot("test", "fp-lease-toctou", &sb_id.0, "wt-lease-toctou")
+            .await;
+
+        // Run 1 acquires the lease cleanly.
+        let run1 = pool.begin_run(Some(Arc::clone(&slot)));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pool.refresh_active_leases().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while provider.refresh_lease_count() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        slot.wait_lease_quiescent().await;
+        assert_eq!(provider.refresh_lease_count(), 1);
+        assert_eq!(provider.release_lease_count(), 0);
+
+        // Phase 1a (TOCTOU in `refresh_active_leases` before locking `slot.inner`):
+        // Drop Run 1 so the slot is momentarily idle, hold `slot.inner`, launch
+        // `refresh_active_leases`, then start Run 2 before releasing `slot.inner`.
+        drop(run1);
+        let inner_guard = slot.inner.lock().await;
+        let pool_for_refresh = Arc::clone(&pool);
+        let refresh_task = tokio::spawn(async move {
+            pool_for_refresh.refresh_active_leases().await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let run2 = pool.begin_run(Some(Arc::clone(&slot)));
+        drop(inner_guard);
+        tokio::time::timeout(Duration::from_secs(2), refresh_task)
+            .await
+            .expect("refresh_active_leases should finish")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        slot.wait_lease_quiescent().await;
+        assert_eq!(
+            provider.release_lease_count(),
+            0,
+            "release_lease must not be invoked when begin_run races with refresh_active_leases"
+        );
+        assert!(
+            matches!(slot.inner.lock().await.lease, LeaseState::Acquired { .. }),
+            "lease must remain Acquired when Run 2 started before lock"
+        );
+
+        // Phase 1b (Pre-RPC abort inside `release_lease_and_finish` after `on_idle`):
+        // Transition to `Releasing` under `slot.inner`, spawn `release_lease_and_finish`,
+        // then start Run 2b before the spawned task can invoke `provider.release_lease`.
+        drop(run2);
+        let inner_guard = {
+            let mut guard = slot.inner.lock().await;
+            assert!(
+                guard.lease.on_idle(),
+                "Acquired lease should enter Releasing"
+            );
+            guard
+        };
+        let slot_for_rel = Arc::clone(&slot);
+        let prov_for_rel = Arc::clone(&provider);
+        let rel_task = tokio::spawn(async move {
+            slot_for_rel
+                .release_lease_and_finish(prov_for_rel.as_ref())
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let run2b = pool.begin_run(Some(Arc::clone(&slot)));
+        drop(inner_guard);
+        tokio::time::timeout(Duration::from_secs(2), rel_task)
+            .await
+            .expect("aborted release_lease_and_finish should return promptly")
+            .unwrap();
+        assert_eq!(
+            provider.release_lease_count(),
+            0,
+            "release_lease_and_finish must abort before RPC when a Run became active"
+        );
+        assert!(
+            matches!(slot.inner.lock().await.lease, LeaseState::Acquired { .. }),
+            "aborted release must restore LeaseState::Acquired"
+        );
+
+        // Phase 2 (Mid-RPC follow-up refresh):
+        // Drop Run 2b, let `refresh_active_leases` enter `provider.release_lease`, start Run 3
+        // while `release_lease` is in flight, then unblock `release_lease`. A follow-up
+        // `refresh_lease` must fire immediately so Run 3 regains an Acquired lease.
+        drop(run2b);
+        let (release_started, release_gate) = provider.push_gated_release();
+        let release_started_fut = release_started.notified();
+        tokio::pin!(release_started_fut);
+        release_started_fut.as_mut().enable();
+        pool.refresh_active_leases().await;
+        tokio::time::timeout(Duration::from_secs(2), release_started_fut)
+            .await
+            .expect("release_lease should start while slot is idle");
+
+        let run3 = pool.begin_run(Some(Arc::clone(&slot)));
+        release_gate.notify_waiters();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while provider.refresh_lease_count() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), slot.wait_lease_quiescent())
+            .await
+            .expect("lease should settle after follow-up refresh");
+        assert_eq!(provider.release_lease_count(), 1);
+        assert_eq!(
+            provider.refresh_lease_count(),
+            2,
+            "Run starting mid-release_lease must trigger an immediate follow-up refresh_lease"
+        );
+        assert!(
+            matches!(slot.inner.lock().await.lease, LeaseState::Acquired { .. }),
+            "slot must hold an Acquired lease after follow-up refresh"
+        );
+
+        // Clean shutdown after Run 3 ends must release the newly acquired lease once without hanging.
+        drop(run3);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            slot.shutdown_with_provider(Some(provider.as_ref())),
+        )
+        .await
+        .expect("shutdown_with_provider must not hang");
+        assert_eq!(provider.release_lease_count(), 2);
+        assert!(provider.release_lease_count() <= provider.refresh_lease_count());
     }
 }
