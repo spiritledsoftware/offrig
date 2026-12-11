@@ -1612,6 +1612,40 @@ pub fn parse_dockerfile_copy_inputs(dockerfile_text: &str) -> DockerfileCopyInpu
     DockerfileCopyInputs::Referenced(sources)
 }
 
+/// Lexically normalize a Dockerfile `COPY`/`ADD` source spec into context-root-relative
+/// path segments, clamping excess leading `..` at the context root (matching BuildKit's
+/// `path.Join("/", src)`). An empty `Vec` represents the context root (`.`).
+fn normalize_copy_source_segments(spec: &str) -> Vec<String> {
+    let mut segs: Vec<String> = Vec::new();
+    for seg in spec.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segs.last().map(String::as_str) == Some("**") {
+                // `**` matches zero or more segments, so `a/**/../b` can match `b`,
+                // `a/b`, or `a/x/b`. Because consecutive `**` are collapsed, `segs[len - 2]`
+                // is guaranteed to be a non-`**` segment; remove it and collapse any newly
+                // adjacent `**` so the matched set remains a sound superset.
+                if segs.len() >= 2 {
+                    segs.remove(segs.len() - 2);
+                    if segs.len() >= 2 && segs[segs.len() - 2] == "**" {
+                        segs.pop();
+                    }
+                }
+            } else {
+                segs.pop();
+            }
+            continue;
+        }
+        if seg == "**" && segs.last().map(String::as_str) == Some("**") {
+            continue;
+        }
+        segs.push(seg.to_owned());
+    }
+    segs
+}
+
 /// Compute the deterministic BLAKE3 digest for a custom `env.dockerfile` and its
 /// referenced local build context inputs (honoring `.dockerignore` and rejecting
 /// escaping symlinks).
@@ -1664,16 +1698,11 @@ pub fn compute_custom_dockerfile_hash(
                 let mut all_context = BTreeSet::new();
                 collect_context_files(worktree_root, worktree_root, &ignore, &mut all_context)?;
                 for spec in specs {
-                    let norm_spec = spec.trim_start_matches("./").trim_matches('/');
-                    if norm_spec.is_empty() || norm_spec == "." {
+                    let pat_segs = normalize_copy_source_segments(&spec);
+                    if pat_segs.is_empty() {
                         files_to_hash.extend(all_context.iter().cloned());
                         continue;
                     }
-                    let pat_segs: Vec<String> = norm_spec
-                        .split('/')
-                        .filter(|s| !s.is_empty() && *s != ".")
-                        .map(str::to_owned)
-                        .collect();
                     for rel in &all_context {
                         let path_segs: Vec<&str> = rel.split('/').collect();
                         if pattern_matches_path_or_ancestor(&pat_segs, &path_segs)
@@ -2041,6 +2070,97 @@ COPY \"<<EOF\" /dest2
         let dir_err = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64)
             .expect_err("COPY through an escaping directory symlink must be rejected");
         assert!(dir_err.to_string().contains("escapes the Worktree root"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn custom_dockerfile_hash_normalizes_dotdot_in_copy_sources() {
+        let base = std::env::temp_dir().join(format!(
+            "offrig-base-image-dotdot-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let wt = base.join("wt");
+        fs::create_dir_all(wt.join("sub")).unwrap();
+        fs::create_dir_all(wt.join("a/b")).unwrap();
+        fs::write(wt.join("secret.txt"), "v1").unwrap();
+        fs::write(wt.join("other.txt"), "other-v1").unwrap();
+
+        // Issue #153 reproduction: `COPY sub/../secret.txt /app/` must track `secret.txt`.
+        fs::write(
+            wt.join("Dockerfile"),
+            "FROM alpine:3.20\nCOPY sub/../secret.txt /app/\n",
+        )
+        .unwrap();
+        let h1 = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+        fs::write(wt.join("secret.txt"), "v2").unwrap();
+        let h2 = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+        assert_ne!(
+            h1, h2,
+            "mutating secret.txt must invalidate env_hash for COPY sub/../secret.txt"
+        );
+        fs::write(wt.join("other.txt"), "other-v1b").unwrap();
+        let h2_other =
+            compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+        assert_eq!(
+            h2, h2_other,
+            "mutating unrelated other.txt must not invalidate COPY sub/../secret.txt"
+        );
+
+        // Consecutive/dynamically-adjacent `**` + `..` must still track `secret.txt`.
+        for copy_spec in [
+            "a/b/../../secret.txt",
+            "a/**/**/../secret.txt",
+            "a/**/b/**/../../secret.txt",
+        ] {
+            fs::write(
+                wt.join("Dockerfile"),
+                format!("FROM alpine:3.20\nCOPY {copy_spec} /app/\n"),
+            )
+            .unwrap();
+            let before =
+                compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+            fs::write(wt.join("secret.txt"), format!("mut-{copy_spec}")).unwrap();
+            let after =
+                compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+            assert_ne!(
+                before, after,
+                "mutating secret.txt must invalidate env_hash for COPY {copy_spec}"
+            );
+        }
+
+        // `COPY sub/.. /app/` normalizes to context root (`.`) and must track sibling files.
+        fs::write(
+            wt.join("Dockerfile"),
+            "FROM alpine:3.20\nCOPY sub/.. /app/\n",
+        )
+        .unwrap();
+        let h5 = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+        fs::write(wt.join("other.txt"), "other-v2").unwrap();
+        let h6 = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64).unwrap();
+        assert_ne!(
+            h5, h6,
+            "COPY sub/.. must normalize to context root and track all context files"
+        );
+
+        // Escaping symlink referenced via `..` must still be rejected.
+        #[cfg(unix)]
+        {
+            let outer = base.join("outer");
+            fs::create_dir_all(&outer).unwrap();
+            let outside_file = outer.join("outside.txt");
+            fs::write(&outside_file, "outside").unwrap();
+            std::os::unix::fs::symlink(&outside_file, wt.join("escape_link")).unwrap();
+            fs::write(
+                wt.join("Dockerfile"),
+                "FROM alpine:3.20\nCOPY sub/../escape_link /app/\n",
+            )
+            .unwrap();
+            let err = compute_custom_dockerfile_hash(&wt, "Dockerfile", TargetArch::X86_64)
+                .expect_err("COPY sub/../escape_link must reject escaping symlink");
+            assert!(err.to_string().contains("escapes the Worktree root"));
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }
