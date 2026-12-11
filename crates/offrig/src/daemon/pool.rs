@@ -384,9 +384,8 @@ impl PooledSlot {
         }
     }
 
-    async fn refresh_lease_and_finish(&self, provider: &dyn Provider) {
-        self.drive_lease_lifecycle(provider, LeaseDriveStep::Refresh)
-            .await;
+    fn is_active(&self) -> bool {
+        self.active_runs() > 0 || self.active_tunnels() > 0
     }
 
     async fn release_lease_and_finish(&self, provider: &dyn Provider) {
@@ -403,17 +402,36 @@ impl PooledSlot {
         loop {
             match step {
                 LeaseDriveStep::Refresh => {
+                    let pre_abort = {
+                        let mut guard = self.inner.lock().await;
+                        let is_shutting_down = guard.session.is_shutting_down();
+                        guard
+                            .lease
+                            .abort_refresh_if_unneeded(is_shutting_down, self.is_active())
+                    };
+                    if let Some(outcome) = pre_abort {
+                        match outcome {
+                            LeaseRefreshOutcome::Settled => {
+                                self.lease_idle_done.notify_waiters();
+                                return;
+                            }
+                            LeaseRefreshOutcome::ReleaseNow => {
+                                step = LeaseDriveStep::Release;
+                                continue;
+                            }
+                        }
+                    }
                     let res = provider.refresh_lease(&sandbox_id).await;
                     let (outcome, err_to_warn) = {
                         let mut guard = self.inner.lock().await;
                         let now = Instant::now();
                         let is_shutting_down = guard.session.is_shutting_down();
-                        let still_active = self.active_runs() > 0 || self.active_tunnels() > 0;
+                        let is_active = self.is_active();
                         match res {
                             Ok(()) => (
                                 guard
                                     .lease
-                                    .finish_refresh_ok(now, is_shutting_down, still_active),
+                                    .finish_refresh_ok(now, is_shutting_down, is_active),
                                 None,
                             ),
                             Err(err) => (
@@ -421,7 +439,7 @@ impl PooledSlot {
                                     now,
                                     retry_backoff,
                                     is_shutting_down,
-                                    still_active,
+                                    is_active,
                                 ),
                                 Some(err),
                             ),
@@ -451,10 +469,9 @@ impl PooledSlot {
                     let aborted = {
                         let mut guard = self.inner.lock().await;
                         let is_shutting_down = guard.session.is_shutting_down();
-                        let is_active = self.active_runs() > 0 || self.active_tunnels() > 0;
                         guard
                             .lease
-                            .abort_release_if_active(is_shutting_down, is_active)
+                            .abort_release_if_active(is_shutting_down, self.is_active())
                     };
                     if aborted {
                         self.lease_idle_done.notify_waiters();
@@ -468,8 +485,9 @@ impl PooledSlot {
                     let outcome = {
                         let mut guard = self.inner.lock().await;
                         let is_shutting_down = guard.session.is_shutting_down();
-                        let is_active = self.active_runs() > 0 || self.active_tunnels() > 0;
-                        guard.lease.finish_release(is_shutting_down, is_active)
+                        guard
+                            .lease
+                            .finish_release(is_shutting_down, self.is_active())
                     };
                     match outcome {
                         LeaseReleaseOutcome::Settled => {
@@ -1131,14 +1149,9 @@ impl DaemonPool {
 
             let slot_clone = Arc::clone(&slot);
             tokio::spawn(async move {
-                match step {
-                    LeaseDriveStep::Refresh => {
-                        slot_clone.refresh_lease_and_finish(provider.as_ref()).await;
-                    }
-                    LeaseDriveStep::Release => {
-                        slot_clone.release_lease_and_finish(provider.as_ref()).await;
-                    }
-                }
+                slot_clone
+                    .drive_lease_lifecycle(provider.as_ref(), step)
+                    .await;
             });
         }
     }

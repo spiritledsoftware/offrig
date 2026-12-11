@@ -183,6 +183,7 @@ pub(crate) enum LeaseState {
     },
     Releasing {
         last_refresh_at: Instant,
+        retry_at: Option<Instant>,
     },
 }
 
@@ -267,13 +268,22 @@ impl LeaseState {
     /// invoking `Provider::release_lease` followed by [`Self::finish_release`].
     pub(crate) fn on_idle(&mut self) -> bool {
         match *self {
-            Self::Acquired { last_refresh_at }
-            | Self::Backoff {
+            Self::Acquired { last_refresh_at } => {
+                *self = Self::Releasing {
+                    last_refresh_at,
+                    retry_at: None,
+                };
+                true
+            }
+            Self::Backoff {
                 last_refresh_at,
+                retry_at,
                 was_acquired: true,
-                ..
             } => {
-                *self = Self::Releasing { last_refresh_at };
+                *self = Self::Releasing {
+                    last_refresh_at,
+                    retry_at: Some(retry_at),
+                };
                 true
             }
             Self::Backoff {
@@ -307,7 +317,10 @@ impl LeaseState {
             } => {
                 let last_refresh_at = *last_refresh_at;
                 if has_provider {
-                    *self = Self::Releasing { last_refresh_at };
+                    *self = Self::Releasing {
+                        last_refresh_at,
+                        retry_at: None,
+                    };
                     LeaseShutdownAction::ReleaseNow
                 } else {
                     *self = Self::Unacquired { last_refresh_at };
@@ -350,6 +363,7 @@ impl LeaseState {
                 if is_shutting_down || release_on_complete || !is_active {
                     *self = Self::Releasing {
                         last_refresh_at: now,
+                        retry_at: None,
                     };
                     LeaseRefreshOutcome::ReleaseNow
                 } else {
@@ -379,7 +393,10 @@ impl LeaseState {
             } => {
                 if is_shutting_down || release_on_complete || !is_active {
                     if was_acquired {
-                        *self = Self::Releasing { last_refresh_at };
+                        *self = Self::Releasing {
+                            last_refresh_at,
+                            retry_at: Some(now + retry_backoff),
+                        };
                         LeaseRefreshOutcome::ReleaseNow
                     } else {
                         *self = Self::Unacquired { last_refresh_at };
@@ -398,10 +415,38 @@ impl LeaseState {
         }
     }
 
+    /// Abort a pending `Refreshing` transition before `Provider::refresh_lease` is invoked
+    /// when shutdown started or the slot became idle before the RPC launched.
+    pub(crate) fn abort_refresh_if_unneeded(
+        &mut self,
+        is_shutting_down: bool,
+        is_active: bool,
+    ) -> Option<LeaseRefreshOutcome> {
+        if let Self::Refreshing {
+            last_refresh_at,
+            was_acquired,
+            release_on_complete,
+        } = *self
+            && (is_shutting_down || release_on_complete || !is_active)
+        {
+            if was_acquired {
+                *self = Self::Releasing {
+                    last_refresh_at,
+                    retry_at: None,
+                };
+                return Some(LeaseRefreshOutcome::ReleaseNow);
+            }
+            *self = Self::Unacquired { last_refresh_at };
+            return Some(LeaseRefreshOutcome::Settled);
+        }
+        None
+    }
+
     /// Abort a pending `Releasing` transition before `Provider::release_lease` is invoked when
     /// a Run or tunnel became active and the slot is not shutting down.
     ///
-    /// Restores [`LeaseState::Acquired`] with the preserved `last_refresh_at` and returns `true`
+    /// Restores [`LeaseState::Backoff`] (when a retry cooldown was pending) or
+    /// [`LeaseState::Acquired`] with the preserved `last_refresh_at` and returns `true`
     /// when the release was aborted; returns `false` when the caller should proceed with
     /// `Provider::release_lease`.
     pub(crate) fn abort_release_if_active(
@@ -412,8 +457,19 @@ impl LeaseState {
         if is_shutting_down || !is_active {
             return false;
         }
-        if let Self::Releasing { last_refresh_at } = *self {
-            *self = Self::Acquired { last_refresh_at };
+        if let Self::Releasing {
+            last_refresh_at,
+            retry_at,
+        } = *self
+        {
+            *self = match retry_at {
+                Some(retry_at) => Self::Backoff {
+                    last_refresh_at,
+                    retry_at,
+                    was_acquired: true,
+                },
+                None => Self::Acquired { last_refresh_at },
+            };
             return true;
         }
         false
@@ -430,7 +486,10 @@ impl LeaseState {
         is_shutting_down: bool,
         is_active: bool,
     ) -> LeaseReleaseOutcome {
-        if let Self::Releasing { last_refresh_at } = *self {
+        if let Self::Releasing {
+            last_refresh_at, ..
+        } = *self
+        {
             if !is_shutting_down && is_active {
                 *self = Self::Refreshing {
                     last_refresh_at,
@@ -734,7 +793,8 @@ mod tests {
         assert_eq!(
             lease,
             LeaseState::Releasing {
-                last_refresh_at: t_ok
+                last_refresh_at: t_ok,
+                retry_at: None,
             }
         );
 
@@ -780,7 +840,8 @@ mod tests {
         assert_eq!(
             lease,
             LeaseState::Releasing {
-                last_refresh_at: t_refresh
+                last_refresh_at: t_refresh,
+                retry_at: None,
             }
         );
         assert_eq!(
