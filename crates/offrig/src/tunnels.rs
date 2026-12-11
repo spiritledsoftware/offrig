@@ -151,46 +151,56 @@ pub fn resolve_tunnel_specs(
     let mut forwards: Vec<ForwardPortSpec> = Vec::new();
     if !no_ports {
         for p in config_ports {
+            if p.local == 0 || p.remote == 0 {
+                return Err(OffrigError::Cli(
+                    "port `0` is not allowed in `[run].ports` (expected 1..=65535)".to_string(),
+                ));
+            }
             let spec = ForwardPortSpec {
                 local_port: p.local,
                 remote_port: p.remote,
             };
-            if !forwards.contains(&spec) {
-                forwards.push(spec);
-            }
+            push_forward_spec(&mut forwards, spec, "`[run].ports`")?;
         }
     }
     for raw in cli_ports {
         let spec = parse_forward_port_spec(raw)?;
-        if let Some(existing) = forwards.iter().find(|f| f.local_port == spec.local_port)
-            && existing.remote_port != spec.remote_port
-        {
-            return Err(OffrigError::Cli(format!(
-                "conflicting `-p` mappings for local port {}: both remote {} and {} requested",
-                spec.local_port, existing.remote_port, spec.remote_port
-            )));
-        }
-        if !forwards.contains(&spec) {
-            forwards.push(spec);
-        }
+        push_forward_spec(&mut forwards, spec, "`-p`")?;
     }
 
     let mut reverses: Vec<ReversePortSpec> = Vec::new();
     for raw in cli_reverse_ports {
         let spec = parse_reverse_port_spec(raw)?;
-        if let Some(existing) = reverses.iter().find(|r| r.remote_port == spec.remote_port)
-            && existing.local_port != spec.local_port
-        {
-            return Err(OffrigError::Cli(format!(
-                "conflicting `-R` mappings for Sandbox port {}: both local {} and {} requested",
-                spec.remote_port, existing.local_port, spec.local_port
-            )));
-        }
-        if !reverses.contains(&spec) {
+        if let Some(existing) = reverses.iter().find(|r| r.remote_port == spec.remote_port) {
+            if existing.local_port != spec.local_port {
+                return Err(OffrigError::Cli(format!(
+                    "conflicting `-R` mappings for Sandbox port {}: both local {} and {} requested",
+                    spec.remote_port, existing.local_port, spec.local_port
+                )));
+            }
+        } else {
             reverses.push(spec);
         }
     }
     Ok((forwards, reverses))
+}
+
+fn push_forward_spec(
+    forwards: &mut Vec<ForwardPortSpec>,
+    spec: ForwardPortSpec,
+    source: &str,
+) -> Result<(), OffrigError> {
+    if let Some(existing) = forwards.iter().find(|f| f.local_port == spec.local_port) {
+        if existing.remote_port != spec.remote_port {
+            return Err(OffrigError::Cli(format!(
+                "conflicting {source} mappings for local port {}: both remote {} and {} requested",
+                spec.local_port, existing.remote_port, spec.remote_port
+            )));
+        }
+    } else {
+        forwards.push(spec);
+    }
+    Ok(())
 }
 
 fn parse_nonzero_port(raw: &str, flag: &str) -> Result<u16, OffrigError> {
@@ -1065,6 +1075,128 @@ mod tests {
         );
         assert!(parse_reverse_port_spec("5432:192.168.1.5:5432").is_err());
         assert!(parse_reverse_port_spec("0.0.0.0:5432").is_err());
+    }
+
+    #[test]
+    fn resolve_tunnel_specs_rejects_conflicts_and_zero_ports_and_dedups_identical_entries() {
+        // Conflicting local_port within config_ports must be rejected.
+        let conflicting_cfg = vec![
+            PortMapping {
+                local: 3000,
+                remote: 8000,
+            },
+            PortMapping {
+                local: 3000,
+                remote: 9000,
+            },
+        ];
+        assert!(resolve_tunnel_specs(&conflicting_cfg, &[], &[], false).is_err());
+
+        // `no_ports` ignores config_ports entirely.
+        let (forwards, reverses) =
+            resolve_tunnel_specs(&conflicting_cfg, &["3000:9000".to_string()], &[], true).unwrap();
+        assert_eq!(
+            forwards,
+            vec![ForwardPortSpec {
+                local_port: 3000,
+                remote_port: 9000
+            }]
+        );
+        assert!(reverses.is_empty());
+
+        // Identical duplicate in config_ports and matching CLI -p deduplicate cleanly.
+        let dup_cfg = vec![
+            PortMapping {
+                local: 3000,
+                remote: 8000,
+            },
+            PortMapping {
+                local: 3000,
+                remote: 8000,
+            },
+        ];
+        let (forwards, _) =
+            resolve_tunnel_specs(&dup_cfg, &["3000:8000".to_string()], &[], false).unwrap();
+        assert_eq!(
+            forwards,
+            vec![ForwardPortSpec {
+                local_port: 3000,
+                remote_port: 8000
+            }]
+        );
+
+        // Conflict between config_ports and CLI -p is rejected.
+        assert!(resolve_tunnel_specs(&dup_cfg, &["3000:9000".to_string()], &[], false).is_err());
+
+        // Conflict within CLI -p is rejected; identical CLI -p deduplicates.
+        assert!(
+            resolve_tunnel_specs(
+                &[],
+                &["3000:8000".to_string(), "3000:9000".to_string()],
+                &[],
+                false,
+            )
+            .is_err()
+        );
+        let (forwards, _) = resolve_tunnel_specs(
+            &[],
+            &["3000:8000".to_string(), "3000:8000".to_string()],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(forwards.len(), 1);
+
+        // Zero port in config_ports (local or remote) is rejected.
+        assert!(
+            resolve_tunnel_specs(
+                &[PortMapping {
+                    local: 0,
+                    remote: 8000,
+                }],
+                &[],
+                &[],
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_tunnel_specs(
+                &[PortMapping {
+                    local: 3000,
+                    remote: 0,
+                }],
+                &[],
+                &[],
+                false,
+            )
+            .is_err()
+        );
+
+        // Reverse port conflicts are rejected; identical reverses deduplicate.
+        assert!(
+            resolve_tunnel_specs(
+                &[],
+                &[],
+                &["5432:5432".to_string(), "5432:15432".to_string()],
+                false,
+            )
+            .is_err()
+        );
+        let (_, reverses) = resolve_tunnel_specs(
+            &[],
+            &[],
+            &["5432:5432".to_string(), "5432".to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            reverses,
+            vec![ReversePortSpec {
+                remote_port: 5432,
+                local_port: 5432
+            }]
+        );
     }
 
     #[tokio::test]
