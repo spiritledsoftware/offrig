@@ -710,8 +710,8 @@ impl SyncManager {
             }
             let full = self.workspace_root.join(path);
             let synced_base = Some(rec.to_sync_entry_kind());
-            match fs::symlink_metadata(&full) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match self.stat_without_symlink_ancestors(path) {
+                Ok(None) => {
                     changes.push(WritebackChange {
                         path: path.clone(),
                         in_synced_scope: true,
@@ -725,7 +725,7 @@ impl SyncManager {
                         format!("WritebackPlan failed stating `{path}`: {err}"),
                     ));
                 }
-                Ok(meta) => {
+                Ok(Some(meta)) => {
                     if meta.file_type().is_file() {
                         let actual_mode = normalize_file_mode(meta.mode());
                         let actual_size = meta.len();
@@ -1677,6 +1677,37 @@ impl SyncManager {
         self.walk_ancestors_validated(rel_path, true)
     }
 
+    /// Stat `rel_path` without following intermediate symlink ancestors under `workspace_root`.
+    /// Returns `Ok(None)` if `rel_path` is absent or any ancestor component is missing,
+    /// a symlink, or otherwise not a real directory.
+    fn stat_without_symlink_ancestors(&self, rel_path: &str) -> io::Result<Option<fs::Metadata>> {
+        let mut cur = self.workspace_root.clone();
+        let mut parts = rel_path.split('/').peekable();
+        while let Some(component) = parts.next() {
+            cur.push(component);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if parts.peek().is_none() {
+                        return Ok(Some(meta));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Ok(None);
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
     fn walk_ancestors_validated(
         &self,
         rel_path: &str,
@@ -2150,5 +2181,167 @@ impl Read for ChannelReader {
         buf[..n].copy_from_slice(&available[..n]);
         self.offset += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "offrigd-sync-test-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn recorded_file(bytes: &[u8]) -> RecordedEntry {
+        RecordedEntry::File {
+            mode: 0o644,
+            size: bytes.len() as u64,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            blake3: *blake3::hash(bytes).as_bytes(),
+            remote_only_override: false,
+        }
+    }
+
+    #[test]
+    fn writeback_plan_handles_enotdir_when_dir_replaced_with_file_or_symlink() {
+        let root = TempDirGuard::new("enotdir");
+        let workspace = root.0.join("workspace");
+        let state_dir = root.0.join("state");
+        let external_dir = root.0.join("external");
+        fs::create_dir_all(workspace.join("a/nested")).expect("create a/nested");
+        fs::create_dir_all(workspace.join("b")).expect("create b");
+        fs::create_dir_all(workspace.join("c")).expect("create c");
+        fs::create_dir_all(workspace.join("d")).expect("create d");
+        fs::create_dir_all(workspace.join("e")).expect("create e");
+        fs::create_dir_all(workspace.join("other_dir")).expect("create other_dir");
+        fs::create_dir_all(&external_dir).expect("create external dir");
+        fs::write(workspace.join("target.txt"), b"target").expect("write target.txt");
+        fs::write(workspace.join("other_dir/v"), b"same-content").expect("write other_dir/v");
+        fs::write(external_dir.join("w"), b"outside").expect("write external/w");
+
+        let hash_target = *blake3::hash(b"target").as_bytes();
+        let target_meta = fs::symlink_metadata(workspace.join("target.txt")).expect("stat target");
+
+        let mut entries = BTreeMap::new();
+        entries.insert("a/x".to_string(), recorded_file(b"hello"));
+        entries.insert("a/nested/y".to_string(), recorded_file(b"world"));
+        entries.insert("b/z".to_string(), recorded_file(b"other"));
+        entries.insert("c/w".to_string(), recorded_file(b"inside"));
+        entries.insert("d/loop".to_string(), recorded_file(b"cycle"));
+        entries.insert("e/v".to_string(), recorded_file(b"same-content"));
+        entries.insert(
+            "target.txt".to_string(),
+            RecordedEntry::File {
+                mode: normalize_file_mode(target_meta.mode()),
+                size: target_meta.len(),
+                mtime_sec: target_meta.mtime(),
+                mtime_nsec: target_meta.mtime_nsec(),
+                blake3: hash_target,
+                remote_only_override: false,
+            },
+        );
+
+        let sync = SyncManager::new(workspace.clone(), state_dir);
+        sync.save_state(
+            SyncScope::Workspace,
+            &SyncStateFile {
+                version: SYNC_STATE_VERSION,
+                manifest_digest: [0u8; 32],
+                remote_only: Vec::new(),
+                sync_include: Vec::new(),
+                entries,
+            },
+        )
+        .expect("save sync state");
+
+        // Replace directories with:
+        // - `a`: regular file (ENOTDIR)
+        // - `b`: symlink to regular file (ENOTDIR)
+        // - `c`: symlink to external directory containing `w` (must not follow symlink ancestor)
+        // - `d`: cyclic symlink `d -> d` (must not fail with ELOOP)
+        // - `e`: symlink to in-workspace directory containing matching `v` (must still delete `e/v`)
+        fs::remove_dir_all(workspace.join("a")).expect("remove dir a");
+        fs::write(workspace.join("a"), b"now-a-file").expect("write file a");
+        fs::remove_dir_all(workspace.join("b")).expect("remove dir b");
+        symlink("target.txt", workspace.join("b")).expect("create symlink b");
+        fs::remove_dir_all(workspace.join("c")).expect("remove dir c");
+        symlink(&external_dir, workspace.join("c")).expect("create symlink c");
+        fs::remove_dir_all(workspace.join("d")).expect("remove dir d");
+        symlink("d", workspace.join("d")).expect("create cyclic symlink d");
+        fs::remove_dir_all(workspace.join("e")).expect("remove dir e");
+        symlink("other_dir", workspace.join("e")).expect("create in-workspace dir symlink e");
+
+        let plan = sync
+            .handle_writeback_plan(
+                WritebackPlanRequest {
+                    include_synced_scope: true,
+                    remote_only: Vec::new(),
+                    sync_include: Vec::new(),
+                    pull_globs: Vec::new(),
+                    extra_prune_rules: Vec::new(),
+                },
+                &ProtocolLimits::default(),
+            )
+            .expect(
+                "WritebackPlan should treat non-dir and symlink-ancestor descendants as deleted",
+            );
+
+        let by_path: HashMap<&str, &WritebackChangeKind> = plan
+            .changes
+            .iter()
+            .map(|c| (c.path.as_str(), &c.kind))
+            .collect();
+
+        assert_eq!(by_path.get("a/x"), Some(&&WritebackChangeKind::Delete));
+        assert_eq!(
+            by_path.get("a/nested/y"),
+            Some(&&WritebackChangeKind::Delete)
+        );
+        assert_eq!(by_path.get("b/z"), Some(&&WritebackChangeKind::Delete));
+        assert_eq!(by_path.get("c/w"), Some(&&WritebackChangeKind::Delete));
+        assert_eq!(by_path.get("d/loop"), Some(&&WritebackChangeKind::Delete));
+        assert_eq!(by_path.get("e/v"), Some(&&WritebackChangeKind::Delete));
+        assert!(matches!(
+            by_path.get("a"),
+            Some(WritebackChangeKind::UpsertFile { size: 10, .. })
+        ));
+        assert_eq!(
+            by_path.get("b"),
+            Some(&&WritebackChangeKind::UpsertSymlink {
+                target: "target.txt".to_string(),
+            })
+        );
+        // External symlink target is intentionally skipped by Pass B.
+        assert_eq!(by_path.get("c"), None);
+        assert_eq!(
+            by_path.get("d"),
+            Some(&&WritebackChangeKind::UpsertSymlink {
+                target: "d".to_string(),
+            })
+        );
+        assert_eq!(
+            by_path.get("e"),
+            Some(&&WritebackChangeKind::UpsertSymlink {
+                target: "other_dir".to_string(),
+            })
+        );
     }
 }
