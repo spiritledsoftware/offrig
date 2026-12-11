@@ -1040,12 +1040,12 @@ where
             None => None,
         };
 
-        // Prepare GATEWAY_TOKEN & persist 0600 `.token.pending` before upload when managed.
+        // Prepare GATEWAY_TOKEN & persist 0600 `.token.pending` before upload when minting a new managed token.
         let mut token_managed = false;
+        let mut wrote_pending_token = false;
         let mut managed_token_path_str: Option<String> = None;
         let pending_path = pending_credential_path(&req.state_dir, &req.rig_name);
         let live_cred_path = managed_credential_path(&req.state_dir, &req.rig_name);
-        let had_existing_pending = pending_path.exists();
 
         let (gateway_token, token_source) = match &req.token_source {
             Some(SecretSource::Env { var }) => {
@@ -1095,6 +1095,10 @@ where
                     validate_token_length(&existing)?;
                     existing
                 } else if live_cred_path.exists() {
+                    // Reuse the durable live credential directly without writing a duplicate
+                    // `.token.pending`, so a post-deploy error or crash before WAL checkpointing
+                    // cannot strand `.token.pending` on an Active gateway and misclassify it as
+                    // `PendingTokenRotation`.
                     let existing = resolver
                         .resolve(
                             "GATEWAY_TOKEN",
@@ -1106,12 +1110,14 @@ where
                     validate_token_length(&existing)?;
                     existing
                 } else {
-                    generate_gateway_token()?
+                    let generated = generate_gateway_token()?;
+                    write_private_file_atomically(
+                        &pending_path,
+                        format!("{}\n", generated.expose()).as_bytes(),
+                    )?;
+                    wrote_pending_token = true;
+                    generated
                 };
-                write_private_file_atomically(
-                    &pending_path,
-                    format!("{}\n", generated.expose()).as_bytes(),
-                )?;
                 let path_str = live_cred_path.to_string_lossy().into_owned();
                 managed_token_path_str = Some(path_str.clone());
                 (generated, SecretSource::File { path: path_str })
@@ -1138,7 +1144,7 @@ where
         {
             Ok(v) => v,
             Err(err) => {
-                if token_managed && !had_existing_pending {
+                if wrote_pending_token {
                     scrub_and_remove_file(&pending_path);
                 }
                 let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
@@ -1157,7 +1163,7 @@ where
             match StagingDir::stage(&req.state_dir, &render_spec, Some(&gateway_token)) {
                 Ok(s) => s,
                 Err(err) => {
-                    if token_managed && !had_existing_pending {
+                    if wrote_pending_token {
                         scrub_and_remove_file(&pending_path);
                     }
                     let refs: Vec<&str> =
@@ -1185,7 +1191,7 @@ where
         let deploy_out = match deploy_out {
             Ok(o) => o,
             Err(err) => {
-                if token_managed && !had_existing_pending {
+                if wrote_pending_token {
                     scrub_and_remove_file(&pending_path);
                 }
                 let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
