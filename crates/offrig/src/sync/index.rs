@@ -1564,6 +1564,7 @@ impl WatchedState {
             let Ok(abs) = resolve_jailed_path(&canonical_root, &rel_posix) else {
                 self.entries.remove(&rel_posix);
                 self.hash_cache.remove(&rel_posix);
+                self.prune_descendants(&rel_posix);
                 continue;
             };
             let Ok(meta) = fs::symlink_metadata(&abs) else {
@@ -1573,6 +1574,8 @@ impl WatchedState {
                 continue;
             };
             if meta.file_type().is_dir() {
+                #[cfg(not(target_os = "macos"))]
+                self.maybe_watch_new_dir(&self.worktree_root.join(&rel_posix), &rel_posix);
                 self.mode.mark_rescan_pending();
                 return Ok(());
             }
@@ -2234,6 +2237,10 @@ mod tests {
         idx.with_writeback_lock(|hook| {
             hook.record_file_written("a", stat_a, hash_a, true);
             hook.record_symlink_written("b", "target.txt", true);
+        });
+        // Run `in_synced_scope == false` in its own lock invocation to prove it sets
+        // `hook.mutated = true` and rebuilds the cached manifest independently.
+        idx.with_writeback_lock(|hook| {
             hook.record_file_written("c", stat_c, hash_c, false);
         });
 
