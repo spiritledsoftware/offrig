@@ -203,13 +203,53 @@ pub fn encode_base64_standard(bytes: &[u8]) -> String {
 
 /// Redact every non-empty secret (of length `>= 4`) from `text`, replacing occurrences
 /// with `"<redacted>"`.
+///
+/// Matches are collected against the original `text` across deduplicated needles sorted
+/// longest-first, and strictly overlapping spans are merged so shorter prefixes, infixes,
+/// or partial overlaps never leak remaining secret bytes and inserted `"<redacted>"`
+/// markers are never re-scanned.
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        if secret.len() >= MIN_REDACT_LEN && out.contains(*secret) {
-            out = out.replace(*secret, "<redacted>");
+    let mut needles: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|s| s.len() >= MIN_REDACT_LEN)
+        .collect();
+    if needles.is_empty() {
+        return text.to_string();
+    }
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    needles.dedup();
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for needle in needles {
+        for (start, matched) in text.match_indices(needle) {
+            spans.push((start, start + matched.len()));
         }
     }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut span_iter = spans.into_iter();
+    let (mut cur_start, mut cur_end) = span_iter.next().expect("spans is non-empty");
+    for (start, end) in span_iter {
+        if start < cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            out.push_str(&text[cursor..cur_start]);
+            out.push_str("<redacted>");
+            cursor = cur_end;
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    out.push_str(&text[cursor..cur_start]);
+    out.push_str("<redacted>");
+    out.push_str(&text[cur_end..]);
     out
 }
 
@@ -632,6 +672,40 @@ mod tests {
         assert_eq!(
             cleaned,
             "raw=<redacted> b64=<redacted> nopad=<redacted> lf=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_handles_overlapping_needles_without_leaking_suffixes() {
+        // Shorter prefix before longer secret must not leak the suffix.
+        assert_eq!(
+            redact_secrets("auth=tok_supersecret", &["tok_", "tok_supersecret"]),
+            "auth=<redacted>"
+        );
+        // Shorter infix before longer secret must not leak surrounding parts.
+        assert_eq!(
+            redact_secrets("x=my_secret_value", &["secret", "my_secret_value"]),
+            "x=<redacted>"
+        );
+        // Partially overlapping secrets merge into one redacted span instead of leaking the tail.
+        assert_eq!(redact_secrets("abcdef", &["abcd", "cdef"]), "<redacted>");
+        // Empty and duplicate needles are ignored cleanly.
+        assert_eq!(
+            redact_secrets(
+                "auth=tok_supersecret",
+                &["", "tok_", "tok_supersecret", "tok_"]
+            ),
+            "auth=<redacted>"
+        );
+        // Touching non-overlapping secrets remain separate redactions.
+        assert_eq!(
+            redact_secrets("aaaabbbb", &["aaaa", "bbbb"]),
+            "<redacted><redacted>"
+        );
+        // A secret that is a substring of "<redacted>" must not corrupt inserted markers.
+        assert_eq!(
+            redact_secrets("auth=tok_supersecret", &["redact", "tok_supersecret"]),
+            "auth=<redacted>"
         );
     }
 
