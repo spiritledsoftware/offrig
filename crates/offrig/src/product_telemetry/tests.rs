@@ -478,3 +478,36 @@ fn state_rmw_concurrent_load_or_init_and_mark_notice_shown_is_serialized() {
         assert_eq!(lock_mode, 0o600, "telemetry-state.lock must be 0o600");
     }
 }
+
+#[test]
+fn scrub_ips_redacts_ipv4_after_hex_separators_and_preserves_boundaries() {
+    let cases = [
+        // Issue #144: IPv4 preceded by hex/word tokens and `:` or `.`
+        ("peer cafe:192.168.1.5 failed", "peer cafe:<ip> failed"),
+        ("peer dead.10.0.0.1 failed", "peer dead.<ip> failed"),
+        ("deadbeef:10.0.0.1:8080", "deadbeef:<ip>"),
+        ("dead:beef:192.168.1.5", "dead:beef:<ip>"),
+        ("foo:192.168.1.5", "foo:<ip>"),
+        ("a.b.192.168.1.5", "a.b.<ip>"),
+        // IPv4:port and adjacent IPv4 literals
+        ("dial 192.168.1.5:8080.", "dial <ip>."),
+        ("192.168.1.5:10.0.0.1", "<ip>:<ip>"),
+        // Valid IPv6 (including IPv4-mapped IPv6 as a single `<ip>`)
+        ("from ::ffff:192.168.1.5", "from <ip>"),
+        ("listen [::1]:8080", "listen <ip>:8080"),
+        ("link fe80::1%eth0", "link <ip>%eth0"),
+        // Non-IP version numbers, 5-octet dotted numbers, and attached identifiers stay intact
+        (
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 1.2.3 foo192.168.1.5 192.168.1.5bar",
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 1.2.3 foo192.168.1.5 192.168.1.5bar",
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        assert_eq!(
+            scrub_message(raw, &[], None),
+            expected,
+            "unexpected scrub_message output for `{raw}`"
+        );
+    }
+}

@@ -383,37 +383,19 @@ fn scrub_ips(input: &str) -> String {
             }
         }
 
-        // Token-level IPv4 or bare IPv6 check.
-        if (i == 0 || !is_ip_token_byte(bytes[i - 1])) && is_ip_token_byte(bytes[i]) {
-            let mut j = i;
-            while j < bytes.len() && is_ip_token_byte(bytes[j]) {
-                j += 1;
-            }
-            // Trim trailing `.` or `:` so prose punctuation doesn't break parsing.
-            let mut end = j;
-            while end > i && matches!(bytes[end - 1], b'.' | b':') {
-                // Keep `::` for IPv6 loopback like `::` if needed, but single trailing `:` is prose.
-                if bytes[end - 1] == b':' && end >= i + 2 && bytes[end - 2] == b':' {
-                    break;
-                }
-                end -= 1;
-            }
-            let cand = &input[i..end];
-            if looks_like_ipv4_or_v6(cand) {
-                out.push_str("<ip>");
-                i = end;
-                continue;
-            }
-            // Check IPv4:port like `192.168.1.5:8080`.
-            if let Some((ip_part, port_part)) = cand.rsplit_once(':')
-                && !port_part.is_empty()
-                && port_part.bytes().all(|b| b.is_ascii_digit())
-                && ip_part.parse::<std::net::Ipv4Addr>().is_ok()
-            {
-                out.push_str("<ip>");
-                i = end;
-                continue;
-            }
+        // Bare IPv6 (checked before IPv4 so IPv4-mapped IPv6 like `::ffff:192.168.1.5`
+        // is redacted as a single `<ip>`).
+        if let Some(end) = match_bare_ipv6(input, i) {
+            out.push_str("<ip>");
+            i = end;
+            continue;
+        }
+
+        // IPv4 or IPv4:port.
+        if let Some(end) = match_ipv4_or_port(input, i) {
+            out.push_str("<ip>");
+            i = end;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
@@ -422,12 +404,108 @@ fn scrub_ips(input: &str) -> String {
     out
 }
 
-fn looks_like_ipv4_or_v6(cand: &str) -> bool {
-    if cand.parse::<std::net::Ipv4Addr>().is_ok() {
-        return true;
+fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    // A bare IPv6 literal starts with a hex digit or `::`.
+    let starts_ipv6 =
+        bytes[i].is_ascii_hexdigit() || (bytes[i] == b':' && bytes.get(i + 1) == Some(&b':'));
+    if !starts_ipv6 {
+        return None;
     }
-    // Require at least two colons for bare IPv6 so `12:34` or `foo:bar` isn't mistaken.
-    cand.bytes().filter(|&b| b == b':').count() >= 2 && cand.parse::<std::net::Ipv6Addr>().is_ok()
+    // Do not start mid-word or mid-IP-token, except after a single `:` label separator
+    // (e.g. `host:2001:db8::1`) where the byte before `:` is not an IP token byte.
+    let prev_ok = i == 0
+        || (!is_ip_token_byte(bytes[i - 1]) && !bytes[i - 1].is_ascii_alphanumeric())
+        || (bytes[i - 1] == b':'
+            && bytes[i] != b':'
+            && (i == 1 || !is_ip_token_byte(bytes[i - 2])));
+    if !prev_ok {
+        return None;
+    }
+
+    let mut j = i;
+    while j < bytes.len() && is_ip_token_byte(bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+        return None;
+    }
+    // Trim trailing `.` or `:` so prose punctuation doesn't break parsing.
+    let mut end = j;
+    while end > i && matches!(bytes[end - 1], b'.' | b':') {
+        // Keep `::` for IPv6 loopback/unspecified like `::` or `2001:db8::`.
+        if bytes[end - 1] == b':' && end >= i + 2 && bytes[end - 2] == b':' {
+            break;
+        }
+        end -= 1;
+    }
+    let cand = &input[i..end];
+    // Require at least two colons for bare IPv6 so `12:34` or `ab:cd` isn't mistaken.
+    if cand.bytes().filter(|&b| b == b':').count() >= 2
+        && cand.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn match_ipv4_or_port(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if !bytes[i].is_ascii_digit() {
+        return None;
+    }
+    // Reject IPv4 starts immediately following alphanumeric chars (`foo192.168.1.5`, `v1.2.3.4`,
+    // `999.1.2.3`) or `<digit>.` (`1.2.3.4.5`, `10.0.0.1.2`, `v1.2.3.4.5`), while allowing `:`
+    // (`cafe:192.168.1.5`, `foo:192.168.1.5`) and `<non-digit>.` (`dead.10.0.0.1`, `a.b.192.168.1.5`).
+    if i > 0 {
+        let prev = bytes[i - 1];
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+        if prev == b'.' && i >= 2 && bytes[i - 2].is_ascii_digit() {
+            return None;
+        }
+    }
+
+    let mut j = i;
+    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+        j += 1;
+    }
+    // Trim trailing `.` so prose punctuation (e.g. `192.168.1.5.`) doesn't break parsing.
+    let mut end = j;
+    while end > i && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    // Reject trailing alphanumeric chars directly attached to the last octet (`192.168.1.5bar`).
+    if end == j && end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    if input[i..end].parse::<std::net::Ipv4Addr>().is_err() {
+        return None;
+    }
+
+    // Consume an optional `:port` suffix (e.g. `192.168.1.5:8080`), unless the digits after `:`
+    // are attached to letters (`192.168.1.5:8080bar`) or another dotted number (`192.168.1.5:10.0.0.1`).
+    if end == j && end < bytes.len() && bytes[end] == b':' {
+        let port_start = end + 1;
+        let mut port_end = port_start;
+        while port_end < bytes.len() && bytes[port_end].is_ascii_digit() {
+            port_end += 1;
+        }
+        if port_end > port_start {
+            let followed_by_alnum =
+                port_end < bytes.len() && bytes[port_end].is_ascii_alphanumeric();
+            let followed_by_dot_digit = port_end + 1 < bytes.len()
+                && bytes[port_end] == b'.'
+                && bytes[port_end + 1].is_ascii_digit();
+            if !followed_by_alnum && !followed_by_dot_digit {
+                return Some(port_end);
+            }
+        }
+    }
+
+    Some(end)
 }
 
 fn scrub_paths(input: &str, home_dir: Option<&str>) -> String {
