@@ -380,11 +380,20 @@ pub fn sanitize_remote_url(raw: &str) -> Option<String> {
     if let Some(scheme_pos) = trimmed.find("://") {
         let scheme = trimmed[..scheme_pos].to_ascii_lowercase();
         let is_ssh_scheme = matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git");
-        if !is_ssh_scheme && !matches!(scheme.as_str(), "http" | "https" | "git") {
+        let is_http_scheme = matches!(scheme.as_str(), "http" | "https");
+        if !is_ssh_scheme && !is_http_scheme && scheme.as_str() != "git" {
             return None;
         }
         let rest = &trimmed[scheme_pos + 3..];
-        let (authority, path_suffix) = match rest.find(['/', '?', '#']) {
+        // Only http/https terminate authority on `?` and `#` (RFC 3986 / curl);
+        // Git's `connect.c` (`parse_connect_url`) splits authority strictly on `/`
+        // for `ssh://`, `git+ssh://`, `ssh+git://`, and `git://`.
+        let authority_end = if is_http_scheme {
+            rest.find(['/', '?', '#'])
+        } else {
+            rest.find('/')
+        };
+        let (authority, path_suffix) = match authority_end {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, ""),
         };
@@ -489,7 +498,7 @@ fn is_safe_ssh_user(user: &str) -> bool {
         && !user.chars().any(|c| {
             c.is_whitespace()
                 || c.is_ascii_control()
-                || matches!(c, '/' | '\\' | '@' | '%' | '[' | ']')
+                || matches!(c, '/' | '\\' | '@' | '%' | '[' | ']' | '?' | '#')
         })
 }
 
@@ -504,7 +513,7 @@ fn is_safe_scp_host(host: &str) -> bool {
 }
 
 fn is_safe_scp_path(path: &str) -> bool {
-    !path.is_empty() && !path.starts_with(':') && !path.starts_with('-')
+    !path.is_empty() && !path.starts_with(':') && !path.starts_with('-') && !path.contains("@[")
 }
 
 fn parse_scp_remote(s: &str) -> Option<(Option<&str>, &str, &str)> {
@@ -1357,6 +1366,16 @@ mod tests {
             "ssh://git%20-oProxyCommand=id@github.com/repo",
             "ssh://git%0a@github.com/repo",
             "ssh://foo@-oProxyCommand=id@github.com/repo",
+            "ssh://git@github.com:22?%0a/repo",
+            "ssh://github.com?%20-oProxyCommand=id/repo",
+            "ssh://a?foo:supersecret@github.com/org/repo.git",
+            "ssh://a#foo:supersecret@github.com/org/repo.git",
+            "git+ssh://a?foo:supersecret@github.com/org/repo.git",
+            "ssh://a?@[-oProxyCommand=id]/repo",
+            "ssh://[::1]?%0a/repo",
+            "git@github.com:org/foo@[-x]:bar",
+            "git@github.com:org/foo@[evil.com]:-oProxyCommand=id",
+            "[::1]:org/foo@[evil.com]:-oProxyCommand=id",
             "foo@-oProxyCommand=id@github.com:org/repo.git",
             "git:ghp_secret@github.com/org/repo.git",
             "https:ghp_secret@github.com/org/repo.git",
@@ -1425,6 +1444,10 @@ mod tests {
             ),
             (
                 "git://github.com/org/repo.git",
+                "git://github.com/org/repo.git",
+            ),
+            (
+                "git://a?user:supersecret@github.com/org/repo.git",
                 "git://github.com/org/repo.git",
             ),
         ] {
