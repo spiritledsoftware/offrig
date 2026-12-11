@@ -498,31 +498,41 @@ impl MemoryGuard {
 
 /// Evaluate coupled soft/hard percentage and `min_mib` headroom thresholds.
 ///
-/// Both `min_mib` floors activate together only when `limit >= 4 * soft_min_free`,
-/// preventing small-container threshold inversion (`soft >= hard`).
+/// Both `min_mib` floors activate together only when `hard_min_free <= soft_min_free`
+/// and `limit >= 4 * max(soft_min_free, hard_min_free)`, preventing small-container
+/// threshold inversion (`soft >= hard`) and zero-byte `SIGKILL`.
 fn evaluate_thresholds(
     sample: &MemorySample,
     cfg: &MemoryGuardConfig,
 ) -> Option<(OomTrigger, &'static str)> {
     let limit = sample.limit_bytes;
     let used = sample.used_bytes;
+    if limit == 0 || used == 0 {
+        return None;
+    }
 
     let soft_pct_bytes = limit.saturating_mul(u64::from(cfg.soft_pct)) / 100;
-    let hard_pct_bytes = limit.saturating_mul(u64::from(cfg.hard_pct)) / 100;
+    let hard_pct_bytes = (limit.saturating_mul(u64::from(cfg.hard_pct)) / 100).max(soft_pct_bytes);
     let soft_min_free = cfg.soft_min_mib.saturating_mul(1024 * 1024);
     let hard_min_free = cfg.hard_min_mib.saturating_mul(1024 * 1024);
-    let floors_active = limit >= soft_min_free.saturating_mul(4);
+    let max_min_free = soft_min_free.max(hard_min_free);
+    let floors_active = hard_min_free <= soft_min_free
+        && max_min_free
+            .checked_mul(4)
+            .is_some_and(|min_limit| limit >= min_limit);
+    let soft_floor_bytes = limit.saturating_sub(soft_min_free);
+    let hard_floor_bytes = limit.saturating_sub(hard_min_free);
 
-    if used >= hard_pct_bytes {
+    if hard_pct_bytes > 0 && used >= hard_pct_bytes {
         return Some((OomTrigger::Hard, "resources.memory_guard_hard_pct"));
     }
-    if floors_active && used >= limit.saturating_sub(hard_min_free) {
+    if floors_active && hard_floor_bytes > 0 && used >= hard_floor_bytes {
         return Some((OomTrigger::Hard, "resources.memory_guard_hard_min_mib"));
     }
-    if used >= soft_pct_bytes {
+    if soft_pct_bytes > 0 && used >= soft_pct_bytes {
         return Some((OomTrigger::Soft, "resources.memory_guard_soft_pct"));
     }
-    if floors_active && used >= limit.saturating_sub(soft_min_free) {
+    if floors_active && soft_floor_bytes > 0 && used >= soft_floor_bytes {
         return Some((OomTrigger::Soft, "resources.memory_guard_soft_min_mib"));
     }
     None
@@ -814,6 +824,80 @@ mod tests {
         assert_eq!(
             evaluate_thresholds(&mid_hard, &cfg),
             Some((OomTrigger::Hard, "resources.memory_guard_hard_min_mib"))
+        );
+    }
+
+    #[test]
+    fn hard_min_mib_exceeding_limit_or_soft_min_never_triggers_zero_byte_or_inverted_hard_oom() {
+        let mib = 1024 * 1024;
+        let cfg = MemoryGuardConfig {
+            enabled: true,
+            soft_pct: 85,
+            hard_pct: 95,
+            soft_min_mib: 64,
+            hard_min_mib: 512,
+        };
+
+        // Repro #135: soft_min_mib * 4 <= limit_mib (256 <= 512), but hard_min_mib >= limit_mib.
+        // At 0 bytes used, MemoryGuard::step must NOT fire SIGKILL.
+        let platform = FakePlatform::new(
+            MemorySample {
+                used_bytes: 0,
+                limit_bytes: 512 * mib,
+            },
+            vec![
+                proc_entry(1, 0, 1, "offrigd", 20),
+                proc_entry(40, 1, 40, "cargo", 128),
+            ],
+        );
+        let ctx = MemoryGuardContext {
+            config: cfg.clone(),
+            protected_pids: HashSet::new(),
+            active_run_pgids: HashMap::new(),
+            active_run_sids: HashMap::new(),
+            dockerd_pid: None,
+        };
+        let mut guard = MemoryGuard::new();
+        let events = guard.step(Instant::now(), &platform, &ctx);
+        assert!(
+            events.is_empty(),
+            "0 bytes used must never trigger OOM: {events:?}"
+        );
+        assert!(
+            platform.signals.lock().unwrap().is_empty(),
+            "0 bytes used must never send a signal"
+        );
+
+        // Non-zero usage well below soft_pct must also not trigger Hard OOM.
+        assert_eq!(
+            evaluate_thresholds(
+                &MemorySample {
+                    used_bytes: 100 * mib,
+                    limit_bytes: 512 * mib,
+                },
+                &cfg,
+            ),
+            None
+        );
+
+        // Even in a large container (>= 4 * hard_min_mib), inverted floors (hard_min_mib > soft_min_mib)
+        // must not fire Hard before Soft; percentage thresholds remain ordered.
+        let large_cfg = MemoryGuardConfig {
+            enabled: true,
+            soft_pct: 90,
+            hard_pct: 95,
+            soft_min_mib: 64,
+            hard_min_mib: 512,
+        };
+        assert_eq!(
+            evaluate_thresholds(
+                &MemorySample {
+                    used_bytes: 3600 * mib, // 87.9%: below 90% soft_pct, above 4096-512=3584 MiB
+                    limit_bytes: 4096 * mib,
+                },
+                &large_cfg,
+            ),
+            None
         );
     }
 
