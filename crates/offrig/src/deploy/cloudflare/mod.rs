@@ -1596,12 +1596,13 @@ where
                 )));
             }
             ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file } => {
+                let hint = wal.recovery_hint().unwrap_or_default();
                 let state = wal
                     .state
                     .expect("PendingTokenRotation always carries state");
                 let rig_cfg = wal.rig_config.into_option().ok_or_else(|| {
                     OffrigError::Config(format!(
-                        "Rig `{}` has an interrupted token rotation pending, but `[rigs.{}]` is missing from `{}`",
+                        "Rig `{}` has an interrupted token rotation pending, but `[rigs.{}]` is missing from `{}`; {hint}",
                         req.rig_name,
                         req.rig_name,
                         req.config_path.display()

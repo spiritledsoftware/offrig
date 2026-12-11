@@ -216,14 +216,13 @@ impl ManagedGatewayWalSnapshot {
             ManagedGatewayLifecyclePhase::Deploying => ManagedGatewayRecoveryState::PartialDeploy {
                 reason: PartialDeployReason::InterruptedDeploy,
             },
-            ManagedGatewayLifecyclePhase::RotatingToken
-            | ManagedGatewayLifecyclePhase::Active
-            | ManagedGatewayLifecyclePhase::TlsPendingProvisioned => {
-                if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken {
-                    return ManagedGatewayRecoveryState::PendingTokenRotation {
-                        has_pending_file: self.has_pending_token,
-                    };
+            ManagedGatewayLifecyclePhase::RotatingToken => {
+                ManagedGatewayRecoveryState::PendingTokenRotation {
+                    has_pending_file: self.has_pending_token,
                 }
+            }
+            ManagedGatewayLifecyclePhase::Active
+            | ManagedGatewayLifecyclePhase::TlsPendingProvisioned => {
                 // Backwards compatibility: an existing `.token.pending` file written alongside
                 // an Active/TlsPendingProvisioned state file indicates an interrupted rotation.
                 if self.has_pending_token {

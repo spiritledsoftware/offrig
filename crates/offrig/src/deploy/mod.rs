@@ -1267,6 +1267,22 @@ fn diagnose_wal_snapshot(
             });
         }
         (ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file }, Some(state)) => {
+            if wal.rig_config.is_missing() {
+                let pending_detail = if *has_pending_file {
+                    "an interrupted token rotation pending (`.token.pending` present)"
+                } else {
+                    "an interrupted token rotation recorded in WAL (`rotating_token`) without `.token.pending`"
+                };
+                return Some(DoctorCheck {
+                    id: "managed_gateway".to_string(),
+                    status: DoctorCheckStatus::Fail,
+                    detail: format!(
+                        "managed Cloudflare Gateway `{}` has {pending_detail}, and its `[rigs.{rig_name}]` config entry is missing from config.toml",
+                        state.worker_name
+                    ),
+                    hint: wal.recovery_hint(),
+                });
+            }
             if *has_pending_file {
                 warnings.push(
                     "interrupted token rotation pending (.token.pending present)".to_string(),
@@ -1276,11 +1292,6 @@ fn diagnose_wal_snapshot(
                     "interrupted token rotation recorded in WAL (`rotating_token`) without `.token.pending`"
                         .to_string(),
                 );
-            }
-            if wal.rig_config.is_missing() {
-                warnings.push(format!(
-                    "`[rigs.{rig_name}]` config entry is missing from config.toml"
-                ));
             }
             if let Some(h) = wal.recovery_hint() {
                 hints.push(h);
