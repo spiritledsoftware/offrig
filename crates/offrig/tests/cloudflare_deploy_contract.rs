@@ -2171,3 +2171,193 @@ async fn rotate_token_no_wait_with_pending_token_preserves_tls_pending_provision
         }
     );
 }
+
+#[tokio::test]
+async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation() {
+    let dirs = TestSandboxDirs::new("ext-rot-discard-stale");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let ext_token_path = dirs.state_dir.join("external-gateway-token");
+    let pending_path = pending_credential_path(&dirs.state_dir, "extrot");
+    fs::create_dir_all(pending_path.parent().unwrap()).unwrap();
+    let old_tok = "1111111111111111111111111111111111111111111111111111111111111111";
+    let stale_pending_tok = "2222222222222222222222222222222222222222222222222222222222222222";
+    fs::write(&ext_token_path, format!("{old_tok}\n")).unwrap();
+    fs::write(&pending_path, format!("{stale_pending_tok}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ext_token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let rig = RigConfig {
+        name: "extrot".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://gw.example.com".to_string(),
+            token: Some(SecretSource::File {
+                path: ext_token_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+
+    let state = ManagedGatewayState {
+        schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        rig_name: "extrot".to_string(),
+        provider: "cloudflare".to_string(),
+        account_id: acct.to_string(),
+        account_name: None,
+        worker_name: "offrig-gw-extrot".to_string(),
+        url: "https://gw.example.com".to_string(),
+        workers_dev: false,
+        custom_domain: Some("gw.example.com".to_string()),
+        route: None,
+        container_app_name: "offrig-gw-extrot-sandboxdo".to_string(),
+        container_app_id: Some("app-extrot".to_string()),
+        deployed_offrig_version: "0.9.0".to_string(),
+        worker_version_id: Some("v1".to_string()),
+        gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
+        gateway_worker_digest: offrig::deploy::cloudflare::bundle::GATEWAY_WORKER_DIGEST
+            .to_string(),
+        gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+        image_ref: None,
+        image_source: ImageSourceKind::OciMirror,
+        token_managed: false,
+        managed_token_path: None,
+        lifecycle_phase: ManagedGatewayLifecyclePhase::RotatingToken,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    let make_deployer = || {
+        let prober = FakeGatewayProber::default();
+        *prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
+            if tok == old_tok {
+                GatewayProbeOutcome::Ready {
+                    gateway_version: Some("1".to_string()),
+                    image_digest: None,
+                }
+            } else {
+                GatewayProbeOutcome::Unauthorized
+            }
+        }));
+        let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+        let deployer = CloudflareGatewayDeployer::with_components(
+            wrangler.clone(),
+            FakeOciMirror::default(),
+            prober,
+            FakePrompt::default(),
+            fast_timings(),
+        );
+        (wrangler, deployer)
+    };
+
+    // 1. JSON output
+    let (wrangler_json, deployer_json) = make_deployer();
+    let mut sink = NullProgressSink;
+    let json_out = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "extrot".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: false,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_json,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(json_out.exit_code, 0);
+    assert!(!pending_path.exists());
+    assert_eq!(fs::read_to_string(&ext_token_path).unwrap().trim(), old_tok);
+    assert!(wrangler_json.state.lock().unwrap().secret_puts.is_empty());
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "extrot")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Active
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&json_out.output).unwrap();
+    assert_eq!(json["rotated"], false);
+    assert_eq!(json["recovered_pending"], true);
+    assert_eq!(json["converged"], false);
+    assert_eq!(json["convergence_ms"], 0);
+    let warnings = json["warnings"]
+        .as_array()
+        .expect("expected warnings array in JSON output");
+    assert!(!warnings.is_empty());
+    let warning_text = warnings[0].as_str().unwrap();
+    assert!(
+        warning_text.contains("stale pending token")
+            && warning_text.contains("previous token remains active")
+            && warning_text.contains("--token-env")
+            && warning_text.contains("--token-file"),
+        "unexpected warning: {warning_text}"
+    );
+    assert!(!json_out.output.contains(old_tok));
+    assert!(!json_out.output.contains(stale_pending_tok));
+
+    // 2. Human output (re-seed stale pending + RotatingToken WAL)
+    fs::write(&pending_path, format!("{stale_pending_tok}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    let (wrangler_human, deployer_human) = make_deployer();
+    let human_out = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "extrot".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: false,
+            non_interactive: true,
+            json: false,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_human,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(human_out.exit_code, 0);
+    assert!(!pending_path.exists());
+    assert!(wrangler_human.state.lock().unwrap().secret_puts.is_empty());
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "extrot")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Active
+    );
+    assert!(
+        human_out.output.contains("stale pending token")
+            && human_out.output.contains("previous token remains active")
+            && human_out.output.contains("no rotation occurred")
+            && human_out.output.contains("--token-env")
+            && human_out.output.contains("--token-file"),
+        "unexpected human output: {}",
+        human_out.output
+    );
+    assert!(!human_out.output.contains("converged=true"));
+    assert!(!human_out.output.contains(old_tok));
+    assert!(!human_out.output.contains(stale_pending_tok));
+}

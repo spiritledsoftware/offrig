@@ -1808,27 +1808,51 @@ where
                                 url: state.url,
                                 worker_name: state.worker_name,
                                 token_source: token_source_desc,
+                                rotated: true,
                                 recovered_pending: true,
                                 converged: !req.no_wait,
                                 convergence_ms,
+                                warnings: Vec::new(),
                             });
                         }
                         PendingTokenResolution::DiscardStalePending => {
                             // Remote never switched to `.pending`; scrub stale file and restore `Active`.
                             // For an external-token Rig invoked without `--token-env`/`--token-file`
-                            // (e.g. following recovery guidance), finish recovery cleanly instead of
-                            // failing later on missing token flags.
+                            // (e.g. following recovery guidance), finish recovery cleanly without
+                            // claiming a rotation occurred or converged.
                             if !state.token_managed && req.token_source.is_none() {
-                                return finalize_already_committed_rotation(
-                                    req,
-                                    &mut state,
-                                    &rig_cfg,
-                                    Some(&pending_path),
-                                    &live_cred_path,
-                                    true,
-                                    0,
-                                )
-                                .await;
+                                scrub_and_remove_file(&pending_path);
+                                state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
+                                state.updated_at = now_rfc3339();
+                                save_gateway_state(&req.state_dir, &state)?;
+                                let token_source_desc = match &rig_cfg.provider {
+                                    RigProviderConfig::Cloudflare { token, .. } => token.clone(),
+                                    _ => None,
+                                }
+                                .map(|s| s.descriptor())
+                                .unwrap_or_else(|| {
+                                    SecretSource::File {
+                                        path: live_cred_path.to_string_lossy().into_owned(),
+                                    }
+                                    .descriptor()
+                                });
+                                let msg = format!(
+                                    "discarded stale pending token for Rig `{}`; previous token remains active and no rotation occurred — re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>` to rotate",
+                                    req.rig_name, req.rig_name
+                                );
+                                let _ = sink.warning(msg.clone()).await;
+                                return Ok(RotateTokenOutcome {
+                                    rig: req.rig_name.clone(),
+                                    provider: "cloudflare".to_string(),
+                                    url: state.url,
+                                    worker_name: state.worker_name,
+                                    token_source: token_source_desc,
+                                    rotated: false,
+                                    recovered_pending: true,
+                                    converged: false,
+                                    convergence_ms: 0,
+                                    warnings: vec![msg],
+                                });
                             }
                             scrub_and_remove_file(&pending_path);
                             if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken
@@ -1996,9 +2020,11 @@ where
             url: state.url,
             worker_name: state.worker_name,
             token_source: token_source_desc,
+            rotated: true,
             recovered_pending: false,
             converged: !req.no_wait,
             convergence_ms,
+            warnings: Vec::new(),
         })
     }
 
@@ -2797,9 +2823,11 @@ async fn finalize_already_committed_rotation(
         url: state.url.clone(),
         worker_name: state.worker_name.clone(),
         token_source: token_source_desc,
+        rotated: true,
         recovered_pending: true,
         converged,
         convergence_ms,
+        warnings: Vec::new(),
     })
 }
 
