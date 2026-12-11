@@ -1,7 +1,7 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -55,12 +55,83 @@ pub trait ClientInboundHandler: Send + Sync + 'static {
     }
 }
 
+/// Monotonic allocator for `0x03` **Run** IDs on a single [`WorkerSession`].
+///
+/// Guarantees that auto-assigned IDs (`req.run_id == 0`) are always non-zero and never
+/// collide with previously supplied explicit non-zero `run_id`s, including values near
+/// or at `u64::MAX`.
+///
+/// Explicit IDs below [`Self::HIGH_WATER_CAP`] advance `next` directly with zero heap
+/// allocations. Explicit IDs at or above `HIGH_WATER_CAP` are recorded in
+/// `reserved_explicit` so huge explicit IDs cannot jump `next` to the top of `u64` space
+/// and force wrap-around collisions.
+struct RunIdAllocator {
+    state: Mutex<RunIdState>,
+}
+
+struct RunIdState {
+    /// Next candidate ID for auto-assignment. Always `>= 1` (`0` is reserved as the
+    /// auto-assign sentinel on `RunStart::run_id`).
+    next: u64,
+    /// Explicit IDs `>= HIGH_WATER_CAP` observed and not yet passed by `next`.
+    reserved_explicit: HashSet<u64>,
+}
+
+impl RunIdAllocator {
+    /// Threshold above which explicit `run_id`s are tracked in `reserved_explicit`
+    /// instead of advancing `next` directly.
+    const HIGH_WATER_CAP: u64 = 1 << 63;
+
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RunIdState {
+                next: 1,
+                reserved_explicit: HashSet::new(),
+            }),
+        }
+    }
+
+    fn resolve(&self, requested: u64) -> u64 {
+        if requested == 0 {
+            self.allocate_auto()
+        } else {
+            self.observe_explicit(requested);
+            requested
+        }
+    }
+
+    fn observe_explicit(&self, run_id: u64) {
+        debug_assert_ne!(run_id, 0);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if run_id < state.next {
+            return;
+        }
+        if run_id < Self::HIGH_WATER_CAP {
+            // `run_id < 1 << 63`, so `run_id + 1` cannot overflow and never passes
+            // any `reserved_explicit` entry (all of which are `>= HIGH_WATER_CAP`).
+            state.next = run_id + 1;
+        } else {
+            state.reserved_explicit.insert(run_id);
+        }
+    }
+
+    fn allocate_auto(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = state.next.max(1);
+        while state.reserved_explicit.remove(&candidate) {
+            candidate = candidate.checked_add(1).unwrap_or(1);
+        }
+        state.next = candidate.checked_add(1).unwrap_or(1);
+        candidate
+    }
+}
+
 /// Client-side multiplexed session to an `offrigd` **Worker** over any byte stream.
 pub struct WorkerSession {
     server_hello: ServerHello,
     limits: ProtocolLimits,
     handle: YamuxHandle,
-    next_run_id: AtomicU64,
+    run_ids: RunIdAllocator,
     driver: Option<tokio::task::JoinHandle<Result<(), ProtocolError>>>,
     inbound_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -82,7 +153,7 @@ impl WorkerSession {
             server_hello,
             limits,
             handle,
-            next_run_id: AtomicU64::new(1),
+            run_ids: RunIdAllocator::new(),
             driver: Some(driver),
             inbound_task: None,
         })
@@ -131,7 +202,7 @@ impl WorkerSession {
             server_hello,
             limits,
             handle,
-            next_run_id: AtomicU64::new(1),
+            run_ids: RunIdAllocator::new(),
             driver: Some(driver),
             inbound_task: Some(inbound_task),
         })
@@ -474,11 +545,10 @@ impl WorkerSession {
 
     /// Start a self-contained non-PTY **Run** on a fresh `0x03` substream.
     ///
-    /// If `req.run_id == 0`, a unique monotonic `run_id` is assigned automatically.
+    /// If `req.run_id == 0`, a unique non-zero `run_id` is assigned automatically without
+    /// colliding with previously supplied explicit non-zero `run_id`s.
     pub async fn start_run(&self, mut req: RunStart) -> Result<RunHandle, ProtocolError> {
-        if req.run_id == 0 {
-            req.run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
-        }
+        req.run_id = self.run_ids.resolve(req.run_id);
         let run_id = req.run_id;
         let mut stream = self.open_substream(StreamTag::RunStdio).await?;
         write_msgpack_frame(&mut stream, &req, &self.limits).await?;
@@ -823,5 +893,167 @@ impl SyncBlobPullReader {
                 "unknown 0x02 Worker pull frame kind 0x{other:02x}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PROTOCOL_VERSION, RunResponder, RunStdinReader, WorkerHandler, WorkerServer};
+
+    struct RecordingRunHandler {
+        seen_run_ids: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl WorkerHandler for RecordingRunHandler {
+        fn server_hello(&self) -> ServerHello {
+            ServerHello {
+                protocol_version: PROTOCOL_VERSION,
+                worker_version: "0.1.0-test".to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                pid: 1,
+                manifest_digest: None,
+                started_marker_ns: 0,
+                applied_lock_hash: None,
+                git_manifest_digest: None,
+            }
+        }
+
+        fn handle_run(
+            &self,
+            req: RunStart,
+            _stdin: RunStdinReader,
+            responder: RunResponder,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.seen_run_ids.lock().unwrap().push(req.run_id);
+            Box::pin(async move {
+                let _ = responder
+                    .finish(RunComplete {
+                        exit_code: 0,
+                        signal: None,
+                        peak_memory_bytes: None,
+                        cpu_ms: None,
+                        oom_events: Vec::new(),
+                    })
+                    .await;
+            })
+        }
+    }
+
+    fn run_req(run_id: u64) -> RunStart {
+        RunStart {
+            run_id,
+            argv: vec!["true".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            secrets: Vec::new(),
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_run_auto_assign_avoids_explicit_run_ids_and_u64_max() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let seen_run_ids = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(RecordingRunHandler {
+            seen_run_ids: Arc::clone(&seen_run_ids),
+        });
+        let limits = ProtocolLimits::default();
+        let server_task = tokio::spawn({
+            let limits = limits.clone();
+            async move { WorkerServer::serve(server_io, handler, limits).await }
+        });
+
+        let session = WorkerSession::connect(
+            client_io,
+            ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "0.1.0-test".to_string(),
+            },
+            limits,
+        )
+        .await
+        .expect("handshake should succeed");
+
+        // 1. Explicit run_id = 1 followed by auto-assign (0) must not collide.
+        let r1 = session.start_run(run_req(1)).await.unwrap();
+        let r2 = session.start_run(run_req(0)).await.unwrap();
+        assert_eq!(r1.run_id(), 1);
+        assert_ne!(r2.run_id(), 0);
+        assert_ne!(r2.run_id(), r1.run_id());
+        assert_eq!(r2.run_id(), 2);
+        r1.wait_with_output().await.unwrap();
+        r2.wait_with_output().await.unwrap();
+
+        // 2. Explicit run_id = 5 followed by auto-assign (0) must advance past 5 (>= 6).
+        let r3 = session.start_run(run_req(5)).await.unwrap();
+        let r4 = session.start_run(run_req(0)).await.unwrap();
+        let r4_id = r4.run_id();
+        assert_eq!(r3.run_id(), 5);
+        assert!(r4_id >= 6, "expected >= 6, got {r4_id}");
+        r3.wait_with_output().await.unwrap();
+        r4.wait_with_output().await.unwrap();
+
+        // 3. Explicit run_id = u64::MAX followed by auto-assign (0) must neither collide
+        //    with u64::MAX nor emit 0, and must remain distinct from prior IDs.
+        let r5 = session.start_run(run_req(u64::MAX)).await.unwrap();
+        let r6 = session.start_run(run_req(0)).await.unwrap();
+        assert_eq!(r5.run_id(), u64::MAX);
+        assert_ne!(r6.run_id(), 0);
+        assert_ne!(r6.run_id(), u64::MAX);
+        assert_eq!(r6.run_id(), r4_id + 1);
+        r5.wait_with_output().await.unwrap();
+        r6.wait_with_output().await.unwrap();
+
+        let mut seen = seen_run_ids.lock().unwrap().clone();
+        seen.sort_unstable();
+        let mut expected = vec![1, 2, 5, 6, u64::MAX, 7];
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+
+        session.close().await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        // 4. High-water and u64::MAX / u64::MAX - 1 non-collision invariants.
+        let alloc = RunIdAllocator::new();
+        assert_eq!(alloc.resolve(1), 1);
+        assert_eq!(alloc.resolve(u64::MAX), u64::MAX);
+        assert_eq!(alloc.resolve(u64::MAX - 1), u64::MAX - 1);
+        // Must not wrap back to 1 (still-active explicit ID) or emit 0.
+        assert_eq!(alloc.resolve(0), 2);
+
+        let alloc = RunIdAllocator::new();
+        assert_eq!(alloc.resolve(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(alloc.resolve(1), 1);
+        assert_eq!(alloc.resolve(0), 2);
+        assert_eq!(alloc.resolve(0), 3);
+
+        let alloc = RunIdAllocator::new();
+        assert_eq!(alloc.resolve(0), 1);
+        assert_eq!(alloc.resolve(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(alloc.resolve(0), 2);
+        assert_eq!(alloc.resolve(0), 3);
+
+        // Exact HIGH_WATER_CAP seam and u64::MAX - 1 skip without overflow or 0.
+        let alloc = RunIdAllocator::new();
+        assert_eq!(
+            alloc.resolve(RunIdAllocator::HIGH_WATER_CAP),
+            RunIdAllocator::HIGH_WATER_CAP
+        );
+        assert_eq!(
+            alloc.resolve(RunIdAllocator::HIGH_WATER_CAP - 1),
+            RunIdAllocator::HIGH_WATER_CAP - 1
+        );
+        assert_eq!(alloc.resolve(0), RunIdAllocator::HIGH_WATER_CAP + 1);
+
+        let alloc = RunIdAllocator::new();
+        {
+            let mut state = alloc.state.lock().unwrap();
+            state.next = u64::MAX - 1;
+            state.reserved_explicit.insert(u64::MAX - 1);
+        }
+        assert_eq!(alloc.resolve(0), u64::MAX);
     }
 }
