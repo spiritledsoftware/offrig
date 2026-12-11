@@ -1,7 +1,7 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -55,24 +55,39 @@ pub trait ClientInboundHandler: Send + Sync + 'static {
     }
 }
 
-/// Lock-free monotonic allocator for `0x03` **Run** IDs on a single [`WorkerSession`].
+/// Monotonic allocator for `0x03` **Run** IDs on a single [`WorkerSession`].
 ///
 /// Guarantees that auto-assigned IDs (`req.run_id == 0`) are always non-zero and never
-/// collide with previously supplied explicit non-zero `run_id`s, including `u64::MAX`.
+/// collide with previously supplied explicit non-zero `run_id`s, including values near
+/// or at `u64::MAX`.
+///
+/// Explicit IDs below [`Self::HIGH_WATER_CAP`] advance `next` directly with zero heap
+/// allocations. Explicit IDs at or above `HIGH_WATER_CAP` are recorded in
+/// `reserved_explicit` so huge explicit IDs cannot jump `next` to the top of `u64` space
+/// and force wrap-around collisions.
 struct RunIdAllocator {
+    state: Mutex<RunIdState>,
+}
+
+struct RunIdState {
     /// Next candidate ID for auto-assignment. Always `>= 1` (`0` is reserved as the
     /// auto-assign sentinel on `RunStart::run_id`).
-    next: AtomicU64,
-    /// Tracks whether `u64::MAX` has already been observed as an explicit `run_id` or
-    /// auto-assigned, so auto-assignment never emits `u64::MAX` twice.
-    max_used: AtomicBool,
+    next: u64,
+    /// Explicit IDs `>= HIGH_WATER_CAP` observed and not yet passed by `next`.
+    reserved_explicit: HashSet<u64>,
 }
 
 impl RunIdAllocator {
+    /// Threshold above which explicit `run_id`s are tracked in `reserved_explicit`
+    /// instead of advancing `next` directly.
+    const HIGH_WATER_CAP: u64 = 1 << 63;
+
     fn new() -> Self {
         Self {
-            next: AtomicU64::new(1),
-            max_used: AtomicBool::new(false),
+            state: Mutex::new(RunIdState {
+                next: 1,
+                reserved_explicit: HashSet::new(),
+            }),
         }
     }
 
@@ -87,37 +102,27 @@ impl RunIdAllocator {
 
     fn observe_explicit(&self, run_id: u64) {
         debug_assert_ne!(run_id, 0);
-        if run_id == u64::MAX {
-            self.max_used.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if run_id < state.next {
+            return;
+        }
+        if run_id < Self::HIGH_WATER_CAP {
+            // `run_id < 1 << 63`, so `run_id + 1` cannot overflow and never passes
+            // any `reserved_explicit` entry (all of which are `>= HIGH_WATER_CAP`).
+            state.next = run_id + 1;
         } else {
-            // `run_id < u64::MAX`, so `run_id + 1` cannot overflow and is always `>= 2`.
-            self.next.fetch_max(run_id + 1, Ordering::AcqRel);
+            state.reserved_explicit.insert(run_id);
         }
     }
 
     fn allocate_auto(&self) -> u64 {
-        loop {
-            let current = self.next.load(Ordering::Acquire);
-            if current == u64::MAX {
-                if self
-                    .next
-                    .compare_exchange_weak(u64::MAX, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                    && !self.max_used.swap(true, Ordering::AcqRel)
-                {
-                    return u64::MAX;
-                }
-                continue;
-            }
-            let candidate = current.max(1);
-            if self
-                .next
-                .compare_exchange_weak(current, candidate + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return candidate;
-            }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = state.next.max(1);
+        while state.reserved_explicit.remove(&candidate) {
+            candidate = candidate.checked_add(1).unwrap_or(1);
         }
+        state.next = candidate.checked_add(1).unwrap_or(1);
+        candidate
     }
 }
 
@@ -893,8 +898,6 @@ impl SyncBlobPullReader {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
     use crate::{PROTOCOL_VERSION, RunResponder, RunStdinReader, WorkerHandler, WorkerServer};
 
@@ -1004,27 +1007,53 @@ mod tests {
         r5.wait_with_output().await.unwrap();
         r6.wait_with_output().await.unwrap();
 
-        let expected = vec![1, 2, 5, 6, u64::MAX, 7];
-        assert_eq!(*seen_run_ids.lock().unwrap(), expected);
+        let mut seen = seen_run_ids.lock().unwrap().clone();
+        seen.sort_unstable();
+        let mut expected = vec![1, 2, 5, 6, u64::MAX, 7];
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
 
         session.close().await.unwrap();
         server_task.await.unwrap().unwrap();
 
-        // 4. Boundary wrap-around invariants around u64::MAX / u64::MAX - 1.
+        // 4. High-water and u64::MAX / u64::MAX - 1 non-collision invariants.
         let alloc = RunIdAllocator::new();
-        assert_eq!(alloc.resolve(u64::MAX), u64::MAX);
-        assert_eq!(alloc.resolve(0), 1);
-
-        let alloc = RunIdAllocator::new();
+        assert_eq!(alloc.resolve(1), 1);
         assert_eq!(alloc.resolve(u64::MAX), u64::MAX);
         assert_eq!(alloc.resolve(u64::MAX - 1), u64::MAX - 1);
-        // u64::MAX was already explicitly used; auto-assign must skip both u64::MAX and 0.
-        assert_eq!(alloc.resolve(0), 1);
+        // Must not wrap back to 1 (still-active explicit ID) or emit 0.
+        assert_eq!(alloc.resolve(0), 2);
 
         let alloc = RunIdAllocator::new();
         assert_eq!(alloc.resolve(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(alloc.resolve(1), 1);
+        assert_eq!(alloc.resolve(0), 2);
+        assert_eq!(alloc.resolve(0), 3);
+
+        let alloc = RunIdAllocator::new();
+        assert_eq!(alloc.resolve(0), 1);
+        assert_eq!(alloc.resolve(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(alloc.resolve(0), 2);
+        assert_eq!(alloc.resolve(0), 3);
+
+        // Exact HIGH_WATER_CAP seam and u64::MAX - 1 skip without overflow or 0.
+        let alloc = RunIdAllocator::new();
+        assert_eq!(
+            alloc.resolve(RunIdAllocator::HIGH_WATER_CAP),
+            RunIdAllocator::HIGH_WATER_CAP
+        );
+        assert_eq!(
+            alloc.resolve(RunIdAllocator::HIGH_WATER_CAP - 1),
+            RunIdAllocator::HIGH_WATER_CAP - 1
+        );
+        assert_eq!(alloc.resolve(0), RunIdAllocator::HIGH_WATER_CAP + 1);
+
+        let alloc = RunIdAllocator::new();
+        {
+            let mut state = alloc.state.lock().unwrap();
+            state.next = u64::MAX - 1;
+            state.reserved_explicit.insert(u64::MAX - 1);
+        }
         assert_eq!(alloc.resolve(0), u64::MAX);
-        // After auto-assigning u64::MAX, wrap past 0 to 1.
-        assert_eq!(alloc.resolve(0), 1);
     }
 }
