@@ -364,18 +364,20 @@ pub(crate) fn parse_config_value(raw: &str) -> String {
 }
 
 /// Sanitize a git remote URL:
-/// - Drops `file://` and local filesystem paths.
+/// - Allowlists only `http://`, `https://`, `ssh://`, `git://`, and SCP-like `[user[:pass]@]host:path`.
+/// - Drops `file://`, local filesystem paths, Git remote-helper syntax (`<helper>::<arg>` or
+///   unknown `<scheme>://`), control characters, and leading-`-` SSH option-injection hosts/users.
 /// - Strips `userinfo@` completely on `http://`, `https://`, and `git://`.
 /// - Strips `:password` while keeping `username@` on `ssh://` and SCP-like `user:pass@host:path`.
 pub fn sanitize_remote_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
 
     if let Some(scheme_pos) = trimmed.find("://") {
         let scheme = trimmed[..scheme_pos].to_ascii_lowercase();
-        if scheme == "file" {
+        if !matches!(scheme.as_str(), "http" | "https" | "ssh" | "git") {
             return None;
         }
         let rest = &trimmed[scheme_pos + 3..];
@@ -383,50 +385,140 @@ pub fn sanitize_remote_url(raw: &str) -> Option<String> {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, ""),
         };
-        let sanitized_authority = match authority.rsplit_once('@') {
+        let (user_opt, hostport) = match authority.rsplit_once('@') {
             Some((userinfo, hostport)) => {
                 if scheme == "ssh" {
                     let user_only = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
-                    if user_only.is_empty() {
-                        hostport.to_string()
-                    } else {
-                        format!("{user_only}@{hostport}")
-                    }
+                    (Some(user_only), hostport)
                 } else {
-                    // Strip all embedded `userinfo@` credentials for http/https/git/etc.
-                    hostport.to_string()
+                    // Strip all embedded `userinfo@` credentials for http/https/git.
+                    (None, hostport)
                 }
             }
-            None => authority.to_string(),
+            None => (None, authority),
         };
-        if sanitized_authority.is_empty() {
+        if !is_safe_url_hostport(hostport) {
             return None;
         }
+        let sanitized_authority = match user_opt {
+            Some(user) if !user.is_empty() => {
+                if !is_safe_ssh_user(user) {
+                    return None;
+                }
+                format!("{user}@{hostport}")
+            }
+            _ => hostport.to_string(),
+        };
         return Some(format!("{scheme}://{sanitized_authority}{path_suffix}"));
     }
 
-    // SCP-like syntax: `[user[:pass]@]host:path` (colon before any slash).
-    if let Some(colon_pos) = trimmed.find(':') {
-        let before_colon = &trimmed[..colon_pos];
-        if !before_colon.contains('/') && !before_colon.is_empty() {
-            let after_colon = &trimmed[colon_pos..];
-            let sanitized_prefix = match before_colon.rsplit_once('@') {
-                Some((userinfo, host)) => {
-                    let user_only = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
-                    if user_only.is_empty() {
-                        host.to_string()
-                    } else {
-                        format!("{user_only}@{host}")
-                    }
+    // SCP-like syntax: `[user[:pass]@]host:path` (colon before any slash, never `<helper>::<arg>`).
+    let (user_opt, host, path) = parse_scp_remote(trimmed)?;
+    let sanitized_prefix = match user_opt {
+        Some(user) if !user.is_empty() => format!("{user}@{host}"),
+        _ => host.to_string(),
+    };
+    Some(format!("{sanitized_prefix}:{path}"))
+}
+
+fn is_safe_url_hostport(hostport: &str) -> bool {
+    !hostport.is_empty() && !hostport.starts_with('-') && !hostport.chars().any(char::is_whitespace)
+}
+
+fn is_safe_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && !user
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\'))
+}
+
+fn is_safe_scp_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '@' | '[' | ']'))
+}
+
+fn parse_scp_remote(s: &str) -> Option<(Option<&str>, &str, &str)> {
+    let slash_pos = s.find('/').unwrap_or(s.len());
+    let before_slash = &s[..slash_pos];
+
+    // Bracketed IPv6 SCP-like form: `[user[:pass]@][ipv6]:path`.
+    let bracketed = if s.starts_with('[') {
+        Some((None, s))
+    } else {
+        before_slash
+            .find("@[")
+            .map(|at_pos| (Some(&s[..at_pos]), &s[at_pos + 1..]))
+    };
+    if let Some((userinfo, host_and_path)) = bracketed {
+        if let Some(ui) = userinfo
+            && ui.contains("::")
+        {
+            return None;
+        }
+        let close_bracket = host_and_path.find("]:")?;
+        let host = &host_and_path[..=close_bracket];
+        let inner = &host[1..host.len() - 1];
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return None;
+        }
+        let path = &host_and_path[close_bracket + 2..];
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        let user_only = match userinfo {
+            Some(ui) => {
+                let u = ui.split_once(':').map(|(u, _)| u).unwrap_or(ui);
+                if !u.is_empty() && !is_safe_ssh_user(u) {
+                    return None;
                 }
-                None => before_colon.to_string(),
-            };
-            return Some(format!("{sanitized_prefix}{after_colon}"));
+                Some(u)
+            }
+            None => None,
+        };
+        return Some((user_only, host, path));
+    }
+
+    // Reject Git remote-helper syntax (`<helper>::<arg>`) anywhere before the first `/`.
+    if before_slash.contains("::") {
+        return None;
+    }
+
+    // Split optional `user[:pass]@` only when a `:` follows `@` before the first `/`.
+    let mut userinfo = None;
+    let mut host_and_path = s;
+    for (idx, ch) in before_slash.char_indices().rev() {
+        if ch == '@' && before_slash[idx + 1..].contains(':') {
+            userinfo = Some(&s[..idx]);
+            host_and_path = &s[idx + 1..];
+            break;
         }
     }
 
-    // Local filesystem path remote: drop so host paths never leak into Sandbox.
-    None
+    let (host, path) = host_and_path.split_once(':')?;
+    if !is_safe_scp_host(host) || path.is_empty() || path.starts_with(':') {
+        return None;
+    }
+
+    let user_only = match userinfo {
+        Some(ui) => {
+            let u = ui.split_once(':').map(|(u, _)| u).unwrap_or(ui);
+            if !u.is_empty() && !is_safe_ssh_user(u) {
+                return None;
+            }
+            Some(u)
+        }
+        None => None,
+    };
+
+    Some((user_only, host, path))
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,5 +1251,65 @@ mod tests {
             sanitize_git_config(v2_cfg),
             GitConfigSanitizeResult::Skip { .. }
         ));
+    }
+
+    #[test]
+    fn sanitize_remote_url_rejects_remote_helpers_and_option_injection() {
+        for rejected in [
+            "ext::sh -c id",
+            "fd::1",
+            "ext::https://example.com/repo",
+            "git@ext::sh -c id",
+            "custom-helper::arg",
+            "custom://example.com/org/repo.git",
+            "-oProxyCommand=id:repo",
+            "git@-oProxyCommand=id:repo",
+            "-oProxyCommand=id@github.com:org/repo.git",
+            "ssh://-oProxyCommand=id/repo",
+            "ssh://-oProxyCommand=id@github.com/repo",
+            "ext::foo@[::1]:org/repo.git",
+            "[::1]::org/repo.git",
+            "file:///tmp/repo.git",
+            "/local/path/repo.git",
+        ] {
+            assert_eq!(
+                sanitize_remote_url(rejected),
+                None,
+                "expected `{rejected}` to be rejected"
+            );
+        }
+
+        for (input, expected) in [
+            ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+            ("github.com:org/repo.git", "github.com:org/repo.git"),
+            (
+                "git:secret@github.com:org/repo.git",
+                "git@github.com:org/repo.git",
+            ),
+            ("[::1]:org/repo.git", "[::1]:org/repo.git"),
+            ("git@[::1]:org/repo.git", "git@[::1]:org/repo.git"),
+            (
+                "https://github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "https://token@github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "ssh://git@github.com/org/repo.git",
+                "ssh://git@github.com/org/repo.git",
+            ),
+            (
+                "git://github.com/org/repo.git",
+                "git://github.com/org/repo.git",
+            ),
+        ] {
+            assert_eq!(
+                sanitize_remote_url(input).as_deref(),
+                Some(expected),
+                "unexpected sanitization for `{input}`"
+            );
+        }
     }
 }
