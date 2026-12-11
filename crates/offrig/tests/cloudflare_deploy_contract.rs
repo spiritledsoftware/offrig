@@ -2038,3 +2038,136 @@ async fn force_redeploy_post_deploy_failure_does_not_strand_pending_token_or_mis
         ManagedGatewayRecoveryState::Clean
     );
 }
+
+#[tokio::test]
+async fn rotate_token_no_wait_with_pending_token_preserves_tls_pending_provisioned() {
+    let dirs = TestSandboxDirs::new("rot-tls-pending-no-wait");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let cred_path = managed_credential_path(&dirs.state_dir, "tlsrot");
+    let pending_path = pending_credential_path(&dirs.state_dir, "tlsrot");
+    fs::create_dir_all(cred_path.parent().unwrap()).unwrap();
+    let initial_tok = "1111111111111111111111111111111111111111111111111111111111111111";
+    let stale_pending_tok = "2222222222222222222222222222222222222222222222222222222222222222";
+    fs::write(&cred_path, format!("{initial_tok}\n")).unwrap();
+    fs::write(&pending_path, format!("{stale_pending_tok}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let rig = RigConfig {
+        name: "tlsrot".to_string(),
+        provider: RigProviderConfig::Cloudflare {
+            url: "https://gw.example.com".to_string(),
+            token: Some(SecretSource::File {
+                path: cred_path.to_string_lossy().into_owned(),
+            }),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            default_disk_mib: None,
+        },
+        allow_host_docker: false,
+        idle_minutes: None,
+        hold_cap_minutes: None,
+    };
+    upsert_rig(&dirs.config_path, &rig, false, true).unwrap();
+
+    let state = ManagedGatewayState {
+        schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+        rig_name: "tlsrot".to_string(),
+        provider: "cloudflare".to_string(),
+        account_id: acct.to_string(),
+        account_name: None,
+        worker_name: "offrig-gw-tlsrot".to_string(),
+        url: "https://gw.example.com".to_string(),
+        workers_dev: false,
+        custom_domain: Some("gw.example.com".to_string()),
+        route: None,
+        container_app_name: "offrig-gw-tlsrot-sandboxdo".to_string(),
+        container_app_id: Some("app-tlsrot".to_string()),
+        deployed_offrig_version: "0.9.0".to_string(),
+        worker_version_id: Some("v1".to_string()),
+        gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
+        gateway_worker_digest: offrig::deploy::cloudflare::bundle::GATEWAY_WORKER_DIGEST
+            .to_string(),
+        gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+        image_ref: None,
+        image_source: ImageSourceKind::OciMirror,
+        token_managed: true,
+        managed_token_path: Some(cred_path.to_string_lossy().into_owned()),
+        lifecycle_phase: ManagedGatewayLifecyclePhase::TlsPendingProvisioned,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    save_gateway_state(&dirs.state_dir, &state).unwrap();
+
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "tlsrot")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::PendingTokenRotation {
+            has_pending_file: true
+        }
+    );
+
+    let prober = FakeGatewayProber::default();
+    *prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
+        if tok == initial_tok {
+            GatewayProbeOutcome::Ready {
+                gateway_version: Some("1".to_string()),
+                image_digest: None,
+            }
+        } else {
+            GatewayProbeOutcome::Unauthorized
+        }
+    }));
+
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let deployer = CloudflareGatewayDeployer::with_components(
+        wrangler,
+        FakeOciMirror::default(),
+        prober,
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    let mut sink = NullProgressSink;
+    let out = run_rig_lifecycle_with_deployer(
+        &RigCommand::RotateToken {
+            name: "tlsrot".to_string(),
+            token_env: None,
+            token_file: None,
+            no_wait: true,
+            non_interactive: true,
+            json: true,
+        },
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&out.output).unwrap();
+    assert_eq!(json["converged"], false);
+    assert!(!pending_path.exists());
+    assert_ne!(fs::read_to_string(&cred_path).unwrap().trim(), initial_tok);
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "tlsrot")
+            .unwrap()
+            .unwrap()
+            .lifecycle_phase,
+        ManagedGatewayLifecyclePhase::TlsPendingProvisioned
+    );
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "tlsrot")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::TlsPendingProvisioned {
+            domain: Some("gw.example.com".to_string())
+        }
+    );
+}
