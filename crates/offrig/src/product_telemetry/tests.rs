@@ -485,21 +485,39 @@ fn scrub_ips_redacts_ipv4_after_hex_separators_and_preserves_boundaries() {
         // Issue #144: IPv4 preceded by hex/word tokens and `:` or `.`
         ("peer cafe:192.168.1.5 failed", "peer cafe:<ip> failed"),
         ("peer dead.10.0.0.1 failed", "peer dead.<ip> failed"),
+        ("dead0.10.0.0.1", "dead0.<ip>"),
+        ("node1.192.168.1.5", "node1.<ip>"),
         ("deadbeef:10.0.0.1:8080", "deadbeef:<ip>"),
         ("dead:beef:192.168.1.5", "dead:beef:<ip>"),
         ("foo:192.168.1.5", "foo:<ip>"),
         ("a.b.192.168.1.5", "a.b.<ip>"),
-        // IPv4:port and adjacent IPv4 literals
+        // IPv4:port, adjacent IPv4/IPv6 literals, and port boundary guards
         ("dial 192.168.1.5:8080.", "dial <ip>."),
         ("192.168.1.5:10.0.0.1", "<ip>:<ip>"),
-        // Valid IPv6 (including IPv4-mapped IPv6 as a single `<ip>`)
+        ("192.168.1.5:8080bar", "<ip>:8080bar"),
+        ("192.168.1.5:8080.1", "<ip>:8080.1"),
+        (
+            "192.168.1.5:8080: connection refused",
+            "<ip>: connection refused",
+        ),
+        ("192.168.1.5:2001:db8::1", "<ip>:<ip>"),
+        ("192.168.1.5:1234::1", "<ip>:<ip>"),
+        ("192.168.1.5:fe80::1", "<ip>:<ip>"),
+        // Valid IPv6 (including IPv4-mapped, label-prefixed, and trailing-delimiter forms)
         ("from ::ffff:192.168.1.5", "from <ip>"),
         ("listen [::1]:8080", "listen <ip>:8080"),
         ("link fe80::1%eth0", "link <ip>%eth0"),
-        // Non-IP version numbers, 5-octet dotted numbers, and attached identifiers stay intact
+        ("2001:db8::1:timeout", "<ip>:timeout"),
+        ("2001:db8::1.local", "<ip>.local"),
+        ("host:2001:db8::1", "host:<ip>"),
+        ("node:2001:db8::1", "node:<ip>"),
+        ("ipv6:2001:db8::1", "ipv6:<ip>"),
+        ("host:::1", "host:<ip>"),
+        ("host:::ffff:192.168.1.5", "host:<ip>"),
+        // Non-IP version numbers, 5-octet dotted numbers, non-IPv6 colons, and attached identifiers stay intact
         (
-            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 1.2.3 foo192.168.1.5 192.168.1.5bar",
-            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 1.2.3 foo192.168.1.5 192.168.1.5bar",
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 01:02:03:04:05:06:07:08:09",
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 01:02:03:04:05:06:07:08:09",
         ),
     ];
 

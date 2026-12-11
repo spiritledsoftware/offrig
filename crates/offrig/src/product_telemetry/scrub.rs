@@ -406,19 +406,30 @@ fn scrub_ips(input: &str) -> String {
 
 fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
     let bytes = input.as_bytes();
+    let &first = bytes.get(i)?;
     // A bare IPv6 literal starts with a hex digit or `::`.
     let starts_ipv6 =
-        bytes[i].is_ascii_hexdigit() || (bytes[i] == b':' && bytes.get(i + 1) == Some(&b':'));
+        first.is_ascii_hexdigit() || (first == b':' && bytes.get(i + 1) == Some(&b':'));
     if !starts_ipv6 {
         return None;
     }
-    // Do not start mid-word or mid-IP-token, except after a single `:` label separator
-    // (e.g. `host:2001:db8::1`) where the byte before `:` is not an IP token byte.
-    let prev_ok = i == 0
-        || (!is_ip_token_byte(bytes[i - 1]) && !bytes[i - 1].is_ascii_alphanumeric())
-        || (bytes[i - 1] == b':'
-            && bytes[i] != b':'
-            && (i == 1 || !is_ip_token_byte(bytes[i - 2])));
+    // Do not start mid-word or mid-IP-token, except after a `:` label separator
+    // (e.g. `host:2001:db8::1`, `node:2001:db8::1`, `192.168.1.5:fe80::1`, `host:::1`)
+    // where the preceding token is non-empty and not a 1..=4 hex-digit IPv6 hextet.
+    let prev_ok = if i == 0 {
+        true
+    } else if bytes[i - 1] == b':' {
+        let mut tok_start = i - 1;
+        while tok_start > 0
+            && (bytes[tok_start - 1].is_ascii_alphanumeric() || bytes[tok_start - 1] == b'.')
+        {
+            tok_start -= 1;
+        }
+        let prev_tok = &bytes[tok_start..i - 1];
+        !prev_tok.is_empty() && !(prev_tok.len() <= 4 && prev_tok.iter().all(u8::is_ascii_hexdigit))
+    } else {
+        !is_ip_token_byte(bytes[i - 1]) && !bytes[i - 1].is_ascii_alphanumeric()
+    };
     if !prev_ok {
         return None;
     }
@@ -426,9 +437,6 @@ fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
     let mut j = i;
     while j < bytes.len() && is_ip_token_byte(bytes[j]) {
         j += 1;
-    }
-    if j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
-        return None;
     }
     // Trim trailing `.` or `:` so prose punctuation doesn't break parsing.
     let mut end = j;
@@ -438,6 +446,9 @@ fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
             break;
         }
         end -= 1;
+    }
+    if end == j && end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
     }
     let cand = &input[i..end];
     // Require at least two colons for bare IPv6 so `12:34` or `ab:cd` isn't mistaken.
@@ -452,19 +463,33 @@ fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
 
 fn match_ipv4_or_port(input: &str, i: usize) -> Option<usize> {
     let bytes = input.as_bytes();
-    if !bytes[i].is_ascii_digit() {
+    if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
         return None;
     }
     // Reject IPv4 starts immediately following alphanumeric chars (`foo192.168.1.5`, `v1.2.3.4`,
-    // `999.1.2.3`) or `<digit>.` (`1.2.3.4.5`, `10.0.0.1.2`, `v1.2.3.4.5`), while allowing `:`
-    // (`cafe:192.168.1.5`, `foo:192.168.1.5`) and `<non-digit>.` (`dead.10.0.0.1`, `a.b.192.168.1.5`).
+    // `999.1.2.3`) or a numeric/version dot-segment (`1.2.3.4.5`, `10.0.0.1.2`, `999.1.2.3.4`,
+    // `v1.2.3.4.5`), while allowing `:` (`cafe:192.168.1.5`, `foo:192.168.1.5`) and non-numeric
+    // or alphanumeric/hex dot-segments (`dead.10.0.0.1`, `dead0.10.0.0.1`, `node1.192.168.1.5`).
     if i > 0 {
         let prev = bytes[i - 1];
         if prev.is_ascii_alphanumeric() {
             return None;
         }
-        if prev == b'.' && i >= 2 && bytes[i - 2].is_ascii_digit() {
-            return None;
+        if prev == b'.' {
+            let mut seg_start = i - 1;
+            while seg_start > 0 && bytes[seg_start - 1].is_ascii_digit() {
+                seg_start -= 1;
+            }
+            if seg_start < i - 1 {
+                let purely_numeric =
+                    seg_start == 0 || !bytes[seg_start - 1].is_ascii_alphanumeric();
+                let version_prefix = seg_start >= 1
+                    && matches!(bytes[seg_start - 1], b'v' | b'V')
+                    && (seg_start == 1 || !bytes[seg_start - 2].is_ascii_alphanumeric());
+                if purely_numeric || version_prefix {
+                    return None;
+                }
+            }
         }
     }
 
@@ -486,7 +511,8 @@ fn match_ipv4_or_port(input: &str, i: usize) -> Option<usize> {
     }
 
     // Consume an optional `:port` suffix (e.g. `192.168.1.5:8080`), unless the digits after `:`
-    // are attached to letters (`192.168.1.5:8080bar`) or another dotted number (`192.168.1.5:10.0.0.1`).
+    // are attached to letters (`192.168.1.5:8080bar`), another dotted number (`192.168.1.5:10.0.0.1`),
+    // or a bare IPv6 literal (`192.168.1.5:2001:db8::1`).
     if end == j && end < bytes.len() && bytes[end] == b':' {
         let port_start = end + 1;
         let mut port_end = port_start;
@@ -494,12 +520,13 @@ fn match_ipv4_or_port(input: &str, i: usize) -> Option<usize> {
             port_end += 1;
         }
         if port_end > port_start {
-            let followed_by_alnum =
-                port_end < bytes.len() && bytes[port_end].is_ascii_alphanumeric();
+            let followed_by_alpha = port_end < bytes.len() && bytes[port_end].is_ascii_alphabetic();
             let followed_by_dot_digit = port_end + 1 < bytes.len()
                 && bytes[port_end] == b'.'
                 && bytes[port_end + 1].is_ascii_digit();
-            if !followed_by_alnum && !followed_by_dot_digit {
+            let followed_by_ipv6 =
+                bytes.get(port_end) == Some(&b':') && match_bare_ipv6(input, port_start).is_some();
+            if !followed_by_alpha && !followed_by_dot_digit && !followed_by_ipv6 {
                 return Some(port_end);
             }
         }
