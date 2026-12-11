@@ -711,7 +711,12 @@ impl SyncManager {
             let full = self.workspace_root.join(path);
             let synced_base = Some(rec.to_sync_entry_kind());
             match fs::symlink_metadata(&full) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     changes.push(WritebackChange {
                         path: path.clone(),
                         in_synced_scope: true,
@@ -2150,5 +2155,150 @@ impl Read for ChannelReader {
         buf[..n].copy_from_slice(&available[..n]);
         self.offset += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "offrigd-sync-test-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn writeback_plan_handles_enotdir_when_dir_replaced_with_file_or_symlink() {
+        let root = TempDirGuard::new("enotdir");
+        let workspace = root.0.join("workspace");
+        let state_dir = root.0.join("state");
+        fs::create_dir_all(workspace.join("a/nested")).expect("create a/nested");
+        fs::create_dir_all(workspace.join("b")).expect("create b");
+        fs::write(workspace.join("target.txt"), b"target").expect("write target.txt");
+
+        let hash_x = *blake3::hash(b"hello").as_bytes();
+        let hash_y = *blake3::hash(b"world").as_bytes();
+        let hash_z = *blake3::hash(b"other").as_bytes();
+        let hash_target = *blake3::hash(b"target").as_bytes();
+        let target_meta = fs::symlink_metadata(workspace.join("target.txt")).expect("stat target");
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "a/x".to_string(),
+            RecordedEntry::File {
+                mode: 0o644,
+                size: 5,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                blake3: hash_x,
+                remote_only_override: false,
+            },
+        );
+        entries.insert(
+            "a/nested/y".to_string(),
+            RecordedEntry::File {
+                mode: 0o644,
+                size: 5,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                blake3: hash_y,
+                remote_only_override: false,
+            },
+        );
+        entries.insert(
+            "b/z".to_string(),
+            RecordedEntry::File {
+                mode: 0o644,
+                size: 5,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                blake3: hash_z,
+                remote_only_override: false,
+            },
+        );
+        entries.insert(
+            "target.txt".to_string(),
+            RecordedEntry::File {
+                mode: normalize_file_mode(target_meta.mode()),
+                size: target_meta.len(),
+                mtime_sec: target_meta.mtime(),
+                mtime_nsec: target_meta.mtime_nsec(),
+                blake3: hash_target,
+                remote_only_override: false,
+            },
+        );
+
+        let sync = SyncManager::new(workspace.clone(), state_dir);
+        sync.save_state(
+            SyncScope::Workspace,
+            &SyncStateFile {
+                version: SYNC_STATE_VERSION,
+                manifest_digest: [0u8; 32],
+                remote_only: Vec::new(),
+                sync_include: Vec::new(),
+                entries,
+            },
+        )
+        .expect("save sync state");
+
+        // Replace directory `a/` with a regular file `a`, and directory `b/` with a symlink to a
+        // regular file (`target.txt`), both of which make `symlink_metadata` on descendants return
+        // `ENOTDIR` (`ErrorKind::NotADirectory`).
+        fs::remove_dir_all(workspace.join("a")).expect("remove dir a");
+        fs::write(workspace.join("a"), b"now-a-file").expect("write file a");
+        fs::remove_dir_all(workspace.join("b")).expect("remove dir b");
+        symlink("target.txt", workspace.join("b")).expect("create symlink b");
+
+        let plan = sync
+            .handle_writeback_plan(
+                WritebackPlanRequest {
+                    include_synced_scope: true,
+                    remote_only: Vec::new(),
+                    sync_include: Vec::new(),
+                    pull_globs: Vec::new(),
+                    extra_prune_rules: Vec::new(),
+                },
+                &ProtocolLimits::default(),
+            )
+            .expect("WritebackPlan should treat ENOTDIR descendants as deleted");
+
+        let by_path: HashMap<&str, &WritebackChangeKind> = plan
+            .changes
+            .iter()
+            .map(|c| (c.path.as_str(), &c.kind))
+            .collect();
+
+        assert_eq!(by_path.get("a/x"), Some(&&WritebackChangeKind::Delete));
+        assert_eq!(
+            by_path.get("a/nested/y"),
+            Some(&&WritebackChangeKind::Delete)
+        );
+        assert_eq!(by_path.get("b/z"), Some(&&WritebackChangeKind::Delete));
+        assert!(matches!(
+            by_path.get("a"),
+            Some(WritebackChangeKind::UpsertFile { size: 10, .. })
+        ));
+        assert_eq!(
+            by_path.get("b"),
+            Some(&&WritebackChangeKind::UpsertSymlink {
+                target: "target.txt".to_string(),
+            })
+        );
     }
 }
