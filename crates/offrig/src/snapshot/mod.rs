@@ -1518,10 +1518,16 @@ fn parse_created_at(raw: Option<&str>) -> Option<OffsetDateTime> {
 ///
 /// Valid RFC3339 timestamps are compared as UTC instants (handling timezone offsets and
 /// varying fractional-second precisions) and always sort ahead of missing or unparseable
-/// values. Equal instants or two missing/unparseable values fall back deterministically to
+/// values. Equal UTC instants return `Ordering::Equal` so callers' tie-breakers (e.g.
+/// `id` or `tag`) apply; two missing/unparseable values fall back deterministically to
 /// descending raw string order.
 pub(crate) fn compare_created_at_desc(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
-    (parse_created_at(b), b).cmp(&(parse_created_at(a), a))
+    match (parse_created_at(a), parse_created_at(b)) {
+        (Some(ta), Some(tb)) => tb.cmp(&ta),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.cmp(&a),
+    }
 }
 
 fn sandbox_references_snapshot(sb: &SandboxInfo, snap: &SnapshotInfo) -> bool {
@@ -2282,5 +2288,15 @@ mod tests {
         let edge_plan2 = plan_prune(&edge_snaps, &[], 2, None, None, now);
         let edge_kept2: Vec<&str> = edge_plan2.kept.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(edge_kept2, vec!["snap-whole", "snap-frac"]);
+
+        // Equal UTC instants with different timezone encodings must fall through to id desc
+        // tie-breaker rather than breaking ties by raw timestamp string ("12:00+02:00" > "10:00Z").
+        let equal_snaps = vec![
+            mk_deps("snap-z", Some("2026-06-01T10:00:00Z")),
+            mk_deps("snap-a", Some("2026-06-01T12:00:00+02:00")),
+        ];
+        let equal_plan = plan_prune(&equal_snaps, &[], 1, None, None, now);
+        let equal_kept: Vec<&str> = equal_plan.kept.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(equal_kept, vec!["snap-z"]);
     }
 }
