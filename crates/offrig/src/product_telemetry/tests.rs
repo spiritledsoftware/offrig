@@ -508,16 +508,21 @@ fn scrub_ips_redacts_ipv4_after_hex_separators_and_preserves_boundaries() {
         ("listen [::1]:8080", "listen <ip>:8080"),
         ("link fe80::1%eth0", "link <ip>%eth0"),
         ("2001:db8::1:timeout", "<ip>:timeout"),
+        ("2001:db8::1:error", "<ip>:error"),
+        ("2001:db8::1:failed", "<ip>:failed"),
         ("2001:db8::1.local", "<ip>.local"),
+        ("2001:db8::1.com", "<ip>.com"),
+        ("192.168.1.5:2001:db8::1:error", "<ip>:<ip>:error"),
         ("host:2001:db8::1", "host:<ip>"),
         ("node:2001:db8::1", "node:<ip>"),
         ("ipv6:2001:db8::1", "ipv6:<ip>"),
+        ("rig-1:::1", "rig-1:<ip>"),
         ("host:::1", "host:<ip>"),
         ("host:::ffff:192.168.1.5", "host:<ip>"),
         // Non-IP version numbers, 5-octet dotted numbers, non-IPv6 colons, and attached identifiers stay intact
         (
-            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 01:02:03:04:05:06:07:08:09",
-            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 01:02:03:04:05:06:07:08:09",
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 a:b::foo 2001:db8::1foo 01:02:03:04:05:06:07:08:09",
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 a:b::foo 2001:db8::1foo 01:02:03:04:05:06:07:08:09",
         ),
     ];
 

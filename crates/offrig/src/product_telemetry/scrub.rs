@@ -421,7 +421,8 @@ fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
     } else if bytes[i - 1] == b':' {
         let mut tok_start = i - 1;
         while tok_start > 0
-            && (bytes[tok_start - 1].is_ascii_alphanumeric() || bytes[tok_start - 1] == b'.')
+            && (bytes[tok_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[tok_start - 1], b'.' | b'-' | b'_'))
         {
             tok_start -= 1;
         }
@@ -448,7 +449,29 @@ fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
         end -= 1;
     }
     if end == j && end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
-        return None;
+        // If scanning stopped mid-word after consuming a hex prefix following a single
+        // `:` or `.` separator (e.g. `2001:db8::1:error`, `2001:db8::1:failed`,
+        // `2001:db8::1.com`), rewind to before that separator. Preserve `::` so Rust
+        // paths like `a:b::foo` or `2001:db8::1foo` stay intact.
+        let mut k = j;
+        while k > i && bytes[k - 1].is_ascii_hexdigit() {
+            k -= 1;
+        }
+        if k < j
+            && k > i
+            && matches!(bytes[k - 1], b':' | b'.')
+            && !(bytes[k - 1] == b':' && k >= i + 2 && bytes[k - 2] == b':')
+        {
+            end = k - 1;
+            while end > i && matches!(bytes[end - 1], b'.' | b':') {
+                if bytes[end - 1] == b':' && end >= i + 2 && bytes[end - 2] == b':' {
+                    break;
+                }
+                end -= 1;
+            }
+        } else {
+            return None;
+        }
     }
     let cand = &input[i..end];
     // Require at least two colons for bare IPv6 so `12:34` or `ab:cd` isn't mistaken.
