@@ -1507,6 +1507,21 @@ pub fn validate_saved_snapshot_name(name: &str) -> Result<(), OffrigError> {
     Ok(())
 }
 
+fn normalize_snapshot_id(id: &str) -> &str {
+    id.strip_prefix("sha256:").unwrap_or(id)
+}
+
+fn sandbox_references_snapshot(sb: &SandboxInfo, snap: &SnapshotInfo) -> bool {
+    let snap_id = normalize_snapshot_id(&snap.id.0);
+    let snap_tag = normalize_snapshot_id(&snap.tag);
+    [sb.image.as_deref(), sb.image_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(normalize_snapshot_id)
+        .filter(|r| !r.is_empty())
+        .any(|r| r == snap_id || r == snap_tag)
+}
+
 /// Resolve a Snapshot target argument in strict priority order:
 /// 1. Saved Snapshot name (`<target>`)
 /// 2. Exact tag
@@ -1534,9 +1549,9 @@ pub fn resolve_snapshot_target(
         return Ok(by_tag.clone());
     }
 
-    let target_bare = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    let target_bare = normalize_snapshot_id(trimmed);
     if let Some(by_id) = snapshots.iter().find(|s| {
-        let id_bare = s.id.0.strip_prefix("sha256:").unwrap_or(&s.id.0);
+        let id_bare = normalize_snapshot_id(&s.id.0);
         s.id.0 == trimmed || id_bare == target_bare
     }) {
         return Ok(by_id.clone());
@@ -1546,7 +1561,7 @@ pub fn resolve_snapshot_target(
         let matches: Vec<&SnapshotInfo> = snapshots
             .iter()
             .filter(|s| {
-                let id_bare = s.id.0.strip_prefix("sha256:").unwrap_or(&s.id.0);
+                let id_bare = normalize_snapshot_id(&s.id.0);
                 s.id.0.starts_with(trimmed) || id_bare.starts_with(target_bare)
             })
             .collect();
@@ -1633,10 +1648,15 @@ pub fn plan_prune(
                 .into_iter()
                 .chain(sb.image_id.as_deref())
         })
+        .map(normalize_snapshot_id)
+        .filter(|r| !r.is_empty())
         .collect();
 
     let is_in_use = |s: &SnapshotInfo| -> bool {
-        active_refs.contains(s.id.0.as_str()) || active_refs.contains(s.tag.as_str())
+        let id = normalize_snapshot_id(&s.id.0);
+        let tag = normalize_snapshot_id(&s.tag);
+        (!id.is_empty() && active_refs.contains(id))
+            || (!tag.is_empty() && active_refs.contains(tag))
     };
 
     let passes_age_filter = |s: &SnapshotInfo| -> bool {
@@ -1924,10 +1944,10 @@ pub async fn ensure_snapshot_not_in_use(
             ..Default::default()
         })
         .await?;
-    if let Some(sb) = sandboxes.iter().find(|sb| {
-        sb.image_id.as_deref() == Some(snap.id.0.as_str())
-            || sb.image.as_deref() == Some(snap.tag.as_str())
-    }) {
+    if let Some(sb) = sandboxes
+        .iter()
+        .find(|sb| sandbox_references_snapshot(sb, snap))
+    {
         return Err(OffrigError::Provider(
             crate::provider::ProviderError::SnapshotInUse(format!(
                 "{} (used by Sandbox `{}`)",
@@ -2139,5 +2159,74 @@ mod tests {
         );
         let del4: Vec<&str> = plan4.to_delete.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(del4, vec!["s-dangling", "b-child", "b-root"]);
+    }
+
+    #[test]
+    fn plan_prune_protects_in_use_snapshots_across_sha256_prefix_mismatch() {
+        let now = OffsetDateTime::parse("2026-11-30T12:00:00Z", &Rfc3339).unwrap();
+        let mk_deps = |id: &str, tag: &str, created: &str| SnapshotInfo {
+            id: SnapshotId(id.to_string()),
+            tag: tag.to_string(),
+            kind: SnapshotKind::Deps,
+            name: None,
+            env_hash: "env-1".to_string(),
+            parent_env_hash: None,
+            repo: Some("repo".to_string()),
+            lock_hash: Some(format!("lock-{id}")),
+            arch: Some(TargetArch::X86_64),
+            created_at: Some(created.to_string()),
+            size_bytes: Some(100),
+            source_sandbox: None,
+            labels: BTreeMap::new(),
+        };
+        let mk_sandbox = |id: &str, image: Option<&str>, image_id: Option<&str>| SandboxInfo {
+            id: SandboxId(id.to_string()),
+            name: format!("offrig-repo-{id}"),
+            kind: SandboxKind::Sandbox,
+            state: SandboxState::Running,
+            env_hash: "env-1".to_string(),
+            lock_hash: "lock".to_string(),
+            applied_lock_hash: None,
+            worktree_hash: format!("wt-{id}"),
+            worktree_path: None,
+            repo_id: Some("repo".to_string()),
+            image: image.map(str::to_owned),
+            image_id: image_id.map(str::to_owned),
+            arch: Some(TargetArch::X86_64),
+            created_at: None,
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            labels: BTreeMap::new(),
+        };
+
+        let snaps = vec![
+            mk_deps("snap1", "offrig/deps:repo-1", "2026-11-01T00:00:00Z"),
+            mk_deps("sha256:snap2", "offrig/deps:repo-2", "2026-11-02T00:00:00Z"),
+            mk_deps("snap4", "offrig/deps:repo-4", "2026-11-03T00:00:00Z"),
+            mk_deps(
+                "snap-orphan",
+                "offrig/deps:repo-orphan",
+                "2026-11-04T00:00:00Z",
+            ),
+            mk_deps("sha256:snap3", "offrig/deps:repo-3", "2026-11-10T00:00:00Z"),
+        ];
+        let sandboxes = vec![
+            // Snapshot bare ID, sandbox image_id has `sha256:` prefix.
+            mk_sandbox("sb1", None, Some("sha256:snap1")),
+            // Snapshot has `sha256:` prefix, sandbox image_id is bare.
+            mk_sandbox("sb2", None, Some("snap2")),
+            // Snapshot bare ID, sandbox `image` holds `sha256:`-prefixed ID.
+            mk_sandbox("sb4", Some("sha256:snap4"), None),
+        ];
+
+        let plan = plan_prune(&snaps, &sandboxes, 1, None, None, now);
+        let del_ids: Vec<&str> = plan.to_delete.iter().map(|s| s.id.0.as_str()).collect();
+        let keep_ids: Vec<&str> = plan.kept.iter().map(|s| s.id.0.as_str()).collect();
+
+        assert_eq!(del_ids, vec!["snap-orphan"]);
+        assert!(keep_ids.contains(&"snap1"));
+        assert!(keep_ids.contains(&"sha256:snap2"));
+        assert!(keep_ids.contains(&"snap4"));
+        assert!(keep_ids.contains(&"sha256:snap3"));
     }
 }
