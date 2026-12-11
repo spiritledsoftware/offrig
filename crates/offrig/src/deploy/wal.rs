@@ -219,11 +219,6 @@ impl ManagedGatewayWalSnapshot {
             ManagedGatewayLifecyclePhase::RotatingToken
             | ManagedGatewayLifecyclePhase::Active
             | ManagedGatewayLifecyclePhase::TlsPendingProvisioned => {
-                if self.rig_config.is_missing() {
-                    return ManagedGatewayRecoveryState::PartialDeploy {
-                        reason: PartialDeployReason::MissingRigConfig,
-                    };
-                }
                 if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken {
                     return ManagedGatewayRecoveryState::PendingTokenRotation {
                         has_pending_file: self.has_pending_token,
@@ -234,6 +229,11 @@ impl ManagedGatewayWalSnapshot {
                 if self.has_pending_token {
                     return ManagedGatewayRecoveryState::PendingTokenRotation {
                         has_pending_file: true,
+                    };
+                }
+                if self.rig_config.is_missing() {
+                    return ManagedGatewayRecoveryState::PartialDeploy {
+                        reason: PartialDeployReason::MissingRigConfig,
                     };
                 }
                 if state.token_managed && !self.has_live_token {
@@ -269,6 +269,24 @@ impl ManagedGatewayWalSnapshot {
                 self.pending_token_path.display(),
                 self.rig_name,
                 self.rig_name
+            ));
+        }
+        if let ManagedGatewayRecoveryState::PendingTokenRotation { has_pending_file } = recovery
+            && self.rig_config.is_missing()
+        {
+            let pending_note = if has_pending_file {
+                format!(
+                    " (pending token `{}` exists on disk)",
+                    self.pending_token_path.display()
+                )
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "`[rigs.{rig}]` is missing from config.toml while a token rotation is pending{pending_note}; \
+                 restore `[rigs.{rig}]` and run `offrig rig rotate-token {rig}` to complete recovery, \
+                 or run `offrig rig destroy {rig} --yes` to tear down the deployed Gateway.",
+                rig = self.rig_name
             ));
         }
         recovery.recovery_hint(&self.rig_name, provider)
@@ -368,4 +386,149 @@ pub(crate) fn load_user_config_allowing_missing(
     ResolvedConfig::load_user_only_with_env(|k| {
         (k == crate::config::ENV_OFFRIG_CONFIG).then(|| path_str.clone())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deploy::{ImageSourceKind, MANAGED_GATEWAY_STATE_SCHEMA_VERSION};
+
+    fn sample_snapshot(
+        lifecycle_phase: ManagedGatewayLifecyclePhase,
+        rig_config: WalRigConfigState,
+        has_live_token: bool,
+        has_pending_token: bool,
+    ) -> ManagedGatewayWalSnapshot {
+        let state = ManagedGatewayState {
+            schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+            rig_name: "prod".to_string(),
+            provider: "cloudflare".to_string(),
+            account_id: "acct-1".to_string(),
+            account_name: None,
+            worker_name: "offrig-gw-prod".to_string(),
+            url: "https://offrig-gw-prod.acct.workers.dev".to_string(),
+            workers_dev: true,
+            custom_domain: None,
+            route: None,
+            container_app_name: "offrig-gw-prod-sandboxdo".to_string(),
+            container_app_id: None,
+            deployed_offrig_version: "0.9.0".to_string(),
+            worker_version_id: None,
+            gateway_bundle_digest: "bundle".to_string(),
+            gateway_worker_digest: "worker".to_string(),
+            gateway_dockerfile_digest: "dockerfile".to_string(),
+            image_ref: None,
+            image_source: ImageSourceKind::OciMirror,
+            token_managed: true,
+            managed_token_path: Some("/state/credentials/prod.cloudflare.token".to_string()),
+            lifecycle_phase,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        };
+        ManagedGatewayWalSnapshot {
+            rig_name: "prod".to_string(),
+            state_path: PathBuf::from("/state/gateways/prod.json"),
+            live_token_path: PathBuf::from("/state/credentials/prod.cloudflare.token"),
+            pending_token_path: PathBuf::from("/state/credentials/prod.cloudflare.token.pending"),
+            state: Some(state),
+            rig_config,
+            has_live_token,
+            has_pending_token,
+        }
+    }
+
+    #[test]
+    fn pending_token_rotation_precedes_missing_rig_config() {
+        // RotatingToken + .token.pending + Missing rig config -> PendingTokenRotation (not MissingRigConfig).
+        let rotating_with_pending = sample_snapshot(
+            ManagedGatewayLifecyclePhase::RotatingToken,
+            WalRigConfigState::Missing,
+            true,
+            true,
+        );
+        assert_eq!(
+            rotating_with_pending.recovery_state(),
+            ManagedGatewayRecoveryState::PendingTokenRotation {
+                has_pending_file: true,
+            }
+        );
+        let hint = rotating_with_pending
+            .recovery_hint()
+            .expect("hint expected");
+        assert!(hint.contains("[rigs.prod]"), "hint={hint}");
+        assert!(hint.contains("rotate-token prod"), "hint={hint}");
+        assert!(
+            hint.contains("prod.cloudflare.token.pending"),
+            "hint={hint}"
+        );
+
+        // RotatingToken without .token.pending + Missing rig config -> PendingTokenRotation { has_pending_file: false }.
+        let rotating_without_pending = sample_snapshot(
+            ManagedGatewayLifecyclePhase::RotatingToken,
+            WalRigConfigState::Missing,
+            true,
+            false,
+        );
+        assert_eq!(
+            rotating_without_pending.recovery_state(),
+            ManagedGatewayRecoveryState::PendingTokenRotation {
+                has_pending_file: false,
+            }
+        );
+        let hint_no_file = rotating_without_pending
+            .recovery_hint()
+            .expect("hint expected");
+        assert!(hint_no_file.contains("[rigs.prod]"), "hint={hint_no_file}");
+        assert!(
+            hint_no_file.contains("rotate-token prod"),
+            "hint={hint_no_file}"
+        );
+
+        // Active / TlsPendingProvisioned + .token.pending + Missing rig config -> PendingTokenRotation { has_pending_file: true }.
+        for phase in [
+            ManagedGatewayLifecyclePhase::Active,
+            ManagedGatewayLifecyclePhase::TlsPendingProvisioned,
+        ] {
+            let legacy_pending = sample_snapshot(phase, WalRigConfigState::Missing, true, true);
+            assert_eq!(
+                legacy_pending.recovery_state(),
+                ManagedGatewayRecoveryState::PendingTokenRotation {
+                    has_pending_file: true,
+                },
+                "phase={phase:?}"
+            );
+        }
+
+        // Active / TlsPendingProvisioned WITHOUT .token.pending + Missing rig config -> MissingRigConfig unchanged.
+        for phase in [
+            ManagedGatewayLifecyclePhase::Active,
+            ManagedGatewayLifecyclePhase::TlsPendingProvisioned,
+        ] {
+            let missing_cfg = sample_snapshot(phase, WalRigConfigState::Missing, true, false);
+            assert_eq!(
+                missing_cfg.recovery_state(),
+                ManagedGatewayRecoveryState::PartialDeploy {
+                    reason: PartialDeployReason::MissingRigConfig,
+                },
+                "phase={phase:?}"
+            );
+        }
+
+        // RotatingToken + Unchecked rig config keeps the normal rotate-token hint without claiming config is missing.
+        let unchecked = sample_snapshot(
+            ManagedGatewayLifecyclePhase::RotatingToken,
+            WalRigConfigState::Unchecked,
+            true,
+            true,
+        );
+        let unchecked_hint = unchecked.recovery_hint().expect("hint expected");
+        assert!(
+            !unchecked_hint.contains("missing from config.toml"),
+            "hint={unchecked_hint}"
+        );
+        assert!(
+            unchecked_hint.contains("rotate-token prod"),
+            "hint={unchecked_hint}"
+        );
+    }
 }

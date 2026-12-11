@@ -1135,8 +1135,8 @@ pub fn inspect_unconfigured_managed_gateway(
         .map(|s| s.url.clone())
         .unwrap_or_else(|| "unconfigured".to_string());
     let managed_gateway = inspect_managed_gateway_status_for_wal(&wal);
-    let status_error = recovery
-        .recovery_hint(rig_name, &provider)
+    let status_error = wal
+        .recovery_hint()
         .unwrap_or_else(|| "managed Gateway is not registered in config.toml".to_string());
     let doctor_check = diagnose_wal_snapshot(&wal, None)?;
 
@@ -1277,7 +1277,12 @@ fn diagnose_wal_snapshot(
                         .to_string(),
                 );
             }
-            if let Some(h) = recovery.recovery_hint(rig_name, provider) {
+            if wal.rig_config.is_missing() {
+                warnings.push(format!(
+                    "`[rigs.{rig_name}]` config entry is missing from config.toml"
+                ));
+            }
+            if let Some(h) = wal.recovery_hint() {
                 hints.push(h);
             }
             state

@@ -861,10 +861,17 @@ where
                 has_pending_file: true,
             } => {
                 let hint = wal.recovery_hint().unwrap_or_default();
+                let suffix = if wal.rig_config.is_missing() {
+                    String::new()
+                } else {
+                    format!(
+                        " (or run `offrig rig destroy {} --yes --force` to tear it down)",
+                        req.rig_name
+                    )
+                };
                 return Err(OffrigError::Config(format!(
-                    "Rig `{}` has an interrupted token rotation pending (`.token.pending` present); {hint} \
-                     (or run `offrig rig destroy {} --yes --force` to tear it down)",
-                    req.rig_name, req.rig_name
+                    "Rig `{}` has an interrupted token rotation pending (`.token.pending` present); {hint}{suffix}",
+                    req.rig_name
                 )));
             }
             ManagedGatewayRecoveryState::PendingTokenRotation {
@@ -1320,9 +1327,7 @@ where
                 )));
             }
             ManagedGatewayRecoveryState::PendingTokenRotation { .. } => {
-                let hint = recovery
-                    .recovery_hint(&req.rig_name, "cloudflare")
-                    .unwrap_or_default();
+                let hint = wal.recovery_hint().unwrap_or_default();
                 return Err(OffrigError::Config(format!(
                     "Rig `{}` has an interrupted token rotation pending; {hint}",
                     req.rig_name
