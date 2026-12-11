@@ -533,40 +533,40 @@ fn secret_source_inline_table(src: &SecretSource) -> InlineTable {
     tbl
 }
 
-fn load_document_for_edit(config_path: &Path) -> Result<(DocumentMut, bool), OffrigError> {
-    match fs::metadata(config_path) {
+fn load_document_for_edit(target: &Path, display_path: &Path) -> Result<DocumentMut, OffrigError> {
+    match fs::metadata(target) {
         Ok(meta) => {
             if meta.is_dir() {
                 return Err(OffrigError::Config(format!(
                     "{}:1:1: expected a configuration file, found a directory",
-                    config_path.display()
+                    display_path.display()
                 )));
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((DocumentMut::new(), false));
+            return Ok(DocumentMut::new());
         }
         Err(err) => {
             return Err(OffrigError::Config(format!(
                 "failed inspecting configuration file `{}`: {err}",
-                config_path.display()
+                display_path.display()
             )));
         }
     }
 
-    let content = fs::read_to_string(config_path).map_err(|err| {
+    let content = fs::read_to_string(target).map_err(|err| {
         OffrigError::Config(format!(
             "failed reading configuration file `{}`: {err}",
-            config_path.display()
+            display_path.display()
         ))
     })?;
     let doc = content.parse::<DocumentMut>().map_err(|err| {
         OffrigError::Config(format!(
             "failed parsing configuration file `{}`: {err}",
-            config_path.display()
+            display_path.display()
         ))
     })?;
-    Ok((doc, true))
+    Ok(doc)
 }
 
 /// Resolve the write destination, preserving symlinks by writing alongside the
@@ -625,7 +625,7 @@ where
     }
 
     let _lock = acquire_config_lock(&target)?;
-    let (mut doc, _existed) = load_document_for_edit(config_path)?;
+    let mut doc = load_document_for_edit(&target, config_path)?;
     let outcome = edit(&mut doc)?;
 
     let rendered = doc.to_string();
@@ -946,11 +946,11 @@ cpu = 4 # inline comment
         };
         upsert_rig(&cfg_path, &ephemeral, false, false).unwrap();
 
-        const UPSERT_WORKERS: usize = 12;
-        let barrier = Arc::new(Barrier::new(UPSERT_WORKERS + 3));
-        let mut handles = Vec::with_capacity(UPSERT_WORKERS + 3);
+        const UPSERT_THREADS: usize = 12;
+        let barrier = Arc::new(Barrier::new(UPSERT_THREADS + 3));
+        let mut handles = Vec::with_capacity(UPSERT_THREADS + 3);
 
-        for i in 0..UPSERT_WORKERS {
+        for i in 0..UPSERT_THREADS {
             let path = cfg_path.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
@@ -1003,7 +1003,7 @@ cpu = 4 # inline comment
         let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
         let loaded = ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
 
-        for i in 0..UPSERT_WORKERS {
+        for i in 0..UPSERT_THREADS {
             let name = format!("rig-{i}");
             assert!(
                 loaded.resolve_rig(&name).is_ok(),
