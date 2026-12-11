@@ -648,10 +648,14 @@ pub async fn run_rig_lifecycle_with_deployer(
                 });
             }
             let out = if !outcome.rotated {
-                format!(
-                    "Discarded stale pending token on Cloudflare Gateway `{}` for Rig `{}` ({}): previous token remains active; no rotation occurred. Re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>` if you still want to rotate.\n",
-                    outcome.worker_name, outcome.rig, outcome.token_source, outcome.rig
-                )
+                if outcome.warnings.is_empty() {
+                    format!(
+                        "No token rotation occurred for Rig `{}` ({}); previous token remains active.\n",
+                        outcome.rig, outcome.token_source
+                    )
+                } else {
+                    format!("{}\n", outcome.warnings.join("\n"))
+                }
             } else {
                 let action = if outcome.recovered_pending {
                     "Recovered interrupted token rotation on"

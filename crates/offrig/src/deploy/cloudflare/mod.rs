@@ -1816,15 +1816,15 @@ where
                             });
                         }
                         PendingTokenResolution::DiscardStalePending => {
-                            // Remote never switched to `.pending`; scrub stale file and restore `Active`.
-                            // For an external-token Rig invoked without `--token-env`/`--token-file`
-                            // (e.g. following recovery guidance), finish recovery cleanly without
-                            // claiming a rotation occurred or converged.
+                            // Remote never switched to `.pending`; persist `Active` BEFORE
+                            // scrubbing `.token.pending` so a crash or I/O error between the two
+                            // still classifies as `PendingTokenRotation { has_pending_file: true }`
+                            // rather than `(RotatingToken, has_pending_file: false)`.
                             if !state.token_managed && req.token_source.is_none() {
-                                scrub_and_remove_file(&pending_path);
                                 state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
                                 state.updated_at = now_rfc3339();
                                 save_gateway_state(&req.state_dir, &state)?;
+                                scrub_and_remove_file(&pending_path);
                                 let token_source_desc = match &rig_cfg.provider {
                                     RigProviderConfig::Cloudflare { token, .. } => token.clone(),
                                     _ => None,
@@ -1837,10 +1837,12 @@ where
                                     .descriptor()
                                 });
                                 let msg = format!(
-                                    "discarded stale pending token for Rig `{}`; previous token remains active and no rotation occurred — re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>` to rotate",
-                                    req.rig_name, req.rig_name
+                                    "Discarded stale pending token on Cloudflare Gateway `{}` for Rig `{}` ({}): previous token remains active and no rotation occurred; re-run `offrig rig rotate-token {} --token-env <VAR> | --token-file <PATH>` to rotate.",
+                                    state.worker_name,
+                                    req.rig_name,
+                                    token_source_desc,
+                                    req.rig_name
                                 );
-                                let _ = sink.warning(msg.clone()).await;
                                 return Ok(RotateTokenOutcome {
                                     rig: req.rig_name.clone(),
                                     provider: "cloudflare".to_string(),
@@ -1854,13 +1856,13 @@ where
                                     warnings: vec![msg],
                                 });
                             }
-                            scrub_and_remove_file(&pending_path);
                             if state.lifecycle_phase == ManagedGatewayLifecyclePhase::RotatingToken
                             {
                                 state.lifecycle_phase = ManagedGatewayLifecyclePhase::Active;
                                 state.updated_at = now_rfc3339();
                                 save_gateway_state(&req.state_dir, &state)?;
                             }
+                            scrub_and_remove_file(&pending_path);
                         }
                         PendingTokenResolution::Ambiguous {
                             pending_summary,
