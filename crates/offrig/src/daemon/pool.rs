@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -278,6 +278,9 @@ pub struct PooledSlot {
     last_lease_warn: StdMutex<Option<Instant>>,
     idle_stop_done: Notify,
     lease_idle_done: Notify,
+    /// Set when a fresh slot replaced one evicted by a concurrent client idle stop, so the
+    /// first `get_or_connect` transparently restarts the stopped Sandbox before connecting.
+    needs_start_on_connect: AtomicBool,
     inner: Mutex<SlotInner>,
 }
 
@@ -289,6 +292,7 @@ impl PooledSlot {
         worktree_hash: String,
         tunnels: Arc<TunnelManager>,
         git_bridge: Arc<DaemonGitCredentialBridge>,
+        needs_start_on_connect: bool,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -307,6 +311,7 @@ impl PooledSlot {
             last_lease_warn: StdMutex::new(None),
             idle_stop_done: Notify::new(),
             lease_idle_done: Notify::new(),
+            needs_start_on_connect: AtomicBool::new(needs_start_on_connect),
             inner: Mutex::new(SlotInner {
                 session: SessionState::Disconnected,
                 lease: LeaseState::new(now),
@@ -473,6 +478,11 @@ impl PooledSlot {
         }
         // Evict any tunnels bound to a previous dead/closed session before connecting a fresh one.
         self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
+
+        if self.needs_start_on_connect.load(Ordering::Acquire) {
+            provider.start_sandbox(sandbox_id).await?;
+            self.needs_start_on_connect.store(false, Ordering::Release);
+        }
 
         let session =
             connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
@@ -1157,13 +1167,15 @@ impl DaemonPool {
             endpoint_fingerprint.to_string(),
             sandbox_id.to_string(),
         );
+        let mut waited_for_idle_stop = false;
         loop {
             let stopping = {
                 let mut guard = self.slots.lock().await;
+                let mut existing_stopping = None;
                 if let Some(existing) = guard.get(&key) {
                     let inner = existing.inner.lock().await;
                     if inner.idle_stop.is_stopping() {
-                        Some(Arc::clone(existing))
+                        existing_stopping = Some(Arc::clone(existing));
                     } else if !inner.session.is_shutting_down() {
                         let slot = Arc::clone(existing);
                         // Register the Run while still holding `slots` and `inner` so neither
@@ -1178,22 +1190,9 @@ impl DaemonPool {
                         };
                         drop(inner);
                         return (slot, run_guard);
-                    } else {
-                        drop(inner);
-                        let slot = Arc::new(PooledSlot::new(
-                            rig.to_string(),
-                            endpoint_fingerprint.to_string(),
-                            sandbox_id.to_string(),
-                            worktree_hash.to_string(),
-                            Arc::clone(&self.tunnels),
-                            Arc::clone(&self.git_bridge),
-                        ));
-                        guard.insert(key.clone(), Arc::clone(&slot));
-                        let run_guard =
-                            register_run.then(|| self.begin_run(Some(Arc::clone(&slot))));
-                        return (slot, run_guard);
                     }
-                } else {
+                }
+                if existing_stopping.is_none() {
                     let slot = Arc::new(PooledSlot::new(
                         rig.to_string(),
                         endpoint_fingerprint.to_string(),
@@ -1201,13 +1200,16 @@ impl DaemonPool {
                         worktree_hash.to_string(),
                         Arc::clone(&self.tunnels),
                         Arc::clone(&self.git_bridge),
+                        waited_for_idle_stop,
                     ));
                     guard.insert(key.clone(), Arc::clone(&slot));
                     let run_guard = register_run.then(|| self.begin_run(Some(Arc::clone(&slot))));
                     return (slot, run_guard);
                 }
+                existing_stopping
             };
             if let Some(slot) = stopping {
+                waited_for_idle_stop = true;
                 slot.wait_idle_stop_if_in_flight().await;
             }
         }
@@ -2693,7 +2695,8 @@ mod tests {
             "Run arriving during a successful idle stop must obtain a fresh slot"
         );
         assert_eq!(fresh_slot.active_runs(), 1);
-        provider.start_sandbox(&sb_id).await.unwrap();
+        // `get_or_connect` must transparently restart the stopped Sandbox without requiring
+        // the caller to invoke `start_sandbox` manually.
         let (_sess2, reused2) = fresh_slot
             .get_or_connect(provider.as_ref(), &sb_id)
             .await
