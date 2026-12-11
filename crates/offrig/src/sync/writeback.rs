@@ -234,20 +234,21 @@ pub async fn run_writeback(
         }
     }
 
-    // Track paths scheduled for deletion so a file->dir replacement in the same plan
-    // isn't falsely treated as a file-ancestor conflict.
-    let planned_deletes: std::collections::HashSet<String> = filtered
-        .iter()
-        .filter(|c| matches!(c.kind, WritebackChangeKind::Delete))
-        .map(|c| c.path.clone())
-        .collect();
-
     // Evaluate conflict guard & AlreadyConverged for each change.
+    // Evaluate `Delete` changes first so `approved_deletes` only contains deletes that
+    // will actually run in Phase A — a skipped `Delete("a")` under `KeepLocal` must not
+    // allow `UpsertFile("a/x")` to overwrite local file `a`.
     let mut to_apply: Vec<WritebackChange> = Vec::new();
     let mut converged_commits: Vec<WritebackCommitEntry> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
+    let mut approved_deletes: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for change in filtered {
+    let (delete_changes, non_delete_changes): (Vec<WritebackChange>, Vec<WritebackChange>) =
+        filtered
+            .into_iter()
+            .partition(|c| matches!(c.kind, WritebackChangeKind::Delete));
+
+    for change in delete_changes.into_iter().chain(non_delete_changes) {
         let local = local_snapshots
             .get(&change.path)
             .expect("local state inspected");
@@ -265,6 +266,9 @@ pub async fn run_writeback(
 
         // 2. Non-synced `--pull` paths overwrite directly without conflict gating.
         if !change.in_synced_scope {
+            if matches!(change.kind, WritebackChangeKind::Delete) {
+                approved_deletes.insert(change.path.clone());
+            }
             to_apply.push(change);
             continue;
         }
@@ -277,18 +281,26 @@ pub async fn run_writeback(
         let synced_s = change.synced_base.as_ref();
 
         let has_dir_collision =
-            has_local_file_dir_collision(worktree_root, &change, local, &planned_deletes);
+            has_local_file_dir_collision(worktree_root, &change, local, &approved_deletes);
         let clean_against_b =
             local_matches_expected(worktree_root, &change.path, local, baseline_b)?;
         let clean_against_s = local_matches_expected(worktree_root, &change.path, local, synced_s)?;
 
         if !has_dir_collision && clean_against_b && clean_against_s {
+            if matches!(change.kind, WritebackChangeKind::Delete) {
+                approved_deletes.insert(change.path.clone());
+            }
             to_apply.push(change);
         } else {
             match opts.conflict_policy {
                 SyncConflictPolicy::Fail => conflicts.push(change.path),
                 SyncConflictPolicy::KeepLocal => conflicts.push(change.path),
-                SyncConflictPolicy::Overwrite => to_apply.push(change),
+                SyncConflictPolicy::Overwrite => {
+                    if matches!(change.kind, WritebackChangeKind::Delete) {
+                        approved_deletes.insert(change.path.clone());
+                    }
+                    to_apply.push(change);
+                }
             }
         }
     }
@@ -454,16 +466,53 @@ enum LocalState {
 }
 
 fn inspect_local_state(worktree_root: &Path, rel_path: &str) -> Result<LocalState, OffrigError> {
-    let full = worktree_root.join(rel_path);
-    match fs::symlink_metadata(&full) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LocalState::Missing),
+    let mut cur = worktree_root.to_path_buf();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return Err(OffrigError::Sync(format!(
+                        "refusing to traverse local symlink ancestor in `{rel_path}`"
+                    )));
+                }
+                if !ft.is_dir() {
+                    return Ok(LocalState::Missing);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(LocalState::Missing);
+            }
+            Err(err) => return Err(OffrigError::Io(err)),
+        }
+    }
+
+    if let Some(last) = parts.last() {
+        cur.push(last);
+    }
+    match fs::symlink_metadata(&cur) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(LocalState::Missing)
+        }
         Err(err) => Err(OffrigError::Io(err)),
         Ok(meta) => {
             let ft = meta.file_type();
             if ft.is_dir() {
                 Ok(LocalState::Directory)
             } else if ft.is_symlink() {
-                let target = fs::read_link(&full)?
+                let target = fs::read_link(&cur)?
                     .to_str()
                     .map(str::to_owned)
                     .unwrap_or_default();
@@ -550,7 +599,7 @@ fn has_local_file_dir_collision(
     worktree_root: &Path,
     change: &WritebackChange,
     local: &LocalState,
-    planned_deletes: &std::collections::HashSet<String>,
+    approved_deletes: &std::collections::HashSet<String>,
 ) -> bool {
     // Target itself is a local directory when writing a file or symlink.
     if matches!(
@@ -573,7 +622,7 @@ fn has_local_file_dir_collision(
                 cur_rel.push('/');
             }
             cur_rel.push_str(seg);
-            if planned_deletes.contains(cur_rel.as_str()) {
+            if approved_deletes.contains(cur_rel.as_str()) {
                 continue;
             }
             if let Ok(meta) = fs::symlink_metadata(worktree_root.join(&cur_rel))
@@ -812,16 +861,38 @@ fn apply_staged_changes_atomically(
     let run_inner =
         |mut hook: Option<&mut WritebackIndexHook<'_>>| -> Result<LocalCommitResult, OffrigError> {
             // 1. Pre-commit TOCTOU re-stat check before mutating any live file!
+            // Check `Delete` changes first so `active_deletes` reflects only deletes that
+            // will actually execute in Phase A, catching concurrent local file/dir collisions.
             let mut toctou_conflicts = Vec::new();
             let mut active_changes: Vec<&WritebackChange> = Vec::with_capacity(changes.len());
-            for change in changes {
+            let mut active_deletes: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            for change in changes
+                .iter()
+                .filter(|c| matches!(c.kind, WritebackChangeKind::Delete))
+                .chain(
+                    changes
+                        .iter()
+                        .filter(|c| !matches!(c.kind, WritebackChangeKind::Delete)),
+                )
+            {
                 if change.in_synced_scope && policy != SyncConflictPolicy::Overwrite {
                     let now_state = inspect_local_state(worktree_root, &change.path)?;
                     let prev = precheck.get(&change.path).expect("precheck entry exists");
-                    if !local_state_unchanged(prev, &now_state) {
+                    let has_dir_collision = has_local_file_dir_collision(
+                        worktree_root,
+                        change,
+                        &now_state,
+                        &active_deletes,
+                    );
+                    if !local_state_unchanged(prev, &now_state) || has_dir_collision {
                         toctou_conflicts.push(change.path.clone());
                         continue;
                     }
+                }
+                if matches!(change.kind, WritebackChangeKind::Delete) {
+                    active_deletes.insert(change.path.clone());
                 }
                 active_changes.push(change);
             }
@@ -868,7 +939,8 @@ fn apply_staged_changes_atomically(
                 let staged = staged_files.get(&change.path).ok_or_else(|| {
                     OffrigError::Sync(format!("missing staged blob `{}`", change.path))
                 })?;
-                let dest = ensure_local_parent_dirs(worktree_root, &change.path)?;
+                let dest =
+                    ensure_local_parent_dirs(worktree_root, &change.path, hook.as_deref_mut())?;
                 if let Ok(meta) = fs::symlink_metadata(&dest)
                     && meta.file_type().is_dir()
                 {
@@ -904,7 +976,8 @@ fn apply_staged_changes_atomically(
                 let WritebackChangeKind::UpsertSymlink { ref target } = change.kind else {
                     continue;
                 };
-                let dest = ensure_local_parent_dirs(worktree_root, &change.path)?;
+                let dest =
+                    ensure_local_parent_dirs(worktree_root, &change.path, hook.as_deref_mut())?;
                 if let Ok(meta) = fs::symlink_metadata(&dest)
                     && meta.file_type().is_dir()
                 {
@@ -991,11 +1064,20 @@ fn local_state_unchanged(prev: &LocalState, now: &LocalState) -> bool {
     }
 }
 
-fn ensure_local_parent_dirs(worktree_root: &Path, rel_path: &str) -> Result<PathBuf, OffrigError> {
+fn ensure_local_parent_dirs(
+    worktree_root: &Path,
+    rel_path: &str,
+    mut hook: Option<&mut WritebackIndexHook<'_>>,
+) -> Result<PathBuf, OffrigError> {
     let mut cur = worktree_root.to_path_buf();
+    let mut cur_rel = String::new();
     let parts: Vec<&str> = rel_path.split('/').collect();
     for seg in &parts[..parts.len().saturating_sub(1)] {
         cur.push(seg);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -1005,6 +1087,9 @@ fn ensure_local_parent_dirs(worktree_root: &Path, rel_path: &str) -> Result<Path
                 }
                 if !meta.file_type().is_dir() {
                     fs::remove_file(&cur)?;
+                    if let Some(h) = hook.as_deref_mut() {
+                        h.record_deleted(&cur_rel, true);
+                    }
                     fs::create_dir(&cur)?;
                 }
             }
@@ -1049,4 +1134,471 @@ fn hash_file(path: &Path) -> Result<[u8; 32], OffrigError> {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    use offrig_protocol::{
+        ClientHello, ErrorCode, ErrorFrame, PROTOCOL_VERSION, ProtocolLimits, RunResponder,
+        RunStart, RunStdinReader, ServerHello, SyncBlobAck, SyncBlobReader, SyncBlobResponder,
+        WorkerHandler, WorkerServer, WritebackCommitResponse, WritebackPlanResponse,
+    };
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempWorktree {
+        path: PathBuf,
+    }
+
+    impl TempWorktree {
+        fn new(label: &str) -> Self {
+            let id = TEST_DIR_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "offrig-wb-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp worktree");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempWorktree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct FakeWritebackWorker {
+        changes: Vec<WritebackChange>,
+        blobs: HashMap<String, (u32, Vec<u8>)>,
+    }
+
+    impl WorkerHandler for FakeWritebackWorker {
+        fn server_hello(&self) -> ServerHello {
+            ServerHello {
+                protocol_version: PROTOCOL_VERSION,
+                worker_version: "test".to_string(),
+                arch: "test".to_string(),
+                pid: 1,
+                manifest_digest: None,
+                started_marker_ns: 0,
+                applied_lock_hash: None,
+                git_manifest_digest: None,
+            }
+        }
+
+        fn supports_sync_blob(&self) -> bool {
+            true
+        }
+
+        fn handle_run(
+            &self,
+            _start: RunStart,
+            _stdin: RunStdinReader,
+            _responder: RunResponder,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+
+        fn handle_writeback_plan(
+            &self,
+            _req: WritebackPlanRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<WritebackPlanResponse, ErrorFrame>> + Send + '_>>
+        {
+            let changes = self.changes.clone();
+            Box::pin(async move { Ok(WritebackPlanResponse { changes }) })
+        }
+
+        fn handle_sync_blob(
+            &self,
+            start: SyncBlobStart,
+            _reader: SyncBlobReader,
+            mut responder: SyncBlobResponder,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let blobs = self.blobs.clone();
+            Box::pin(async move {
+                let mut encoder = match zstd::stream::write::Encoder::new(Vec::new(), 1) {
+                    Ok(enc) => enc,
+                    Err(err) => {
+                        let _ = responder
+                            .fail(ErrorFrame::new(ErrorCode::Internal, err.to_string()))
+                            .await;
+                        return;
+                    }
+                };
+                for path in &start.pull_paths {
+                    let Some((mode, bytes)) = blobs.get(path) else {
+                        let _ = responder
+                            .fail(ErrorFrame::new(
+                                ErrorCode::Internal,
+                                format!("missing test blob `{path}`"),
+                            ))
+                            .await;
+                        return;
+                    };
+                    let header = BlobFileHeader {
+                        path: path.clone(),
+                        mode: *mode,
+                        uncompressed_len: bytes.len() as u64,
+                        blake3: *blake3::hash(bytes).as_bytes(),
+                    };
+                    let header_bytes = rmp_serde::to_vec_named(&header).expect("encode header");
+                    encoder
+                        .write_all(&(header_bytes.len() as u32).to_be_bytes())
+                        .expect("write header len");
+                    encoder.write_all(&header_bytes).expect("write header");
+                    encoder.write_all(bytes).expect("write blob");
+                }
+                encoder.write_all(&0u32.to_be_bytes()).expect("write eof");
+                let compressed = encoder.finish().expect("finish zstd");
+                let _ = responder.send_pull_data(&compressed).await;
+                let _ = responder
+                    .finish(SyncBlobAck {
+                        files_written: start.pull_paths.len() as u64,
+                        files_deleted: 0,
+                        chmodded: 0,
+                        symlinks_updated: 0,
+                        manifest_digest: [0u8; 32],
+                    })
+                    .await;
+            })
+        }
+
+        fn handle_writeback_commit(
+            &self,
+            _req: WritebackCommitRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<WritebackCommitResponse, ErrorFrame>> + Send + '_>>
+        {
+            Box::pin(async move {
+                Ok(WritebackCommitResponse {
+                    manifest_digest: Some([1u8; 32]),
+                })
+            })
+        }
+    }
+
+    async fn connect_fake_worker(
+        changes: Vec<WritebackChange>,
+        blobs: HashMap<String, (u32, Vec<u8>)>,
+    ) -> (WorkerSession, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let handler = Arc::new(FakeWritebackWorker { changes, blobs });
+        let server_task = tokio::spawn(async move {
+            let _ = WorkerServer::serve(server_io, handler, ProtocolLimits::default()).await;
+        });
+        let session = WorkerSession::connect(
+            client_io,
+            ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "test".to_string(),
+            },
+            ProtocolLimits::default(),
+        )
+        .await
+        .expect("connect fake worker");
+        (session, server_task)
+    }
+
+    fn writeback_opts(policy: SyncConflictPolicy) -> WritebackOptions {
+        WritebackOptions {
+            ro: false,
+            pull_globs: Vec::new(),
+            conflict_policy: policy,
+            remote_only: Vec::new(),
+            sync_include: Vec::new(),
+            remote_exit_code: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn writeback_clean_file_to_dir_replacement_succeeds() {
+        let wt = TempWorktree::new("file-to-dir-clean");
+        let old_bytes = b"old-file-content".to_vec();
+        fs::write(wt.path().join("a"), &old_bytes).expect("write local file a");
+        let old_base = SyncEntryKind::File {
+            mode: 0o644,
+            size: old_bytes.len() as u64,
+            blake3: *blake3::hash(&old_bytes).as_bytes(),
+        };
+
+        let new_bytes = b"new-nested-content".to_vec();
+        let changes = vec![
+            WritebackChange {
+                path: "a".to_string(),
+                kind: WritebackChangeKind::Delete,
+                in_synced_scope: true,
+                synced_base: Some(old_base.clone()),
+            },
+            WritebackChange {
+                path: "a/x".to_string(),
+                kind: WritebackChangeKind::UpsertFile {
+                    mode: 0o644,
+                    size: new_bytes.len() as u64,
+                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
+                },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+        ];
+        let mut blobs = HashMap::new();
+        blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
+
+        let mut pre_run = BTreeMap::new();
+        pre_run.insert("a".to_string(), old_base);
+
+        let (session, server) = connect_fake_worker(changes, blobs).await;
+        let outcome = run_writeback(
+            &session,
+            wt.path(),
+            &writeback_opts(SyncConflictPolicy::Fail),
+            Some(&pre_run),
+            None,
+        )
+        .await
+        .expect("clean file->dir replacement must not fail with ENOTDIR");
+
+        match outcome {
+            WritebackOutcome::Completed { stats, .. } => {
+                assert_eq!(stats.files_deleted, 1);
+                assert_eq!(stats.files_written, 1);
+                assert!(stats.conflicts.is_empty());
+            }
+            WritebackOutcome::Conflict { error, .. } => {
+                panic!("unexpected conflict on clean file->dir replacement: {error}");
+            }
+        }
+        assert!(wt.path().join("a").is_dir());
+        assert_eq!(fs::read(wt.path().join("a/x")).unwrap(), new_bytes);
+
+        drop(session);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn writeback_untracked_local_file_vs_remote_nested_file_conflicts_cleanly() {
+        let new_bytes = b"remote-nested".to_vec();
+        let make_plan = || {
+            let changes = vec![WritebackChange {
+                path: "a/x".to_string(),
+                kind: WritebackChangeKind::UpsertFile {
+                    mode: 0o644,
+                    size: new_bytes.len() as u64,
+                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
+                },
+                in_synced_scope: true,
+                synced_base: None,
+            }];
+            let mut blobs = HashMap::new();
+            blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
+            (changes, blobs)
+        };
+
+        // 1. Fail: must return WritebackOutcome::Conflict (not ENOTDIR I/O error) and preserve `a`.
+        {
+            let wt = TempWorktree::new("file-dir-conflict-fail");
+            fs::write(wt.path().join("a"), b"untracked-local").expect("write local a");
+            let (changes, blobs) = make_plan();
+            let (session, server) = connect_fake_worker(changes, blobs).await;
+            let outcome = run_writeback(
+                &session,
+                wt.path(),
+                &writeback_opts(SyncConflictPolicy::Fail),
+                Some(&BTreeMap::new()),
+                None,
+            )
+            .await
+            .expect("Fail policy must return Ok(Conflict), not Io(ENOTDIR)");
+
+            match outcome {
+                WritebackOutcome::Conflict { stats, .. } => {
+                    assert_eq!(stats.conflicts, vec!["a/x"]);
+                    assert_eq!(stats.files_written, 0);
+                }
+                WritebackOutcome::Completed { .. } => {
+                    panic!("expected Conflict under Fail policy");
+                }
+            }
+            assert_eq!(fs::read(wt.path().join("a")).unwrap(), b"untracked-local");
+            drop(session);
+            let _ = server.await;
+        }
+
+        // 2. KeepLocal: must preserve local `a` and report `a/x` as a conflict.
+        {
+            let wt = TempWorktree::new("file-dir-conflict-keep");
+            fs::write(wt.path().join("a"), b"untracked-local").expect("write local a");
+            let (changes, blobs) = make_plan();
+            let (session, server) = connect_fake_worker(changes, blobs).await;
+            let outcome = run_writeback(
+                &session,
+                wt.path(),
+                &writeback_opts(SyncConflictPolicy::KeepLocal),
+                Some(&BTreeMap::new()),
+                None,
+            )
+            .await
+            .expect("KeepLocal must not fail with ENOTDIR");
+
+            match outcome {
+                WritebackOutcome::Completed { stats, .. } => {
+                    assert_eq!(stats.conflicts, vec!["a/x"]);
+                    assert_eq!(stats.files_written, 0);
+                }
+                WritebackOutcome::Conflict { error, .. } => {
+                    panic!("KeepLocal should complete with skipped conflict: {error}");
+                }
+            }
+            assert_eq!(fs::read(wt.path().join("a")).unwrap(), b"untracked-local");
+            drop(session);
+            let _ = server.await;
+        }
+
+        // 3. Overwrite: must replace local file `a` with dir `a/` and write `a/x`, and evict
+        // stale file `a` from `WatchedWorktreeIndex` so its cached manifest stays consistent.
+        {
+            let wt = TempWorktree::new("file-dir-conflict-overwrite");
+            fs::write(wt.path().join("a"), b"untracked-local").expect("write local a");
+            let watched = WatchedWorktreeIndex::new(
+                wt.path().to_path_buf(),
+                "test-file-dir-overwrite".to_string(),
+                None,
+            );
+            let (before_manifest, _) = watched
+                .flush_and_manifest(&[], &[])
+                .expect("initial watched index scan");
+            assert!(before_manifest.entries.iter().any(|e| e.path == "a"));
+
+            let (changes, blobs) = make_plan();
+            let (session, server) = connect_fake_worker(changes, blobs).await;
+            let outcome = run_writeback(
+                &session,
+                wt.path(),
+                &writeback_opts(SyncConflictPolicy::Overwrite),
+                Some(&BTreeMap::new()),
+                Some(&watched),
+            )
+            .await
+            .expect("Overwrite must not fail with ENOTDIR");
+
+            match outcome {
+                WritebackOutcome::Completed { stats, .. } => {
+                    assert_eq!(stats.files_written, 1);
+                    assert!(stats.conflicts.is_empty());
+                }
+                WritebackOutcome::Conflict { error, .. } => {
+                    panic!("Overwrite should not conflict: {error}");
+                }
+            }
+            assert!(wt.path().join("a").is_dir());
+            assert_eq!(fs::read(wt.path().join("a/x")).unwrap(), new_bytes);
+            let (after_manifest, _) = watched
+                .flush_and_manifest(&[], &[])
+                .expect("post-writeback watched manifest");
+            assert!(
+                !after_manifest.entries.iter().any(|e| e.path == "a"),
+                "stale file `a` must be evicted from WatchedWorktreeIndex"
+            );
+            assert!(after_manifest.entries.iter().any(|e| e.path == "a/x"));
+            drop(session);
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn writeback_keep_local_preserves_modified_file_on_remote_file_to_dir_replacement() {
+        let wt = TempWorktree::new("file-to-dir-keep-local-modified");
+        let old_bytes = b"synced-v1".to_vec();
+        let local_modified = b"locally-edited-v2".to_vec();
+        fs::write(wt.path().join("a"), &local_modified).expect("write locally modified a");
+        let old_base = SyncEntryKind::File {
+            mode: 0o644,
+            size: old_bytes.len() as u64,
+            blake3: *blake3::hash(&old_bytes).as_bytes(),
+        };
+
+        let new_bytes = b"remote-replacement".to_vec();
+        let changes = vec![
+            WritebackChange {
+                path: "a".to_string(),
+                kind: WritebackChangeKind::Delete,
+                in_synced_scope: true,
+                synced_base: Some(old_base.clone()),
+            },
+            WritebackChange {
+                path: "a/x".to_string(),
+                kind: WritebackChangeKind::UpsertFile {
+                    mode: 0o644,
+                    size: new_bytes.len() as u64,
+                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
+                },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+        ];
+        let mut blobs = HashMap::new();
+        blobs.insert("a/x".to_string(), (0o644, new_bytes));
+
+        let mut pre_run = BTreeMap::new();
+        pre_run.insert("a".to_string(), old_base);
+
+        let (session, server) = connect_fake_worker(changes, blobs).await;
+        let outcome = run_writeback(
+            &session,
+            wt.path(),
+            &writeback_opts(SyncConflictPolicy::KeepLocal),
+            Some(&pre_run),
+            None,
+        )
+        .await
+        .expect("KeepLocal must not fail with ENOTDIR");
+
+        match outcome {
+            WritebackOutcome::Completed { stats, .. } => {
+                assert_eq!(stats.files_written, 0);
+                assert_eq!(stats.files_deleted, 0);
+                assert_eq!(stats.conflicts, vec!["a", "a/x"]);
+            }
+            WritebackOutcome::Conflict { error, .. } => {
+                panic!("KeepLocal should complete without aborting: {error}");
+            }
+        }
+        assert!(wt.path().join("a").is_file());
+        assert_eq!(fs::read(wt.path().join("a")).unwrap(), local_modified);
+
+        drop(session);
+        let _ = server.await;
+    }
+
+    #[test]
+    fn inspect_local_state_refuses_symlink_ancestors_without_following() {
+        let wt = TempWorktree::new("symlink-ancestor");
+        let outside = TempWorktree::new("symlink-outside");
+        fs::write(outside.path().join("secret"), b"nope").expect("write outside file");
+
+        symlink(outside.path(), wt.path().join("escape")).expect("create dir symlink");
+        let err = inspect_local_state(wt.path(), "escape/secret")
+            .expect_err("must refuse symlink ancestor pointing to dir");
+        assert!(
+            matches!(err, OffrigError::Sync(_)),
+            "expected OffrigError::Sync, got {err:?}"
+        );
+
+        symlink("loop", wt.path().join("loop")).expect("create cyclic symlink");
+        let err = inspect_local_state(wt.path(), "loop/x")
+            .expect_err("must refuse cyclic symlink ancestor");
+        assert!(
+            matches!(err, OffrigError::Sync(_)),
+            "expected OffrigError::Sync, got {err:?}"
+        );
+    }
 }
