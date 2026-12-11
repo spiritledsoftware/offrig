@@ -188,10 +188,24 @@ impl WorktreeHashCache {
         self.dirty = true;
     }
 
-    pub fn remove(&mut self, rel_path: &str) {
+    pub fn remove(&mut self, rel_path: &str) -> bool {
         if self.entries.remove(rel_path).is_some() {
             self.dirty = true;
+            true
+        } else {
+            false
         }
+    }
+
+    pub fn remove_descendants(&mut self, rel_path: &str) -> bool {
+        let prefix = format!("{rel_path}/");
+        let before = self.entries.len();
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
+        let removed = self.entries.len() != before;
+        if removed {
+            self.dirty = true;
+        }
+        removed
     }
 
     pub fn retain_paths(&mut self, valid: &BTreeSet<String>) {
@@ -1074,6 +1088,12 @@ impl<'a> WritebackIndexHook<'a> {
                 Instant::now() + WRITEBACK_SUPPRESSION_TTL,
             ),
         );
+        if self.state.prune_descendants(rel_path) {
+            self.mutated = true;
+        }
+        if self.state.prune_ancestors(rel_path) {
+            self.mutated = true;
+        }
         if in_synced_scope {
             self.state
                 .hash_cache
@@ -1098,6 +1118,12 @@ impl<'a> WritebackIndexHook<'a> {
                 Instant::now() + WRITEBACK_SUPPRESSION_TTL,
             ),
         );
+        if self.state.prune_descendants(rel_path) {
+            self.mutated = true;
+        }
+        if self.state.prune_ancestors(rel_path) {
+            self.mutated = true;
+        }
         if in_synced_scope {
             self.state
                 .hash_cache
@@ -1120,6 +1146,9 @@ impl<'a> WritebackIndexHook<'a> {
                 Instant::now() + WRITEBACK_SUPPRESSION_TTL,
             ),
         );
+        if self.state.prune_descendants(rel_path) {
+            self.mutated = true;
+        }
         if in_synced_scope {
             self.state.hash_cache.remove(rel_path);
             self.state.entries.remove(rel_path);
@@ -1129,6 +1158,30 @@ impl<'a> WritebackIndexHook<'a> {
 }
 
 impl WatchedState {
+    fn prune_descendants(&mut self, rel_path: &str) -> bool {
+        let prefix = format!("{rel_path}/");
+        let entries_before = self.entries.len();
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
+        let removed_entries = self.entries.len() != entries_before;
+        let removed_cache = self.hash_cache.remove_descendants(rel_path);
+        removed_entries || removed_cache
+    }
+
+    fn prune_ancestors(&mut self, rel_path: &str) -> bool {
+        let mut removed = false;
+        let mut cur = rel_path;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if self.entries.remove(parent).is_some() {
+                removed = true;
+            }
+            if self.hash_cache.remove(parent) {
+                removed = true;
+            }
+            cur = parent;
+        }
+        removed
+    }
+
     fn reconcile_config_and_mode(&mut self, key: SyncConfigKey) {
         // Reconfiguring sync rules resets mode state cleanly: drop any prior watcher
         // handle, event channel, watched_dirs, cached manifest, and degraded state before
@@ -1513,11 +1566,18 @@ impl WatchedState {
                 self.hash_cache.remove(&rel_posix);
                 continue;
             };
-            if fs::symlink_metadata(&abs).is_err() {
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
                 self.entries.remove(&rel_posix);
                 self.hash_cache.remove(&rel_posix);
+                self.prune_descendants(&rel_posix);
                 continue;
+            };
+            if meta.file_type().is_dir() {
+                self.mode.mark_rescan_pending();
+                return Ok(());
             }
+            self.prune_descendants(&rel_posix);
+            self.prune_ancestors(&rel_posix);
             let cls = ro_rules.classify(&rel_posix, false);
             let included_by_config = inc_rules.matches_file(&rel_posix);
             let included_by_git =
@@ -2106,5 +2166,141 @@ mod tests {
             Arc::ptr_eq(&m6, &m7),
             "writeback suppression recorded in DegradedPolling must still suppress echo after recovery"
         );
+    }
+
+    #[test]
+    fn dir_to_file_and_symlink_replacements_prune_stale_descendants_without_affecting_siblings() {
+        let tmp = TestTempDir::new("dir-to-file-prune");
+        let cache_dir = TestTempDir::new("dir-to-file-prune-cache");
+        let cache_path = cache_dir.path().join("wt-prune.bin");
+
+        for (dir, file) in [
+            ("a", "a/x.txt"),
+            ("ab", "ab/y.txt"),
+            ("b", "b/x.txt"),
+            ("c", "c/x.txt"),
+            ("d", "d/x.txt"),
+            ("de", "de/y.txt"),
+            ("e", "e/x.txt"),
+        ] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            fs::write(tmp.path().join(file), b"initial").unwrap();
+        }
+        fs::write(tmp.path().join("f"), b"file-before-dir").unwrap();
+        fs::write(tmp.path().join("target.txt"), b"symlink-target").unwrap();
+
+        let remote_only = vec!["c".to_string()];
+        let sync_include = vec!["c/x.txt".to_string()];
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            tmp.path().to_path_buf(),
+            "wt-prune".to_string(),
+            Some(cache_path.clone()),
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+
+        let (m0, w0) = idx.flush_and_manifest(&remote_only, &sync_include).unwrap();
+        assert!(w0.is_empty());
+        let initial_paths: Vec<&str> = m0.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(initial_paths.contains(&"a/x.txt"));
+        assert!(initial_paths.contains(&"ab/y.txt"));
+        assert!(initial_paths.contains(&"b/x.txt"));
+        assert!(initial_paths.contains(&"c/x.txt"));
+        assert!(initial_paths.contains(&"d/x.txt"));
+        assert!(initial_paths.contains(&"de/y.txt"));
+        assert!(initial_paths.contains(&"e/x.txt"));
+        assert!(initial_paths.contains(&"f"));
+
+        // 1. Writeback path: dir -> file (synced), dir -> symlink (synced),
+        //    and dir -> file (non-synced: `in_synced_scope == false`).
+        let path_a = tmp.path().join("a");
+        fs::remove_dir_all(&path_a).unwrap();
+        fs::write(&path_a, b"file-a").unwrap();
+        let stat_a = FileStatTuple::from_metadata(&fs::symlink_metadata(&path_a).unwrap());
+        let hash_a = *blake3::hash(b"file-a").as_bytes();
+
+        let path_b = tmp.path().join("b");
+        fs::remove_dir_all(&path_b).unwrap();
+        std::os::unix::fs::symlink("target.txt", &path_b).unwrap();
+
+        let path_c = tmp.path().join("c");
+        fs::remove_dir_all(&path_c).unwrap();
+        fs::write(&path_c, b"ignored-file-c").unwrap();
+        let stat_c = FileStatTuple::from_metadata(&fs::symlink_metadata(&path_c).unwrap());
+        let hash_c = *blake3::hash(b"ignored-file-c").as_bytes();
+
+        idx.with_writeback_lock(|hook| {
+            hook.record_file_written("a", stat_a, hash_a, true);
+            hook.record_symlink_written("b", "target.txt", true);
+            hook.record_file_written("c", stat_c, hash_c, false);
+        });
+
+        let (m1, w1) = idx.flush_and_manifest(&remote_only, &sync_include).unwrap();
+        assert!(w1.is_empty());
+        let wb_paths: Vec<&str> = m1.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(wb_paths.contains(&"a"));
+        assert!(!wb_paths.contains(&"a/x.txt"));
+        assert!(wb_paths.contains(&"ab/y.txt"));
+        assert!(wb_paths.contains(&"b"));
+        assert!(!wb_paths.contains(&"b/x.txt"));
+        assert!(!wb_paths.contains(&"c"));
+        assert!(!wb_paths.contains(&"c/x.txt"));
+
+        let persisted_wb = WorktreeHashCache::load(&cache_path);
+        assert!(persisted_wb.entries.contains_key("a"));
+        assert!(!persisted_wb.entries.contains_key("a/x.txt"));
+        assert!(persisted_wb.entries.contains_key("ab/y.txt"));
+        assert!(persisted_wb.entries.contains_key("b"));
+        assert!(!persisted_wb.entries.contains_key("b/x.txt"));
+        assert!(!persisted_wb.entries.contains_key("c/x.txt"));
+
+        // 2. Watcher event path: dir -> file (`d`), dir -> symlink (`e`),
+        //    and reverse file -> dir (`f` -> `f/x.txt` with event only on `f/x.txt`).
+        let path_d = tmp.path().join("d");
+        fs::remove_dir_all(&path_d).unwrap();
+        fs::write(&path_d, b"file-d").unwrap();
+
+        let path_e = tmp.path().join("e");
+        fs::remove_dir_all(&path_e).unwrap();
+        std::os::unix::fs::symlink("target.txt", &path_e).unwrap();
+
+        let path_f = tmp.path().join("f");
+        fs::remove_file(&path_f).unwrap();
+        fs::create_dir(&path_f).unwrap();
+        let path_fx = path_f.join("x.txt");
+        fs::write(&path_fx, b"nested-f").unwrap();
+
+        controls.lock().unwrap()[0]
+            .send(Ok(Event::new(EventKind::Any)
+                .add_path(path_d)
+                .add_path(path_e)
+                .add_path(path_fx)))
+            .unwrap();
+
+        let (m2, w2) = idx.flush_and_manifest(&remote_only, &sync_include).unwrap();
+        assert!(w2.is_empty());
+
+        let mut fresh_cache = WorktreeHashCache::default();
+        let mut fresh_git = GitTrackedCache::default();
+        let fresh = scan_worktree_with_cache(
+            tmp.path(),
+            &remote_only,
+            &sync_include,
+            &mut fresh_cache,
+            &mut fresh_git,
+        )
+        .unwrap();
+
+        assert_eq!(m2.entries, fresh.entries);
+        assert_eq!(m2.digest, fresh.digest);
+
+        let persisted_final = WorktreeHashCache::load(&cache_path);
+        assert!(!persisted_final.entries.contains_key("d/x.txt"));
+        assert!(persisted_final.entries.contains_key("de/y.txt"));
+        assert!(!persisted_final.entries.contains_key("e/x.txt"));
+        assert!(!persisted_final.entries.contains_key("f"));
+        assert!(persisted_final.entries.contains_key("f/x.txt"));
     }
 }
