@@ -40,10 +40,9 @@ use crate::deploy::{
     ManagedGatewayLifecyclePhase, ManagedGatewayRecoveryState, ManagedGatewayState,
     ManagedGatewayWalSnapshot, PartialDeployReason, RotateTokenOutcome, RotateTokenRequest,
     StdioPrompt, UpgradeOutcome, UpgradeRequest, atomic_rename_with_fsync, expand_user_token_path,
-    generate_gateway_token, inspect_gateway_wal, managed_credential_path, now_rfc3339,
-    pending_credential_path, reap_stale_staging_dirs, remove_gateway_state, save_gateway_state,
-    scrub_and_remove_file, write_private_file_atomically,
-    write_private_file_atomically_for_user_path,
+    generate_gateway_token, inspect_gateway_wal, now_rfc3339, pending_credential_path,
+    reap_stale_staging_dirs, remove_gateway_state, save_gateway_state, scrub_and_remove_file,
+    write_private_file_atomically, write_private_file_atomically_for_user_path,
 };
 use crate::error::OffrigError;
 use crate::progress::{
@@ -1045,7 +1044,7 @@ where
         let mut wrote_pending_token = false;
         let mut managed_token_path_str: Option<String> = None;
         let pending_path = pending_credential_path(&req.state_dir, &req.rig_name);
-        let live_cred_path = managed_credential_path(&req.state_dir, &req.rig_name);
+        let live_cred_path = wal.live_token_path.clone();
 
         let (gateway_token, token_source) = match &req.token_source {
             Some(SecretSource::Env { var }) => {
@@ -1080,7 +1079,7 @@ where
             }
             None => {
                 token_managed = true;
-                let generated = if pending_path.exists() {
+                let token = if pending_path.exists() {
                     // Prefer an existing `.token.pending` over `live_cred_path` so `--force`
                     // redeploy (e.g. after `rig rm` during `RotatingToken`) never clobbers a
                     // pending token before `wrangler deploy` succeeds.
@@ -1120,7 +1119,7 @@ where
                 };
                 let path_str = live_cred_path.to_string_lossy().into_owned();
                 managed_token_path_str = Some(path_str.clone());
-                (generated, SecretSource::File { path: path_str })
+                (token, SecretSource::File { path: path_str })
             }
         };
 
@@ -1131,9 +1130,16 @@ where
         if let Some(ref v) = cf_access_secret_val {
             secrets_for_redaction.push(v.expose().to_string());
         }
+        let fail_pre_deploy = |err: OffrigError| -> OffrigError {
+            if wrote_pending_token {
+                scrub_and_remove_file(&pending_path);
+            }
+            let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
+            err.redact_with(&refs)
+        };
 
         // Prepare base image (pure-Rust OciMirror or local Dockerfile).
-        let (staged_base, image_source, resolved_image_ref) = match self
+        let (staged_base, image_source, resolved_image_ref) = self
             .resolve_base_image(
                 &account_id,
                 req.base_image.as_deref(),
@@ -1141,16 +1147,7 @@ where
                 sink,
             )
             .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                if wrote_pending_token {
-                    scrub_and_remove_file(&pending_path);
-                }
-                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
-                return Err(err.redact_with(&refs));
-            }
-        };
+            .map_err(&fail_pre_deploy)?;
 
         // Stage 0700 bundle + 0600 secrets.json and deploy atomically with `--secrets-file`.
         let render_spec = WranglerRenderSpec {
@@ -1159,18 +1156,8 @@ where
             custom_domain: custom_domain.as_deref(),
             route: route.as_deref(),
         };
-        let mut staging =
-            match StagingDir::stage(&req.state_dir, &render_spec, Some(&gateway_token)) {
-                Ok(s) => s,
-                Err(err) => {
-                    if wrote_pending_token {
-                        scrub_and_remove_file(&pending_path);
-                    }
-                    let refs: Vec<&str> =
-                        secrets_for_redaction.iter().map(String::as_str).collect();
-                    return Err(err.redact_with(&refs));
-                }
-            };
+        let mut staging = StagingDir::stage(&req.state_dir, &render_spec, Some(&gateway_token))
+            .map_err(&fail_pre_deploy)?;
 
         let deploy_detail = if image_source == ImageSourceKind::LocalBuild {
             format!("{worker_name} (building base image locally)")
@@ -1188,16 +1175,24 @@ where
         .await;
         staging.cleanup();
 
-        let deploy_out = match deploy_out {
-            Ok(o) => o,
-            Err(err) => {
-                if wrote_pending_token {
-                    scrub_and_remove_file(&pending_path);
-                }
-                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
-                return Err(err.redact_with(&refs));
-            }
-        };
+        let deploy_out = deploy_out.map_err(&fail_pre_deploy)?;
+
+        // If a newly minted `.token.pending` was just uploaded for an already-recorded gateway
+        // (e.g. switching an external-token Active gateway to a managed token or recovering
+        // `MissingManagedToken` via `deploy --force`), transition the WAL state to `Deploying`
+        // before post-deploy steps so any error before the full state write classifies as
+        // `InterruptedDeploy` (preserving the live remote token) instead of `PendingTokenRotation`.
+        if wrote_pending_token
+            && let Some(mut prev_state) = wal.state.clone()
+            && prev_state.lifecycle_phase != ManagedGatewayLifecyclePhase::Deploying
+        {
+            prev_state.lifecycle_phase = ManagedGatewayLifecyclePhase::Deploying;
+            prev_state.token_managed = token_managed;
+            prev_state.managed_token_path = managed_token_path_str.clone();
+            prev_state.worker_version_id = deploy_out.version_id.clone();
+            prev_state.updated_at = now_rfc3339();
+            let _ = save_gateway_state(&req.state_dir, &prev_state);
+        }
 
         // Determine Gateway URL.
         let raw_url = resolve_deployed_url(
