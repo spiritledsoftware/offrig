@@ -497,6 +497,41 @@ struct LogicalDockerfileLine {
     text: String,
 }
 
+impl LogicalDockerfileLine {
+    fn split_instruction(&self) -> Option<(&str, &str)> {
+        split_dockerfile_instruction(&self.text)
+    }
+}
+
+fn split_dockerfile_instruction(logical: &str) -> Option<(&str, &str)> {
+    let trimmed = logical.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let instr = parts.next()?;
+    if instr.is_empty() {
+        return None;
+    }
+    let rest = parts.next().unwrap_or("").trim();
+    Some((instr, rest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyAddKind {
+    Copy,
+    Add,
+}
+
+impl CopyAddKind {
+    fn from_instruction(instr: &str) -> Option<Self> {
+        if instr.eq_ignore_ascii_case("COPY") {
+            Some(Self::Copy)
+        } else if instr.eq_ignore_ascii_case("ADD") {
+            Some(Self::Add)
+        } else {
+            None
+        }
+    }
+}
+
 fn strip_leading_options<'a>(mut remaining: &'a str, mut on_opt: impl FnMut(&'a str)) -> &'a str {
     while remaining.starts_with("--") {
         let (opt, tail) = match remaining.split_once(char::is_whitespace) {
@@ -509,6 +544,13 @@ fn strip_leading_options<'a>(mut remaining: &'a str, mut on_opt: impl FnMut(&'a 
     remaining
 }
 
+fn is_valid_heredoc_delimiter(delim: &str) -> bool {
+    !delim.is_empty()
+        && delim
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
 fn parse_heredoc_source(src: &str) -> Option<HeredocMarker> {
     let after_hd = src.strip_prefix("<<")?;
     if after_hd.starts_with('<') {
@@ -518,8 +560,16 @@ fn parse_heredoc_source(src: &str) -> Option<HeredocMarker> {
         Some(r) => (true, r),
         None => (false, after_hd),
     };
-    let delimiter = rest.trim_matches('"').trim_matches('\'');
-    if delimiter.is_empty() {
+    let delimiter = if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner
+    } else if let Some(inner) = rest.strip_prefix('\\') {
+        inner
+    } else {
+        rest
+    };
+    if !is_valid_heredoc_delimiter(delimiter) {
         return None;
     }
     Some(HeredocMarker {
@@ -531,15 +581,108 @@ fn parse_heredoc_source(src: &str) -> Option<HeredocMarker> {
 fn extract_heredoc_markers(text: &str, out: &mut VecDeque<HeredocMarker>) {
     let bytes = text.as_bytes();
     let mut i = 0;
-    while i + 2 <= bytes.len() {
-        if bytes[i] == b'<' && bytes[i + 1] == b'<' {
-            // Avoid matching `<<<` bash here-strings.
-            if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut arith_stack: Vec<usize> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if in_single_quote {
+            if b == b'\'' {
+                in_single_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double_quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else {
+                if b == b'"' {
+                    in_double_quote = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(inner_parens) = arith_stack.last_mut() {
+            if b == b'$' && bytes.get(i + 1) == Some(&b'(') && bytes.get(i + 2) == Some(&b'(') {
+                arith_stack.push(0);
                 i += 3;
+            } else if b == b'(' && bytes.get(i + 1) == Some(&b'(') {
+                arith_stack.push(0);
+                i += 2;
+            } else if b == b'(' {
+                *inner_parens += 1;
+                i += 1;
+            } else if b == b')' {
+                if *inner_parens > 0 {
+                    *inner_parens -= 1;
+                    i += 1;
+                } else if bytes.get(i + 1) == Some(&b')') {
+                    arith_stack.pop();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+
+        if b == b'\'' {
+            in_single_quote = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_double_quote = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')'
+                ))
+        {
+            break;
+        }
+
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') && bytes.get(i + 2) == Some(&b'(') {
+            arith_stack.push(0);
+            i += 3;
+            continue;
+        }
+
+        if b == b'(' && bytes.get(i + 1) == Some(&b'(') {
+            arith_stack.push(0);
+            i += 2;
+            continue;
+        }
+
+        if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            // Consume runs of 3+ `<` completely (`<<<` here-strings, `<<<<...`).
+            if bytes.get(i + 2) == Some(&b'<') {
+                while i < bytes.len() && bytes[i] == b'<' {
+                    i += 1;
+                }
                 continue;
             }
             let mut j = i + 2;
-            let strip_tabs = if j < bytes.len() && bytes[j] == b'-' {
+            let strip_tabs = if bytes.get(j) == Some(&b'-') {
                 j += 1;
                 true
             } else {
@@ -548,46 +691,49 @@ fn extract_heredoc_markers(text: &str, out: &mut VecDeque<HeredocMarker>) {
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            let quote = if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+            if matches!(bytes.get(j), Some(b'\'' | b'"')) {
                 let q = bytes[j];
                 j += 1;
-                Some(q)
+                let start = j;
+                while j < bytes.len() && bytes[j] != q {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == q {
+                    let marker = &text[start..j];
+                    if is_valid_heredoc_delimiter(marker) {
+                        out.push_back(HeredocMarker {
+                            delimiter: marker.to_string(),
+                            strip_tabs,
+                        });
+                    }
+                    i = j + 1;
+                } else {
+                    // Unterminated quote: do not push a phantom delimiter.
+                    i += 2;
+                }
             } else {
-                None
-            };
-            let start = j;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if let Some(q) = quote {
-                    if b == q {
+                if bytes.get(j) == Some(&b'\\') {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() {
+                    let ch = bytes[j];
+                    if ch.is_ascii_whitespace()
+                        || matches!(ch, b';' | b')' | b'&' | b'|' | b'>' | b'<')
+                    {
                         break;
                     }
-                } else if b.is_ascii_whitespace()
-                    || b == b';'
-                    || b == b')'
-                    || b == b'&'
-                    || b == b'|'
-                {
-                    break;
+                    j += 1;
                 }
-                j += 1;
-            }
-            if j > start {
                 let marker = &text[start..j];
-                if marker
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                {
+                if is_valid_heredoc_delimiter(marker) {
                     out.push_back(HeredocMarker {
                         delimiter: marker.to_string(),
                         strip_tabs,
                     });
                 }
+                i = j;
             }
-            if quote.is_some() && j < bytes.len() {
-                j += 1;
-            }
-            i = j;
         } else {
             i += 1;
         }
@@ -595,55 +741,34 @@ fn extract_heredoc_markers(text: &str, out: &mut VecDeque<HeredocMarker>) {
 }
 
 fn enqueue_instruction_heredocs(logical: &str, pending_heredocs: &mut VecDeque<HeredocMarker>) {
-    let trimmed = logical.trim();
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let Some(instr) = parts.next() else {
+    let Some((instr, rest)) = split_dockerfile_instruction(logical) else {
         return;
     };
-    let rest = parts.next().unwrap_or("").trim();
     if rest.is_empty() {
         return;
     }
 
     if instr.eq_ignore_ascii_case("RUN") {
         let remaining = strip_leading_options(rest, |_| {});
-        if !remaining.starts_with('[') {
+        let is_json_exec =
+            remaining.starts_with('[') && serde_json::from_str::<Vec<String>>(remaining).is_ok();
+        if !is_json_exec {
             extract_heredoc_markers(remaining, pending_heredocs);
         }
         return;
     }
 
-    let is_copy = instr.eq_ignore_ascii_case("COPY");
-    let is_add = instr.eq_ignore_ascii_case("ADD");
-    if !is_copy && !is_add {
-        return;
-    }
-
-    let mut skip_stage = false;
-    let remaining = strip_leading_options(rest, |opt| {
-        if is_copy && opt.starts_with("--from=") {
-            skip_stage = true;
-        }
-    });
-    if skip_stage || remaining.starts_with('[') {
-        return;
-    }
-
-    let tokens: Vec<&str> = remaining.split_whitespace().collect();
-    if tokens.len() < 2 {
-        return;
-    }
-    for src in &tokens[..tokens.len() - 1] {
-        if let Some(marker) = parse_heredoc_source(src) {
-            pending_heredocs.push_back(marker);
-        }
+    if let Some(kind) = CopyAddKind::from_instruction(instr)
+        && let ParsedCopyAdd::Parsed { heredocs, .. } = parse_copy_add_sources(kind, rest)
+    {
+        pending_heredocs.extend(heredocs);
     }
 }
 
 /// Scan a Dockerfile into logical instructions, honoring leading `# escape=`/`# syntax=`
 /// parser directives, comments inside continuations, and BuildKit `RUN`/`COPY`/`ADD`
-/// heredoc bodies (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`, and multiple heredocs per
-/// instruction).
+/// heredoc bodies (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`, and multiple
+/// heredocs per instruction).
 fn scan_dockerfile_instructions(dockerfile_text: &str) -> (char, Vec<LogicalDockerfileLine>) {
     let lines: Vec<&str> = dockerfile_text.lines().collect();
     let (escape_char, consumed) = parse_leading_dockerfile_directives(&lines);
@@ -651,6 +776,7 @@ fn scan_dockerfile_instructions(dockerfile_text: &str) -> (char, Vec<LogicalDock
     let mut out = Vec::new();
     let mut pending_heredocs: VecDeque<HeredocMarker> = VecDeque::new();
     let mut current = String::new();
+    let mut last_content_line_idx: Option<usize> = None;
 
     for (idx, &raw) in lines.iter().enumerate().skip(consumed) {
         let line_no_cr = raw.trim_end_matches('\r');
@@ -661,28 +787,30 @@ fn scan_dockerfile_instructions(dockerfile_text: &str) -> (char, Vec<LogicalDock
             continue;
         }
         let trimmed = line_no_cr.trim();
-        if trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if current.is_empty() && trimmed.is_empty() {
-            continue;
-        }
-        if let Some(before_esc) = line_no_cr.strip_suffix(escape_char) {
+        last_content_line_idx = Some(idx);
+        if let Some(before_esc) = line_no_cr
+            .trim_end_matches([' ', '\t'])
+            .strip_suffix(escape_char)
+        {
             current.push_str(before_esc);
             current.push(' ');
             continue;
         }
         current.push_str(line_no_cr);
         let logical = std::mem::take(&mut current);
+        let end_line_idx = last_content_line_idx.take().unwrap_or(idx);
         enqueue_instruction_heredocs(&logical, &mut pending_heredocs);
         out.push(LogicalDockerfileLine {
-            end_line_idx: idx,
+            end_line_idx,
             text: logical,
         });
     }
     if !current.is_empty() {
         out.push(LogicalDockerfileLine {
-            end_line_idx: lines.len().saturating_sub(1),
+            end_line_idx: last_content_line_idx.unwrap_or_else(|| lines.len().saturating_sub(1)),
             text: current,
         });
     }
@@ -702,17 +830,20 @@ enum ParsedCopyAdd {
     Skip,
     InvalidJson,
     MissingDest(String),
-    LocalSources(Vec<String>),
+    Parsed {
+        local_sources: Vec<String>,
+        heredocs: Vec<HeredocMarker>,
+    },
 }
 
-fn parse_copy_add_sources(is_copy: bool, is_add: bool, rest: &str) -> ParsedCopyAdd {
+fn parse_copy_add_sources(kind: CopyAddKind, rest: &str) -> ParsedCopyAdd {
     if rest.is_empty() {
         return ParsedCopyAdd::Skip;
     }
 
     let mut skip_stage = false;
     let remaining = strip_leading_options(rest, |opt| {
-        if is_copy && opt.starts_with("--from=") {
+        if kind == CopyAddKind::Copy && opt.starts_with("--from=") {
             skip_stage = true;
         }
     });
@@ -720,33 +851,49 @@ fn parse_copy_add_sources(is_copy: bool, is_add: bool, rest: &str) -> ParsedCopy
         return ParsedCopyAdd::Skip;
     }
 
-    let tokens: Vec<String> = if remaining.starts_with('[') {
-        match serde_json::from_str::<Vec<String>>(remaining) {
+    if remaining.starts_with('[') {
+        let tokens = match serde_json::from_str::<Vec<String>>(remaining) {
             Ok(v) => v,
             Err(_) => return ParsedCopyAdd::InvalidJson,
+        };
+        if tokens.len() < 2 {
+            return ParsedCopyAdd::MissingDest(remaining.to_string());
         }
-    } else {
-        remaining
-            .split_whitespace()
-            .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
-            .collect()
-    };
+        let mut local_sources = Vec::new();
+        for src in &tokens[..tokens.len() - 1] {
+            if kind == CopyAddKind::Add && is_remote_add_source(src) {
+                continue;
+            }
+            local_sources.push(src.clone());
+        }
+        return ParsedCopyAdd::Parsed {
+            local_sources,
+            heredocs: Vec::new(),
+        };
+    }
 
-    if tokens.len() < 2 {
+    let raw_tokens: Vec<&str> = remaining.split_whitespace().collect();
+    if raw_tokens.len() < 2 {
         return ParsedCopyAdd::MissingDest(remaining.to_string());
     }
 
     let mut local_sources = Vec::new();
-    for src in &tokens[..tokens.len() - 1] {
-        if parse_heredoc_source(src).is_some() {
+    let mut heredocs = Vec::new();
+    for &raw_src in &raw_tokens[..raw_tokens.len() - 1] {
+        if let Some(marker) = parse_heredoc_source(raw_src) {
+            heredocs.push(marker);
             continue;
         }
-        if is_add && is_remote_add_source(src) {
+        let unquoted = raw_src.trim_matches('"').trim_matches('\'');
+        if kind == CopyAddKind::Add && is_remote_add_source(unquoted) {
             continue;
         }
-        local_sources.push(src.clone());
+        local_sources.push(unquoted.to_string());
     }
-    ParsedCopyAdd::LocalSources(local_sources)
+    ParsedCopyAdd::Parsed {
+        local_sources,
+        heredocs,
+    }
 }
 
 /// Detect whether `dockerfile_text` references any local build-context inputs that cannot
@@ -762,7 +909,7 @@ pub fn detect_local_build_context_inputs(dockerfile_text: &str) -> Result<(), Ve
     let mut offending: Vec<String> = Vec::new();
 
     for inst in &instructions {
-        inspect_logical_dockerfile_line(&inst.text, &mut offending);
+        inspect_logical_dockerfile_line(inst, &mut offending);
     }
 
     if offending.is_empty() {
@@ -772,13 +919,10 @@ pub fn detect_local_build_context_inputs(dockerfile_text: &str) -> Result<(), Ve
     }
 }
 
-fn inspect_logical_dockerfile_line(logical: &str, offending: &mut Vec<String>) {
-    let trimmed = logical.trim();
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let Some(instr) = parts.next() else {
+fn inspect_logical_dockerfile_line(inst: &LogicalDockerfileLine, offending: &mut Vec<String>) {
+    let Some((instr, rest)) = inst.split_instruction() else {
         return;
     };
-    let rest = parts.next().unwrap_or("").trim();
 
     if instr.eq_ignore_ascii_case("RUN") {
         // Check leading `--mount=...` options for host build-context bind mounts.
@@ -802,13 +946,11 @@ fn inspect_logical_dockerfile_line(logical: &str, offending: &mut Vec<String>) {
         return;
     }
 
-    let is_copy = instr.eq_ignore_ascii_case("COPY");
-    let is_add = instr.eq_ignore_ascii_case("ADD");
-    if !is_copy && !is_add {
+    let Some(kind) = CopyAddKind::from_instruction(instr) else {
         return;
-    }
+    };
 
-    match parse_copy_add_sources(is_copy, is_add, rest) {
+    match parse_copy_add_sources(kind, rest) {
         ParsedCopyAdd::Skip => {}
         ParsedCopyAdd::InvalidJson => {
             offending.push(format!("{instr} (unparseable JSON array form)"));
@@ -816,8 +958,8 @@ fn inspect_logical_dockerfile_line(logical: &str, offending: &mut Vec<String>) {
         ParsedCopyAdd::MissingDest(remaining) => {
             offending.push(format!("{instr} {remaining}"));
         }
-        ParsedCopyAdd::LocalSources(sources) => {
-            for src in sources {
+        ParsedCopyAdd::Parsed { local_sources, .. } => {
+            for src in local_sources {
                 offending.push(format!("{instr} {src}"));
             }
         }
@@ -1010,13 +1152,11 @@ fn ensure_final_from_has_stage(
     let mut last_from_alias: Option<String> = None;
 
     for inst in &instructions {
-        let trimmed = inst.text.trim();
-        let mut parts = trimmed.split_whitespace();
-        let Some(instr) = parts.next() else {
+        let Some((instr, rest)) = inst.split_instruction() else {
             continue;
         };
         if instr.eq_ignore_ascii_case("FROM") {
-            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
             let mut alias = None;
             for w in tokens.windows(2) {
                 if w[0].eq_ignore_ascii_case("AS") {
@@ -1445,22 +1585,17 @@ pub fn parse_dockerfile_copy_inputs(dockerfile_text: &str) -> DockerfileCopyInpu
     let mut sources = Vec::new();
 
     for inst in &instructions {
-        let trimmed = inst.text.trim();
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let Some(instr) = parts.next() else {
+        let Some((instr, rest)) = inst.split_instruction() else {
             continue;
         };
-        let is_copy = instr.eq_ignore_ascii_case("COPY");
-        let is_add = instr.eq_ignore_ascii_case("ADD");
-        if !is_copy && !is_add {
+        let Some(kind) = CopyAddKind::from_instruction(instr) else {
             continue;
-        }
-        let rest = parts.next().unwrap_or("").trim();
+        };
 
-        match parse_copy_add_sources(is_copy, is_add, rest) {
+        match parse_copy_add_sources(kind, rest) {
             ParsedCopyAdd::Skip | ParsedCopyAdd::MissingDest(_) => continue,
             ParsedCopyAdd::InvalidJson => return DockerfileCopyInputs::FullContextFallback,
-            ParsedCopyAdd::LocalSources(local_sources) => {
+            ParsedCopyAdd::Parsed { local_sources, .. } => {
                 for src in local_sources {
                     if src.contains('$') {
                         return DockerfileCopyInputs::FullContextFallback;
@@ -1790,11 +1925,23 @@ RUN <<-'TAB_END'
 RUN <<\"QUOTED\"
 COPY fake_quoted.txt /tmp/
 QUOTED
+RUN [ -f /etc/os-release ] && cat <<EOF
+COPY fake_test_cmd.txt /tmp/
+EOF
+RUN <<\\EOF
+COPY fake_bs_run.txt /tmp/
+EOF
+COPY <<\\EOF /app/
+COPY fake_bs_copy.txt /tmp/
+EOF
 COPY <<A <<B /tmp/dest/
 COPY fake_a.txt /tmp/
 A
 COPY fake_b.txt /tmp/
 B
+RUN echo \"<<\" && cat <<script.py>/tmp/out
+COPY fake_redirect.txt /tmp/
+script.py
 ";
         assert!(detect_local_build_context_inputs(heredoc_only).is_ok());
         assert_eq!(
@@ -1805,8 +1952,12 @@ B
         let with_real_copies = "\
 # escape=`
 FROM alpine:3.20
-COPY before.txt `
+COPY before.txt `   
+
      /app/
+RUN echo $((1 << 4)) && python3 -c 'print(1 << 8)'
+RUN echo \"use <<EOF\" # <<FAKE
+RUN cat <<<<<EOF
 RUN echo setup `
     && cat <<EOF
 COPY inside_run.txt /tmp/
@@ -1814,20 +1965,26 @@ EOF
 COPY <<EOF /etc/motd
 COPY inside_copy.txt /tmp/
 EOF
-COPY after.txt /app/
+COPY real.txt /app/
+COPY [\"<<EOF\", \"/dest\"]
+COPY \"<<EOF\" /dest2
 ";
         assert_eq!(
             detect_local_build_context_inputs(with_real_copies),
             Err(vec![
                 "COPY before.txt".to_string(),
-                "COPY after.txt".to_string(),
+                "COPY real.txt".to_string(),
+                "COPY <<EOF".to_string(),
+                "COPY <<EOF".to_string(),
             ])
         );
         assert_eq!(
             parse_dockerfile_copy_inputs(with_real_copies),
             DockerfileCopyInputs::Referenced(vec![
                 "before.txt".to_string(),
-                "after.txt".to_string(),
+                "real.txt".to_string(),
+                "<<EOF".to_string(),
+                "<<EOF".to_string(),
             ])
         );
     }
