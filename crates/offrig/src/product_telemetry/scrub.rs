@@ -383,37 +383,19 @@ fn scrub_ips(input: &str) -> String {
             }
         }
 
-        // Token-level IPv4 or bare IPv6 check.
-        if (i == 0 || !is_ip_token_byte(bytes[i - 1])) && is_ip_token_byte(bytes[i]) {
-            let mut j = i;
-            while j < bytes.len() && is_ip_token_byte(bytes[j]) {
-                j += 1;
-            }
-            // Trim trailing `.` or `:` so prose punctuation doesn't break parsing.
-            let mut end = j;
-            while end > i && matches!(bytes[end - 1], b'.' | b':') {
-                // Keep `::` for IPv6 loopback like `::` if needed, but single trailing `:` is prose.
-                if bytes[end - 1] == b':' && end >= i + 2 && bytes[end - 2] == b':' {
-                    break;
-                }
-                end -= 1;
-            }
-            let cand = &input[i..end];
-            if looks_like_ipv4_or_v6(cand) {
-                out.push_str("<ip>");
-                i = end;
-                continue;
-            }
-            // Check IPv4:port like `192.168.1.5:8080`.
-            if let Some((ip_part, port_part)) = cand.rsplit_once(':')
-                && !port_part.is_empty()
-                && port_part.bytes().all(|b| b.is_ascii_digit())
-                && ip_part.parse::<std::net::Ipv4Addr>().is_ok()
-            {
-                out.push_str("<ip>");
-                i = end;
-                continue;
-            }
+        // Bare IPv6 (checked before IPv4 so IPv4-mapped IPv6 like `::ffff:192.168.1.5`
+        // is redacted as a single `<ip>`).
+        if let Some(end) = match_bare_ipv6(input, i) {
+            out.push_str("<ip>");
+            i = end;
+            continue;
+        }
+
+        // IPv4 or IPv4:port.
+        if let Some(end) = match_ipv4_or_port(input, i) {
+            out.push_str("<ip>");
+            i = end;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
@@ -422,12 +404,158 @@ fn scrub_ips(input: &str) -> String {
     out
 }
 
-fn looks_like_ipv4_or_v6(cand: &str) -> bool {
-    if cand.parse::<std::net::Ipv4Addr>().is_ok() {
-        return true;
+fn match_bare_ipv6(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let &first = bytes.get(i)?;
+    // A bare IPv6 literal starts with a hex digit or `::`.
+    let starts_ipv6 =
+        first.is_ascii_hexdigit() || (first == b':' && bytes.get(i + 1) == Some(&b':'));
+    if !starts_ipv6 {
+        return None;
     }
-    // Require at least two colons for bare IPv6 so `12:34` or `foo:bar` isn't mistaken.
-    cand.bytes().filter(|&b| b == b':').count() >= 2 && cand.parse::<std::net::Ipv6Addr>().is_ok()
+    // Do not start mid-word or mid-IP-token, except after a `:` label separator
+    // (e.g. `host:2001:db8::1`, `node:2001:db8::1`, `192.168.1.5:fe80::1`, `host:::1`)
+    // where the preceding token is non-empty and not a 1..=4 hex-digit IPv6 hextet.
+    let prev_ok = if i == 0 {
+        true
+    } else if bytes[i - 1] == b':' {
+        let mut tok_start = i - 1;
+        while tok_start > 0
+            && (bytes[tok_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[tok_start - 1], b'.' | b'-' | b'_'))
+        {
+            tok_start -= 1;
+        }
+        let prev_tok = &bytes[tok_start..i - 1];
+        !prev_tok.is_empty() && !(prev_tok.len() <= 4 && prev_tok.iter().all(u8::is_ascii_hexdigit))
+    } else {
+        !is_ip_token_byte(bytes[i - 1]) && !bytes[i - 1].is_ascii_alphanumeric()
+    };
+    if !prev_ok {
+        return None;
+    }
+
+    let mut j = i;
+    while j < bytes.len() && is_ip_token_byte(bytes[j]) {
+        j += 1;
+    }
+    // Trim trailing `.` or `:` so prose punctuation doesn't break parsing.
+    let mut end = j;
+    while end > i && matches!(bytes[end - 1], b'.' | b':') {
+        // Keep `::` for IPv6 loopback/unspecified like `::` or `2001:db8::`.
+        if bytes[end - 1] == b':' && end >= i + 2 && bytes[end - 2] == b':' {
+            break;
+        }
+        end -= 1;
+    }
+    if end == j && end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        // If scanning stopped mid-word after consuming a hex prefix following a single
+        // `:` or `.` separator (e.g. `2001:db8::1:error`, `2001:db8::1:failed`,
+        // `2001:db8::1.com`), rewind to before that separator. Preserve `::` so Rust
+        // paths like `a:b::foo` or `2001:db8::1foo` stay intact.
+        let mut k = j;
+        while k > i && bytes[k - 1].is_ascii_hexdigit() {
+            k -= 1;
+        }
+        if k < j
+            && k > i
+            && matches!(bytes[k - 1], b':' | b'.')
+            && !(bytes[k - 1] == b':' && k >= i + 2 && bytes[k - 2] == b':')
+        {
+            end = k - 1;
+            while end > i && matches!(bytes[end - 1], b'.' | b':') {
+                if bytes[end - 1] == b':' && end >= i + 2 && bytes[end - 2] == b':' {
+                    break;
+                }
+                end -= 1;
+            }
+        } else {
+            return None;
+        }
+    }
+    let cand = &input[i..end];
+    // Require at least two colons for bare IPv6 so `12:34` or `ab:cd` isn't mistaken.
+    if cand.bytes().filter(|&b| b == b':').count() >= 2
+        && cand.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn match_ipv4_or_port(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    // Reject IPv4 starts immediately following alphanumeric chars (`foo192.168.1.5`, `v1.2.3.4`,
+    // `999.1.2.3`) or a numeric/version dot-segment (`1.2.3.4.5`, `10.0.0.1.2`, `999.1.2.3.4`,
+    // `v1.2.3.4.5`), while allowing `:` (`cafe:192.168.1.5`, `foo:192.168.1.5`) and non-numeric
+    // or alphanumeric/hex dot-segments (`dead.10.0.0.1`, `dead0.10.0.0.1`, `node1.192.168.1.5`).
+    if i > 0 {
+        let prev = bytes[i - 1];
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+        if prev == b'.' {
+            let mut seg_start = i - 1;
+            while seg_start > 0 && bytes[seg_start - 1].is_ascii_digit() {
+                seg_start -= 1;
+            }
+            if seg_start < i - 1 {
+                let purely_numeric =
+                    seg_start == 0 || !bytes[seg_start - 1].is_ascii_alphanumeric();
+                let version_prefix = seg_start >= 1
+                    && matches!(bytes[seg_start - 1], b'v' | b'V')
+                    && (seg_start == 1 || !bytes[seg_start - 2].is_ascii_alphanumeric());
+                if purely_numeric || version_prefix {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut j = i;
+    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+        j += 1;
+    }
+    // Trim trailing `.` so prose punctuation (e.g. `192.168.1.5.`) doesn't break parsing.
+    let mut end = j;
+    while end > i && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    // Reject trailing alphanumeric chars directly attached to the last octet (`192.168.1.5bar`).
+    if end == j && end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    if input[i..end].parse::<std::net::Ipv4Addr>().is_err() {
+        return None;
+    }
+
+    // Consume an optional `:port` suffix (e.g. `192.168.1.5:8080`), unless the digits after `:`
+    // are attached to letters (`192.168.1.5:8080bar`), another dotted number (`192.168.1.5:10.0.0.1`),
+    // or a bare IPv6 literal (`192.168.1.5:2001:db8::1`).
+    if end == j && end < bytes.len() && bytes[end] == b':' {
+        let port_start = end + 1;
+        let mut port_end = port_start;
+        while port_end < bytes.len() && bytes[port_end].is_ascii_digit() {
+            port_end += 1;
+        }
+        if port_end > port_start {
+            let followed_by_alpha = port_end < bytes.len() && bytes[port_end].is_ascii_alphabetic();
+            let followed_by_dot_digit = port_end + 1 < bytes.len()
+                && bytes[port_end] == b'.'
+                && bytes[port_end + 1].is_ascii_digit();
+            let followed_by_ipv6 =
+                bytes.get(port_end) == Some(&b':') && match_bare_ipv6(input, port_start).is_some();
+            if !followed_by_alpha && !followed_by_dot_digit && !followed_by_ipv6 {
+                return Some(port_end);
+            }
+        }
+    }
+
+    Some(end)
 }
 
 fn scrub_paths(input: &str, home_dir: Option<&str>) -> String {

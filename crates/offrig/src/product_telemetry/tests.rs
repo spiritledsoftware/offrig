@@ -478,3 +478,59 @@ fn state_rmw_concurrent_load_or_init_and_mark_notice_shown_is_serialized() {
         assert_eq!(lock_mode, 0o600, "telemetry-state.lock must be 0o600");
     }
 }
+
+#[test]
+fn scrub_ips_redacts_ipv4_after_hex_separators_and_preserves_boundaries() {
+    let cases = [
+        // Issue #144: IPv4 preceded by hex/word tokens and `:` or `.`
+        ("peer cafe:192.168.1.5 failed", "peer cafe:<ip> failed"),
+        ("peer dead.10.0.0.1 failed", "peer dead.<ip> failed"),
+        ("dead0.10.0.0.1", "dead0.<ip>"),
+        ("node1.192.168.1.5", "node1.<ip>"),
+        ("deadbeef:10.0.0.1:8080", "deadbeef:<ip>"),
+        ("dead:beef:192.168.1.5", "dead:beef:<ip>"),
+        ("foo:192.168.1.5", "foo:<ip>"),
+        ("a.b.192.168.1.5", "a.b.<ip>"),
+        // IPv4:port, adjacent IPv4/IPv6 literals, and port boundary guards
+        ("dial 192.168.1.5:8080.", "dial <ip>."),
+        ("192.168.1.5:10.0.0.1", "<ip>:<ip>"),
+        ("192.168.1.5:8080bar", "<ip>:8080bar"),
+        ("192.168.1.5:8080.1", "<ip>:8080.1"),
+        (
+            "192.168.1.5:8080: connection refused",
+            "<ip>: connection refused",
+        ),
+        ("192.168.1.5:2001:db8::1", "<ip>:<ip>"),
+        ("192.168.1.5:1234::1", "<ip>:<ip>"),
+        ("192.168.1.5:fe80::1", "<ip>:<ip>"),
+        // Valid IPv6 (including IPv4-mapped, label-prefixed, and trailing-delimiter forms)
+        ("from ::ffff:192.168.1.5", "from <ip>"),
+        ("listen [::1]:8080", "listen <ip>:8080"),
+        ("link fe80::1%eth0", "link <ip>%eth0"),
+        ("2001:db8::1:timeout", "<ip>:timeout"),
+        ("2001:db8::1:error", "<ip>:error"),
+        ("2001:db8::1:failed", "<ip>:failed"),
+        ("2001:db8::1.local", "<ip>.local"),
+        ("2001:db8::1.com", "<ip>.com"),
+        ("192.168.1.5:2001:db8::1:error", "<ip>:<ip>:error"),
+        ("host:2001:db8::1", "host:<ip>"),
+        ("node:2001:db8::1", "node:<ip>"),
+        ("ipv6:2001:db8::1", "ipv6:<ip>"),
+        ("rig-1:::1", "rig-1:<ip>"),
+        ("host:::1", "host:<ip>"),
+        ("host:::ffff:192.168.1.5", "host:<ip>"),
+        // Non-IP version numbers, 5-octet dotted numbers, non-IPv6 colons, and attached identifiers stay intact
+        (
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 a:b::foo 2001:db8::1foo 01:02:03:04:05:06:07:08:09",
+            "vers v1.2.3.4 1.2.3.4.5 10.0.0.1.2 999.1.2.3 999.1.2.3.4 192.168.1.5.0 dead0.1.2.3.4.5 1.2.3 foo192.168.1.5 192.168.1.5bar foo::1 a:b::foo 2001:db8::1foo 01:02:03:04:05:06:07:08:09",
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        assert_eq!(
+            scrub_message(raw, &[], None),
+            expected,
+            "unexpected scrub_message output for `{raw}`"
+        );
+    }
+}
