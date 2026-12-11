@@ -49,16 +49,23 @@ pub fn parse_forward_port_spec(raw: &str) -> Result<ForwardPortSpec, OffrigError
                 remote_port: p,
             })
         }
-        [local, remote] => {
-            if is_host_token(local) {
-                return Err(OffrigError::Cli(format!(
-                    "invalid `-p {trimmed}`: binding non-loopback addresses is not supported \
-                     (forward tunnels bind strictly on 127.0.0.1; use `[LOCAL:]REMOTE`)"
-                )));
+        [first, second] => {
+            if is_host_token(first) {
+                if !is_loopback_host(first) {
+                    return Err(OffrigError::Cli(format!(
+                        "invalid `-p {trimmed}`: binding non-loopback addresses is not supported \
+                         (forward tunnels bind strictly on 127.0.0.1; use `[LOCAL:]REMOTE`)"
+                    )));
+                }
+                let p = parse_nonzero_port(second, "-p")?;
+                return Ok(ForwardPortSpec {
+                    local_port: p,
+                    remote_port: p,
+                });
             }
             Ok(ForwardPortSpec {
-                local_port: parse_nonzero_port(local, "-p")?,
-                remote_port: parse_nonzero_port(remote, "-p")?,
+                local_port: parse_nonzero_port(first, "-p")?,
+                remote_port: parse_nonzero_port(second, "-p")?,
             })
         }
         [host, local, remote] => {
@@ -986,13 +993,46 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_forward_port_spec("127.0.0.1:3000").unwrap(),
+            ForwardPortSpec {
+                local_port: 3000,
+                remote_port: 3000
+            }
+        );
+        assert_eq!(
+            parse_forward_port_spec("localhost:3000").unwrap(),
+            ForwardPortSpec {
+                local_port: 3000,
+                remote_port: 3000
+            }
+        );
+        assert_eq!(
+            parse_forward_port_spec("LOCALHOST:3000").unwrap(),
+            ForwardPortSpec {
+                local_port: 3000,
+                remote_port: 3000
+            }
+        );
+        assert_eq!(
             parse_forward_port_spec("127.0.0.1:8080:3000").unwrap(),
             ForwardPortSpec {
                 local_port: 8080,
                 remote_port: 3000
             }
         );
+        assert_eq!(
+            parse_forward_port_spec("localhost:8080:3000").unwrap(),
+            ForwardPortSpec {
+                local_port: 8080,
+                remote_port: 3000
+            }
+        );
+        assert!(parse_forward_port_spec("0.0.0.0:3000").is_err());
+        assert!(parse_forward_port_spec("192.168.1.5:3000").is_err());
         assert!(parse_forward_port_spec("0.0.0.0:8080:3000").is_err());
+        assert!(parse_forward_port_spec("::1").is_err());
+        assert!(parse_forward_port_spec("127.0.0.1:0").is_err());
+        assert!(parse_forward_port_spec("127.0.0.1:notaport").is_err());
         assert!(parse_forward_port_spec("0").is_err());
 
         assert_eq!(
