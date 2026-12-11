@@ -201,41 +201,36 @@ pub fn encode_base64_standard(bytes: &[u8]) -> String {
     out
 }
 
-/// Redact every non-empty secret (of length `>= 4`) from `text`, replacing occurrences
-/// with `"<redacted>"`.
+/// Single-pass span-merging redaction across pre-filtered needles.
 ///
-/// Matches are collected against the original `text` across deduplicated needles sorted
-/// longest-first, and strictly overlapping spans are merged so shorter prefixes, infixes,
-/// or partial overlaps never leak remaining secret bytes and inserted `"<redacted>"`
-/// markers are never re-scanned.
-pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
-    let mut needles: Vec<&str> = secrets
-        .iter()
-        .copied()
-        .filter(|s| s.len() >= MIN_REDACT_LEN)
-        .collect();
+/// Each non-empty needle is matched non-overlappingly against the original `text` via
+/// `str::match_indices`, strictly overlapping spans across needles are merged, and
+/// replacements are emitted in a single pass so inserted `"<redacted>"` markers are never
+/// re-scanned.
+fn redact_needles_single_pass<S: AsRef<str>>(text: &str, needles: &[S]) -> String {
     if needles.is_empty() {
         return text.to_string();
     }
-    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    needles.dedup();
 
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for needle in needles {
+        let needle = needle.as_ref();
+        if needle.is_empty() {
+            continue;
+        }
         for (start, matched) in text.match_indices(needle) {
             spans.push((start, start + matched.len()));
         }
     }
-    if spans.is_empty() {
-        return text.to_string();
-    }
-
     spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut span_iter = spans.into_iter();
+    let Some((mut cur_start, mut cur_end)) = span_iter.next() else {
+        return text.to_string();
+    };
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    let mut span_iter = spans.into_iter();
-    let (mut cur_start, mut cur_end) = span_iter.next().expect("spans is non-empty");
     for (start, end) in span_iter {
         if start < cur_end {
             cur_end = cur_end.max(end);
@@ -251,6 +246,28 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     out.push_str("<redacted>");
     out.push_str(&text[cur_end..]);
     out
+}
+
+/// Redact every non-empty secret (of length `>= 4`) from `text`, replacing occurrences
+/// with `"<redacted>"`.
+///
+/// Each deduplicated needle (sorted longest-first) is matched non-overlappingly against
+/// the original `text` via `str::match_indices`, and strictly overlapping spans across
+/// needles are merged in a single pass so shorter prefixes, infixes, or partial overlaps
+/// never leak remaining secret bytes and inserted `"<redacted>"` markers are never
+/// re-scanned.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut needles: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|s| s.len() >= MIN_REDACT_LEN)
+        .collect();
+    if needles.is_empty() {
+        return text.to_string();
+    }
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    needles.dedup();
+    redact_needles_single_pass(text, &needles)
 }
 
 /// Build the deduplicated, longest-first list of redaction needles (raw + standard padded,
@@ -287,15 +304,13 @@ pub fn build_redaction_needles(secrets: &[&str]) -> Vec<String> {
 
 /// Redact every secret (of length `>= 4`) in both raw form and RFC 4648 base64 forms
 /// (standard padded, unpadded, and trailing-LF `echo "$SECRET" | base64` form).
+///
+/// Each derived needle is matched non-overlappingly against the original `text` via
+/// `str::match_indices`, and strictly overlapping spans across needles are merged in a
+/// single pass so inserted `"<redacted>"` markers are never re-scanned.
 pub fn redact_secrets_with_base64(text: &str, secrets: &[&str]) -> String {
     let candidates = build_redaction_needles(secrets);
-    let mut out = text.to_string();
-    for needle in &candidates {
-        if needle.len() >= MIN_REDACT_LEN && out.contains(needle.as_str()) {
-            out = out.replace(needle.as_str(), "<redacted>");
-        }
-    }
-    out
+    redact_needles_single_pass(text, &candidates)
 }
 
 /// Seam for resolving user-local [`SecretSource`] descriptors into memory-only
@@ -706,6 +721,31 @@ mod tests {
         assert_eq!(
             redact_secrets("auth=tok_supersecret", &["redact", "tok_supersecret"]),
             "auth=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_with_base64_single_pass_preserves_redacted_markers() {
+        let secret = "my_real_secret_value";
+        let b64 = encode_base64_standard(secret.as_bytes());
+        let b64_unpadded = b64.trim_end_matches('=');
+        let b64_lf = encode_base64_standard(format!("{secret}\n").as_bytes());
+
+        // Secrets that are substrings of "<redacted>" must not corrupt inserted markers.
+        assert_eq!(
+            redact_secrets_with_base64("val=my_real_secret_value", &[secret, "edac"]),
+            "val=<redacted>"
+        );
+        assert_eq!(
+            redact_secrets_with_base64("val=my_real_secret_value", &[secret, "redacted"]),
+            "val=<redacted>"
+        );
+
+        // Raw, base64-derived, and marker-substring secrets all redact cleanly in one pass.
+        let mixed = format!("raw={secret} b64={b64} nopad={b64_unpadded} lf={b64_lf} sub=edac");
+        assert_eq!(
+            redact_secrets_with_base64(&mixed, &[secret, "edac", "redacted"]),
+            "raw=<redacted> b64=<redacted> nopad=<redacted> lf=<redacted> sub=<redacted>"
         );
     }
 
