@@ -612,9 +612,6 @@ fn extract_heredoc_markers(text: &str, out: &mut VecDeque<HeredocMarker>) {
             if b == b'$' && bytes.get(i + 1) == Some(&b'(') && bytes.get(i + 2) == Some(&b'(') {
                 arith_stack.push(0);
                 i += 3;
-            } else if b == b'(' && bytes.get(i + 1) == Some(&b'(') {
-                arith_stack.push(0);
-                i += 2;
             } else if b == b'(' {
                 *inner_parens += 1;
                 i += 1;
@@ -1190,10 +1187,16 @@ fn ensure_final_from_has_stage(
         counter += 1;
     }
 
+    let escape_char = if escape_is_backtick { '`' } else { '\\' };
     let mut rewritten = String::with_capacity(dockerfile_text.len() + stage.len() + 8);
     for (idx, raw) in lines.iter().enumerate() {
         if idx == final_idx {
-            rewritten.push_str(raw.trim_end_matches('\r'));
+            let line = raw.trim_end_matches('\r');
+            let base_line = line
+                .trim_end_matches([' ', '\t'])
+                .strip_suffix(escape_char)
+                .map_or(line, |prefix| prefix.trim_end_matches([' ', '\t']));
+            rewritten.push_str(base_line);
             rewritten.push_str(" AS ");
             rewritten.push_str(&stage);
             rewritten.push('\n');
@@ -1942,6 +1945,9 @@ B
 RUN echo \"<<\" && cat <<script.py>/tmp/out
 COPY fake_redirect.txt /tmp/
 script.py
+RUN echo $(( ((1 + 2) * 3) << 4 )) && cat <<NESTED
+COPY fake_nested_arith.txt /tmp/
+NESTED
 ";
         assert!(detect_local_build_context_inputs(heredoc_only).is_ok());
         assert_eq!(
