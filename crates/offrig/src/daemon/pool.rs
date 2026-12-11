@@ -628,6 +628,9 @@ impl PooledSlot {
             return false;
         }
         let guard = self.inner.lock().await;
+        if self.active_runs() > 0 || self.active_tunnels() > 0 {
+            return false;
+        }
         if guard.idle_stop.is_armed_or_active() {
             return false;
         }
@@ -1103,12 +1106,14 @@ impl DaemonPool {
     pub fn begin_run(&self, slot: Option<Arc<PooledSlot>>) -> ActiveRunGuard {
         self.touch_activity();
         self.active_runs.fetch_add(1, Ordering::AcqRel);
-        if let Some(ref s) = slot
-            && s.active_runs.fetch_add(1, Ordering::AcqRel) == 0
-        {
-            let mut active = s.active_since.lock().expect("active_since mutex");
-            if active.is_none() {
-                *active = Some(Instant::now());
+        if let Some(ref s) = slot {
+            s.touch_activity_now();
+            s.touch_last_used();
+            if s.active_runs.fetch_add(1, Ordering::AcqRel) == 0 {
+                let mut active = s.active_since.lock().expect("active_since mutex");
+                if active.is_none() {
+                    *active = Some(Instant::now());
+                }
             }
         }
         ActiveRunGuard {
@@ -1136,8 +1141,9 @@ impl DaemonPool {
             .unwrap_or(0)
     }
 
-    pub async fn get_or_create_slot(
+    async fn get_or_create_slot_locked(
         &self,
+        guard: &mut SlotMap,
         rig: &str,
         endpoint_fingerprint: &str,
         sandbox_id: &str,
@@ -1148,9 +1154,13 @@ impl DaemonPool {
             endpoint_fingerprint.to_string(),
             sandbox_id.to_string(),
         );
-        let mut guard = self.slots.lock().await;
         if let Some(existing) = guard.get(&key) {
-            return Arc::clone(existing);
+            let shutting_down = existing.inner.lock().await.session.is_shutting_down();
+            if !shutting_down {
+                existing.touch_activity_now();
+                existing.touch_last_used();
+                return Arc::clone(existing);
+            }
         }
         let slot = Arc::new(PooledSlot::new(
             rig.to_string(),
@@ -1162,6 +1172,48 @@ impl DaemonPool {
         ));
         guard.insert(key, Arc::clone(&slot));
         slot
+    }
+
+    pub async fn get_or_create_slot(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        sandbox_id: &str,
+        worktree_hash: &str,
+    ) -> Arc<PooledSlot> {
+        let mut guard = self.slots.lock().await;
+        self.get_or_create_slot_locked(
+            &mut guard,
+            rig,
+            endpoint_fingerprint,
+            sandbox_id,
+            worktree_hash,
+        )
+        .await
+    }
+
+    /// Atomically obtain a live pooled slot and register an active **Run** on it while
+    /// holding the pool lock, preventing concurrent [`Self::evict_idle`] ticks from evicting
+    /// the slot before `begin_run` runs.
+    pub async fn get_or_create_slot_for_run(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        sandbox_id: &str,
+        worktree_hash: &str,
+    ) -> (Arc<PooledSlot>, ActiveRunGuard) {
+        let mut guard = self.slots.lock().await;
+        let slot = self
+            .get_or_create_slot_locked(
+                &mut guard,
+                rig,
+                endpoint_fingerprint,
+                sandbox_id,
+                worktree_hash,
+            )
+            .await;
+        let run_guard = self.begin_run(Some(Arc::clone(&slot)));
+        (slot, run_guard)
     }
 
     async fn shutdown_slots_with_providers(
@@ -1350,10 +1402,17 @@ impl DaemonPool {
                     to_remove.push(k.clone());
                 }
             }
-            to_remove
-                .into_iter()
-                .filter_map(|k| guard.remove(&k))
-                .collect()
+            let mut expired = Vec::new();
+            for k in to_remove {
+                if let Some(slot) = guard.get(&k)
+                    && slot.active_runs() == 0
+                    && slot.active_tunnels() == 0
+                    && let Some(removed) = guard.remove(&k)
+                {
+                    expired.push(removed);
+                }
+            }
+            expired
         };
         Self::shutdown_slots_with_providers(&providers, expired_slots).await;
 
@@ -2399,5 +2458,70 @@ mod tests {
         assert_eq!(provider.idle_stop_count(), 2);
         assert!(!pool.has_armed_client_idle_stops().await);
         assert!(pool.snapshot_status().await.0.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_or_create_slot_and_evict_idle_never_race_into_shutting_down() {
+        let pool = Arc::new(DaemonPool::new(4));
+        let provider = Arc::new(MockPoolProvider::new());
+        let sb_id = SandboxId("sb-evict-race".to_string());
+
+        // 1. `get_or_create_slot` must never return a slot that is already `ShuttingDown`.
+        let shutting_down_slot = pool
+            .get_or_create_slot("test", "fp-race", &sb_id.0, "wt-race")
+            .await;
+        shutting_down_slot.shutdown().await;
+        let replacement = pool
+            .get_or_create_slot("test", "fp-race", &sb_id.0, "wt-race")
+            .await;
+        assert!(
+            !Arc::ptr_eq(&shutting_down_slot, &replacement),
+            "get_or_create_slot must replace a ShuttingDown slot instead of returning it"
+        );
+        assert!(
+            !replacement.inner.lock().await.session.is_shutting_down(),
+            "replacement slot must not be ShuttingDown"
+        );
+
+        // 2. `get_or_create_slot` must refresh recency on hit so a non-zero TTL eviction
+        //    does not immediately evict the slot.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let refreshed = pool
+            .get_or_create_slot("test", "fp-race", &sb_id.0, "wt-race")
+            .await;
+        assert!(Arc::ptr_eq(&replacement, &refreshed));
+        pool.evict_idle(Duration::from_millis(15)).await;
+        assert_eq!(
+            pool.snapshot_status().await.0.len(),
+            1,
+            "freshly touched slot hit via get_or_create_slot must not be evicted immediately"
+        );
+
+        // 3. Concurrent Run slot acquisition + connect vs. aggressive `evict_idle(Duration::ZERO)`
+        //    must never fail with "pooled Sandbox slot ... is shutting down".
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let evictor_pool = Arc::clone(&pool);
+        let evictor_stop = Arc::clone(&stop);
+        let evictor = tokio::spawn(async move {
+            while !evictor_stop.load(Ordering::Relaxed) {
+                evictor_pool.evict_idle(Duration::ZERO).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for iter in 0..80 {
+            let (slot, _run_guard) = pool
+                .get_or_create_slot_for_run("test", "fp-race", &sb_id.0, "wt-race")
+                .await;
+            slot.configure_client_idle_stop(None).await;
+            slot.get_or_connect(provider.as_ref(), &sb_id)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("iteration {iter}: concurrent evict_idle raced with Run connect: {err}")
+                });
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        evictor.await.unwrap();
     }
 }

@@ -28,7 +28,8 @@ use crate::daemon::ipc::{
     IPC_KIND_STDOUT, read_ipc_envelope, write_ipc_chunked, write_ipc_control,
 };
 use crate::daemon::pool::{
-    DaemonPool, PooledSlot, connect_worker_session, connect_worker_session_with_handler,
+    ActiveRunGuard, DaemonPool, PooledSlot, connect_worker_session,
+    connect_worker_session_with_handler,
 };
 use crate::error::OffrigError;
 use crate::git_cred::{
@@ -1385,8 +1386,8 @@ pub async fn execute_sync_pull_core_with_timing(
     };
 
     let outcome = if let Some(ref p) = pool {
-        let slot = p
-            .get_or_create_slot(
+        let (slot, _run_guard) = p
+            .get_or_create_slot_for_run(
                 &req.rig,
                 &endpoint_fp,
                 &sandbox.id.0,
@@ -1400,7 +1401,6 @@ pub async fn execute_sync_pull_core_with_timing(
         } else {
             slot.configure_client_idle_stop(None).await;
         }
-        let _run_guard = p.begin_run(Some(Arc::clone(&slot)));
         let _sync_gate = slot.lock_sync_gate().await;
 
         let (mut session, was_reused) = if let Some(warm) = slot.try_get_warm_session().await {
@@ -2437,28 +2437,29 @@ async fn execute_on_acquired_sandbox_core(
         })
     })?;
 
-    let slot: Option<Arc<PooledSlot>> = match (&pool, acquired.is_ephemeral()) {
-        (Some(p), false) => {
-            let slot = p
-                .get_or_create_slot(
-                    &req.rig,
-                    endpoint_fp,
-                    &sandbox.id.0,
-                    &req.layout.worktree_hash,
-                )
-                .await;
-            if provider.uses_client_idle_stop() {
-                let eff_idle = req.config.effective_idle_minutes(rig_cfg);
-                slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
+    let (slot, _active_run_guard): (Option<Arc<PooledSlot>>, Option<ActiveRunGuard>) =
+        match (&pool, acquired.is_ephemeral()) {
+            (Some(p), false) => {
+                let (slot, run_guard) = p
+                    .get_or_create_slot_for_run(
+                        &req.rig,
+                        endpoint_fp,
+                        &sandbox.id.0,
+                        &req.layout.worktree_hash,
+                    )
                     .await;
-            } else {
-                slot.configure_client_idle_stop(None).await;
+                if provider.uses_client_idle_stop() {
+                    let eff_idle = req.config.effective_idle_minutes(rig_cfg);
+                    slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
+                        .await;
+                } else {
+                    slot.configure_client_idle_stop(None).await;
+                }
+                (Some(slot), Some(run_guard))
             }
-            Some(slot)
-        }
-        _ => None,
-    };
-    let _active_run_guard = pool.as_ref().map(|p| p.begin_run(slot.clone()));
+            (Some(p), true) => (None, Some(p.begin_run(None))),
+            (None, _) => (None, None),
+        };
 
     let setup = perform_pre_run_setup(
         provider,
@@ -3847,9 +3848,9 @@ pub async fn execute_forward_core_with_timing(
         .await?;
     }
 
-    let (slot, session, tunnels, sandbox_key) = if let Some(ref p) = pool {
-        let slot = p
-            .get_or_create_slot(
+    let (slot, setup_run_guard, session, tunnels, sandbox_key) = if let Some(ref p) = pool {
+        let (slot, setup_guard) = p
+            .get_or_create_slot_for_run(
                 &req.rig,
                 &endpoint_fp,
                 &sandbox.id.0,
@@ -3894,7 +3895,7 @@ pub async fn execute_forward_core_with_timing(
             }
         }
         let key = slot.sandbox_key();
-        (Some(slot), sess, p.tunnels(), key)
+        (Some(slot), Some(setup_guard), sess, p.tunnels(), key)
     } else {
         let local_tunnels = TunnelManager::new();
         let key = format!("{}:{}:{}", req.rig, endpoint_fp, sandbox.id.0);
@@ -3917,7 +3918,7 @@ pub async fn execute_forward_core_with_timing(
             let _ = sess.shutdown().await;
             return Err(err.into());
         }
-        (None, sess, local_tunnels, key)
+        (None, None, sess, local_tunnels, key)
     };
 
     let leases = match tunnels
@@ -3937,6 +3938,7 @@ pub async fn execute_forward_core_with_timing(
             return Err(err);
         }
     };
+    drop(setup_run_guard);
 
     if let Err(err) = sink
         .ready(
