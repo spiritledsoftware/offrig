@@ -499,8 +499,8 @@ impl MemoryGuard {
 /// Evaluate coupled soft/hard percentage and `min_mib` headroom thresholds.
 ///
 /// Both `min_mib` floors activate together only when `hard_min_free <= soft_min_free`
-/// and `limit >= 4 * max(soft_min_free, hard_min_free)`, preventing small-container
-/// threshold inversion (`soft >= hard`) and zero-byte `SIGKILL`.
+/// and `limit >= 4 * soft_min_free`, preventing small-Sandbox threshold inversion
+/// (`soft >= hard`) and zero-byte `SIGKILL`.
 fn evaluate_thresholds(
     sample: &MemorySample,
     cfg: &MemoryGuardConfig,
@@ -512,12 +512,11 @@ fn evaluate_thresholds(
     }
 
     let soft_pct_bytes = limit.saturating_mul(u64::from(cfg.soft_pct)) / 100;
-    let hard_pct_bytes = (limit.saturating_mul(u64::from(cfg.hard_pct)) / 100).max(soft_pct_bytes);
+    let hard_pct_bytes = limit.saturating_mul(u64::from(cfg.hard_pct)) / 100;
     let soft_min_free = cfg.soft_min_mib.saturating_mul(1024 * 1024);
     let hard_min_free = cfg.hard_min_mib.saturating_mul(1024 * 1024);
-    let max_min_free = soft_min_free.max(hard_min_free);
     let floors_active = hard_min_free <= soft_min_free
-        && max_min_free
+        && soft_min_free
             .checked_mul(4)
             .is_some_and(|min_limit| limit >= min_limit);
     let soft_floor_bytes = limit.saturating_sub(soft_min_free);
@@ -880,8 +879,8 @@ mod tests {
             None
         );
 
-        // Even in a large container (>= 4 * hard_min_mib), inverted floors (hard_min_mib > soft_min_mib)
-        // must not fire Hard before Soft; percentage thresholds remain ordered.
+        // Even in a large Sandbox (>= 4 * hard_min_mib), inverted floors (hard_min_mib > soft_min_mib)
+        // must not fire Hard before Soft; percentage thresholds remain intact.
         let large_cfg = MemoryGuardConfig {
             enabled: true,
             soft_pct: 90,
