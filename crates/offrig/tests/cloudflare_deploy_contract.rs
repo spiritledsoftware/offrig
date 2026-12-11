@@ -1854,3 +1854,187 @@ async fn partial_destroy_wal_blocks_other_lifecycle_verbs_and_resumes_phase2_wit
         ManagedGatewayRecoveryState::Absent
     );
 }
+
+#[tokio::test]
+async fn force_redeploy_post_deploy_failure_does_not_strand_pending_token_or_misclassify_wal() {
+    let dirs = TestSandboxDirs::new("force-redeploy-post-deploy-err");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let prebuilt = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wrangler.state.lock().unwrap();
+        // 1. Initial clean deploy succeeds.
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-redeploy".to_string()),
+            version_id: Some("ver-1".to_string()),
+            targets: vec!["https://offrig-gw-redeploy.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-redeploy-1".to_string(),
+                name: "offrig-gw-redeploy-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+        // 2. Force redeploy: `wrangler deploy` succeeds, but omits targets -> `resolve_deployed_url` errors.
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-redeploy".to_string()),
+            version_id: Some("ver-2".to_string()),
+            targets: Vec::new(),
+        }));
+        // 3. Subsequent `deploy --force` succeeds (not blocked by PendingTokenRotation).
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-redeploy".to_string()),
+            version_id: Some("ver-3".to_string()),
+            targets: vec!["https://offrig-gw-redeploy.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-redeploy-1".to_string(),
+                name: "offrig-gw-redeploy-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+
+    let prober = FakeGatewayProber::default();
+    {
+        let mut outcomes = prober.outcomes.lock().unwrap();
+        outcomes.push_back(GatewayProbeOutcome::Ready {
+            gateway_version: Some("1".to_string()),
+            image_digest: None,
+        });
+        outcomes.push_back(GatewayProbeOutcome::Ready {
+            gateway_version: Some("1".to_string()),
+            image_digest: None,
+        });
+    }
+
+    let deployer = CloudflareGatewayDeployer::with_components(
+        wrangler,
+        FakeOciMirror::default(),
+        prober,
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+
+    let mut sink = NullProgressSink;
+    let initial_cmd = RigCommand::Deploy {
+        name: "redeploy".to_string(),
+        provider: RigProviderArg::Cloudflare,
+        default: false,
+        worker_name: None,
+        account_id: None,
+        custom_domain: None,
+        route: None,
+        token_env: None,
+        token_file: None,
+        cf_access_client_id_env: None,
+        cf_access_client_id_file: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_secret_file: None,
+        default_disk_mib: None,
+        idle_minutes: None,
+        base_image: None,
+        build_local: false,
+        force: false,
+        non_interactive: true,
+        json: true,
+    };
+    run_rig_lifecycle_with_deployer(
+        &initial_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+
+    let live_path = managed_credential_path(&dirs.state_dir, "redeploy");
+    let pending_path = pending_credential_path(&dirs.state_dir, "redeploy");
+    let original_token = std::fs::read_to_string(&live_path).unwrap();
+    assert!(!pending_path.exists());
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "redeploy")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Clean
+    );
+
+    let force_cmd = RigCommand::Deploy {
+        name: "redeploy".to_string(),
+        provider: RigProviderArg::Cloudflare,
+        default: false,
+        worker_name: None,
+        account_id: None,
+        custom_domain: None,
+        route: None,
+        token_env: None,
+        token_file: None,
+        cf_access_client_id_env: None,
+        cf_access_client_id_file: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_secret_file: None,
+        default_disk_mib: None,
+        idle_minutes: None,
+        base_image: None,
+        build_local: false,
+        force: true,
+        non_interactive: true,
+        json: true,
+    };
+    let err = run_rig_lifecycle_with_deployer(
+        &force_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("URL") || err.to_string().contains("target"),
+        "expected URL resolution error, got: {err}"
+    );
+
+    // Post-deploy failure must not strand `.token.pending` or misclassify the Active gateway.
+    assert!(
+        !pending_path.exists(),
+        ".token.pending must not be stranded after post-deploy failure on Clean gateway"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&live_path).unwrap(),
+        original_token,
+        "live managed credential must remain intact"
+    );
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "redeploy")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Clean
+    );
+
+    // Retry with valid target URL succeeds instead of being blocked by PendingTokenRotation.
+    run_rig_lifecycle_with_deployer(
+        &force_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert!(!pending_path.exists());
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "redeploy")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Clean
+    );
+}
