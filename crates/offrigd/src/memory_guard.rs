@@ -379,10 +379,16 @@ impl MemoryGuard {
 
         let procs = platform.list_processes();
         let proc_map: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+        let protected = expand_protected_pids(&proc_map, ctx);
 
-        // Prune exited processes from pending SIGTERM tracking.
-        self.pending_sigterm
-            .retain(|pid, _| proc_map.get(pid).is_some_and(|p| !p.is_zombie));
+        // Prune exited, zombie, kthread, or now-protected processes from pending SIGTERM tracking
+        // so SIGKILL escalation never signals a PID that became protected during the grace window.
+        self.pending_sigterm.retain(|pid, _| {
+            !protected.contains(pid)
+                && proc_map
+                    .get(pid)
+                    .is_some_and(|p| p.pid > 1 && !p.is_zombie && !p.is_kthread)
+        });
 
         let mut events = Vec::new();
         let timestamp = platform.current_time_rfc3339();
@@ -433,7 +439,7 @@ impl MemoryGuard {
         }
 
         // Select the highest-priority eligible victim.
-        let Some(victim) = select_victim(&procs, &proc_map, ctx) else {
+        let Some(victim) = select_victim(&procs, &proc_map, &protected, ctx) else {
             return events;
         };
 
@@ -549,12 +555,11 @@ fn attribute_run(proc_info: &ProcInfo, ctx: &MemoryGuardContext) -> (Option<u64>
     }
 }
 
-fn select_victim<'a>(
-    procs: &'a [ProcInfo],
-    proc_map: &HashMap<u32, &'a ProcInfo>,
+fn expand_protected_pids(
+    proc_map: &HashMap<u32, &ProcInfo>,
     ctx: &MemoryGuardContext,
-) -> Option<&'a ProcInfo> {
-    // Expand protected PIDs to include PID 1 and all ancestor chains (with cycle guard).
+) -> HashSet<u32> {
+    // Expand protected PIDs to include PID 1 and all transitive ancestor chains (with cycle guard).
     let mut protected = ctx.protected_pids.clone();
     protected.insert(1);
     let initial: Vec<u32> = protected.iter().copied().collect();
@@ -573,7 +578,15 @@ fn select_victim<'a>(
             }
         }
     }
+    protected
+}
 
+fn select_victim<'a>(
+    procs: &'a [ProcInfo],
+    proc_map: &HashMap<u32, &'a ProcInfo>,
+    protected: &HashSet<u32>,
+    ctx: &MemoryGuardContext,
+) -> Option<&'a ProcInfo> {
     let mut tier0: Option<&ProcInfo> = None;
     let mut tier1: Option<&ProcInfo> = None;
     let mut tier2: Option<&ProcInfo> = None;
@@ -966,6 +979,88 @@ mod tests {
         assert_eq!(ev4[0].worker_conn_id, None);
         assert_eq!(ev4[0].event.pid, 30);
         assert_eq!(ev4[0].event.run_id, None);
+    }
+
+    #[test]
+    fn sigkill_escalation_rechecks_protected_pids_and_transitive_ancestors() {
+        let mib = 1024 * 1024;
+        let platform = FakePlatform::new(
+            MemorySample {
+                used_bytes: 930 * mib, // 90.8% -> Soft
+                limit_bytes: 1024 * mib,
+            },
+            vec![
+                proc_entry(1, 0, 1, "offrigd", 20),
+                proc_entry(100, 1, 100, "run-a", 400),
+                proc_entry(101, 1, 101, "run-b", 300),
+                proc_entry(102, 1, 102, "run-c", 200),
+            ],
+        );
+
+        let mut ctx = MemoryGuardContext {
+            config: MemoryGuardConfig::default(),
+            protected_pids: HashSet::new(),
+            active_run_pgids: HashMap::new(),
+            active_run_sids: HashMap::new(),
+            dockerd_pid: None,
+        };
+
+        let mut guard = MemoryGuard::new();
+        let t0 = Instant::now();
+
+        // 1. Soft OOM sends SIGTERM to PID 100 (highest RSS).
+        let ev1 = guard.step(t0, &platform, &ctx);
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].event.pid, 100);
+        assert_eq!(ev1[0].event.signal, 15);
+
+        // 2. PID 100 becomes directly protected before the grace window elapses.
+        //    Advancing past grace must drop PID 100 without SIGKILL and fall through
+        //    to the next eligible victim (PID 101) with SIGTERM.
+        ctx.protected_pids.insert(100);
+        let ev2 = guard.step(t0 + SIGTERM_ESCALATION_GRACE, &platform, &ctx);
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].event.pid, 101);
+        assert_eq!(ev2[0].event.signal, 15);
+        assert!(
+            !platform
+                .signals
+                .lock()
+                .unwrap()
+                .contains(&(100, Signal::KILL)),
+            "directly protected PID 100 must never receive SIGKILL"
+        );
+
+        // 3. PID 101 becomes a transitive ancestor of a newly protected PID (200)
+        //    and pressure escalates to Hard. PID 101 must be dropped without SIGKILL,
+        //    falling through to PID 102 with SIGKILL.
+        platform
+            .procs
+            .lock()
+            .unwrap()
+            .push(proc_entry(200, 101, 200, "offrigd", 50));
+        ctx.protected_pids.insert(200);
+        *platform.sample.lock().unwrap() = Some(MemorySample {
+            used_bytes: 990 * mib, // 96.7% -> Hard
+            limit_bytes: 1024 * mib,
+        });
+
+        let ev3 = guard.step(
+            t0 + SIGTERM_ESCALATION_GRACE + Duration::from_secs(1),
+            &platform,
+            &ctx,
+        );
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev3[0].event.pid, 102);
+        assert_eq!(ev3[0].event.signal, 9);
+        assert!(
+            !platform
+                .signals
+                .lock()
+                .unwrap()
+                .contains(&(101, Signal::KILL)),
+            "transitive ancestor PID 101 of protected PID 200 must never receive SIGKILL"
+        );
     }
 
     #[test]
