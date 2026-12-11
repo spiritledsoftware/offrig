@@ -40,7 +40,7 @@ const SYSTEM_LARGE_FILE_PREFIXES: &[&str] = &["usr/", "lib/", "lib64/", "bin/", 
 /// Never persisted to disk or logged. Stores a set of values per logical name so secret rotation
 /// or multiple repo-scoped `git:<host>` tokens never evict earlier leaked values from pre-snapshot
 /// scanning. Tracks the set of `(name, values)` entries verified by the last clean scan so
-/// incremental `ctime > started` scans stay sound.
+/// incremental `ctime >= started` scans stay sound.
 #[derive(Default)]
 pub(crate) struct SecretRegistry {
     entries: BTreeMap<String, BTreeSet<String>>,
@@ -241,7 +241,7 @@ pub(crate) fn run_secret_scan(
 
             if !options.full_scan
                 && let Some((started_sec, started_nsec)) = options.started_ctime
-                && (meta.ctime(), meta.ctime_nsec()) <= (started_sec, started_nsec)
+                && (meta.ctime(), meta.ctime_nsec()) < (started_sec, started_nsec)
             {
                 continue;
             }
@@ -693,5 +693,57 @@ ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
         };
         let cap_resp = run_secret_scan(&secrets, &cap_opts).unwrap();
         assert_eq!(cap_resp.files_skipped_large, 2);
+    }
+
+    #[test]
+    fn incremental_scan_catches_same_tick_ctime_and_skips_strictly_older() {
+        let tmp = ScanTempDir::new("same-tick-ctime");
+        let secret = "offrig_same_tick_secret_12345";
+
+        let mut reg = SecretRegistry::new();
+        reg.register("SECRET_A".to_string(), secret.to_string());
+        let effective = reg.effective_map(&[]);
+        reg.mark_clean(effective.clone());
+        assert!(!reg.needs_full_scan(false, &effective));
+
+        let leak_file = tmp.root.join("tmp/same_tick_leak.txt");
+        fs::create_dir_all(leak_file.parent().unwrap()).unwrap();
+        fs::write(&leak_file, secret).unwrap();
+        let meta = fs::metadata(&leak_file).unwrap();
+        let file_ctime = (meta.ctime(), meta.ctime_nsec());
+
+        // Same-tick write (file ctime == started_ctime) must NOT be skipped.
+        let same_tick_opts = SecretScanOptions {
+            root: tmp.root.clone(),
+            runtime_dir: None,
+            started_ctime: Some(file_ctime),
+            full_scan: false,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            timeout: Duration::from_secs(10),
+        };
+        let same_tick_resp = run_secret_scan(&effective, &same_tick_opts).unwrap();
+        assert!(!same_tick_resp.full_scan);
+        assert_eq!(same_tick_resp.files_scanned, 1);
+        assert_eq!(
+            same_tick_resp.matches,
+            vec![SecretMatch {
+                path: "/tmp/same_tick_leak.txt".to_string(),
+                secret_name: "SECRET_A".to_string(),
+            }]
+        );
+
+        // Strictly older file (file ctime < started_ctime) is still skipped.
+        let newer_ctime = if file_ctime.1 >= 999_999_999 {
+            (file_ctime.0 + 1, 0)
+        } else {
+            (file_ctime.0, file_ctime.1 + 1)
+        };
+        let older_opts = SecretScanOptions {
+            started_ctime: Some(newer_ctime),
+            ..same_tick_opts
+        };
+        let older_resp = run_secret_scan(&effective, &older_opts).unwrap();
+        assert_eq!(older_resp.files_scanned, 0);
+        assert!(older_resp.matches.is_empty());
     }
 }
