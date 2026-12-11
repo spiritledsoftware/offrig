@@ -142,7 +142,7 @@ pub fn remove_rig(
             cleared_default = true;
         }
 
-        if let Some(rigs_table) = doc.get_mut("rigs").and_then(Item::as_table_mut) {
+        if let Some(rigs_table) = doc.get_mut("rigs").and_then(Item::as_table_like_mut) {
             rigs_table.remove(name);
         }
 
@@ -1089,5 +1089,41 @@ cpu = 4 # inline comment
         assert_eq!(load().resolve_rig("alpha").unwrap().hold_cap_minutes, None);
         let raw = fs::read_to_string(&cfg_path).unwrap();
         assert!(!raw.contains("hold_cap_minutes"), "raw={raw}");
+    }
+
+    #[test]
+    fn remove_rig_removes_entries_from_inline_rigs_table() {
+        let tmp = TempDir::new("inline-rigs");
+        let cfg_path = tmp.path.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "rigs = { alpha = { provider = \"local\" }, beta = { provider = \"local\" } }\n",
+        )
+        .unwrap();
+
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, cfg_path.to_string_lossy().into_owned())]);
+        let load = || ResolvedConfig::load_user_only_with_env(|k| env.get(k).cloned()).unwrap();
+
+        let before = load();
+        assert!(before.resolve_rig("alpha").is_ok());
+        assert!(before.resolve_rig("beta").is_ok());
+
+        remove_rig(&cfg_path, "alpha", false).unwrap();
+        let after_first = load();
+        assert!(
+            after_first.resolve_rig("alpha").is_err(),
+            "alpha should be removed from inline rigs table"
+        );
+        assert!(
+            after_first.resolve_rig("beta").is_ok(),
+            "beta should remain intact in inline rigs table"
+        );
+
+        remove_rig(&cfg_path, "beta", false).unwrap();
+        let after_last = load();
+        assert!(
+            after_last.resolve_rig("beta").is_err(),
+            "removing the last rig from inline rigs table should leave a valid config with no rigs"
+        );
     }
 }
