@@ -302,11 +302,15 @@ struct SyncReleaseResult {
     unbind_entries: Vec<(u16, u64)>,
     forwards_changed: bool,
     aborted_tasks: Vec<(u16, tokio::task::JoinHandle<()>)>,
+    aborted_ports: Vec<u16>,
 }
 
 impl SyncReleaseResult {
     fn has_async_work(&self) -> bool {
-        !self.unbind_entries.is_empty() || self.forwards_changed || !self.aborted_tasks.is_empty()
+        !self.unbind_entries.is_empty()
+            || self.forwards_changed
+            || !self.aborted_tasks.is_empty()
+            || !self.aborted_ports.is_empty()
     }
 }
 
@@ -379,6 +383,7 @@ impl TunnelState {
             unbind_entries,
             forwards_changed,
             aborted_tasks,
+            aborted_ports: Vec::new(),
         }
     }
 
@@ -728,6 +733,12 @@ impl TunnelManager {
                     .reverse_forward_bind(bind_id, spec.remote_port)
                     .await
                 {
+                    if matches!(err, offrig_protocol::ProtocolError::Remote { .. })
+                        && let Some(in_flight) = rollback.in_flight_reverse.as_mut()
+                    {
+                        // Worker explicitly rejected the bind; no remote unbind needed.
+                        in_flight.remote_bind_started = false;
+                    }
                     rollback.rollback_locked().await;
                     return Err(OffrigError::Cli(format!(
                         "failed binding reverse tunnel Sandbox 127.0.0.1:{} -> laptop 127.0.0.1:{}: {err}",
@@ -777,75 +788,99 @@ impl TunnelManager {
         forwards: &[(ForwardPortSpec, u64)],
         reverses: &[(ReversePortSpec, u64)],
     ) {
-        let released = {
+        let mut released = {
             let mut st = self.state.lock().unwrap();
             st.release_leases_sync(sandbox_key, forwards, reverses)
         };
-        self.finish_release_locked(sandbox_key, session, released)
+        self.finish_release_locked(sandbox_key, session, &mut released)
             .await;
+    }
+
+    fn spawn_finish_release(
+        self: &Arc<Self>,
+        sandbox_key: String,
+        session: Arc<WorkerSession>,
+        runtime: Option<tokio::runtime::Handle>,
+        released: SyncReleaseResult,
+    ) {
+        if released.has_async_work()
+            && let Some(handle) = tokio::runtime::Handle::try_current().ok().or(runtime)
+        {
+            let manager = Arc::clone(self);
+            handle.spawn(async move {
+                manager
+                    .finish_release_async(&sandbox_key, &session, released)
+                    .await;
+            });
+        }
     }
 
     async fn finish_release_async(
         &self,
         sandbox_key: &str,
         session: &Arc<WorkerSession>,
-        released: SyncReleaseResult,
+        mut released: SyncReleaseResult,
     ) {
         let _gate = self.bind_gate.lock().await;
-        self.finish_release_locked(sandbox_key, session, released)
+        self.finish_release_locked(sandbox_key, session, &mut released)
             .await;
     }
 
+    /// Finish async cleanup for a synchronous release while holding `bind_gate`.
+    ///
+    /// Mutates `released` in place as each step completes so a caller guarding this future
+    /// with [`FinishReleaseGuard`] can safely hand any uncompleted remainder off to
+    /// [`Self::spawn_finish_release`] if cancelled mid-`.await`.
     async fn finish_release_locked(
         &self,
         sandbox_key: &str,
         session: &Arc<WorkerSession>,
-        released: SyncReleaseResult,
+        released: &mut SyncReleaseResult,
     ) {
-        let SyncReleaseResult {
-            unbind_entries,
-            forwards_changed,
-            aborted_tasks,
-        } = released;
         // Await aborted forward listener tasks while holding `bind_gate` so their OS
         // `TcpListener` FDs are closed and their `pending_listener_closes` markers pruned.
-        let mut aborted_ports = Vec::with_capacity(aborted_tasks.len());
-        for (local_port, task) in aborted_tasks {
+        while let Some((local_port, task)) = released.aborted_tasks.pop() {
+            released.aborted_ports.push(local_port);
             let _ = task.await;
-            aborted_ports.push(local_port);
         }
 
-        let (to_unbind, remaining_forwards) = {
+        if !released.aborted_ports.is_empty() {
             let mut st = self.state.lock().unwrap();
-            for local_port in aborted_ports {
+            for local_port in released.aborted_ports.drain(..) {
                 st.prune_closed_listeners(local_port);
             }
-            let mut to_unbind = Vec::with_capacity(unbind_entries.len());
-            for (remote_port, bind_id) in unbind_entries {
-                let key = (sandbox_key.to_string(), remote_port);
+        }
+
+        while let Some((remote_port, bind_id)) = released.unbind_entries.last().copied() {
+            let key = (sandbox_key.to_string(), remote_port);
+            let should_unbind = {
+                let mut st = self.state.lock().unwrap();
                 if session.is_closed() {
                     st.remove_pending_reverse_unbind(&key, bind_id);
-                } else if st
-                    .pending_reverse_unbinds
-                    .get(&key)
-                    .is_some_and(|pending| pending.iter().any(|e| e.bind_id == bind_id))
-                {
-                    to_unbind.push((key, bind_id));
+                    false
+                } else {
+                    st.pending_reverse_unbinds
+                        .get(&key)
+                        .is_some_and(|pending| pending.iter().any(|e| e.bind_id == bind_id))
                 }
-            }
-            let remaining_forwards = Self::forward_count_for_sandbox_locked(&st, sandbox_key);
-            (to_unbind, remaining_forwards)
-        };
-
-        if !session.is_closed() {
-            for (key, bind_id) in to_unbind {
+            };
+            if should_unbind {
                 let _ = session.reverse_forward_unbind(bind_id).await;
                 let mut st = self.state.lock().unwrap();
                 st.remove_pending_reverse_unbind(&key, bind_id);
             }
-            if forwards_changed {
+            released.unbind_entries.pop();
+        }
+
+        if released.forwards_changed {
+            if !session.is_closed() {
+                let remaining_forwards = {
+                    let st = self.state.lock().unwrap();
+                    Self::forward_count_for_sandbox_locked(&st, sandbox_key)
+                };
                 let _ = session.set_forward_tunnel_count(remaining_forwards).await;
             }
+            released.forwards_changed = false;
         }
     }
 
@@ -1008,6 +1043,30 @@ struct AcquireRollbackGuard {
     disarmed: bool,
 }
 
+/// Cancel-safety guard around [`TunnelManager::finish_release_locked`]: if the awaiting
+/// future is dropped mid-flush, any uncompleted async cleanup is handed off to
+/// [`TunnelManager::spawn_finish_release`].
+struct FinishReleaseGuard {
+    manager: Arc<TunnelManager>,
+    sandbox_key: String,
+    session: Arc<WorkerSession>,
+    runtime: Option<tokio::runtime::Handle>,
+    pending: Option<SyncReleaseResult>,
+}
+
+impl Drop for FinishReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(released) = self.pending.take() {
+            self.manager.spawn_finish_release(
+                std::mem::take(&mut self.sandbox_key),
+                Arc::clone(&self.session),
+                self.runtime.take(),
+                released,
+            );
+        }
+    }
+}
+
 impl AcquireRollbackGuard {
     fn new(
         manager: Arc<TunnelManager>,
@@ -1027,34 +1086,70 @@ impl AcquireRollbackGuard {
         }
     }
 
-    /// Explicit error-path rollback while `bind_gate` is already held by `acquire_leases`.
-    async fn rollback_locked(&mut self) {
+    fn rollback_sync(&mut self) -> Option<SyncReleaseResult> {
         if self.disarmed {
-            return;
+            return None;
         }
         self.disarmed = true;
         let in_flight = self.in_flight_reverse.take();
         let forward_leases = std::mem::take(&mut self.acquired_forwards);
         let reverse_leases = std::mem::take(&mut self.acquired_reverses);
-        let released = {
-            let mut st = self.manager.state.lock().unwrap();
-            if let Some(in_flight) = in_flight
-                && let Some(entry) = st.bind_table.remove(&in_flight.bind_id)
-            {
+        if in_flight.is_none() && forward_leases.is_empty() && reverse_leases.is_empty() {
+            return None;
+        }
+        let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released =
+            st.release_leases_sync(&self.sandbox_key, &forward_leases, &reverse_leases);
+        if let Some(in_flight) = in_flight {
+            if let Some(entry) = st.bind_table.remove(&in_flight.bind_id) {
                 let _ = entry.cancel.send(true);
             }
-            st.release_leases_sync(&self.sandbox_key, &forward_leases, &reverse_leases)
+            if in_flight.remote_bind_started && !self.session.is_closed() {
+                let key = (self.sandbox_key.clone(), in_flight.spec.remote_port);
+                st.pending_reverse_unbinds
+                    .entry(key)
+                    .or_default()
+                    .push(PendingReverseUnbind {
+                        bind_id: in_flight.bind_id,
+                        session: Arc::downgrade(&self.session),
+                    });
+                released
+                    .unbind_entries
+                    .push((in_flight.spec.remote_port, in_flight.bind_id));
+            }
+        }
+        Some(released)
+    }
+
+    /// Explicit error-path rollback while `bind_gate` is already held by `acquire_leases`.
+    ///
+    /// Wrapped in [`FinishReleaseGuard`] so cancelling `acquire_leases` mid-rollback still
+    /// finishes remaining remote unbinds and `set_forward_tunnel_count` asynchronously.
+    async fn rollback_locked(&mut self) {
+        let Some(released) = self.rollback_sync() else {
+            return;
         };
-        if released.has_async_work() {
+        if !released.has_async_work() {
+            return;
+        }
+        let mut finish_guard = FinishReleaseGuard {
+            manager: Arc::clone(&self.manager),
+            sandbox_key: self.sandbox_key.clone(),
+            session: Arc::clone(&self.session),
+            runtime: self.runtime.clone(),
+            pending: Some(released),
+        };
+        if let Some(pending) = finish_guard.pending.as_mut() {
             self.manager
-                .finish_release_locked(&self.sandbox_key, &self.session, released)
+                .finish_release_locked(&self.sandbox_key, &self.session, pending)
                 .await;
         }
+        finish_guard.pending = None;
     }
 
     fn into_lease_set(mut self) -> TunnelLeaseSet {
-        self.disarmed = true;
         debug_assert!(self.in_flight_reverse.is_none());
+        self.disarmed = true;
         let forward_leases = std::mem::take(&mut self.acquired_forwards);
         let reverse_leases = std::mem::take(&mut self.acquired_reverses);
         let forwards = forward_leases.iter().map(|(s, _)| *s).collect();
@@ -1075,53 +1170,13 @@ impl AcquireRollbackGuard {
 
 impl Drop for AcquireRollbackGuard {
     fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        self.disarmed = true;
-        let in_flight = self.in_flight_reverse.take();
-        let forward_leases = std::mem::take(&mut self.acquired_forwards);
-        let reverse_leases = std::mem::take(&mut self.acquired_reverses);
-        if in_flight.is_none() && forward_leases.is_empty() && reverse_leases.is_empty() {
-            return;
-        }
-        let released = {
-            let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut released =
-                st.release_leases_sync(&self.sandbox_key, &forward_leases, &reverse_leases);
-            if let Some(in_flight) = in_flight {
-                if let Some(entry) = st.bind_table.remove(&in_flight.bind_id) {
-                    let _ = entry.cancel.send(true);
-                }
-                if in_flight.remote_bind_started && !self.session.is_closed() {
-                    let key = (self.sandbox_key.clone(), in_flight.spec.remote_port);
-                    st.pending_reverse_unbinds
-                        .entry(key)
-                        .or_default()
-                        .push(PendingReverseUnbind {
-                            bind_id: in_flight.bind_id,
-                            session: Arc::downgrade(&self.session),
-                        });
-                    released
-                        .unbind_entries
-                        .push((in_flight.spec.remote_port, in_flight.bind_id));
-                }
-            }
-            released
-        };
-        if released.has_async_work()
-            && let Some(handle) = tokio::runtime::Handle::try_current()
-                .ok()
-                .or_else(|| self.runtime.clone())
-        {
-            let manager = Arc::clone(&self.manager);
-            let sandbox_key = std::mem::take(&mut self.sandbox_key);
-            let session = Arc::clone(&self.session);
-            handle.spawn(async move {
-                manager
-                    .finish_release_async(&sandbox_key, &session, released)
-                    .await;
-            });
+        if let Some(released) = self.rollback_sync() {
+            self.manager.spawn_finish_release(
+                std::mem::take(&mut self.sandbox_key),
+                Arc::clone(&self.session),
+                self.runtime.take(),
+                released,
+            );
         }
     }
 }
@@ -1188,20 +1243,12 @@ impl Drop for TunnelLeaseSet {
             let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
             st.release_leases_sync(&self.sandbox_key, &forward_leases, &reverse_leases)
         };
-        if released.has_async_work()
-            && let Some(handle) = tokio::runtime::Handle::try_current()
-                .ok()
-                .or_else(|| self.runtime.clone())
-        {
-            let manager = Arc::clone(&self.manager);
-            let sandbox_key = self.sandbox_key.clone();
-            let session = Arc::clone(&self.session);
-            handle.spawn(async move {
-                manager
-                    .finish_release_async(&sandbox_key, &session, released)
-                    .await;
-            });
-        }
+        self.manager.spawn_finish_release(
+            self.sandbox_key.clone(),
+            Arc::clone(&self.session),
+            self.runtime.clone(),
+            released,
+        );
     }
 }
 
