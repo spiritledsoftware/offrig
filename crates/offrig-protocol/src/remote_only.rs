@@ -421,11 +421,12 @@ impl CompiledRule {
 
         // Anchored rule: matches if it matches any strict directory ancestor prefix,
         // or the full path itself (respecting `dir_only` on the final element).
-        if (!self.dir_only || is_dir) && match_anchored_segments(&self.segments, path_segs) {
+        if (!self.dir_only || is_dir) && match_anchored_segments(&self.segments, path_segs, is_dir)
+        {
             return true;
         }
         for prefix_len in 1..path_segs.len() {
-            if match_anchored_segments(&self.segments, &path_segs[..prefix_len]) {
+            if match_anchored_segments(&self.segments, &path_segs[..prefix_len], true) {
                 return true;
             }
         }
@@ -441,7 +442,7 @@ impl CompiledRule {
         let m = self.segments.len();
         let mut dp = vec![false; m + 1];
         dp[0] = true;
-        propagate_globstars(&self.segments, &mut dp);
+        propagate_globstars(&self.segments, &mut dp, true);
 
         for &seg in dir_segs {
             let mut next = vec![false; m + 1];
@@ -465,7 +466,7 @@ impl CompiledRule {
                     }
                 }
             }
-            propagate_globstars(&self.segments, &mut next);
+            propagate_globstars(&self.segments, &mut next, true);
             dp = next;
         }
 
@@ -473,19 +474,28 @@ impl CompiledRule {
     }
 }
 
-fn propagate_globstars(pattern: &[PatternSegment], dp: &mut [bool]) {
-    for j in 0..pattern.len() {
+fn propagate_globstars(pattern: &[PatternSegment], dp: &mut [bool], allow_trailing_empty: bool) {
+    let limit = if allow_trailing_empty {
+        pattern.len()
+    } else {
+        pattern.len().saturating_sub(1)
+    };
+    for j in 0..limit {
         if dp[j] && matches!(pattern[j], PatternSegment::GlobStar) {
             dp[j + 1] = true;
         }
     }
 }
 
-fn match_anchored_segments(pattern: &[PatternSegment], path_segs: &[&str]) -> bool {
+fn match_anchored_segments(
+    pattern: &[PatternSegment],
+    path_segs: &[&str],
+    allow_trailing_empty: bool,
+) -> bool {
     let m = pattern.len();
     let mut dp = vec![false; m + 1];
     dp[0] = true;
-    propagate_globstars(pattern, &mut dp);
+    propagate_globstars(pattern, &mut dp, allow_trailing_empty);
 
     for &seg in path_segs {
         let mut next = vec![false; m + 1];
@@ -505,7 +515,7 @@ fn match_anchored_segments(pattern: &[PatternSegment], path_segs: &[&str]) -> bo
                 }
             }
         }
-        propagate_globstars(pattern, &mut next);
+        propagate_globstars(pattern, &mut next, allow_trailing_empty);
         dp = next;
     }
 
@@ -548,4 +558,62 @@ fn match_glob_segment(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GlobRuleSet;
+
+    #[test]
+    fn trailing_globstar_does_not_match_regular_file_of_same_name() {
+        for pattern in ["foo/**", "foo/**/**"] {
+            let gs = GlobRuleSet::new(&[pattern]).unwrap();
+            assert!(
+                !gs.matches_file("foo"),
+                "`{pattern}` must not match regular file `foo`"
+            );
+            assert!(gs.matches_file("foo/a"), "`{pattern}` must match `foo/a`");
+            assert!(
+                gs.matches_file("foo/a/b"),
+                "`{pattern}` must match `foo/a/b`"
+            );
+            assert!(
+                gs.matches_dir("foo"),
+                "`{pattern}` matches dir `foo` for O(1) directory pruning"
+            );
+            assert!(gs.should_prune_dir("foo"));
+        }
+
+        // Leading + trailing globstar must not match regular files named `foo`.
+        let nested = GlobRuleSet::new(&["**/foo/**"]).unwrap();
+        assert!(!nested.matches_file("foo"));
+        assert!(!nested.matches_file("x/foo"));
+        assert!(nested.matches_file("foo/a"));
+        assert!(nested.matches_file("x/foo/a"));
+
+        // Negated `!foo/**` must not negate a regular file named `foo`.
+        let negated = GlobRuleSet::new(&["foo", "!foo/**"]).unwrap();
+        assert!(negated.matches_file("foo"));
+        assert!(!negated.matches_file("foo/a"));
+        assert!(!negated.matches_dir("foo"));
+
+        // Non-trailing and standalone globstars keep zero-segment / full-tree semantics.
+        let bare = GlobRuleSet::new(&["**"]).unwrap();
+        assert!(bare.matches_file("foo"));
+        assert!(bare.matches_file("foo/bar"));
+
+        let rooted = GlobRuleSet::new(&["/**"]).unwrap();
+        assert!(rooted.matches_file("foo"));
+        assert!(rooted.matches_file("foo/bar"));
+
+        let leading = GlobRuleSet::new(&["**/foo"]).unwrap();
+        assert!(leading.matches_file("foo"));
+        assert!(leading.matches_file("a/foo"));
+        assert!(!leading.matches_file("a/bar"));
+
+        let middle = GlobRuleSet::new(&["a/**/b"]).unwrap();
+        assert!(middle.matches_file("a/b"));
+        assert!(middle.matches_file("a/x/b"));
+        assert!(!middle.matches_file("a"));
+    }
 }
