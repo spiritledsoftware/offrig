@@ -217,7 +217,6 @@ pub async fn run_writeback(
         } else {
             &empty_deletes
         };
-        verify_no_local_symlink_ancestors(worktree_root, &change.path, exempt)?;
         let state = inspect_local_state(worktree_root, &change.path, exempt)?;
         if change.in_synced_scope
             && let WritebackChangeKind::UpsertFile {
@@ -948,7 +947,17 @@ fn apply_staged_changes_atomically(
                     &empty_deletes
                 };
                 if change.in_synced_scope && policy != SyncConflictPolicy::Overwrite {
-                    let now_state = inspect_local_state(worktree_root, &change.path, exempt)?;
+                    let now_state = match inspect_local_state(worktree_root, &change.path, exempt) {
+                        Ok(state) => state,
+                        Err(_)
+                            if is_symlink_ancestor_replacement_candidate(&change.kind)
+                                && has_conflicted_ancestor(&change.path, &toctou_conflicts) =>
+                        {
+                            toctou_conflicts.push(change.path.clone());
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let prev = precheck.get(&change.path).expect("precheck entry exists");
                     let has_dir_collision = has_local_file_dir_collision(
                         worktree_root,
@@ -1124,6 +1133,21 @@ fn apply_staged_changes_atomically(
     } else {
         run_inner(None)
     }
+}
+
+fn has_conflicted_ancestor(rel_path: &str, conflicts: &[String]) -> bool {
+    let mut cur = String::new();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if conflicts.iter().any(|c| c == &cur) {
+            return true;
+        }
+    }
+    false
 }
 
 fn local_state_unchanged(prev: &LocalState, now: &LocalState) -> bool {
@@ -1681,6 +1705,8 @@ mod tests {
         let target_dir = wt.path().join("b");
         fs::create_dir(&target_dir).expect("create target dir b");
         fs::write(target_dir.join("sentinel"), b"untouched").expect("write sentinel");
+        // Verify `WorktreeIgnoreMatcher` never follows symlink `a -> b` to read `b/.gitignore`.
+        fs::write(target_dir.join(".gitignore"), b"*\n").expect("write target gitignore");
         symlink("b", wt.path().join("a")).expect("create local symlink a -> b");
 
         let old_base = SyncEntryKind::Symlink {
