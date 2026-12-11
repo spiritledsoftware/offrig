@@ -1572,10 +1572,6 @@ where
 
         let wal = inspect_gateway_wal(&req.state_dir, Some(&req.config_path), &req.rig_name)?;
         let recovery = wal.recovery_state();
-        let was_tls_pending = matches!(
-            recovery,
-            ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
-        );
         let (mut state, rig_cfg, pending_rotation) = match &recovery {
             ManagedGatewayRecoveryState::Absent => {
                 return Err(OffrigError::Config(format!(
@@ -1623,6 +1619,8 @@ where
                 (state, rig_cfg, None)
             }
         };
+        let was_tls_pending =
+            state.lifecycle_phase == ManagedGatewayLifecyclePhase::TlsPendingProvisioned;
 
         let (live_token, cf_id_val, cf_sec_val) = resolve_rig_cloudflare_secrets(&rig_cfg).await?;
 
