@@ -147,9 +147,12 @@ pub struct RotateTokenOutcome {
     pub url: String,
     pub worker_name: String,
     pub token_source: String,
+    pub rotated: bool,
     pub recovered_pending: bool,
     pub converged: bool,
     pub convergence_ms: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

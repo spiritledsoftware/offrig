@@ -647,19 +647,30 @@ pub async fn run_rig_lifecycle_with_deployer(
                     exit_code: 0,
                 });
             }
-            let action = if outcome.recovered_pending {
-                "Recovered interrupted token rotation on"
+            let out = if !outcome.rotated {
+                if outcome.warnings.is_empty() {
+                    format!(
+                        "No token rotation occurred for Rig `{}` ({}); previous token remains active.\n",
+                        outcome.rig, outcome.token_source
+                    )
+                } else {
+                    format!("{}\n", outcome.warnings.join("\n"))
+                }
             } else {
-                "Rotated GATEWAY_TOKEN on"
+                let action = if outcome.recovered_pending {
+                    "Recovered interrupted token rotation on"
+                } else {
+                    "Rotated GATEWAY_TOKEN on"
+                };
+                format!(
+                    "{action} Cloudflare Gateway `{}` for Rig `{}` ({}, converged={}, {} ms).\n",
+                    outcome.worker_name,
+                    outcome.rig,
+                    outcome.token_source,
+                    outcome.converged,
+                    outcome.convergence_ms
+                )
             };
-            let out = format!(
-                "{action} Cloudflare Gateway `{}` for Rig `{}` ({}, converged={}, {} ms).\n",
-                outcome.worker_name,
-                outcome.rig,
-                outcome.token_source,
-                outcome.converged,
-                outcome.convergence_ms
-            );
             Ok(RigCommandOutcome {
                 output: out,
                 exit_code: 0,
