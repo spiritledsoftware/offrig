@@ -599,7 +599,7 @@ fn has_local_file_dir_collision(
     worktree_root: &Path,
     change: &WritebackChange,
     local: &LocalState,
-    planned_deletes: &std::collections::HashSet<String>,
+    approved_deletes: &std::collections::HashSet<String>,
 ) -> bool {
     // Target itself is a local directory when writing a file or symlink.
     if matches!(
@@ -622,7 +622,7 @@ fn has_local_file_dir_collision(
                 cur_rel.push('/');
             }
             cur_rel.push_str(seg);
-            if planned_deletes.contains(cur_rel.as_str()) {
+            if approved_deletes.contains(cur_rel.as_str()) {
                 continue;
             }
             if let Ok(meta) = fs::symlink_metadata(worktree_root.join(&cur_rel))
@@ -939,7 +939,8 @@ fn apply_staged_changes_atomically(
                 let staged = staged_files.get(&change.path).ok_or_else(|| {
                     OffrigError::Sync(format!("missing staged blob `{}`", change.path))
                 })?;
-                let dest = ensure_local_parent_dirs(worktree_root, &change.path)?;
+                let dest =
+                    ensure_local_parent_dirs(worktree_root, &change.path, hook.as_deref_mut())?;
                 if let Ok(meta) = fs::symlink_metadata(&dest)
                     && meta.file_type().is_dir()
                 {
@@ -975,7 +976,8 @@ fn apply_staged_changes_atomically(
                 let WritebackChangeKind::UpsertSymlink { ref target } = change.kind else {
                     continue;
                 };
-                let dest = ensure_local_parent_dirs(worktree_root, &change.path)?;
+                let dest =
+                    ensure_local_parent_dirs(worktree_root, &change.path, hook.as_deref_mut())?;
                 if let Ok(meta) = fs::symlink_metadata(&dest)
                     && meta.file_type().is_dir()
                 {
@@ -1062,11 +1064,20 @@ fn local_state_unchanged(prev: &LocalState, now: &LocalState) -> bool {
     }
 }
 
-fn ensure_local_parent_dirs(worktree_root: &Path, rel_path: &str) -> Result<PathBuf, OffrigError> {
+fn ensure_local_parent_dirs(
+    worktree_root: &Path,
+    rel_path: &str,
+    mut hook: Option<&mut WritebackIndexHook<'_>>,
+) -> Result<PathBuf, OffrigError> {
     let mut cur = worktree_root.to_path_buf();
+    let mut cur_rel = String::new();
     let parts: Vec<&str> = rel_path.split('/').collect();
     for seg in &parts[..parts.len().saturating_sub(1)] {
         cur.push(seg);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -1076,6 +1087,9 @@ fn ensure_local_parent_dirs(worktree_root: &Path, rel_path: &str) -> Result<Path
                 }
                 if !meta.file_type().is_dir() {
                     fs::remove_file(&cur)?;
+                    if let Some(h) = hook.as_deref_mut() {
+                        h.record_deleted(&cur_rel, true);
+                    }
                     fs::create_dir(&cur)?;
                 }
             }
@@ -1449,10 +1463,21 @@ mod tests {
             let _ = server.await;
         }
 
-        // 3. Overwrite: must replace local file `a` with dir `a/` and write `a/x`.
+        // 3. Overwrite: must replace local file `a` with dir `a/` and write `a/x`, and evict
+        // stale file `a` from `WatchedWorktreeIndex` so its cached manifest stays consistent.
         {
             let wt = TempWorktree::new("file-dir-conflict-overwrite");
             fs::write(wt.path().join("a"), b"untracked-local").expect("write local a");
+            let watched = WatchedWorktreeIndex::new(
+                wt.path().to_path_buf(),
+                "test-file-dir-overwrite".to_string(),
+                None,
+            );
+            let (before_manifest, _) = watched
+                .flush_and_manifest(&[], &[])
+                .expect("initial watched index scan");
+            assert!(before_manifest.entries.iter().any(|e| e.path == "a"));
+
             let (changes, blobs) = make_plan();
             let (session, server) = connect_fake_worker(changes, blobs).await;
             let outcome = run_writeback(
@@ -1460,7 +1485,7 @@ mod tests {
                 wt.path(),
                 &writeback_opts(SyncConflictPolicy::Overwrite),
                 Some(&BTreeMap::new()),
-                None,
+                Some(&watched),
             )
             .await
             .expect("Overwrite must not fail with ENOTDIR");
@@ -1476,6 +1501,14 @@ mod tests {
             }
             assert!(wt.path().join("a").is_dir());
             assert_eq!(fs::read(wt.path().join("a/x")).unwrap(), new_bytes);
+            let (after_manifest, _) = watched
+                .flush_and_manifest(&[], &[])
+                .expect("post-writeback watched manifest");
+            assert!(
+                !after_manifest.entries.iter().any(|e| e.path == "a"),
+                "stale file `a` must be evicted from WatchedWorktreeIndex"
+            );
+            assert!(after_manifest.entries.iter().any(|e| e.path == "a/x"));
             drop(session);
             let _ = server.await;
         }
