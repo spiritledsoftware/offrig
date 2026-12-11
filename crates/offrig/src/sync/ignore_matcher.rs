@@ -176,28 +176,53 @@ fn apply_match<T>(state: &mut Option<bool>, m: Match<T>) {
 /// suitable for `offrigd`'s zero-dependency [`GlobRuleSet`] (`extra_prune_rules`) during
 /// Pass B directory walks.
 ///
-/// Only patterns supported by `GlobRuleSet` (without character-class `[...]` syntax) are
-/// emitted; any negation rules in the same files are included in order so we never
-/// over-prune a whitelisted path.
+/// Only patterns supported by `GlobRuleSet` (without character-class `[...]` or `\`
+/// escape syntax) are emitted; any supported negation rules in the same files are included
+/// in order so we never over-prune a whitelisted path. When an unsupported or invalid
+/// negation rule (`!...`) is encountered, all previously collected rules are cleared so
+/// earlier positive patterns cannot over-prune paths that the negation re-includes, while
+/// subsequent positive rules (which override earlier negations) may still be emitted.
 pub fn collect_extra_prune_rules(worktree_root: &Path) -> Vec<String> {
     let mut rules = Vec::new();
     for filename in [".gitignore", ".offrigignore"] {
         let path = worktree_root.join(filename);
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                // An unreadable or non-UTF-8 ignore file may contain negations that
+                // whitelist earlier positive rules; drop earlier rules conservatively.
+                rules.clear();
                 continue;
             }
+        };
+        for raw_line in content.lines() {
+            if raw_line.is_empty() || raw_line.starts_with('#') {
+                continue;
+            }
+            // In gitignore syntax, only an unescaped leading `!` (at column 0) is a
+            // negation; `\!foo`, `\#foo`, and ` !foo` are positive patterns.
+            let is_negation = raw_line.starts_with('!');
             // Skip character-class / escaped patterns that GlobRuleSet doesn't implement;
             // client-side WorktreeIgnoreMatcher still filters them authoritatively.
-            if line.contains('[') || line.contains(']') || line.contains('\\') {
+            // If an unsupported pattern is a negation, clear all earlier rules so they
+            // cannot over-prune paths re-included by this negation.
+            if raw_line.contains('[') || raw_line.contains(']') || raw_line.contains('\\') {
+                if is_negation {
+                    rules.clear();
+                }
+                continue;
+            }
+            // Strip unescaped trailing ASCII spaces per gitignore rules (leading
+            // whitespace is significant in gitignore and must not be trimmed).
+            let line = raw_line.trim_end_matches(' ');
+            if line.is_empty() {
                 continue;
             }
             if GlobRuleSet::validate_pattern(line).is_ok() {
                 rules.push(line.to_string());
+            } else if is_negation {
+                rules.clear();
             }
         }
     }
@@ -254,5 +279,62 @@ mod tests {
         assert!(matcher.is_ignored("scratch/a.txt", false));
         assert!(matcher.is_ignored("sub/generated/out.rs", false));
         assert!(!matcher.is_ignored("sub/src.rs", false));
+    }
+
+    #[test]
+    fn extra_prune_rules_never_over_prune_on_unsupported_negations() {
+        // Issue #142 reproduction: character-class negation clears earlier positive rules,
+        // while subsequent positive rules (which override the negation) are still emitted.
+        let tmp = TempDir::new("negated-bracket");
+        fs::write(tmp.0.join(".gitignore"), "*.txt\n![a].txt\n*.log\n").unwrap();
+        let mut matcher = WorktreeIgnoreMatcher::new(&tmp.0);
+        let rules = collect_extra_prune_rules(&tmp.0);
+        let glob = GlobRuleSet::new(&rules).unwrap();
+        assert!(!matcher.is_ignored("a.txt", false));
+        assert!(!glob.matches_file("a.txt"));
+        assert!(matcher.is_ignored("debug.log", false));
+        assert!(glob.matches_file("debug.log"));
+
+        // Escaped negation (`!a\ b.txt`) and invalid-syntax negation (`!./a.txt`) both
+        // clear earlier positive rules so whitelisted files are never over-pruned.
+        for negation in ["!a\\ b.txt", "!./a.txt", "!\\!bang.txt"] {
+            let tmp = TempDir::new("negated-escape");
+            fs::write(tmp.0.join(".gitignore"), format!("*.txt\n{negation}\n")).unwrap();
+            let rules = collect_extra_prune_rules(&tmp.0);
+            let glob = GlobRuleSet::new(&rules).unwrap();
+            assert!(
+                !glob.matches_file("a.txt") && !glob.matches_file("a b.txt"),
+                "negation `{negation}` must clear earlier positive rules, got {rules:?}"
+            );
+        }
+
+        // Cross-file precedence: unsupported negation in `.offrigignore` clears earlier
+        // rules from `.gitignore`, while subsequent `.offrigignore` positives still apply.
+        let tmp = TempDir::new("cross-file-negation");
+        fs::write(tmp.0.join(".gitignore"), "*.txt\n").unwrap();
+        fs::write(tmp.0.join(".offrigignore"), "![a].txt\n*.tmp\n").unwrap();
+        let mut matcher = WorktreeIgnoreMatcher::new(&tmp.0);
+        let glob = GlobRuleSet::new(&collect_extra_prune_rules(&tmp.0)).unwrap();
+        assert!(!matcher.is_ignored("a.txt", false));
+        assert!(!glob.matches_file("a.txt"));
+        assert!(matcher.is_ignored("scratch.tmp", false));
+        assert!(glob.matches_file("scratch.tmp"));
+
+        // Escaped leading `!`/`#` are positive patterns (not negations), leading spaces
+        // are preserved (not trimmed into broad patterns), and trailing spaces are stripped.
+        let tmp = TempDir::new("positive-escapes-and-spaces");
+        fs::write(
+            tmp.0.join(".gitignore"),
+            "*.txt   \n!keep.txt   \n\\!lit.txt\n\\#hash.txt\n *.dat\n",
+        )
+        .unwrap();
+        let mut matcher = WorktreeIgnoreMatcher::new(&tmp.0);
+        let glob = GlobRuleSet::new(&collect_extra_prune_rules(&tmp.0)).unwrap();
+        assert!(glob.matches_file("drop.txt"));
+        assert!(!matcher.is_ignored("keep.txt", false));
+        assert!(!glob.matches_file("keep.txt"));
+        assert!(!matcher.is_ignored("foo.dat", false));
+        assert!(!glob.matches_file("foo.dat"));
+        assert!(glob.matches_file(" foo.dat"));
     }
 }
