@@ -15,6 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Skip heavy DWARF debuginfo in dev/test builds: cuts compile/link time and shrinks rust-cache.
   CARGO_PROFILE_DEV_DEBUG: "0"
 
@@ -33,15 +34,28 @@ jobs:
         id: filter
         run: |
           set -euo pipefail
-          if [ "${EVENT_NAME}" != "pull_request" ] || ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            echo 'check_os_matrix=["ubuntu-24.04","blacksmith-6vcpu-macos-26"]' >> "${GITHUB_OUTPUT}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            # PRs already ran macOS CI before merge; keep Ubuntu verification on push to main.
+            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
+            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
           echo "Changed files:"
           printf '%s\n' "${changed}"
           if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)' <<< "${changed}"; then
-            echo 'check_os_matrix=["ubuntu-24.04","blacksmith-6vcpu-macos-26"]' >> "${GITHUB_OUTPUT}"
+            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
           elif grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/)' <<< "${changed}"; then
             # Run Ubuntu check so cargo test's embedded gateway and skill mirror-parity tests
             # catch drift without allocating a macOS runner.
@@ -51,6 +65,7 @@ jobs:
           fi
         env:
           EVENT_NAME: ${{ github.event_name }}
+          IS_RELEASE_PLEASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.type == 'Bot' }}
 
   check:
     name: fmt, clippy, test (${{ matrix.os }})

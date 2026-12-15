@@ -6,6 +6,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// Window during which a local forward port recently closed by this `TunnelManager`
+/// may briefly return `AddrInUse` on immediate rebind if a concurrent subprocess spawn
+/// is mid-`fork()`..`exec()` holding an inherited `FD_CLOEXEC` copy of the closed socket.
+const RECENT_PORT_CLOSE_WINDOW: Duration = Duration::from_secs(1);
+const REBIND_RETRY_BUDGET: Duration = Duration::from_millis(250);
+const REBIND_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 use offrig_protocol::{
     ClientInboundHandler, ErrorCode, ErrorFrame, GitCredentialRequest, GitCredentialResponse,
@@ -296,6 +304,9 @@ struct TunnelState {
     /// Reverse `bind_id`s released synchronously in `Drop` whose remote `reverse_forward_unbind`
     /// RPC has not yet been flushed. Flushed per owning session before rebinding `(sandbox_key, remote_port)`.
     pending_reverse_unbinds: HashMap<(String, u16), Vec<PendingReverseUnbind>>,
+    /// Local forward ports recently closed by this manager, used to distinguish a transient
+    /// `fork()`..`exec()` `FD_CLOEXEC` rebind race from a genuine external port conflict.
+    recently_closed_ports: HashMap<u16, Instant>,
 }
 
 struct SyncReleaseResult {
@@ -340,6 +351,7 @@ impl TunnelState {
                 {
                     let _ = removed.cancel.send(true);
                     removed.task.abort();
+                    self.mark_port_recently_closed(spec.local_port);
                     if !*removed.closed.borrow() {
                         self.pending_listener_closes
                             .entry(spec.local_port)
@@ -394,6 +406,22 @@ impl TunnelState {
                 self.pending_listener_closes.remove(&local_port);
             }
         }
+    }
+
+    fn mark_port_recently_closed(&mut self, local_port: u16) {
+        let now = Instant::now();
+        self.recently_closed_ports.retain(|_, closed_at| {
+            now.saturating_duration_since(*closed_at) < RECENT_PORT_CLOSE_WINDOW
+        });
+        self.recently_closed_ports.insert(local_port, now);
+    }
+
+    fn was_port_recently_closed(&mut self, local_port: u16) -> bool {
+        let now = Instant::now();
+        self.recently_closed_ports.retain(|_, closed_at| {
+            now.saturating_duration_since(*closed_at) < RECENT_PORT_CLOSE_WINDOW
+        });
+        self.recently_closed_ports.contains_key(&local_port)
     }
 
     fn remove_pending_reverse_unbind(&mut self, key: &(String, u16), bind_id: u64) {
@@ -455,6 +483,25 @@ impl TunnelManager {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
+    async fn bind_loopback_forward(
+        local_port: u16,
+        allow_rebind_retry: bool,
+    ) -> std::io::Result<TcpListener> {
+        let deadline = allow_rebind_retry.then(|| Instant::now() + REBIND_RETRY_BUDGET);
+        loop {
+            match TcpListener::bind(("127.0.0.1", local_port)).await {
+                Ok(listener) => return Ok(listener),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && deadline.is_some_and(|d| Instant::now() < d) =>
+                {
+                    tokio::time::sleep(REBIND_RETRY_INTERVAL).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// Atomically acquire refcounted forward (`-p`) and reverse (`-R`) leases on `session`.
     ///
     /// Cancel-safe: if any listener/remote bind fails or the future is dropped mid-flight,
@@ -487,6 +534,7 @@ impl TunnelManager {
         for &spec in forwards {
             let mut evicted_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut pending_closes: Vec<tokio::sync::watch::Receiver<bool>> = Vec::new();
+            let mut recently_closed = false;
             let bind_decision: Result<bool, String> = {
                 let mut st = self.state.lock().unwrap();
                 let stale_existing = st.forwards.get(&spec.local_port).is_some_and(|existing| {
@@ -499,6 +547,7 @@ impl TunnelManager {
                 if stale_existing && let Some(removed) = st.forwards.remove(&spec.local_port) {
                     let _ = removed.cancel.send(true);
                     removed.task.abort();
+                    st.mark_port_recently_closed(spec.local_port);
                     if !*removed.closed.borrow() {
                         st.pending_listener_closes
                             .entry(spec.local_port)
@@ -536,9 +585,11 @@ impl TunnelManager {
                     if let Some(closes) = st.pending_listener_closes.get(&spec.local_port) {
                         pending_closes = closes.iter().map(|e| e.closed.clone()).collect();
                     }
+                    recently_closed = st.was_port_recently_closed(spec.local_port);
                     Ok(false)
                 }
             };
+            let had_evicted_task = evicted_task.is_some();
             if let Some(task) = evicted_task {
                 // Ensure the evicted listener task finishes dropping its OS socket before rebind.
                 let _ = task.await;
@@ -562,7 +613,13 @@ impl TunnelManager {
             };
 
             if !already_acquired {
-                let listener = match TcpListener::bind(("127.0.0.1", spec.local_port)).await {
+                let allow_rebind_retry = had_evicted_task || waited_for_closes || recently_closed;
+                let listener = match Self::bind_loopback_forward(
+                    spec.local_port,
+                    allow_rebind_retry,
+                )
+                .await
+                {
                     Ok(l) => l,
                     Err(err) => {
                         rollback.rollback_locked().await;
@@ -907,6 +964,7 @@ impl TunnelManager {
                 if let Some(removed) = st.forwards.remove(&p) {
                     let _ = removed.cancel.send(true);
                     removed.task.abort();
+                    st.mark_port_recently_closed(p);
                     tasks.push(removed.task);
                 }
             }
@@ -1927,6 +1985,83 @@ mod tests {
         lease.release().await;
         assert_eq!(mgr.active_tunnels_total(), 0);
         assert!(worker.bound_reverses.lock().unwrap().is_empty());
+
+        drop(session);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rebind_retries_transient_addr_in_use_for_recently_closed_port_only() {
+        let mgr = TunnelManager::new();
+        let (session, _worker, server_task) = connect_fake_tunnel_session().await;
+
+        // 1. A port recently closed by this TunnelManager tolerates a brief transient
+        // AddrInUse (e.g. a concurrent subprocess mid-fork..exec holding an inherited FD).
+        let rebind_port = free_loopback_port();
+        let rebind_fwd = ForwardPortSpec {
+            local_port: rebind_port,
+            remote_port: 8080,
+        };
+        let lease = mgr
+            .acquire_leases(
+                "sb-rebind".to_string(),
+                Arc::clone(&session),
+                &[rebind_fwd],
+                &[],
+            )
+            .await
+            .expect("initial forward acquire");
+        lease.release().await;
+
+        let blocker = std::net::TcpListener::bind(("127.0.0.1", rebind_port))
+            .expect("simulate transient FD holder on recently closed port");
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(blocker);
+        });
+
+        let reacquired = mgr
+            .acquire_leases(
+                "sb-rebind".to_string(),
+                Arc::clone(&session),
+                &[rebind_fwd],
+                &[],
+            )
+            .await
+            .expect("rebind on recently closed port must succeed once transient holder closes");
+        release_task.await.expect("release task");
+        reacquired.release().await;
+
+        // 2. A port NOT recently closed by this TunnelManager fails immediately without retrying.
+        let external_blocker =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind external blocker");
+        let external_port = external_blocker.local_addr().unwrap().port();
+        let external_fwd = ForwardPortSpec {
+            local_port: external_port,
+            remote_port: 8081,
+        };
+        let started = Instant::now();
+        let err = mgr
+            .acquire_leases(
+                "sb-ext".to_string(),
+                Arc::clone(&session),
+                &[external_fwd],
+                &[],
+            )
+            .await
+            .err()
+            .expect("external port conflict must fail");
+        assert!(
+            started.elapsed() < REBIND_RETRY_BUDGET,
+            "external port conflict must fail immediately without retry backoff (elapsed={:?})",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string()
+                .contains("failed binding local forward port"),
+            "unexpected error: {err}"
+        );
+        drop(external_blocker);
 
         drop(session);
         server_task.abort();
