@@ -111,7 +111,7 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         uses: pnpm/action-setup@v6
         with:
-          version: "12.25.1"
+          version: "12.30.1"
 
       - name: Setup Node.js
         if: steps.gate.outputs.run == 'true'
@@ -256,7 +256,7 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         uses: pnpm/action-setup@v6
         with:
-          version: "12.25.1"
+          version: "12.30.1"
 
       - name: Setup Node.js
         if: steps.creds.outputs.configured == 'true'

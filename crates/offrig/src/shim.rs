@@ -487,26 +487,27 @@ pub trait HostLoadSampler: Send + Sync {
     fn sample(&self) -> HostLoadSample;
 }
 
-/// Production [`HostLoadSampler`] backed by `sysinfo` (`0.38`, minimal `system` feature)
+/// Production [`HostLoadSampler`] backed by `sysinfo` (`0.40`, minimal `system` feature)
 /// and `std::thread::available_parallelism()`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SysinfoHostLoadSampler;
 
 impl HostLoadSampler for SysinfoHostLoadSampler {
     fn sample(&self) -> HostLoadSample {
-        let load = System::load_average();
+        let load_avg_1m = System::load_average().map(|load| load.one).unwrap_or(0.0);
         let cpu_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let mut sys = System::new_with_specifics(
+        let (available_memory_bytes, total_memory_bytes) = System::new_with_specifics(
             RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
-        );
-        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        )
+        .map(|sys| (sys.available_memory(), sys.total_memory()))
+        .unwrap_or((0, 0));
         HostLoadSample {
-            load_avg_1m: load.one,
+            load_avg_1m,
             cpu_count,
-            available_memory_bytes: sys.available_memory(),
-            total_memory_bytes: sys.total_memory(),
+            available_memory_bytes,
+            total_memory_bytes,
         }
     }
 }

@@ -3,7 +3,7 @@
 
 [env]
 setup = """
-mise use -g just@latest node@24 pnpm@12.25.1
+mise use -g just@latest node@24 pnpm@12.30.1
 mise reshim
 mise exec rust@stable -- rustup component add clippy rustfmt
 mise exec rust@stable -- rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl

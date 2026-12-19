@@ -21,7 +21,7 @@ function constantTimeBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
-async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
+async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return new Uint8Array(digest);
 }
