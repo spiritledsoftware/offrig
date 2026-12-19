@@ -19,7 +19,7 @@ canonical vocabulary used in code, CLI output, and docs.
 
 You need:
 
-- Rust 1.88 or later ([rustup](https://rustup.rs)) and [just](https://github.com/casey/just)
+- Rust 1.95 or later ([rustup](https://rustup.rs)) and [just](https://github.com/casey/just)
 - macOS or Linux
 - Optional: Docker/OrbStack (for `#[ignore]` local Docker E2E tests) and `cargo-zigbuild` + Linux musl targets (for cross-compiling static Linux `offrigd` **Worker** sidecars from macOS)
 

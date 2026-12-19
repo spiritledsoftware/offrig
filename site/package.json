@@ -14,20 +14,20 @@
     "test": "node scripts/verify-dist.mjs"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.43.2",
-    "@sentry/browser": "^11.23.0",
-    "astro": "^7.4.14",
-    "posthog-js": "^1.456.7",
-    "sharp": "^0.34.0"
+    "@astrojs/starlight": "^0.43.3",
+    "@sentry/browser": "^11.28.0",
+    "astro": "^7.5.2",
+    "posthog-js": "^1.467.0",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
-    "@alchemy.run/cloudflare": "^2.0.0-beta.87",
-    "@alchemy.run/frontend-frameworks": "^2.0.0-beta.87",
-    "@astrojs/check": "^0.9.4",
-    "@types/node": "^24.0.0",
-    "alchemy": "^2.0.0-beta.87",
-    "effect": "^4.1.4",
-    "typescript": "^5.8.0"
+    "@alchemy.run/cloudflare": "^2.0.0-beta.88",
+    "@alchemy.run/frontend-frameworks": "^2.0.0-beta.88",
+    "@astrojs/check": "^0.9.12",
+    "@types/node": "^26.6.12",
+    "alchemy": "^2.0.0-beta.88",
+    "effect": "^4.2.1",
+    "typescript": "^6.0.3"
   },
-  "packageManager": "pnpm@12.25.1"
+  "packageManager": "pnpm@12.30.1"
 }

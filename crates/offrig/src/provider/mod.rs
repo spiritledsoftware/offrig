@@ -62,6 +62,10 @@ static RUSTLS_PROVIDER_INIT: Once = Once::new();
 /// compiling a duplicate `aws-lc-sys` stack alongside `ring`.
 pub fn ensure_rustls_crypto_provider() {
     RUSTLS_PROVIDER_INIT.call_once(|| {
+        // `rustls` 0.23.48 deprecated `ring::default_provider` for lacking PQ algorithms;
+        // we intentionally keep `ring` to stay consistent with `tonic`'s `tls-ring` and avoid
+        // pulling in `aws-lc-sys`.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

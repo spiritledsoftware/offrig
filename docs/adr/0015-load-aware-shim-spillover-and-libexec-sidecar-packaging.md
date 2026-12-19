@@ -18,6 +18,6 @@ Opt-in **Shims** (`offrig shim`) act as elastic extended compute rather than unc
 
 ## Consequences
 
-- `crates/offrig` adds `sysinfo = "0.38"` (minimal `system` feature, MSRV `1.88`) and `sha2 = "0.11"` (MSRV `1.88`); both are added to CI's `dependency-firewall` so `offrigd` and `offrig-protocol` remain unaffected ([ADR-0001](0001-rust-workspace-for-cli-and-static-worker.md)) and `[workspace.lints.rust] unsafe_code = "forbid"` is preserved.
+- `crates/offrig` adds `sysinfo = "0.40"` (minimal `system` feature, MSRV `1.95`) and `sha2 = "0.11"` (MSRV `1.88`); both are added to CI's `dependency-firewall` so `offrigd` and `offrig-protocol` remain unaffected ([ADR-0001](0001-rust-workspace-for-cli-and-static-worker.md)) and `[workspace.lints.rust] unsafe_code = "forbid"` is preserved.
 - Installed **Shims** resolve `offrig` dynamically via `PATH` (with well-known stable fallbacks) rather than hardcoding `current_exe()`, so `brew upgrade offrig` never breaks existing shims.
 - Top-level `offrig doctor --offline --json` validates both bundled `libexec/` `offrigd` sidecars against `offrigd.sha256` without requiring Docker or network access, making it directly usable in Homebrew's sandboxed `test do` block and release archive smoke tests.

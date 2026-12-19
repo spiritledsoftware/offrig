@@ -106,7 +106,7 @@ Standalone installs update `bin/offrig` and verified Linux `offrigd` sidecars at
 
 If you want to audit, fork, or maintain your own build of `offrig` and its static Linux `offrigd` worker sidecars:
 
-**Prerequisites:** Rust 1.88+ ([rustup](https://rustup.rs)), [just](https://github.com/casey/just), and — to cross-compile the Linux musl worker sidecars from macOS or Linux — [zig](https://ziglang.org) + [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild).
+**Prerequisites:** Rust 1.95+ ([rustup](https://rustup.rs)), [just](https://github.com/casey/just), and — to cross-compile the Linux musl worker sidecars from macOS or Linux — [zig](https://ziglang.org) + [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild).
 
 ```sh
 git clone https://github.com/spiritledsoftware/offrig.git
