@@ -894,9 +894,25 @@ impl WatcherMode {
 }
 
 fn max_files_watch_warning() -> String {
-    "inotify watch limit reached (`MaxFilesWatch`); falling back to stat-cached polling for \
-     this Worktree (raise `fs.inotify.max_user_watches`)"
-        .to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "FSEvents watch limit reached (`MaxFilesWatch`); falling back to stat-cached polling for \
+         this Worktree (raise `ulimit -n` or lower `OFFRIG_DAEMON_MAX_WATCHES`)"
+            .to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "inotify watch limit reached (`MaxFilesWatch`); falling back to stat-cached polling for \
+         this Worktree (raise `fs.inotify.max_user_watches`)"
+            .to_string()
+    }
+}
+
+fn watch_auxiliary_dir(watcher: &mut dyn WorktreeWatcher, path: &Path) -> notify::Result<()> {
+    match watcher.watch(path, RecursiveMode::NonRecursive) {
+        Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => Err(err),
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 fn watch_error_warning(err: &notify::Error) -> String {
@@ -1247,11 +1263,11 @@ impl WatchedState {
         if let Some(ref dirs) = self.git_dirs
             && dirs.is_linked_worktree
         {
-            let _ = watcher.watch(&dirs.git_dir, RecursiveMode::NonRecursive);
-            let _ = watcher.watch(&dirs.common_dir, RecursiveMode::NonRecursive);
+            watch_auxiliary_dir(watcher, &dirs.git_dir)?;
+            watch_auxiliary_dir(watcher, &dirs.common_dir)?;
             let refs_dir = dirs.common_dir.join("refs");
             if refs_dir.is_dir() {
-                let _ = watcher.watch(&refs_dir, RecursiveMode::NonRecursive);
+                watch_auxiliary_dir(watcher, &refs_dir)?;
             }
         }
         Ok(())
@@ -1306,8 +1322,8 @@ impl WatchedState {
         if let Some(ref dirs) = self.git_dirs
             && dirs.is_linked_worktree
         {
-            let _ = watcher.watch(&dirs.git_dir, RecursiveMode::NonRecursive);
-            let _ = watcher.watch(&dirs.common_dir, RecursiveMode::NonRecursive);
+            watch_auxiliary_dir(watcher, &dirs.git_dir)?;
+            watch_auxiliary_dir(watcher, &dirs.common_dir)?;
         }
         Ok(watched_dirs)
     }
@@ -1944,6 +1960,12 @@ mod tests {
         let (m2, w2) = idx.flush_and_manifest(&[], &[]).unwrap();
         assert_eq!(w2.len(), 1);
         assert!(w2[0].contains("MaxFilesWatch"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(w2[0].contains("ulimit -n"));
+            assert!(w2[0].contains("OFFRIG_DAEMON_MAX_WATCHES"));
+        }
+        #[cfg(not(target_os = "macos"))]
         assert!(w2[0].contains("fs.inotify.max_user_watches"));
         assert!(m2.entries.iter().any(|e| e.path == "b.txt"));
         assert!(matches!(
@@ -2309,5 +2331,68 @@ mod tests {
         assert!(!persisted_final.entries.contains_key("e/x.txt"));
         assert!(!persisted_final.entries.contains_key("f"));
         assert!(persisted_final.entries.contains_key("f/x.txt"));
+    }
+
+    #[test]
+    fn linked_worktree_auxiliary_max_files_watch_degrades_instead_of_dropping_git_watch() {
+        struct FailOnAuxiliaryWatcher {
+            fail_path: PathBuf,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl WorktreeWatcher for FailOnAuxiliaryWatcher {
+            fn watch(&mut self, path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+                if path == self.fail_path {
+                    Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        impl Drop for FailOnAuxiliaryWatcher {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let tmp = TestTempDir::new("aux-limit");
+        let common_dir = tmp.path().join("repo.git");
+        let git_dir = common_dir.join("worktrees").join("wt1");
+        let wt_root = tmp.path().join("wt1");
+        fs::create_dir_all(common_dir.join("refs")).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+        fs::write(git_dir.join("commondir"), b"../..\n").unwrap();
+        fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        fs::write(wt_root.join("a.txt"), b"hello").unwrap();
+
+        let canonical_git_dir = fs::canonicalize(&git_dir).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let factory: WatcherFactory = Box::new(move |_tx, _overflow| {
+            Ok(Box::new(FailOnAuxiliaryWatcher {
+                fail_path: canonical_git_dir.clone(),
+                dropped: Arc::clone(&dropped_clone),
+            }))
+        });
+
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            wt_root,
+            "wt-aux-limit".into(),
+            None,
+            factory,
+        );
+        let (manifest, warnings) = idx.flush_and_manifest(&[], &[]).unwrap();
+
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(idx.status().degraded_polling);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("MaxFilesWatch"));
+        assert!(manifest.entries.iter().any(|e| e.path == "a.txt"));
     }
 }
