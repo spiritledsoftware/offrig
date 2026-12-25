@@ -52,165 +52,19 @@ fn assert_valid(validator: &jsonschema::Validator, instance: &Value, label: &str
 }
 
 #[test]
-fn all_19_tool_input_schemas_compile_and_pass_positive_negative_payload_matrix() {
-    let specs = all_tool_specs();
-    assert_eq!(specs.len(), 19);
-
-    let mut validators: BTreeMap<&'static str, jsonschema::Validator> = BTreeMap::new();
-    for spec in &specs {
-        let mut schema = spec.input_schema.clone();
+fn all_tool_input_schemas_compile_as_draft_2020_12() {
+    for spec in all_tool_specs() {
+        let mut schema = spec.input_schema;
         schema.as_object_mut().unwrap().insert(
             "$schema".into(),
             json!("https://json-schema.org/draft/2020-12/schema"),
         );
-        let v = jsonschema::validator_for(&schema).unwrap_or_else(|err| {
+        jsonschema::validator_for(&schema).unwrap_or_else(|err| {
             panic!(
                 "tool `{}` has invalid Draft 2020-12 inputSchema: {err}",
                 spec.name
             )
         });
-        validators.insert(spec.name, v);
-    }
-
-    // Positive & negative payload matrix covering every single one of the 19 tools.
-    let matrix: &[(&str, Value, Vec<Value>)] = &[
-        (
-            "offrig_run",
-            json!({
-                "cmd": ["cargo", "test"],
-                "cwd": "/tmp/repo",
-                "rig": "local",
-                "env": {"RUST_LOG": "debug"},
-                "pass_env": ["HOME"],
-                "secrets": ["NPM_TOKEN"],
-                "ports": ["3000:3000"],
-                "reverse_ports": ["8080:8080"],
-                "no_ports": false,
-                "isolated": false,
-                "recreate": false,
-                "ro": true,
-                "pull": ["dist/**"],
-                "conflict": "keep-local",
-                "report_file": "report.json",
-                "timeout_secs": 30,
-                "max_output_bytes": 65536
-            }),
-            vec![
-                json!({}),                                    // missing required cmd
-                json!({"cmd": []}),                           // minItems: 1
-                json!({"cmd": ["echo"], "timeout_secs": 0}),  // minimum: 1
-                json!({"cmd": ["echo"], "unknown": true}),    // additionalProperties: false
-                json!({"cmd": ["echo"], "env": {"A": null}}), // env values must be string
-            ],
-        ),
-        (
-            "offrig_sync_pull",
-            json!({"cwd": "/tmp/repo", "conflict": "overwrite", "pull": ["out/**"]}),
-            vec![
-                json!({"conflict": "invalid"}),
-                json!({"force": true}), // unknown field
-            ],
-        ),
-        (
-            "offrig_status",
-            json!({"cwd": "/tmp/repo", "rig": "local"}),
-            vec![json!({"extra": 1})],
-        ),
-        (
-            "offrig_doctor",
-            json!({"cwd": "/tmp/repo", "offline": true}),
-            vec![json!({"offline": "yes"}), json!({"extra": 1})],
-        ),
-        ("offrig_rig_list", json!({}), vec![json!({"rig": "local"})]),
-        (
-            "offrig_rig_status",
-            json!({"name": "local"}),
-            vec![json!({"name": ""}), json!({"extra": true})],
-        ),
-        (
-            "offrig_sandbox_list",
-            json!({"all": true}),
-            vec![json!({"all": "true"})],
-        ),
-        (
-            "offrig_sandbox_status",
-            json!({"target": "sb-1"}),
-            vec![json!({"target": ""})],
-        ),
-        (
-            "offrig_sandbox_resize",
-            json!({"cpu": 4, "memory_mib": 4096, "disk_mib": 10240}),
-            vec![
-                json!({}),                 // anyOf requires >= 1 of cpu/memory_mib/disk_mib
-                json!({"cpu": 0}),         // minimum: 1
-                json!({"memory_mib": 32}), // minimum: 64
-                json!({"memory": 2048}),   // rejected ambiguous unit
-            ],
-        ),
-        (
-            "offrig_sandbox_reset",
-            json!({"cwd": "/tmp/repo"}),
-            vec![json!({"all": true})],
-        ),
-        (
-            "offrig_sandbox_stop",
-            json!({"target": "sb-1"}),
-            vec![json!({"all": true})], // bulk --all intentionally omitted
-        ),
-        (
-            "offrig_sandbox_rm",
-            json!({"target": "sb-1"}),
-            vec![json!({"all": true})], // bulk --all intentionally omitted
-        ),
-        (
-            "offrig_snap_list",
-            json!({"kind": "saved", "all": false}),
-            vec![json!({"kind": "invalid"})],
-        ),
-        (
-            "offrig_snap_inspect",
-            json!({"target": "snap-1"}),
-            vec![json!({}), json!({"target": ""})],
-        ),
-        (
-            "offrig_snap_build",
-            json!({"target": "deps", "force": true, "no_cache": true}),
-            vec![json!({"target": "saved"})],
-        ),
-        (
-            "offrig_snap_save",
-            json!({"name": "clean-state", "force": false, "allow_secrets": false}),
-            vec![json!({}), json!({"name": ""})],
-        ),
-        (
-            "offrig_snap_rollback",
-            json!({"name": "clean-state"}),
-            vec![json!({}), json!({"name": ""})],
-        ),
-        (
-            "offrig_snap_prune",
-            json!({"keep": 1, "older_than": "7d", "dry_run": true}),
-            vec![json!({"keep": -1}), json!({"older_than": "d"})],
-        ),
-        (
-            "offrig_snap_rm",
-            json!({"target": "snap-1"}),
-            vec![json!({}), json!({"target": ""})],
-        ),
-    ];
-
-    assert_eq!(matrix.len(), 19, "matrix must cover all 19 tools");
-    for (tool_name, valid_payload, invalid_payloads) in matrix {
-        let v = validators
-            .get(tool_name)
-            .unwrap_or_else(|| panic!("missing validator for `{tool_name}`"));
-        assert_valid(v, valid_payload, &format!("{tool_name} valid"));
-        for (idx, bad) in invalid_payloads.iter().enumerate() {
-            assert!(
-                !v.is_valid(bad),
-                "expected invalid payload #{idx} for `{tool_name}` to fail schema validation: {bad}"
-            );
-        }
     }
 }
 

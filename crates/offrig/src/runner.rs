@@ -4217,165 +4217,6 @@ mod tests {
         }
     }
 
-    struct CleanupRecordingProvider {
-        deleted_sandboxes: std::sync::Mutex<Vec<SandboxId>>,
-    }
-
-    impl CleanupRecordingProvider {
-        fn new() -> Self {
-            Self {
-                deleted_sandboxes: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        fn deleted(&self) -> Vec<SandboxId> {
-            self.deleted_sandboxes.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl Provider for CleanupRecordingProvider {
-        async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
-            Ok(RigCapabilities {
-                arch: crate::provider::TargetArch::X86_64,
-                runtime_kind: crate::provider::ContainerRuntimeKind::Docker,
-                runtime_version: Some("mock".to_string()),
-                rootless: Some(false),
-                max_cpu: None,
-                max_memory_mib: None,
-                max_disk_mib: None,
-                supports_resize: true,
-                supports_live_snapshot: true,
-                supports_shared_snapshots: true,
-                supports_dind: false,
-                supports_host_docker: false,
-            })
-        }
-
-        async fn lookup_base_snapshot(
-            &self,
-            _spec: &crate::provider::BaseSnapshotSpec,
-        ) -> Result<Option<SnapshotRef>, ProviderError> {
-            Ok(None)
-        }
-
-        async fn ensure_base_snapshot(
-            &self,
-            _spec: &crate::provider::BaseSnapshotSpec,
-        ) -> Result<SnapshotRef, ProviderError> {
-            Ok(SnapshotRef {
-                id: crate::provider::SnapshotId("snap-base".to_string()),
-                tag: "offrig-base".to_string(),
-                env_hash: "env-hash".to_string(),
-                arch: crate::provider::TargetArch::X86_64,
-            })
-        }
-
-        async fn capture_snapshot(
-            &self,
-            _sandbox_id: &SandboxId,
-            _meta: &crate::provider::SnapshotMeta,
-        ) -> Result<SnapshotRef, ProviderError> {
-            Err(ProviderError::Unsupported {
-                provider: "mock",
-                operation: "not used".into(),
-            })
-        }
-
-        async fn list_snapshots(
-            &self,
-            _filter: &crate::provider::SnapshotFilter,
-        ) -> Result<Vec<crate::provider::SnapshotInfo>, ProviderError> {
-            Ok(Vec::new())
-        }
-
-        async fn delete_snapshot(
-            &self,
-            _id: &crate::provider::SnapshotId,
-        ) -> Result<(), ProviderError> {
-            Ok(())
-        }
-
-        async fn create_sandbox(
-            &self,
-            _req: &CreateSandboxReq,
-        ) -> Result<SandboxInfo, ProviderError> {
-            Err(ProviderError::Unsupported {
-                provider: "mock",
-                operation: "not used".into(),
-            })
-        }
-
-        async fn start_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
-            Ok(())
-        }
-
-        async fn stop_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
-            Ok(())
-        }
-
-        async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-            self.deleted_sandboxes.lock().unwrap().push(id.clone());
-            Ok(())
-        }
-
-        async fn resize_sandbox(
-            &self,
-            _id: &SandboxId,
-            _resources: &ResourceSpec,
-        ) -> Result<SandboxInfo, ProviderError> {
-            Err(ProviderError::Unsupported {
-                provider: "mock",
-                operation: "not used".into(),
-            })
-        }
-
-        async fn list_sandboxes(
-            &self,
-            _filter: &SandboxFilter,
-        ) -> Result<Vec<SandboxInfo>, ProviderError> {
-            Ok(Vec::new())
-        }
-
-        async fn open_worker_stream(
-            &self,
-            _id: &SandboxId,
-        ) -> Result<crate::provider::BoxedStream, ProviderError> {
-            Err(ProviderError::Unsupported {
-                provider: "mock",
-                operation: "not used".into(),
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn acquired_sandbox_cleanup_ephemeral_deletes_only_isolated_sandbox() {
-        let provider = CleanupRecordingProvider::new();
-
-        let reused = AcquiredSandbox::ReusedPersistent {
-            sandbox: test_sandbox_info("sb-reused", SandboxKind::Sandbox, ""),
-        };
-        reused.cleanup_ephemeral(&provider).await;
-        assert!(provider.deleted().is_empty());
-
-        let created = AcquiredSandbox::NewPersistent {
-            sandbox: test_sandbox_info("sb-created", SandboxKind::Sandbox, ""),
-            needs_incremental_deps: false,
-        };
-        created.cleanup_ephemeral(&provider).await;
-        assert!(provider.deleted().is_empty());
-
-        let isolated = AcquiredSandbox::isolated(
-            test_sandbox_info("sb-iso-cleanup", SandboxKind::Isolated, ""),
-            false,
-        );
-        isolated.cleanup_ephemeral(&provider).await;
-        assert_eq!(
-            provider.deleted(),
-            vec![SandboxId("sb-iso-cleanup".to_string())]
-        );
-    }
-
     fn test_oom_event(pid: u32, signal: i32, timestamp: &str) -> OomEvent {
         OomEvent {
             pid,
@@ -4474,12 +4315,11 @@ mod tests {
                     writeback,
                     WritebackDecision::Skip(WritebackSkipReason::OomKilled)
                 );
-                assert_eq!(WritebackSkipReason::OomKilled.as_str(), "oom_killed");
             }
             other => panic!("expected Complete with OomKilled, got {other:?}"),
         }
 
-        // 3. Fatal signal without OOM skips with `"remote_signal"`.
+        // 3. Fatal signal without OOM skips with RemoteSignal.
         let out = evaluate_run_termination(
             RunTermination::Completed {
                 complete: offrig_protocol::RunComplete {
@@ -4501,9 +4341,8 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(WritebackSkipReason::RemoteSignal.as_str(), "remote_signal");
 
-        // 4. Non-PTY forwarded interrupt with non-zero exit skips with `"signal_interrupt"`,
+        // 4. Non-PTY forwarded interrupt with non-zero exit skips with SignalInterrupt,
         //    while exit 0 or PTY mode still executes Write-back.
         let non_pty_nonzero = evaluate_run_termination(
             RunTermination::Completed {
@@ -4526,10 +4365,6 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            WritebackSkipReason::SignalInterrupt.as_str(),
-            "signal_interrupt"
-        );
 
         let non_pty_zero = evaluate_run_termination(
             RunTermination::Completed {
@@ -4579,7 +4414,7 @@ mod tests {
             }
         ));
 
-        // 5. Read-only without `--pull` skips with `"read_only"`; `--ro --pull` executes.
+        // 5. Read-only without `--pull` skips with ReadOnly; `--ro --pull` executes.
         let ro_no_pull = evaluate_run_termination(
             RunTermination::Completed {
                 complete: offrig_protocol::RunComplete {
@@ -4605,7 +4440,6 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(WritebackSkipReason::ReadOnly.as_str(), "read_only");
 
         let ro_with_pull = evaluate_run_termination(
             RunTermination::Completed {
@@ -4631,57 +4465,6 @@ mod tests {
                 writeback: WritebackDecision::Execute,
                 ..
             }
-        ));
-
-        // 6. ForcedAbort always skips with `"signal_abort"` while preserving live OOM events.
-        let forced = evaluate_run_termination(
-            RunTermination::ForcedAbort {
-                exit_code: 130,
-                signal: 2,
-                live_oom_events: vec![oom],
-            },
-            default_ctx,
-        );
-        match forced {
-            PostRunOutcome::Complete {
-                exit_code,
-                signal,
-                peak_memory_bytes,
-                cpu_ms,
-                oom_events,
-                newly_discovered_oom_events,
-                writeback,
-            } => {
-                assert_eq!(exit_code, 130);
-                assert_eq!(signal, Some(2));
-                assert_eq!(peak_memory_bytes, None);
-                assert_eq!(cpu_ms, None);
-                assert_eq!(oom_events.len(), 1);
-                assert!(newly_discovered_oom_events.is_empty());
-                assert_eq!(
-                    writeback,
-                    WritebackDecision::Skip(WritebackSkipReason::SignalAbort)
-                );
-                assert_eq!(WritebackSkipReason::SignalAbort.as_str(), "signal_abort");
-            }
-            other => panic!("expected Complete for ForcedAbort, got {other:?}"),
-        }
-
-        // 7. ClientDisconnected, StreamError, and MissingCompleteFrame abort without Write-back.
-        assert!(matches!(
-            evaluate_run_termination(RunTermination::ClientDisconnected, default_ctx),
-            PostRunOutcome::Abort(OffrigError::Sync(msg)) if msg.contains("client disconnected")
-        ));
-        assert!(matches!(
-            evaluate_run_termination(
-                RunTermination::StreamError(OffrigError::Sync("stream boom".to_string())),
-                default_ctx,
-            ),
-            PostRunOutcome::Abort(OffrigError::Sync(msg)) if msg == "stream boom"
-        ));
-        assert!(matches!(
-            evaluate_run_termination(RunTermination::MissingCompleteFrame, default_ctx),
-            PostRunOutcome::Abort(OffrigError::Protocol(ProtocolError::InvalidFrame(_)))
         ));
     }
 

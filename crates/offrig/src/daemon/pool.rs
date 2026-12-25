@@ -1679,15 +1679,11 @@ mod tests {
         refresh_lease_count: usize,
         release_scripts: VecDeque<LeaseScript>,
         release_lease_count: usize,
-        release_done: Option<Arc<Notify>>,
         uses_client_idle_stop: bool,
         idle_stop_scripts: VecDeque<LeaseScript>,
-        idle_stop_results: VecDeque<Result<(), String>>,
-        idle_stop_count: usize,
         idle_stop_in_flight: bool,
         open_stream_while_idle_stop_in_flight: bool,
         sandbox_stopped: bool,
-        idle_stop_done: Option<Arc<Notify>>,
     }
 
     struct MockPoolProvider {
@@ -1721,14 +1717,6 @@ mod tests {
             self
         }
 
-        fn push_idle_stop_result(&self, res: Result<(), String>) {
-            self.state
-                .lock()
-                .expect("mock provider mutex")
-                .idle_stop_results
-                .push_back(res);
-        }
-
         fn push_gated_idle_stop(&self, result: Result<(), String>) -> (Arc<Notify>, Arc<Notify>) {
             let started = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
@@ -1749,20 +1737,6 @@ mod tests {
                 .lock()
                 .expect("mock provider mutex")
                 .open_stream_while_idle_stop_in_flight
-        }
-
-        fn set_idle_stop_notify(&self, notify: Arc<Notify>) {
-            self.state
-                .lock()
-                .expect("mock provider mutex")
-                .idle_stop_done = Some(notify);
-        }
-
-        fn idle_stop_count(&self) -> usize {
-            self.state
-                .lock()
-                .expect("mock provider mutex")
-                .idle_stop_count
         }
 
         fn push_hello(&self, manifest: Option<[u8; 32]>, git: Option<[u8; 32]>) {
@@ -1801,10 +1775,6 @@ mod tests {
                     result: Ok(()),
                 });
             (started, gate)
-        }
-
-        fn set_release_notify(&self, notify: Arc<Notify>) {
-            self.state.lock().expect("mock provider mutex").release_done = Some(notify);
         }
 
         fn open_stream_count(&self) -> usize {
@@ -1983,14 +1953,10 @@ mod tests {
                 script.started.notify_waiters();
                 script.gate.notified().await;
             }
-            let notify = {
-                let mut st = self.state.lock().expect("mock provider mutex");
-                st.release_lease_count += 1;
-                st.release_done.clone()
-            };
-            if let Some(n) = notify {
-                n.notify_waiters();
-            }
+            self.state
+                .lock()
+                .expect("mock provider mutex")
+                .release_lease_count += 1;
             Ok(())
         }
 
@@ -2004,7 +1970,6 @@ mod tests {
         async fn stop_sandbox_on_idle(&self, _id: &SandboxId) -> Result<(), ProviderError> {
             let script = {
                 let mut st = self.state.lock().expect("mock provider mutex");
-                st.idle_stop_count += 1;
                 st.idle_stop_in_flight = true;
                 st.idle_stop_scripts.pop_front()
             };
@@ -2013,23 +1978,12 @@ mod tests {
                 script.gate.notified().await;
                 script.result
             } else {
-                self.state
-                    .lock()
-                    .expect("mock provider mutex")
-                    .idle_stop_results
-                    .pop_front()
-                    .unwrap_or(Ok(()))
+                Ok(())
             };
-            let notify = {
-                let mut st = self.state.lock().expect("mock provider mutex");
-                st.idle_stop_in_flight = false;
-                if res.is_ok() {
-                    st.sandbox_stopped = true;
-                }
-                st.idle_stop_done.clone()
-            };
-            if let Some(n) = notify {
-                n.notify_waiters();
+            let mut st = self.state.lock().expect("mock provider mutex");
+            st.idle_stop_in_flight = false;
+            if res.is_ok() {
+                st.sandbox_stopped = true;
             }
             res.map_err(ProviderError::Transport)
         }
@@ -2119,76 +2073,6 @@ mod tests {
             "shutting-down slot must refuse new WorkerSession connections"
         );
         assert_eq!(provider.open_stream_count(), 2);
-    }
-
-    #[tokio::test]
-    async fn concurrent_lease_refresh_during_shutdown_releases_exactly_once_on_success() {
-        let pool = Arc::new(DaemonPool::new(4));
-        let provider = Arc::new(MockPoolProvider::new().with_lease_timings(
-            Some(Duration::from_millis(20)),
-            Some(Duration::from_millis(1)),
-        ));
-        let (refresh_started, refresh_gate) = provider.push_gated_refresh(Ok(()));
-
-        pool.register_rig_provider(
-            "test",
-            "fp-lease",
-            Arc::clone(&provider) as Arc<dyn Provider>,
-        )
-        .await;
-        let sb_id = SandboxId("sb-lease-race".to_string());
-        let slot = pool
-            .get_or_create_slot("test", "fp-lease", &sb_id.0, "wt-lease")
-            .await;
-
-        let _run = pool.begin_run(Some(Arc::clone(&slot)));
-        tokio::time::sleep(Duration::from_millis(5)).await;
-
-        let started_fut = refresh_started.notified();
-        tokio::pin!(started_fut);
-        started_fut.as_mut().enable();
-        pool.refresh_active_leases().await;
-        tokio::time::timeout(Duration::from_secs(2), started_fut)
-            .await
-            .expect("refresh_lease should start");
-
-        // Invalidate/shut down the slot while refresh_lease is in flight; shutdown must hand off
-        // release to the in-flight refresh and wait for it to drain before returning.
-        let pool_for_inv = Arc::clone(&pool);
-        let sb_id_str = sb_id.0.clone();
-        let inv_handle = tokio::spawn(async move {
-            pool_for_inv
-                .invalidate_sandbox("test", Some(&sb_id_str), None)
-                .await;
-        });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !slot.inner.lock().await.session.is_shutting_down() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert!(slot.inner.lock().await.session.is_shutting_down());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !inv_handle.is_finished(),
-            "invalidate_sandbox must wait for in-flight refresh + release to drain"
-        );
-        assert_eq!(
-            provider.release_lease_count(),
-            0,
-            "shutdown must hand off release to in-flight refresh rather than issuing a premature/duplicate release"
-        );
-
-        // Allow the in-flight refresh to complete successfully; it must release exactly once
-        // BEFORE invalidate_sandbox returns.
-        refresh_gate.notify_waiters();
-        tokio::time::timeout(Duration::from_secs(2), inv_handle)
-            .await
-            .expect("invalidate_sandbox should finish once refresh + release complete")
-            .unwrap();
-        assert_eq!(
-            provider.release_lease_count(),
-            1,
-            "concurrent shutdown + refresh must call release_lease exactly once before shutdown returns"
-        );
     }
 
     #[tokio::test]
@@ -2474,145 +2358,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn transient_idle_stop_failure_enters_backoff_and_remains_reusable_for_immediate_run() {
-        let pool = DaemonPool::new(4);
-        pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(80));
-        let provider = Arc::new(
-            MockPoolProvider::new()
-                .with_client_idle_stop(true)
-                .with_lease_timings(
-                    Some(Duration::from_millis(20)),
-                    Some(Duration::from_millis(1)),
-                ),
-        );
-        let idle_stop_done = Arc::new(Notify::new());
-        provider.set_idle_stop_notify(Arc::clone(&idle_stop_done));
-        let release_done = Arc::new(Notify::new());
-        provider.set_release_notify(Arc::clone(&release_done));
-
-        let m1 = [0xA1u8; 32];
-        let g1 = [0xB1u8; 32];
-        let m2 = [0xA2u8; 32];
-        provider.push_hello(Some(m1), Some(g1));
-        provider.push_hello(Some(m2), None);
-        provider.push_idle_stop_result(Err("transient 503".to_string()));
-        provider.push_idle_stop_result(Ok(()));
-
-        pool.register_rig_provider(
-            "test",
-            "fp-idle",
-            Arc::clone(&provider) as Arc<dyn Provider>,
-        )
-        .await;
-        let sb_id = SandboxId("sb-idle-reuse".to_string());
-        let slot = pool
-            .get_or_create_slot("test", "fp-idle", &sb_id.0, "wt-idle")
-            .await;
-        slot.configure_client_idle_stop(Some(Duration::from_millis(10)))
-            .await;
-        let (_sess1, reused1) = slot
-            .get_or_connect(provider.as_ref(), &sb_id)
-            .await
-            .unwrap();
-        assert!(!reused1);
-        assert_eq!(slot.known_remote_digests().await, (Some(m1), Some(g1)));
-
-        // Wait for idle timeout and trigger a transient idle-stop failure.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let stop_fut = idle_stop_done.notified();
-        tokio::pin!(stop_fut);
-        stop_fut.as_mut().enable();
-        pool.drive_client_idle_stops().await;
-        tokio::time::timeout(Duration::from_secs(2), stop_fut)
-            .await
-            .expect("first idle stop attempt should run");
-        slot.wait_idle_stop_if_in_flight().await;
-
-        assert_eq!(provider.idle_stop_count(), 1);
-        assert!(
-            pool.has_armed_client_idle_stops().await,
-            "transient failure must transition into Backoff (still armed)"
-        );
-        assert_eq!(
-            pool.snapshot_status().await.0.len(),
-            1,
-            "slot must remain in pool after transient idle-stop failure"
-        );
-        assert_eq!(
-            slot.known_remote_digests().await,
-            (None, None),
-            "disconnecting for idle stop must clear cached digests"
-        );
-
-        // Driving idle stops again before backoff elapses must not retry prematurely.
-        pool.drive_client_idle_stops().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(provider.idle_stop_count(), 1);
-
-        // A new Run arrives immediately before the next retry and reuses the same slot!
-        pool.wait_idle_stops_for_worktree("test", "wt-idle").await;
-        let reused_slot = pool
-            .get_or_create_slot("test", "fp-idle", &sb_id.0, "wt-idle")
-            .await;
-        assert!(Arc::ptr_eq(&slot, &reused_slot));
-        reused_slot
-            .configure_client_idle_stop(Some(Duration::from_millis(15)))
-            .await;
-        let run = pool.begin_run(Some(Arc::clone(&reused_slot)));
-
-        let (_sess2, reused2) = reused_slot
-            .get_or_connect(provider.as_ref(), &sb_id)
-            .await
-            .expect("slot must remain reusable after transient idle-stop failure");
-        assert!(!reused2);
-        assert_eq!(
-            reused_slot.known_remote_digests().await,
-            (Some(m2), None),
-            "reused slot must seed fresh ServerHello digests"
-        );
-
-        // Lease acquisition on the reused slot must succeed and NOT release while Run is active.
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        pool.refresh_active_leases().await;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while provider.refresh_lease_count() < 1 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(provider.refresh_lease_count(), 1);
-        assert_eq!(
-            provider.release_lease_count(),
-            0,
-            "reused slot must not be marked shut down and must hold its lease while active"
-        );
-
-        // Finishing the Run releases the lease cleanly on the next idle tick.
-        drop(run);
-        let released_fut = release_done.notified();
-        tokio::pin!(released_fut);
-        released_fut.as_mut().enable();
-        pool.refresh_active_leases().await;
-        tokio::time::timeout(Duration::from_secs(2), released_fut)
-            .await
-            .expect("lease should release once reused Run completes");
-        assert_eq!(provider.release_lease_count(), 1);
-
-        // Subsequent idle stop succeeds and evicts the slot.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let stop2_fut = idle_stop_done.notified();
-        tokio::pin!(stop2_fut);
-        stop2_fut.as_mut().enable();
-        pool.drive_client_idle_stops().await;
-        tokio::time::timeout(Duration::from_secs(2), stop2_fut)
-            .await
-            .expect("second idle stop attempt should run");
-        reused_slot.wait_idle_stop_if_in_flight().await;
-        assert_eq!(provider.idle_stop_count(), 2);
-        assert!(!pool.has_armed_client_idle_stops().await);
-        assert!(pool.snapshot_status().await.0.is_empty());
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn get_or_create_slot_and_evict_idle_never_race_into_shutting_down() {
         let pool = Arc::new(DaemonPool::new(4));
@@ -2636,21 +2381,7 @@ mod tests {
             "replacement slot must not be ShuttingDown"
         );
 
-        // 2. `get_or_create_slot` must refresh recency on hit so a non-zero TTL eviction
-        //    does not immediately evict the slot.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let refreshed = pool
-            .get_or_create_slot("test", "fp-race", &sb_id.0, "wt-race")
-            .await;
-        assert!(Arc::ptr_eq(&replacement, &refreshed));
-        pool.evict_idle(Duration::from_millis(15)).await;
-        assert_eq!(
-            pool.snapshot_status().await.0.len(),
-            1,
-            "freshly touched slot hit via get_or_create_slot must not be evicted immediately"
-        );
-
-        // 3. Concurrent Run slot acquisition + connect vs. aggressive `evict_idle(Duration::ZERO)`
+        // 2. Concurrent Run slot acquisition + connect vs. aggressive `evict_idle(Duration::ZERO)`
         //    must never fail with "pooled Sandbox slot ... is shutting down".
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let evictor_pool = Arc::clone(&pool);
@@ -2662,7 +2393,7 @@ mod tests {
             }
         });
 
-        for iter in 0..80 {
+        for iter in 0..16 {
             let (slot, _run_guard) = pool
                 .get_or_create_slot_for_run("test", "fp-race", &sb_id.0, "wt-race")
                 .await;

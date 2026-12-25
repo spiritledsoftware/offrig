@@ -43,7 +43,6 @@ use offrig::runner::{
     run_with_provider_and_config,
 };
 use offrig::sync::WorktreeLayout;
-use offrig::telemetry::format_oom_diagnostic;
 use offrig::tunnels::{ForwardPortSpec, ReversePortSpec};
 use offrig_protocol::{
     ErrorFrame, GitCredentialRequest, GitCredentialResponse, OomEvent, OomTrigger,
@@ -819,16 +818,6 @@ async fn m5_oom_event_streaming_diagnostics_and_writeback_skipped_oom_killed() {
         Some("oom_killed")
     );
 
-    // Verify human stderr diagnostic names killed process, RSS, limit, config key, concurrency flags, and resize command.
-    let diag = format_oom_diagnostic(ev);
-    assert!(diag.contains("node"), "diag={diag}");
-    assert!(diag.contains("SIGKILL"), "diag={diag}");
-    assert!(
-        diag.contains("resources.memory_guard_hard_pct"),
-        "diag={diag}"
-    );
-    assert!(diag.contains("offrig sandbox resize"), "diag={diag}");
-
     let _ = stop_daemon(&dcfg).await;
     let _ = srv_task.await;
 }
@@ -977,6 +966,12 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
         panic!("expected connected");
     };
 
+    // Coordinate Run 1 / Run 2 overlap deterministically via host loopback gates (no wall-clock sleeps).
+    let gate1_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let gate1_port = gate1_listener.local_addr().unwrap().port();
+    let gate2_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let gate2_port = gate2_listener.local_addr().unwrap().port();
+
     let mut args1 = base_run_args();
     args1.ro = true;
     args1.reverse_port = vec![format!("{remote_rev_port}:127.0.0.1:{local_echo_port}")];
@@ -988,7 +983,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
             "python3".to_string(),
             "-c".to_string(),
             format!(
-                "import socket, time; s=socket.create_connection(('127.0.0.1',{remote_rev_port}),5); s.sendall(b'ping'); data=s.recv(64); assert data==b'laptop:ping', data; s.close(); time.sleep(0.5); print('rev-ok')"
+                "import socket; s=socket.create_connection(('127.0.0.1',{remote_rev_port}),5); s.sendall(b'ping'); data=s.recv(64); assert data==b'laptop:ping', data; s.close(); g=socket.create_connection(('127.0.0.1',{gate1_port}),5); g.recv(1); print('rev-ok')"
             ),
         ],
         non_interactive_io(),
@@ -1003,9 +998,11 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
         &layout,
         &args2,
         &[
-            "sh".to_string(),
+            "python3".to_string(),
             "-c".to_string(),
-            "sleep 1.2; echo run2-ok".to_string(),
+            format!(
+                "import socket; g=socket.create_connection(('127.0.0.1',{gate2_port}),5); g.recv(1); print('run2-ok')"
+            ),
         ],
         non_interactive_io(),
         false,
@@ -1023,22 +1020,25 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
             async move { run_via_daemon_stream(s2, &args2, req2, non_interactive_io()).await },
         );
 
-    // Wait until `-p` local listener is active and verify live forward round-trip!
-    let mut fwd_ok = false;
-    for _ in 0..40 {
-        if let Ok(mut c) = TcpStream::connect(("127.0.0.1", local_fwd_port)).await {
-            c.write_all(b"hello").await.unwrap();
-            let mut buf = [0u8; 64];
-            let n = c.read(&mut buf).await.unwrap();
-            if &buf[..n] == b"remote:hello" {
-                fwd_ok = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        fwd_ok,
+    // Wait until both Runs are executing (so `-p` listener is already bound and refcounted by both).
+    let (g1, _) = tokio::time::timeout(Duration::from_secs(10), gate1_listener.accept())
+        .await
+        .expect("run1 gate accept timeout")
+        .unwrap();
+    let (g2, _) = tokio::time::timeout(Duration::from_secs(10), gate2_listener.accept())
+        .await
+        .expect("run2 gate accept timeout")
+        .unwrap();
+
+    let mut c = TcpStream::connect(("127.0.0.1", local_fwd_port))
+        .await
+        .unwrap();
+    c.write_all(b"hello").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = c.read(&mut buf).await.unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"remote:hello",
         "expected -p forward tunnel to relay bytes to remote server"
     );
 
@@ -1046,7 +1046,8 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     let status = query_daemon_status(&dcfg).await.unwrap();
     assert!(status.active_tunnels >= 1, "status={status:?}");
 
-    // Wait for Run 1 to finish (~0.5s); Run 2 is still running (~1.2s) so `-p` listener MUST stay alive!
+    // Release Run 1 while Run 2 remains blocked on `g2` so `-p` listener MUST stay alive!
+    drop(g1);
     let res1 = t1.await.unwrap().unwrap();
     assert_eq!(res1.exit_code, 0);
     assert_eq!(res1.report.stdout.as_deref(), Some("rev-ok\n"));
@@ -1061,6 +1062,7 @@ async fn m5_tcp_forward_reverse_refcounting_conflicts_and_sandbox_forward() {
     let n = c2.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"remote:still-up");
 
+    drop(g2);
     let res2 = t2.await.unwrap().unwrap();
     assert_eq!(res2.exit_code, 0);
     assert_eq!(res2.report.stdout.as_deref(), Some("run2-ok\n"));

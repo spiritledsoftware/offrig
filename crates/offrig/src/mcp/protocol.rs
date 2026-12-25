@@ -249,18 +249,43 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_line_reader_handles_split_crlf_at_exact_limit() {
-        use tokio::io::AsyncWriteExt;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
 
-        let (mut writer, reader_stream) = tokio::io::duplex(64);
-        let write_task = tokio::spawn(async move {
-            writer.write_all(b"12345\r").await.unwrap();
-            writer.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-            writer.write_all(b"\nnext\n").await.unwrap();
-            writer.flush().await.unwrap();
-        });
+        struct ChunkedReader<'a> {
+            chunks: [&'a [u8]; 2],
+            idx: usize,
+            offset: usize,
+        }
 
-        let mut reader = BufReader::new(reader_stream);
+        impl AsyncRead for ChunkedReader<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.idx >= self.chunks.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                let chunk = &self.chunks[self.idx][self.offset..];
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                self.offset += n;
+                if self.offset == self.chunks[self.idx].len() {
+                    self.idx += 1;
+                    self.offset = 0;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stream = ChunkedReader {
+            chunks: [b"12345\r", b"\nnext\n"],
+            idx: 0,
+            offset: 0,
+        };
+        let mut reader = BufReader::new(stream);
         assert_eq!(
             read_bounded_line(&mut reader, 5).await.unwrap(),
             ReadLineOutcome::Line(b"12345".to_vec())
@@ -269,6 +294,9 @@ mod tests {
             read_bounded_line(&mut reader, 5).await.unwrap(),
             ReadLineOutcome::Line(b"next".to_vec())
         );
-        write_task.await.unwrap();
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).await.unwrap(),
+            ReadLineOutcome::Eof
+        );
     }
 }
