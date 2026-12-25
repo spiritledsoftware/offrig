@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       check_os_matrix: ${{ steps.filter.outputs.check_os_matrix }}
+      run_rust: ${{ steps.filter.outputs.run_rust }}
       run_gateway: ${{ steps.filter.outputs.run_gateway }}
       run_site: ${{ steps.filter.outputs.run_site }}
       run_musl: ${{ steps.filter.outputs.run_musl }}
@@ -41,25 +42,25 @@ jobs:
           set -euo pipefail
 
           emit() {
-            printf 'check_os_matrix=%s\nrun_gateway=%s\nrun_site=%s\nrun_musl=%s\nrun_docker_e2e=%s\n' \
-              "$1" "$2" "$3" "$4" "$5" >> "${GITHUB_OUTPUT}"
+            printf 'check_os_matrix=%s\nrun_rust=%s\nrun_gateway=%s\nrun_site=%s\nrun_musl=%s\nrun_docker_e2e=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" "$6" >> "${GITHUB_OUTPUT}"
           }
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            emit '["ubuntu-24.04","macos-latest"]' true true true true
+            emit '["ubuntu-24.04","macos-latest"]' true true true true true
             exit 0
           fi
 
           if [ "${EVENT_NAME}" != "pull_request" ] && [ "${EVENT_NAME}" != "push" ]; then
             # Unknown event: fail open and run everything that can run.
-            emit '["ubuntu-24.04"]' true true true true
+            emit '["ubuntu-24.04"]' true true true true true
             exit 0
           fi
 
           if [ "${EVENT_NAME}" = "push" ]; then
             if ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
               # Fail open: no previous commit to diff against.
-              emit '["ubuntu-24.04"]' true true true true
+              emit '["ubuntu-24.04"]' true true true true true
               exit 0
             fi
             base="HEAD^"
@@ -68,7 +69,7 @@ jobs:
           else
             if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
               # Fail open: merge ref unavailable, so the changed-file list cannot be trusted.
-              emit '["ubuntu-24.04","macos-latest"]' true true true true
+              emit '["ubuntu-24.04","macos-latest"]' true true true true true
               exit 0
             fi
             base="HEAD^1"
@@ -79,11 +80,12 @@ jobs:
           echo "Changed files:"
           printf '%s\n' "${changed}"
 
-          rust_re='^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)'
+          rust_re='^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|\.config/nextest\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)'
           gateway_re='^(providers/cloudflare-gateway/|\.github/workflows/ci\.yml$)'
-          site_re='^(site/|\.github/workflows/ci\.yml$)'
+          site_re='^(site/|install\.sh$|skills/install-offrig/SKILL\.md$|\.github/workflows/ci\.yml$)'
           musl_re='^(Cargo\.toml$|Cargo\.lock$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)'
 
+          if grep -Eq "${rust_re}" <<< "${changed}"; then run_rust=true; else run_rust=false; fi
           if grep -Eq "${musl_re}" <<< "${changed}"; then
             run_musl=true
             run_docker_e2e=true
@@ -95,23 +97,23 @@ jobs:
           if grep -Eq "${site_re}" <<< "${changed}"; then run_site=true; else run_site=false; fi
 
           if [ -n "${os_matrix}" ]; then
-            emit "${os_matrix}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            emit "${os_matrix}" "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
             exit 0
           fi
 
           if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
-            emit '["ubuntu-24.04"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            emit '["ubuntu-24.04"]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
             exit 0
           fi
 
-          if grep -Eq "${rust_re}" <<< "${changed}"; then
-            emit '["ubuntu-24.04","macos-latest"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+          if [ "${run_rust}" = "true" ]; then
+            emit '["ubuntu-24.04","macos-latest"]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           elif grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/)' <<< "${changed}"; then
             # Run Ubuntu check so cargo test's embedded gateway and skill mirror-parity tests
             # catch drift without allocating a macOS runner.
-            emit '["ubuntu-24.04"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            emit '["ubuntu-24.04"]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           else
-            emit '[]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            emit '[]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           fi
         env:
           EVENT_NAME: ${{ github.event_name }}
