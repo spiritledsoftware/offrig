@@ -1,0 +1,20 @@
+[profile.ci]
+# Run every test even after a failure so one run shows every breakage.
+fail-fast = false
+# Warn on tests running past 30 s and terminate hung tests after 120 s
+# rather than letting a deadlocked PTY or daemon stall the job.
+slow-timeout = { period = "30s", terminate-after = 4 }
+# Give child processes (daemons, multiplexers) a moment to close inherited
+# handles cleanly after Drop before flagging a leak.
+leak-timeout = "2s"
+status-level = "pass"
+final-status-level = "slow"
+
+[profile.ci-e2e]
+# Docker E2E tests legitimately run for minutes (image builds, snapshot loads);
+# warn past 60 s and only terminate a test still hung after 10 minutes.
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 10 }
+leak-timeout = "5s"
+status-level = "pass"
+final-status-level = "slow"

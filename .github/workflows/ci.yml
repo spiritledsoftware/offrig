@@ -23,45 +23,95 @@ jobs:
   changes:
     name: Detect changed surfaces
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       check_os_matrix: ${{ steps.filter.outputs.check_os_matrix }}
+      run_gateway: ${{ steps.filter.outputs.run_gateway }}
+      run_site: ${{ steps.filter.outputs.run_site }}
+      run_musl: ${{ steps.filter.outputs.run_musl }}
+      run_docker_e2e: ${{ steps.filter.outputs.run_docker_e2e }}
     steps:
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 2
-      - name: Determine Rust check OS matrix
+      - name: Determine changed surfaces
         id: filter
         run: |
           set -euo pipefail
+
+          emit() {
+            printf 'check_os_matrix=%s\nrun_gateway=%s\nrun_site=%s\nrun_musl=%s\nrun_docker_e2e=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" >> "${GITHUB_OUTPUT}"
+          }
+
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
+            emit '["ubuntu-24.04","macos-26"]' true true true true
             exit 0
           fi
-          if [ "${EVENT_NAME}" != "pull_request" ]; then
+
+          if [ "${EVENT_NAME}" != "pull_request" ] && [ "${EVENT_NAME}" != "push" ]; then
+            # Unknown event: fail open and run everything that can run.
+            emit '["ubuntu-24.04"]' true true true true
+            exit 0
+          fi
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+              # Fail open: no previous commit to diff against.
+              emit '["ubuntu-24.04"]' true true true true
+              exit 0
+            fi
+            base="HEAD^"
             # PRs already ran macOS CI before merge; keep Ubuntu verification on push to main.
-            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
-            exit 0
+            os_matrix='["ubuntu-24.04"]'
+          else
+            if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              # Fail open: merge ref unavailable, so the changed-file list cannot be trusted.
+              emit '["ubuntu-24.04","macos-26"]' true true true true
+              exit 0
+            fi
+            base="HEAD^1"
+            os_matrix=""
           fi
-          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
-            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
+
+          changed="$(git -c core.quotepath=false diff --no-renames --name-only "${base}" HEAD)"
           echo "Changed files:"
           printf '%s\n' "${changed}"
-          if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)' <<< "${changed}"; then
-            echo 'check_os_matrix=["ubuntu-24.04","macos-26"]' >> "${GITHUB_OUTPUT}"
+
+          rust_re='^(Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)'
+          gateway_re='^(providers/cloudflare-gateway/|\.github/workflows/ci\.yml$)'
+          site_re='^(site/|\.github/workflows/ci\.yml$)'
+          musl_re='^(Cargo\.toml$|Cargo\.lock$|crates/|\.github/workflows/ci\.yml$|\.github/actions/)'
+
+          if grep -Eq "${musl_re}" <<< "${changed}"; then
+            run_musl=true
+            run_docker_e2e=true
+          else
+            run_musl=false
+            run_docker_e2e=false
+          fi
+          if grep -Eq "${gateway_re}" <<< "${changed}"; then run_gateway=true; else run_gateway=false; fi
+          if grep -Eq "${site_re}" <<< "${changed}"; then run_site=true; else run_site=false; fi
+
+          if [ -n "${os_matrix}" ]; then
+            emit "${os_matrix}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            exit 0
+          fi
+
+          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
+            emit '["ubuntu-24.04"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            exit 0
+          fi
+
+          if grep -Eq "${rust_re}" <<< "${changed}"; then
+            emit '["ubuntu-24.04","macos-26"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           elif grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/)' <<< "${changed}"; then
             # Run Ubuntu check so cargo test's embedded gateway and skill mirror-parity tests
             # catch drift without allocating a macOS runner.
-            echo 'check_os_matrix=["ubuntu-24.04"]' >> "${GITHUB_OUTPUT}"
+            emit '["ubuntu-24.04"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           else
-            echo 'check_os_matrix=[]' >> "${GITHUB_OUTPUT}"
+            emit '[]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           fi
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -71,6 +121,7 @@ jobs:
     name: fmt, clippy, test (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.check_os_matrix != '[]'
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -82,23 +133,10 @@ jobs:
         with:
           components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}
       - uses: Swatinem/rust-cache@v2
-      - name: Format
-        if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Build Worker binary for integration tests
-        run: cargo build --locked -p offrigd
-      - name: Test
-        run: cargo test --locked --workspace --no-fail-fast
-
-  dependency-firewall:
-    name: offrigd & offrig-protocol dependency firewall
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
       - name: Assert forbidden crates are absent from offrigd and offrig-protocol
+        # Folded in from the former dependency-firewall job: cargo tree resolves in
+        # seconds here, so no separate 1-minute runner allocation is worth it.
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           for pkg in offrigd offrig-protocol; do
@@ -109,9 +147,29 @@ jobs:
               exit 1
             fi
           done
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build Worker binary for integration tests
+        run: cargo build --locked -p offrigd
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Test
+        run: |
+          set -euo pipefail
+          cargo nextest run --profile ci --locked --workspace
+          # nextest does not run doctests; keep them for full parity with cargo test.
+          cargo test --doc --locked --workspace
 
   cloudflare-gateway:
     name: Cloudflare Gateway typecheck & unit tests
+    needs: changes
+    if: needs.changes.outputs.run_gateway == 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -132,6 +190,9 @@ jobs:
 
   site:
     name: offrig.dev site check & build
+    needs: changes
+    if: needs.changes.outputs.run_site == 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -146,11 +207,27 @@ jobs:
       - name: Install dependencies
         working-directory: site
         run: pnpm install --frozen-lockfile
-      - name: Check & typecheck
+      - name: Check & typecheck (in parallel)
         working-directory: site
         run: |
-          pnpm run check
-          pnpm run typecheck
+          set -euo pipefail
+          check_log="${RUNNER_TEMP}/site-check.log"
+          typecheck_log="${RUNNER_TEMP}/site-typecheck.log"
+          pnpm run check >"${check_log}" 2>&1 & check_pid=$!
+          pnpm run typecheck >"${typecheck_log}" 2>&1 & typecheck_pid=$!
+          fail=0
+          wait "${check_pid}" || fail=1
+          echo "::group::pnpm run check"
+          cat "${check_log}"
+          echo "::endgroup::"
+          wait "${typecheck_pid}" || fail=1
+          echo "::group::pnpm run typecheck"
+          cat "${typecheck_log}"
+          echo "::endgroup::"
+          if [ "${fail}" -ne 0 ]; then
+            echo "::error::site check and/or typecheck failed"
+            exit 1
+          fi
       - name: Build & verify static site
         working-directory: site
         run: |
@@ -159,6 +236,9 @@ jobs:
 
   worker-musl:
     name: static offrigd (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.run_musl == 'true'
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -170,15 +250,22 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - name: Start musl-tools install in background
+        uses: ./.github/actions/install-musl-tools
+        with:
+          target: ${{ matrix.target }}
+          mode: start
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: musl-${{ matrix.target }}
-      - uses: ./.github/actions/install-musl-tools
+      - name: Wait for musl-tools install
+        uses: ./.github/actions/install-musl-tools
         with:
           target: ${{ matrix.target }}
+          mode: wait
       - name: Build static offrigd
         run: cargo build --locked --release -p offrigd --target ${{ matrix.target }}
       - name: Verify static linkage, < 5 MiB size budget, and smoke test
@@ -210,9 +297,17 @@ jobs:
 
   docker-e2e:
     name: local Docker Rig E2E (ubuntu-24.04)
+    needs: changes
+    if: needs.changes.outputs.run_docker_e2e == 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Start musl-tools install in background
+        uses: ./.github/actions/install-musl-tools
+        with:
+          target: x86_64-unknown-linux-musl
+          mode: start
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -225,9 +320,15 @@ jobs:
         with:
           path: /tmp/docker-e2e-snapshots
           key: docker-e2e-snapshots-v1-${{ runner.arch }}-${{ hashFiles('crates/offrig/assets/base.ubuntu2404.Dockerfile', 'crates/offrig/src/provider/base_image.rs') }}
-      - uses: ./.github/actions/install-musl-tools
+      - name: Wait for musl-tools install
+        uses: ./.github/actions/install-musl-tools
         with:
           target: x86_64-unknown-linux-musl
+          mode: wait
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Build static x86_64 linux-musl offrigd (dev profile)
         run: |
           set -euo pipefail
@@ -241,11 +342,13 @@ jobs:
           if [ -f /tmp/docker-e2e-snapshots/default.tar.zst ]; then
             zstd -dc /tmp/docker-e2e-snapshots/default.tar.zst | docker load
           fi
-          cargo test --locked -p offrig --test docker_e2e docker_local_rig_end_to_end_m2 -- --ignored --exact
+          cargo nextest run --profile ci-e2e --locked -p offrig --test docker_e2e \
+            --run-ignored ignored-only -E 'test(=docker_local_rig_end_to_end_m2)'
           if [ -f /tmp/docker-e2e-snapshots/derived.tar.zst ]; then
             zstd -dc /tmp/docker-e2e-snapshots/derived.tar.zst | docker load
           fi
-          cargo test --locked -p offrig --test docker_e2e -- --ignored --skip docker_local_rig_end_to_end_m2
+          cargo nextest run --profile ci-e2e --locked -p offrig --test docker_e2e \
+            --run-ignored ignored-only -E 'not test(=docker_local_rig_end_to_end_m2)'
         env:
           OFFRIG_WORKER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/offrigd
       - name: Save curated Docker E2E Base Snapshots for cache
@@ -283,4 +386,4 @@ jobs:
             echo "Saving derived curated Base Snapshots: ${derived_imgs[*]}"
             docker save "${derived_imgs[@]}" | zstd -T0 -3 -o /tmp/docker-e2e-snapshots/derived.tar.zst
           fi
-          ls -lh /tmp/docker-e2e-snapshots/
+          ls -lh /tmp/docker-e2e-snapshots

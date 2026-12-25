@@ -1,18 +1,70 @@
 name: Install musl-tools
-description: Install musl-tools on Ubuntu runners and export CC_<target>=musl-gcc for static musl builds.
+description: >-
+  Install musl-tools on Ubuntu runners and export CC_<target>=musl-gcc for static musl builds.
+  Use mode: start right after checkout so the apt-get download overlaps with
+  dtolnay/rust-toolchain and Swatinem/rust-cache, then mode: wait before the
+  first cargo build to collect the result and export CC_<target>.
 inputs:
   target:
     description: Rust musl target triple (e.g. x86_64-unknown-linux-musl)
     required: true
+  mode:
+    description: >-
+      "start" launches the apt-get install in the background; "wait" blocks until it
+      finishes, fails on error, and exports CC_<target>.
+    required: false
+    default: wait
 runs:
   using: composite
   steps:
-    - name: Install musl-tools
+    - name: Start musl-tools install in background
+      if: ${{ inputs.mode == 'start' }}
       shell: bash
       run: |
         set -euo pipefail
-        sudo apt-get update -o Acquire::Languages=none
-        sudo apt-get install -y --no-install-recommends musl-tools
+        state_dir=/tmp/offrig-musl-tools
+        rm -rf "${state_dir}"
+        mkdir -p "${state_dir}"
+        nohup bash -c '
+          set -uo pipefail
+          rc=0
+          sudo apt-get update \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false || rc=$?
+          if [ "${rc}" -eq 0 ]; then
+            sudo apt-get install -y --no-install-recommends musl-tools || rc=$?
+          fi
+          echo "${rc}" > /tmp/offrig-musl-tools/exit-code
+        ' >"${state_dir}/install.log" 2>&1 &
+        echo "Background musl-tools install started (pid $!)."
+    - name: Wait for musl-tools install
+      if: ${{ inputs.mode == 'wait' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        state_dir=/tmp/offrig-musl-tools
+        if [ ! -d "${state_dir}" ]; then
+          echo "::error::No background musl-tools install found; call this action with mode: start first."
+          exit 1
+        fi
+        waited=0
+        while [ ! -f "${state_dir}/exit-code" ]; do
+          if [ "${waited}" -ge 240 ]; then
+            echo "::error::Timed out after ${waited}s waiting for the background musl-tools install."
+            exit 1
+          fi
+          sleep 2
+          waited=$((waited + 2))
+        done
+        echo "::group::musl-tools install log"
+        cat "${state_dir}/install.log"
+        echo "::endgroup::"
+        rc="$(cat "${state_dir}/exit-code")"
+        if [ "${rc}" -ne 0 ]; then
+          echo "::error::Background musl-tools install failed (exit ${rc})."
+          exit 1
+        fi
         echo "CC_${TARGET//-/_}=musl-gcc" >> "${GITHUB_ENV}"
       env:
         TARGET: ${{ inputs.target }}
