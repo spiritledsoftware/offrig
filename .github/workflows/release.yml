@@ -223,15 +223,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+      - name: Start musl-tools install in background
+        uses: ./.github/actions/install-musl-tools
+        with:
+          target: ${{ matrix.target }}
+          mode: start
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-linux-${{ matrix.target }}
-      - uses: ./.github/actions/install-musl-tools
+      - name: Wait for musl-tools install
+        uses: ./.github/actions/install-musl-tools
         with:
           target: ${{ matrix.target }}
+          mode: wait
       - name: Build static release offrigd and offrig
         run: |
           set -euo pipefail
@@ -416,6 +423,8 @@ jobs:
           name: archive-macos
           path: dist/
           if-no-files-found: error
+          # dist/ holds pre-compressed .tar.gz archives; skip zip recompression.
+          compression-level: 0
 
   package-and-smoke:
     name: Package & smoke-test (${{ matrix.target }})
@@ -520,6 +529,8 @@ jobs:
           name: archive-${{ matrix.artifact_id }}
           path: dist/
           if-no-files-found: error
+          # dist/ holds pre-compressed .tar.gz archives; skip zip recompression.
+          compression-level: 0
 
   publish:
     name: Checksums, formula validation, attestation, and release
