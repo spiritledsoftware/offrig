@@ -56,6 +56,36 @@ tonic-prost = "0.14"
 yamux = "0.14"
 zstd = { version = "0.14", default-features = false, features = ["thin"] }
 
+# Optimize pure crypto, hashing, compression, and pattern-matching dependencies
+# in dev/test builds so sync hashing, archive framing, and TLS handshakes run at
+# native speed without slowing down incremental workspace rebuilds.
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zstd]
+opt-level = 3
+
+[profile.dev.package.zstd-safe]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 lto = "thin"
