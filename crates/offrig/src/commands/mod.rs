@@ -1918,7 +1918,7 @@ pub async fn run_sandbox_with_progress(
                 ));
             }
             if env.sandboxes.is_empty() {
-                return Ok("No Sandboxes found.\n".to_string());
+                return Ok(empty_sandbox_ls_message(*all).to_string());
             }
             let mut out = format!(
                 "{:<32} {:<10} {:<10} {:<14}\n",
@@ -2177,6 +2177,14 @@ async fn resolve_sandbox_target(
     )))
 }
 
+fn empty_sandbox_ls_message(all: bool) -> &'static str {
+    if all {
+        "No Sandboxes found.\n"
+    } else {
+        "No Sandboxes found for this repo. Run `offrig sandbox ls --all` to list all Sandboxes on the Rig.\n"
+    }
+}
+
 fn short_hash(h: &str) -> &str {
     &h[..h.len().min(12)]
 }
@@ -2184,4 +2192,16 @@ fn short_hash(h: &str) -> &str {
 fn short_id(id: &str) -> &str {
     let bare = id.strip_prefix("sha256:").unwrap_or(id);
     &bare[..bare.len().min(12)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_ls_empty_repo_hint_suggests_all_flag() {
+        let repo_scoped = empty_sandbox_ls_message(false);
+        assert!(repo_scoped.contains("offrig sandbox ls --all"));
+        assert_eq!(empty_sandbox_ls_message(true), "No Sandboxes found.\n");
+    }
 }

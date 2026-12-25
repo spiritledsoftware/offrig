@@ -34,7 +34,7 @@ use crate::progress::{ProgressSink, StderrProgressSink};
 use crate::provider::sidecar::{SidecarLocateError, WorkerSidecarLocator};
 use crate::provider::{
     ContainerRuntimeKind, Provider, ProviderDiagnostics, ProviderRuntimeEnv, SandboxFilter,
-    SnapshotFilter, TargetArch, build_provider_for_rig_with_ssh_bin, check_ssh_binary,
+    SandboxKind, SnapshotFilter, TargetArch, build_provider_for_rig_with_ssh_bin, check_ssh_binary,
     check_ssh_connectivity, check_ssh_keygen_binary, probe_remote_ssh_socket_candidates,
     probe_ssh_socket_tunnel, resolve_ssh_bin, resolve_ssh_keygen_bin, ssh_probe_timeout,
 };
@@ -144,6 +144,8 @@ pub struct RigStatusEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_disk_mib: Option<u64>,
     pub sandboxes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral_sandboxes: Option<usize>,
     pub snapshots: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_gateway: Option<ManagedGatewayStatus>,
@@ -2049,9 +2051,7 @@ async fn run_rig_status(
             ));
         }
         if let (Some(sb), Some(sn)) = (e.sandboxes, e.snapshots) {
-            out.push_str(&format!(
-                "Managed:     {sb} Sandbox(es), {sn} Snapshot(s)\n"
-            ));
+            out.push_str(&format_managed_status_line(sb, e.ephemeral_sandboxes, sn));
         }
         if let Some(ref gw) = e.managed_gateway {
             out.push_str(&gw.format_status_line(&e.name));
@@ -2093,6 +2093,7 @@ async fn probe_single_rig_status(
         max_memory_mib: None,
         max_disk_mib: None,
         sandboxes: None,
+        ephemeral_sandboxes: None,
         snapshots: None,
         managed_gateway: managed_gateway.clone(),
         error,
@@ -2111,14 +2112,23 @@ async fn probe_single_rig_status(
     };
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let sandboxes = provider
+    let (sandboxes, ephemeral_sandboxes) = match provider
         .list_sandboxes(&SandboxFilter {
-            include_ephemeral: false,
+            include_ephemeral: true,
             ..Default::default()
         })
         .await
-        .ok()
-        .map(|v| v.len());
+    {
+        Ok(list) => {
+            let persistent = list
+                .iter()
+                .filter(|s| s.kind == SandboxKind::Sandbox)
+                .count();
+            let ephemeral = list.len().saturating_sub(persistent);
+            (Some(persistent), Some(ephemeral))
+        }
+        Err(_) => (None, None),
+    };
     let snapshots = provider
         .list_snapshots(&SnapshotFilter {
             include_intermediate: false,
@@ -2147,6 +2157,7 @@ async fn probe_single_rig_status(
         max_memory_mib: caps.max_memory_mib,
         max_disk_mib: caps.max_disk_mib,
         sandboxes,
+        ephemeral_sandboxes,
         snapshots,
         managed_gateway,
         error: None,
@@ -2178,6 +2189,7 @@ fn build_unconfigured_managed_gateway_status_entry(
         max_memory_mib: None,
         max_disk_mib: None,
         sandboxes: None,
+        ephemeral_sandboxes: None,
         snapshots: None,
         managed_gateway: diag.managed_gateway,
         error: Some(diag.status_error),
@@ -3007,4 +3019,37 @@ fn finish_doctor_report(
         output: out,
         exit_code,
     })
+}
+
+fn format_managed_status_line(
+    sandboxes: usize,
+    ephemeral_sandboxes: Option<usize>,
+    snapshots: usize,
+) -> String {
+    let eph_note = match ephemeral_sandboxes {
+        Some(ep) if ep > 0 => format!(" (+{ep} ephemeral/builder)"),
+        _ => String::new(),
+    };
+    format!("Managed:     {sandboxes} Sandbox(es){eph_note}, {snapshots} Snapshot(s)\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rig_status_managed_line_surfaces_ephemeral_and_builder_sandboxes() {
+        assert_eq!(
+            format_managed_status_line(2, Some(0), 3),
+            "Managed:     2 Sandbox(es), 3 Snapshot(s)\n"
+        );
+        assert_eq!(
+            format_managed_status_line(0, Some(2), 5),
+            "Managed:     0 Sandbox(es) (+2 ephemeral/builder), 5 Snapshot(s)\n"
+        );
+        assert_eq!(
+            format_managed_status_line(1, None, 1),
+            "Managed:     1 Sandbox(es), 1 Snapshot(s)\n"
+        );
+    }
 }
