@@ -16,10 +16,14 @@ build *args:
 run *args:
     cargo run -p offrig -- {{ args }}
 
-# Build offrigd and run the workspace test suite
+# Build offrigd and run the workspace test suite (prefers cargo-nextest when installed)
 test *args:
     cargo build -p offrigd
-    cargo test --workspace --no-fail-fast {{ args }}
+    @if command -v cargo-nextest >/dev/null 2>&1; then \
+        cargo nextest run --workspace --no-fail-fast {{ args }}; \
+    else \
+        cargo test --workspace --no-fail-fast {{ args }}; \
+    fi
 
 # Build static Linux musl offrigd sidecars (requires cargo-zigbuild + musl targets)
 workers:

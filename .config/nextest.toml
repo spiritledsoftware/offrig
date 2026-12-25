@@ -1,3 +1,29 @@
+# Process-isolated parallel test configuration for `cargo-nextest`.
+# Caps hung tunnel/socket/subprocess tests cleanly instead of letting a single
+# stalled test block an agent or developer for 30+ minutes.
+
+[test-groups]
+# Explicitly-invoked Docker E2E tests share the local Docker daemon.
+docker = { max-threads = 1 }
+
+[profile.default]
+fail-fast = false
+failure-output = "immediate-final"
+# Warn after 30s and terminate cleanly after 2 periods (60s).
+slow-timeout = { period = "30s", terminate-after = 2 }
+leak-timeout = "500ms"
+
+# Give explicitly-invoked live cloud / Docker E2E suites (`--run-ignored`) a
+# wider timeout budget and serialize Docker daemon usage.
+[[profile.default.overrides]]
+filter = "binary(docker_e2e)"
+test-group = "docker"
+slow-timeout = { period = "120s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = "binary(daytona_live_e2e) | binary(boat_live_e2e)"
+slow-timeout = { period = "120s", terminate-after = 3 }
+
 [profile.ci]
 # Run every test even after a failure so one run shows every breakage.
 fail-fast = false
