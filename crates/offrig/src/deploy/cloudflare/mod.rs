@@ -1147,7 +1147,7 @@ where
                 sink,
             )
             .await
-            .map_err(&fail_pre_deploy)?;
+            .map_err(fail_pre_deploy)?;
 
         // Stage 0700 bundle + 0600 secrets.json and deploy atomically with `--secrets-file`.
         let render_spec = WranglerRenderSpec {
@@ -1157,7 +1157,7 @@ where
             route: route.as_deref(),
         };
         let mut staging = StagingDir::stage(&req.state_dir, &render_spec, Some(&gateway_token))
-            .map_err(&fail_pre_deploy)?;
+            .map_err(fail_pre_deploy)?;
 
         let deploy_detail = if image_source == ImageSourceKind::LocalBuild {
             format!("{worker_name} (building base image locally)")
@@ -1175,7 +1175,7 @@ where
         .await;
         staging.cleanup();
 
-        let deploy_out = deploy_out.map_err(&fail_pre_deploy)?;
+        let deploy_out = deploy_out.map_err(fail_pre_deploy)?;
 
         // If a newly minted `.token.pending` was just uploaded for an already-recorded gateway
         // (e.g. switching an external-token Active gateway to a managed token or recovering

@@ -9,12 +9,3 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 leak-timeout = "2s"
 status-level = "pass"
 final-status-level = "slow"
-
-[profile.ci-e2e]
-# Docker E2E tests legitimately run for minutes (image builds, snapshot loads);
-# warn past 60 s and only terminate a test still hung after 10 minutes.
-fail-fast = false
-slow-timeout = { period = "60s", terminate-after = 10 }
-leak-timeout = "5s"
-status-level = "pass"
-final-status-level = "slow"

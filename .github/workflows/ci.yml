@@ -211,6 +211,8 @@ jobs:
         working-directory: site
         run: |
           set -euo pipefail
+          # Generate .astro/types.d.ts before running tsc in parallel with astro check.
+          pnpm exec astro sync
           check_log="${RUNNER_TEMP}/site-check.log"
           typecheck_log="${RUNNER_TEMP}/site-typecheck.log"
           pnpm run check >"${check_log}" 2>&1 & check_pid=$!
@@ -325,10 +327,6 @@ jobs:
         with:
           target: x86_64-unknown-linux-musl
           mode: wait
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
       - name: Build static x86_64 linux-musl offrigd (dev profile)
         run: |
           set -euo pipefail
@@ -342,13 +340,11 @@ jobs:
           if [ -f /tmp/docker-e2e-snapshots/default.tar.zst ]; then
             zstd -dc /tmp/docker-e2e-snapshots/default.tar.zst | docker load
           fi
-          cargo nextest run --profile ci-e2e --locked -p offrig --test docker_e2e \
-            --run-ignored ignored-only -E 'test(=docker_local_rig_end_to_end_m2)'
+          cargo test --locked -p offrig --test docker_e2e docker_local_rig_end_to_end_m2 -- --ignored --exact
           if [ -f /tmp/docker-e2e-snapshots/derived.tar.zst ]; then
             zstd -dc /tmp/docker-e2e-snapshots/derived.tar.zst | docker load
           fi
-          cargo nextest run --profile ci-e2e --locked -p offrig --test docker_e2e \
-            --run-ignored ignored-only -E 'not test(=docker_local_rig_end_to_end_m2)'
+          cargo test --locked -p offrig --test docker_e2e -- --ignored --skip docker_local_rig_end_to_end_m2
         env:
           OFFRIG_WORKER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/debug/offrigd
       - name: Save curated Docker E2E Base Snapshots for cache
