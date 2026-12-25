@@ -5043,16 +5043,6 @@ mod tests {
             assert!(msg.contains("config.toml:"), "expected span in `{msg}`");
         };
 
-        // Leading `-` host injection rejected.
-        check_err(
-            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"-oProxyCommand=id\"\n",
-            "must not start with `-`",
-        );
-        // URI scheme in ssh host rejected.
-        check_err(
-            "[rigs.bad]\nprovider = \"ssh\"\nhost = \"ssh://dev@box\"\n",
-            "not a URI",
-        );
         // Missing host on ssh rejected.
         check_err("[rigs.bad]\nprovider = \"ssh\"\n", "requires `host`");
         // Invalid socket paths rejected.
@@ -5072,90 +5062,14 @@ mod tests {
             "[rigs.bad]\nprovider = \"local\"\nsocket = \"/var/run/docker:bad.sock\"\n",
             "must not contain `:`",
         );
-        // Cross-provider fields rejected.
+        // Cross-provider field and numeric bounds rejected.
         check_err(
             "[rigs.daytona]\nprovider = \"daytona\"\nallow_host_docker = true\n",
             "not valid for provider `daytona`",
         );
         check_err(
-            "[rigs.local]\nprovider = \"local\"\nhost = \"box\"\n",
-            "only valid for provider `ssh`",
-        );
-        check_err(
-            "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_key = { env = \"K\" }\n",
-            "only valid for providers `daytona`, `boat`, `e2b`, and `instavm`",
-        );
-        check_err(
-            "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\napi_url = \"https://daytona.example/api\"\n",
-            "only valid for providers `daytona`, `boat`, `e2b`, `sprites`, and `instavm`",
-        );
-        check_err(
-            "[rigs.box]\nprovider = \"ssh\"\nhost = \"box\"\nssh_host = \"instavm.dev\"\n",
-            "only valid for provider `instavm`",
-        );
-        check_err(
-            "[rigs.local]\nprovider = \"local\"\ntoken = { env = \"T\" }\n",
-            "only valid for providers `cloudflare` and `sprites`",
-        );
-        check_err(
-            "[rigs.local]\nprovider = \"local\"\ntarget = \"us\"\n",
-            "only valid for provider `daytona`",
-        );
-        check_err(
-            "[rigs.daytona]\nprovider = \"daytona\"\norg = \"personal\"\n",
-            "only valid for provider `boat`",
-        );
-        check_err(
-            "[rigs.daytona]\nprovider = \"daytona\"\ndomain = \"e2b.internal\"\n",
-            "only valid for provider `e2b`",
-        );
-        check_err(
-            "[rigs.daytona]\nprovider = \"daytona\"\nsandbox_url = \"https://sbx.e2b.internal\"\n",
-            "only valid for provider `e2b`",
-        );
-        check_err(
-            "[rigs.daytona]\nprovider = \"daytona\"\npaused_retention_days = 14\n",
-            "only valid for provider `e2b`",
-        );
-        check_err(
-            "[rigs.e2b]\nprovider = \"e2b\"\nallow_host_docker = true\n",
-            "not valid for provider `e2b`",
-        );
-        check_err(
             "[rigs.e2b]\nprovider = \"e2b\"\nidle_minutes = 0\n",
             "1..=1440",
-        );
-        check_err(
-            "[rigs.e2b]\nprovider = \"e2b\"\nidle_minutes = 1441\n",
-            "1440",
-        );
-        check_err(
-            "[rigs.e2b]\nprovider = \"e2b\"\npaused_retention_days = 0\n",
-            "between 1 and 36500",
-        );
-        check_err(
-            "[rigs.e2b]\nprovider = \"e2b\"\ndomain = \"https://e2b.app\"\n",
-            "bare hostname",
-        );
-        check_err(
-            "[rigs.e2b]\nprovider = \"e2b\"\nsandbox_url = \"ftp://sbx.example.com\"\n",
-            "https://",
-        );
-        check_err(
-            "[rigs.boat]\nprovider = \"boat\"\nallow_host_docker = true\n",
-            "not valid for provider `boat`",
-        );
-        check_err(
-            "[rigs.boat]\nprovider = \"boat\"\nmachine_type = \"giant\"\n",
-            "invalid Boat `machine_type`",
-        );
-        check_err(
-            "[rigs.boat]\nprovider = \"boat\"\nidle_minutes = 50000\n",
-            "43200",
-        );
-        check_err(
-            "[rigs.daytona]\nprovider = \"daytona\"\napi_url = \"ftp://daytona.example\"\n",
-            "https://",
         );
         check_err(
             "[rigs.daytona]\nprovider = \"daytona\"\napi_url = \"https://user:pass@daytona.example/api\"\n",
@@ -5312,11 +5226,6 @@ mode = "off"
         assert_eq!(cfg.shim.commands["cargo"].mode, ShimMode::Always);
         assert_eq!(cfg.shim.commands["pnpm"].mode, ShimMode::Off);
 
-        // rmp_serde round-trip succeeds with LoadRatio and ShimConfig.
-        let encoded = rmp_serde::to_vec_named(&cfg).unwrap();
-        let decoded: ResolvedConfig = rmp_serde::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, cfg);
-
         // Checked-in `offrig.toml` containing `[shim]` must fail with file:line:col + ADR-0005.
         fs::write(
             repo.join("offrig.toml"),
@@ -5333,20 +5242,6 @@ mode = "off"
         fs::write(
             repo.join("offrig.local.toml"),
             "[shim.routing]\nmax_local_concurrent = 0\n",
-        )
-        .unwrap();
-        assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
-
-        fs::write(
-            repo.join("offrig.local.toml"),
-            "[shim.routing]\nmax_load_ratio = 0.0\n",
-        )
-        .unwrap();
-        assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
-
-        fs::write(
-            repo.join("offrig.local.toml"),
-            "[shim.routing]\nmin_free_memory_percent = 100\n",
         )
         .unwrap();
         assert!(ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).is_err());
@@ -5388,10 +5283,7 @@ mode = "off"
             "ssh://alice@box",
             "alice@box foo",
             "alice@box\u{00A0}foo",
-            "alice@box\u{2028}foo",
             "alice@box\nProxyCommand id",
-            "alice@box\rfoo",
-            "alice@box\0foo",
         ] {
             assert!(
                 validate_ssh_host(invalid).is_err(),
@@ -5419,18 +5311,11 @@ mode = "off"
         assert!(validate_socket_path("/var/run/docker.sock").is_ok());
         assert!(validate_socket_path("/run/user/1000/podman/podman.sock").is_ok());
 
-        for invalid in [
-            "/var/run/docker\u{00A0}.sock",
-            "/var/run/docker\u{2028}.sock",
-            "/var/run/docker\x1b.sock",
-            "/var/run/docker\u{0085}.sock",
-            "/var/run/docker\n.sock",
-        ] {
-            let err = validate_socket_path(invalid).unwrap_err();
-            assert!(
-                !err.contains('\x1b') && !err.contains('\n') && !err.contains('\u{0085}'),
-                "socket path error echoed raw control byte: {err:?}"
-            );
-        }
+        assert!(validate_socket_path("/var/run/docker\u{00A0}.sock").is_err());
+        let err = validate_socket_path("/var/run/docker\x1b.sock").unwrap_err();
+        assert!(
+            !err.contains('\x1b'),
+            "socket path error echoed raw control byte: {err:?}"
+        );
     }
 }

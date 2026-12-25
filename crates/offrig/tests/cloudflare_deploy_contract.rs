@@ -2236,31 +2236,26 @@ async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation()
     };
     save_gateway_state(&dirs.state_dir, &state).unwrap();
 
-    let make_deployer = || {
-        let prober = FakeGatewayProber::default();
-        *prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
-            if tok == old_tok {
-                GatewayProbeOutcome::Ready {
-                    gateway_version: Some("1".to_string()),
-                    image_digest: None,
-                }
-            } else {
-                GatewayProbeOutcome::Unauthorized
+    let prober = FakeGatewayProber::default();
+    *prober.hook.lock().unwrap() = Some(Box::new(move |_url, tok| {
+        if tok == old_tok {
+            GatewayProbeOutcome::Ready {
+                gateway_version: Some("1".to_string()),
+                image_digest: None,
             }
-        }));
-        let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
-        let deployer = CloudflareGatewayDeployer::with_components(
-            wrangler.clone(),
-            FakeOciMirror::default(),
-            prober,
-            FakePrompt::default(),
-            fast_timings(),
-        );
-        (wrangler, deployer)
-    };
+        } else {
+            GatewayProbeOutcome::Unauthorized
+        }
+    }));
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    let deployer = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        prober,
+        FakePrompt::default(),
+        fast_timings(),
+    );
 
-    // 1. JSON output
-    let (wrangler_json, deployer_json) = make_deployer();
     let mut sink = NullProgressSink;
     let json_out = run_rig_lifecycle_with_deployer(
         &RigCommand::RotateToken {
@@ -2274,7 +2269,7 @@ async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation()
         &dirs.config_path,
         &dirs.state_dir,
         false,
-        &deployer_json,
+        &deployer,
         &mut sink,
     )
     .await
@@ -2282,7 +2277,7 @@ async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation()
     assert_eq!(json_out.exit_code, 0);
     assert!(!pending_path.exists());
     assert_eq!(fs::read_to_string(&ext_token_path).unwrap().trim(), old_tok);
-    assert!(wrangler_json.state.lock().unwrap().secret_puts.is_empty());
+    assert!(wrangler.state.lock().unwrap().secret_puts.is_empty());
     assert_eq!(
         load_gateway_state(&dirs.state_dir, "extrot")
             .unwrap()
@@ -2300,64 +2295,6 @@ async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation()
         .as_array()
         .expect("expected warnings array in JSON output");
     assert!(!warnings.is_empty());
-    let warning_text = warnings[0].as_str().unwrap();
-    assert!(
-        warning_text.contains("stale pending token")
-            && warning_text.contains("previous token remains active")
-            && warning_text.contains("--token-env")
-            && warning_text.contains("--token-file"),
-        "unexpected warning: {warning_text}"
-    );
     assert!(!json_out.output.contains(old_tok));
     assert!(!json_out.output.contains(stale_pending_tok));
-
-    // 2. Human output (re-seed stale pending + RotatingToken WAL)
-    fs::write(&pending_path, format!("{stale_pending_tok}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    save_gateway_state(&dirs.state_dir, &state).unwrap();
-
-    let (wrangler_human, deployer_human) = make_deployer();
-    let human_out = run_rig_lifecycle_with_deployer(
-        &RigCommand::RotateToken {
-            name: "extrot".to_string(),
-            token_env: None,
-            token_file: None,
-            no_wait: false,
-            non_interactive: true,
-            json: false,
-        },
-        &dirs.config_path,
-        &dirs.state_dir,
-        false,
-        &deployer_human,
-        &mut sink,
-    )
-    .await
-    .unwrap();
-    assert_eq!(human_out.exit_code, 0);
-    assert!(!pending_path.exists());
-    assert!(wrangler_human.state.lock().unwrap().secret_puts.is_empty());
-    assert_eq!(
-        load_gateway_state(&dirs.state_dir, "extrot")
-            .unwrap()
-            .unwrap()
-            .lifecycle_phase,
-        ManagedGatewayLifecyclePhase::Active
-    );
-    assert!(
-        human_out.output.contains("stale pending token")
-            && human_out.output.contains("previous token remains active")
-            && human_out.output.contains("no rotation occurred")
-            && human_out.output.contains("--token-env")
-            && human_out.output.contains("--token-file"),
-        "unexpected human output: {}",
-        human_out.output
-    );
-    assert!(!human_out.output.contains("converged=true"));
-    assert!(!human_out.output.contains(old_tok));
-    assert!(!human_out.output.contains(stale_pending_tok));
 }

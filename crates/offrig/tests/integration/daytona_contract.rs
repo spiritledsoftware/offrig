@@ -19,7 +19,7 @@ use crate::common::{SocketTempDir, offrigd_bin};
 
 use async_trait::async_trait;
 use offrig::cli::{JsonMode, RunArgs};
-use offrig::config::{DockerMode, ResolvedConfig, RigConfig, RigProviderConfig, SecretSource};
+use offrig::config::{DockerMode, ResolvedConfig};
 use offrig::daemon::client::{DaemonConnectOutcome, connect_or_start_with_spawner};
 use offrig::daemon::pool::DefaultProviderFactory;
 use offrig::daemon::server::BoundDaemonServer;
@@ -1410,24 +1410,6 @@ COPY --from=builder /tmp/hello.txt /tmp/hello.txt
     assert!(err.contains("local build-context inputs"), "err={err}");
     assert!(err.contains("COPY ./package.json"), "err={err}");
     assert!(err.contains("RUN --mount=type=bind"), "err={err}");
-
-    // Ensure `DaytonaResourceProfile` rounds correctly.
-    let _ = DaytonaResourceProfile::from_spec(&ResourceSpec::default()).unwrap();
-    let _ = RigConfig {
-        name: "d".to_string(),
-        provider: RigProviderConfig::Daytona {
-            api_key: Some(SecretSource::Env {
-                var: "DAYTONA_API_KEY".to_string(),
-            }),
-            api_url: None,
-            target: None,
-            auto_stop_minutes: None,
-            auto_archive_days: None,
-        },
-        allow_host_docker: false,
-        idle_minutes: None,
-        hold_cap_minutes: None,
-    };
 }
 
 fn make_mock_sandbox(

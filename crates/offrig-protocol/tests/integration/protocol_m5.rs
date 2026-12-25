@@ -15,7 +15,9 @@ use tokio::sync::{Notify, oneshot};
 
 struct M5TestServer {
     outbound: Mutex<Option<WorkerOutbound>>,
+    hold_cap_entered: Arc<Notify>,
     hold_cap_cancelled: Arc<AtomicBool>,
+    hold_cap_cancelled_notify: Arc<Notify>,
     hold_cap_release: Arc<Notify>,
     hold_cap_outcome: Mutex<Option<HoldCapOutcome>>,
 }
@@ -24,7 +26,9 @@ impl M5TestServer {
     fn new() -> Self {
         Self {
             outbound: Mutex::new(None),
+            hold_cap_entered: Arc::new(Notify::new()),
             hold_cap_cancelled: Arc::new(AtomicBool::new(false)),
+            hold_cap_cancelled_notify: Arc::new(Notify::new()),
             hold_cap_release: Arc::new(Notify::new()),
             hold_cap_outcome: Mutex::new(None),
         }
@@ -39,10 +43,14 @@ impl M5TestServer {
     }
 }
 
-struct DropFlag(Arc<AtomicBool>);
-impl Drop for DropFlag {
+struct DropNotify {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+impl Drop for DropNotify {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_one();
     }
 }
 
@@ -68,7 +76,11 @@ impl WorkerHandler for M5TestServer {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<HoldCapOutcome, ErrorFrame>> + Send + '_>> {
         Box::pin(async move {
-            let _flag = DropFlag(Arc::clone(&self.hold_cap_cancelled));
+            let _flag = DropNotify {
+                flag: Arc::clone(&self.hold_cap_cancelled),
+                notify: Arc::clone(&self.hold_cap_cancelled_notify),
+            };
+            self.hold_cap_entered.notify_one();
             self.hold_cap_release.notified().await;
             let outcome = self
                 .hold_cap_outcome
@@ -151,28 +163,33 @@ async fn await_hold_cap_cancels_server_task_immediately_on_client_drop_and_deliv
         .await
         .unwrap();
 
-    // Start AwaitHoldCap, wait briefly, then drop it -> server handler must be dropped
-    // and the stream permit must be released (we can still open 2 streams afterward).
+    // Start AwaitHoldCap, wait until the server enters handle_await_hold_cap, then drop it ->
+    // server handler must be dropped and the stream permit must be released.
     {
         let fut = session.await_hold_cap();
-        let _ = tokio::time::timeout(Duration::from_millis(80), fut).await;
+        tokio::pin!(fut);
+        tokio::select! {
+            res = &mut fut => panic!("await_hold_cap completed before release: {res:?}"),
+            _ = server.hold_cap_entered.notified() => {}
+        }
     }
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !server.hold_cap_cancelled.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        server.hold_cap_cancelled_notify.notified(),
+    )
     .await
     .expect("server AwaitHoldCap task cancelled promptly on client drop");
+    assert!(server.hold_cap_cancelled.load(Ordering::Acquire));
 
     // Now test normal HoldCapOutcome::Expired delivery.
     *server.hold_cap_outcome.lock().unwrap() = Some(HoldCapOutcome::Expired {
         hold_cap_minutes: 60,
     });
+    let entered = Arc::clone(&server.hold_cap_entered);
     let release = Arc::clone(&server.hold_cap_release);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        entered.notified().await;
         release.notify_one();
     });
     let outcome = session.await_hold_cap().await.unwrap();
