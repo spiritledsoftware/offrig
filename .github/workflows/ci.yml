@@ -46,7 +46,7 @@ jobs:
           }
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            emit '["ubuntu-24.04","macos-26"]' true true true true
+            emit '["ubuntu-24.04","macos-latest"]' true true true true
             exit 0
           fi
 
@@ -68,7 +68,7 @@ jobs:
           else
             if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
               # Fail open: merge ref unavailable, so the changed-file list cannot be trusted.
-              emit '["ubuntu-24.04","macos-26"]' true true true true
+              emit '["ubuntu-24.04","macos-latest"]' true true true true
               exit 0
             fi
             base="HEAD^1"
@@ -105,7 +105,7 @@ jobs:
           fi
 
           if grep -Eq "${rust_re}" <<< "${changed}"; then
-            emit '["ubuntu-24.04","macos-26"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            emit '["ubuntu-24.04","macos-latest"]' "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
           elif grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/)' <<< "${changed}"; then
             # Run Ubuntu check so cargo test's embedded gateway and skill mirror-parity tests
             # catch drift without allocating a macOS runner.
