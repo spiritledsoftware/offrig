@@ -21,9 +21,10 @@ command = "cargo fetch --locked && npm ci --prefix providers/cloudflare-gateway 
 remote_only = ["site/.astro", "site/dist"]
 
 [resources]
+# Capped at Daytona's per-sandbox ceiling (4 vCPU / 8 GiB RAM / 10 GiB disk); raise in gitignored `offrig.local.toml` on larger providers.
 cpu = 4
-memory_mib = 12288
-disk_mib = 20480
+memory_mib = 8192
+disk_mib = 10240
 
 [run.env]
 CARGO_TERM_COLOR = "always"
