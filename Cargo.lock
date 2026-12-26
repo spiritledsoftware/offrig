@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "offrig"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "offrig-protocol"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "blake3",
  "rmp-serde",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "offrigd"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "aho-corasick",
  "blake3",
