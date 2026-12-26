@@ -888,7 +888,12 @@ impl DaytonaProvider {
                     || preview.to_ascii_lowercase().contains("disk")
                 {
                     ProviderError::InvalidResource(format!(
-                        "Daytona {context} rejected ({status}): {preview}"
+                        "Daytona {context} rejected ({status}): {preview} \
+                         (check `[resources]` in `offrig.toml`; Daytona ceilings: \
+                         {} vCPU / {} GiB RAM / {} GiB disk)",
+                        DAYTONA_CLOUD_MAX_CPU,
+                        DAYTONA_CLOUD_MAX_MEMORY_MIB / 1024,
+                        DAYTONA_CLOUD_MAX_DISK_MIB / 1024,
                     ))
                 } else {
                     ProviderError::Other(format!("Daytona {context} failed ({status}): {preview}"))
@@ -958,14 +963,7 @@ impl DaytonaProvider {
                             .as_deref()
                             .map(|r| self.redact(r, &[]))
                             .unwrap_or_else(|| format!("snapshot entered state `{}`", dto.state));
-                        let hint = if reason.to_ascii_lowercase().contains("no space left")
-                            || reason.to_ascii_lowercase().contains("enospc")
-                        {
-                            " (raise `[resources].disk_mib` in `offrig.toml` and rebuild/reset; \
-                             if using `docker = \"dind\"`, prune unused inner images)"
-                        } else {
-                            ""
-                        };
+                        let hint = snapshot_failure_hint(&reason);
                         let full = format!(
                             "Daytona Snapshot `{}` failed (state={}): {reason}{hint}",
                             dto.name, dto.state
@@ -2989,6 +2987,17 @@ fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+fn snapshot_failure_hint(reason: &str) -> &'static str {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("no space left") || lower.contains("enospc") {
+        " (raise `[resources].disk_mib` in `offrig.toml` and rebuild/reset; \
+         reclaim org snapshot storage with `offrig snap prune --dry-run`; \
+         if using `docker = \"dind\"`, prune unused inner images)"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3262,5 +3271,58 @@ mod tests {
                 "Daytona token from sshCommand leaked in ProviderError: disp={disp} dbg={dbg}"
             );
         }
+    }
+
+    #[test]
+    fn daytona_resource_and_enospc_error_hints() {
+        let provider = DaytonaProvider::new(DaytonaProviderConfig {
+            rig_name: "daytona".to_string(),
+            api_url: "https://app.daytona.io/api".to_string(),
+            api_key: SecretValue::new("dtn_api_key_test".to_string()),
+            api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+            target: None,
+            auto_stop_minutes: None,
+            auto_archive_days: None,
+            ssh_bin: None,
+            worker_bin: None,
+        })
+        .unwrap();
+
+        for status in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+            let err = provider.map_http_error(
+                status,
+                r#"{"message":"requested disk exceeds plan limit"}"#,
+                "create_sandbox",
+                NotFoundKind::Generic,
+            );
+            match err {
+                ProviderError::InvalidResource(msg) => {
+                    assert!(msg.contains("[resources]"), "missing [resources]: {msg}");
+                    assert!(msg.contains("offrig.toml"), "missing offrig.toml: {msg}");
+                    assert!(
+                        msg.contains("16 vCPU / 32 GiB RAM / 256 GiB disk"),
+                        "missing Daytona ceilings: {msg}"
+                    );
+                }
+                other => panic!("expected InvalidResource for {status}, got {other:?}"),
+            }
+        }
+
+        for reason in [
+            "write failed: no space left on device",
+            "layer extraction failed (ENOSPC)",
+        ] {
+            let hint = snapshot_failure_hint(reason);
+            assert!(
+                hint.contains("[resources].disk_mib"),
+                "missing disk_mib: {hint}"
+            );
+            assert!(hint.contains("offrig.toml"), "missing offrig.toml: {hint}");
+            assert!(
+                hint.contains("offrig snap prune --dry-run"),
+                "missing snap prune hint: {hint}"
+            );
+        }
+        assert_eq!(snapshot_failure_hint("network timeout"), "");
     }
 }
