@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.11.3](https://github.com/spiritledsoftware/offrig/compare/v0.11.2...v0.11.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cli:** surface ephemeral sandboxes, empty-repo ls hint, and Daytona error hints ([#206](https://github.com/spiritledsoftware/offrig/issues/206)) ([30a2922](https://github.com/spiritledsoftware/offrig/commit/30a29228102183eba42607033d39d8bffa92e707))
+
+
+### Performance
+
+* **ci:** cut CI runner time with nextest, path gating, and overlapped musl installs ([#199](https://github.com/spiritledsoftware/offrig/issues/199)) ([0663889](https://github.com/spiritledsoftware/offrig/commit/06638896c5a8b0ed53f2ec31b8c0810624f2f5eb))
+* **test:** add nextest profile with 60s hang cap and optimize dev crypto/compression crates ([#201](https://github.com/spiritledsoftware/offrig/issues/201)) ([7d0f1d1](https://github.com/spiritledsoftware/offrig/commit/7d0f1d10dd0f1292a4d37aa035b76bf7740349f0))
+
+
+### Documentation
+
+* **skill:** document persistent bin directories for snapshot-persisted tools ([#205](https://github.com/spiritledsoftware/offrig/issues/205)) ([f1fab50](https://github.com/spiritledsoftware/offrig/commit/f1fab50520f362085b2abc4f137af7eb50bb69d8))
+
 ## [0.11.2](https://github.com/spiritledsoftware/offrig/compare/v0.11.1...v0.11.2) (2026-12-11)
 
 
