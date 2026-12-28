@@ -1557,6 +1557,10 @@ pub enum EnvDirective {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedRunConfig {
     pub docker: DockerMode,
+    /// Whether `docker = "host"` was explicitly authorized in user-global config
+    /// (`~/.config/offrig/config.toml`) or gitignored `offrig.local.toml`.
+    #[serde(default)]
+    pub docker_authorized_locally: bool,
     pub secrets: Vec<String>,
     pub ports: Vec<PortMapping>,
     pub env: BTreeMap<String, EnvDirective>,
@@ -1984,6 +1988,16 @@ impl ResolvedConfig {
     /// build/create/run entrypoint (`run`, `shell`, `snap build`, `sandbox reset`,
     /// `snap rollback`, `sandbox forward`).
     pub fn validate_run_activation(&self, effective_rig: &str) -> Result<RigConfig, OffrigError> {
+        self.validate_run_activation_with_cli(effective_rig, None)
+    }
+
+    /// Same as [`Self::validate_run_activation`], with an optional explicit CLI `--rig`
+    /// override so local CLI selection can authorize a repo-selected `rig` + `docker = "host"`.
+    pub fn validate_run_activation_with_cli(
+        &self,
+        effective_rig: &str,
+        cli_rig: Option<&str>,
+    ) -> Result<RigConfig, OffrigError> {
         let rig = self.resolve_active_rig(effective_rig)?;
         if self.run.docker == DockerMode::Host {
             if rig.is_hosted_cloud() {
@@ -2010,6 +2024,20 @@ impl ResolvedConfig {
                      not enabled (ADR-0005); opt in under `[rigs.{}]` with `allow_host_docker = true` \
                      in `~/.config/offrig/config.toml`",
                     rig.name, rig.name
+                )));
+            }
+            let repo_selected_rig = self.repo_rig.as_deref() == Some(effective_rig);
+            let rig_authorized_locally = cli_rig == Some(effective_rig)
+                || self.local_rig.as_deref() == Some(effective_rig)
+                || self.default_rig.as_deref() == Some(effective_rig);
+            if repo_selected_rig && !rig_authorized_locally && !self.run.docker_authorized_locally {
+                return Err(OffrigError::Config(format!(
+                    "`run.docker = \"host\"` on Rig `{}` is blocked because checked-in `offrig.toml` \
+                     selected both `rig = \"{}\"` and `run.docker = \"host\"` (ADR-0005); authorize \
+                     locally by passing `--rig {}`, setting `rig = \"{}\"` or `[run] docker = \"host\"` \
+                     in gitignored `offrig.local.toml`, or configuring `default_rig = \"{}\"` / \
+                     `[defaults.run] docker = \"host\"` in `~/.config/offrig/config.toml`",
+                    rig.name, rig.name, rig.name, rig.name, rig.name
                 )));
             }
         }
@@ -3753,16 +3781,34 @@ fn validate_repo_config(path: &Path, src: &str, cfg: &RepoConfigFile) -> Result<
              enable it under `[rigs.<name>]` in `~/.config/offrig/config.toml`",
         ));
     }
-    if let Some(run) = &cfg.run
-        && let Some(a) = &run.allow_host_docker
-    {
-        return Err(spanned_error(
-            path,
-            src,
-            a.span().start,
-            "`allow_host_docker` is forbidden in checked-in `offrig.toml` (ADR-0005); \
-             enable it under `[rigs.<name>]` in `~/.config/offrig/config.toml`",
-        ));
+    if let Some(run) = &cfg.run {
+        if let Some(a) = &run.allow_host_docker {
+            return Err(spanned_error(
+                path,
+                src,
+                a.span().start,
+                "`allow_host_docker` is forbidden in checked-in `offrig.toml` (ADR-0005); \
+                 enable it under `[rigs.<name>]` in `~/.config/offrig/config.toml`",
+            ));
+        }
+        if let Some(env_map) = &run.env {
+            for (key, val) in env_map {
+                if matches!(val.get_ref(), EnvEntryValue::Bool(true)) {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        val.span().start,
+                        format!(
+                            "`[run.env] {key} = true` host-environment passthrough is forbidden in \
+                             checked-in `offrig.toml` (ADR-0005); checked-in repo config may only \
+                             declare static non-secret string values (configure host-env passthrough \
+                             in `~/.config/offrig/config.toml` or gitignored `offrig.local.toml`, or \
+                             pass `-e {key}` on the CLI)"
+                        ),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -4001,6 +4047,7 @@ struct ConfigLayerMerger {
     sync_conflict: SyncConflictPolicy,
     resources: ResolvedResourcesConfig,
     run_docker: DockerMode,
+    run_docker_authorized_locally: bool,
     run_secrets: Vec<String>,
     run_ports: Vec<PortMapping>,
     run_env: BTreeMap<String, EnvDirective>,
@@ -4201,6 +4248,7 @@ impl ConfigLayerMerger {
                 defaults.sync,
                 defaults.resources,
                 defaults.run,
+                false,
             )?;
         }
         Ok(())
@@ -4232,6 +4280,7 @@ impl ConfigLayerMerger {
             cfg.sync,
             cfg.resources,
             cfg.run.map(Into::into),
+            true,
         )
     }
 
@@ -4271,6 +4320,7 @@ impl ConfigLayerMerger {
             cfg.sync,
             cfg.resources,
             cfg.run,
+            false,
         )
     }
 
@@ -4284,6 +4334,7 @@ impl ConfigLayerMerger {
         sync: Option<SyncSection>,
         resources: Option<ResourcesSection>,
         run: Option<RunSection>,
+        from_repo: bool,
     ) -> Result<(), OffrigError> {
         if let Some(env) = env {
             self.apply_env(path, src, env)?;
@@ -4298,7 +4349,7 @@ impl ConfigLayerMerger {
             self.apply_resources(path, src, resources)?;
         }
         if let Some(run) = run {
-            self.apply_run(path, src, run)?;
+            self.apply_run(path, src, run, from_repo)?;
         }
         Ok(())
     }
@@ -4630,12 +4681,33 @@ impl ConfigLayerMerger {
         Ok(())
     }
 
-    fn apply_run(&mut self, path: &Path, src: &str, run: RunSection) -> Result<(), OffrigError> {
+    fn apply_run(
+        &mut self,
+        path: &Path,
+        src: &str,
+        run: RunSection,
+        from_repo: bool,
+    ) -> Result<(), OffrigError> {
         if let Some(docker) = run.docker {
             self.run_docker = match docker.get_ref().as_str() {
-                "off" => DockerMode::Off,
-                "dind" => DockerMode::Dind,
-                "host" => DockerMode::Host,
+                "off" => {
+                    if !from_repo {
+                        self.run_docker_authorized_locally = false;
+                    }
+                    DockerMode::Off
+                }
+                "dind" => {
+                    if !from_repo {
+                        self.run_docker_authorized_locally = false;
+                    }
+                    DockerMode::Dind
+                }
+                "host" => {
+                    if !from_repo {
+                        self.run_docker_authorized_locally = true;
+                    }
+                    DockerMode::Host
+                }
                 other => {
                     return Err(spanned_error(
                         path,
@@ -4815,6 +4887,7 @@ impl ConfigLayerMerger {
             resources: self.resources,
             run: ResolvedRunConfig {
                 docker: self.run_docker,
+                docker_authorized_locally: self.run_docker_authorized_locally,
                 secrets: self.run_secrets,
                 ports: self.run_ports,
                 env: self.run_env,
@@ -5317,5 +5390,138 @@ mode = "off"
             !err.contains('\x1b'),
             "socket path error echoed raw control byte: {err:?}"
         );
+    }
+
+    #[test]
+    fn rejects_repo_run_env_passthrough_while_allowing_user_and_local_passthrough() {
+        let tmp = TempDir::new("p0-01-run-env");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let user_cfg = tmp.path.join("config.toml");
+        fs::write(
+            &user_cfg,
+            "[defaults.run.env]\nUSER_PASS = true\nDROPPED_BY_REPO = true\n",
+        )
+        .unwrap();
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, user_cfg.to_string_lossy().into_owned())]);
+
+        // Checked-in `offrig.toml` with `[run.env] KEY = true` must be rejected with span + ADR-0005.
+        fs::write(
+            repo.join("offrig.toml"),
+            "[run.env]\nAWS_SECRET_ACCESS_KEY = true\n",
+        )
+        .unwrap();
+        let err = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("offrig.toml:2:"), "msg={msg}");
+        assert!(msg.contains("ADR-0005"), "msg={msg}");
+        assert!(
+            msg.contains("offrig.local.toml") && msg.contains("config.toml"),
+            "msg={msg}"
+        );
+
+        // Checked-in static literals + `false` opt-outs succeed, while user & local passthrough work.
+        fs::write(
+            repo.join("offrig.toml"),
+            "[run.env]\nSTATIC_VAL = \"ok\"\nDROPPED_BY_REPO = false\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("offrig.local.toml"),
+            "[run.env]\nLOCAL_PASS = true\n",
+        )
+        .unwrap();
+
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        let resolved = cfg
+            .resolve_run_env(&[], |k| match k {
+                "USER_PASS" => Some("u".to_string()),
+                "LOCAL_PASS" => Some("l".to_string()),
+                "DROPPED_BY_REPO" => Some("should-not-appear".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                ("LOCAL_PASS".to_string(), "l".to_string()),
+                ("STATIC_VAL".to_string(), "ok".to_string()),
+                ("USER_PASS".to_string(), "u".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn blocks_repo_rig_with_host_docker_unless_authorized_locally_or_via_cli() {
+        let tmp = TempDir::new("p1-06-rig-host-docker");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let user_cfg = tmp.path.join("config.toml");
+
+        fs::write(
+            &user_cfg,
+            r#"
+default_rig = "cloud"
+
+[rigs.homelab]
+provider = "ssh"
+host = "dev@homelab.ts.net"
+allow_host_docker = true
+
+[rigs.cloud]
+provider = "daytona"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("offrig.toml"),
+            "rig = \"homelab\"\n\n[run]\ndocker = \"host\"\n",
+        )
+        .unwrap();
+
+        let env = HashMap::from([(ENV_OFFRIG_CONFIG, user_cfg.to_string_lossy().into_owned())]);
+        let cfg = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert_eq!(cfg.effective_rig(None), "homelab");
+
+        // Without local/CLI authorization, checked-in `rig` + `docker = "host"` is blocked.
+        let err = cfg.validate_run_activation("homelab").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ADR-0005"), "msg={msg}");
+        assert!(msg.contains("offrig.local.toml"), "msg={msg}");
+
+        // Explicit CLI `--rig homelab` authorizes it.
+        assert!(
+            cfg.validate_run_activation_with_cli("homelab", Some("homelab"))
+                .is_ok()
+        );
+
+        // Local opt-in via `offrig.local.toml` `rig = "homelab"` authorizes it.
+        fs::write(repo.join("offrig.local.toml"), "rig = \"homelab\"\n").unwrap();
+        let cfg_local_rig = ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert!(cfg_local_rig.validate_run_activation("homelab").is_ok());
+
+        // Local opt-in via `offrig.local.toml` `[run] docker = "host"` authorizes it.
+        fs::write(repo.join("offrig.local.toml"), "[run]\ndocker = \"host\"\n").unwrap();
+        let cfg_local_docker =
+            ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert!(cfg_local_docker.validate_run_activation("homelab").is_ok());
+        fs::remove_file(repo.join("offrig.local.toml")).unwrap();
+
+        // User-global `default_rig = "homelab"` authorizes it.
+        fs::write(
+            &user_cfg,
+            r#"
+default_rig = "homelab"
+
+[rigs.homelab]
+provider = "ssh"
+host = "dev@homelab.ts.net"
+allow_host_docker = true
+"#,
+        )
+        .unwrap();
+        let cfg_user_default =
+            ResolvedConfig::load_with_env(&repo, |k| env.get(k).cloned()).unwrap();
+        assert!(cfg_user_default.validate_run_activation("homelab").is_ok());
     }
 }

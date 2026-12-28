@@ -42,7 +42,7 @@ use crate::daemon::server::BoundDaemonServer;
 use crate::error::OffrigError;
 use crate::provider::{Provider, ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
-    RunIoConfig, SyncPullEnvelope, build_daemon_forward_request, build_daemon_run_request,
+    RunIoConfig, SyncPullEnvelope, build_daemon_forward_request_with_cli, build_daemon_run_request,
     emit_error_report, forward_via_daemon_stream, forward_with_provider,
     populate_run_request_secrets, run_prepared_with_provider, run_via_daemon_stream,
     shell_args_to_run_args, shell_trampoline_argv, sync_pull_via_daemon_stream,
@@ -491,7 +491,7 @@ async fn execute_cli_run(
         }
     };
     let effective_rig = cfg.effective_rig(args.rig.as_deref());
-    let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
+    let rig_cfg = match cfg.validate_run_activation_with_cli(&effective_rig, args.rig.as_deref()) {
         Ok(r) => r,
         Err(err) => {
             emit_error_report(
@@ -929,7 +929,7 @@ async fn handle_sandbox_forward(
         }
     };
     let effective_rig = cfg.effective_rig(rig.as_deref());
-    let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
+    let rig_cfg = match cfg.validate_run_activation_with_cli(&effective_rig, rig.as_deref()) {
         Ok(r) => r,
         Err(err) => {
             emit_management_error(json, &err);
@@ -951,10 +951,11 @@ async fn handle_sandbox_forward(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let mut fwd_req = match build_daemon_forward_request(
+    let mut fwd_req = match build_daemon_forward_request_with_cli(
         &cfg,
         &layout,
         &effective_rig,
+        rig.as_deref(),
         &port,
         &reverse_port,
         no_ports,

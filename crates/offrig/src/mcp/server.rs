@@ -2099,7 +2099,9 @@ async fn prepare_run(
     };
     let rig_override = effective_rig_arg(args.rig.as_deref(), shared.config.default_rig.as_deref());
     let effective_rig = cfg.effective_rig(rig_override);
-    let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
+    let rig_cfg = match cfg
+        .validate_run_activation_with_cli(&effective_rig, shared.config.default_rig.as_deref())
+    {
         Ok(r) => r,
         Err(err) => {
             return Err(build_early_run_error(
@@ -2187,6 +2189,8 @@ async fn prepare_run(
     };
 
     // Stream stdout/stderr chunks directly to `McpExecutionSink` (zero unbounded daemon buffering).
+    daemon_req.cli_rig_override =
+        shared.config.default_rig.as_deref() == Some(effective_rig.as_str());
     daemon_req.capture_streams = false;
     daemon_req.emit_stream_events = false;
     daemon_req.quiet = false;
