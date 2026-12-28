@@ -47,7 +47,7 @@ use crate::mcp::tools::{
     parse_tool_call,
 };
 use crate::progress::{ProgressEvent, ProgressSink, ProgressTiming, render_progress_event};
-use crate::provider::{Provider, ProviderRuntimeEnv, SandboxId, SandboxInfo, resolve_ssh_bin};
+use crate::provider::{Provider, ProviderRuntimeEnv, SandboxInfo, resolve_ssh_bin};
 use crate::runner::{
     CoreRunError, CoreSyncPullError, ExecutionSink, RunExecutionResult, RunInputControl,
     RunIoConfig, SyncPullEnvelope, build_daemon_run_request_with_env,
@@ -1085,7 +1085,6 @@ struct McpExecutionSink {
     warnings: Vec<String>,
     oom_events: Vec<OomEvent>,
     sandbox_seen: Option<String>,
-    ephemeral_sandbox_id: Option<SandboxId>,
     sync_seen: Option<SyncStats>,
     writeback_seen: Option<WritebackStats>,
     run_started_tx: Option<oneshot::Sender<()>>,
@@ -1125,7 +1124,6 @@ impl McpExecutionSink {
             warnings: Vec::new(),
             oom_events: Vec::new(),
             sandbox_seen: None,
-            ephemeral_sandbox_id: None,
             sync_seen: None,
             writeback_seen: None,
             run_started_tx,
@@ -1142,12 +1140,9 @@ impl ExecutionSink for McpExecutionSink {
     async fn sandbox_acquired(
         &mut self,
         sandbox: &SandboxInfo,
-        is_ephemeral: bool,
+        _is_ephemeral: bool,
     ) -> Result<(), OffrigError> {
         self.sandbox_seen = Some(sandbox.name.clone());
-        if is_ephemeral {
-            self.ephemeral_sandbox_id = Some(sandbox.id.clone());
-        }
         Ok(())
     }
 
@@ -2361,7 +2356,10 @@ where
     F: std::future::Future<Output = T>,
 {
     if !has_started {
-        return None;
+        let _ = input_tx.send(RunInputControl::ClientDisconnected).await;
+        return tokio::time::timeout(EPHEMERAL_CLEANUP_TIMEOUT, run_fut)
+            .await
+            .ok();
     }
     let _ = input_tx
         .send(RunInputControl::Signal {
@@ -2426,7 +2424,6 @@ async fn dispatch_run(
         direct_provider,
     } = prepared;
     let initial_redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
-    let direct_provider_cleanup = direct_provider.clone();
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(16);
     let (run_started_tx, run_started_rx) = oneshot::channel::<()>();
@@ -2521,17 +2518,6 @@ async fn dispatch_run(
             }
         }
     };
-
-    // If an in-process (`--no-daemon`) Run was dropped early (e.g. cancelled or timed out
-    // after acquiring an `--isolated` Sandbox but before `run_started`), explicitly clean up
-    // the ephemeral Sandbox so no orphaned container/VM remains.
-    if exec_result.is_none()
-        && let (Some(provider), Some(sb_id)) =
-            (direct_provider_cleanup, sink.ephemeral_sandbox_id.take())
-    {
-        let _ =
-            tokio::time::timeout(EPHEMERAL_CLEANUP_TIMEOUT, provider.delete_sandbox(&sb_id)).await;
-    }
 
     if cancelled_by_client {
         telemetry_set_error_code(telemetry, "interrupted");

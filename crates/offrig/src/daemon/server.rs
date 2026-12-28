@@ -120,18 +120,16 @@ impl AdmittedOpGuard {
 
 impl Drop for AdmittedOpGuard {
     fn drop(&mut self) {
-        {
-            let mut state = self
-                .controller
-                .state
-                .lock()
-                .expect("daemon admission mutex");
-            state.admitted_ops = state.admitted_ops.saturating_sub(1);
-            self.controller.pool.set_admitted_ops(state.admitted_ops);
-        }
         if self.touch_activity_on_drop {
             self.controller.pool.touch_activity();
         }
+        let mut state = self
+            .controller
+            .state
+            .lock()
+            .expect("daemon admission mutex");
+        state.admitted_ops = state.admitted_ops.saturating_sub(1);
+        self.controller.pool.set_admitted_ops(state.admitted_ops);
     }
 }
 

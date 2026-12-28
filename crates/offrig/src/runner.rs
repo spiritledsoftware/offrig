@@ -759,7 +759,7 @@ async fn execute_prepared_with_provider_inner(
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
     let run_started_flag = Arc::new(AtomicBool::new(false));
-    let _signal_pump = LifecycleSignalPumpGuard(spawn_lifecycle_signal_pump(
+    let _signal_pump = AbortTaskGuard(spawn_lifecycle_signal_pump(
         Arc::clone(&run_started_flag),
         use_pty,
         !quiet,
@@ -950,7 +950,7 @@ pub async fn run_via_daemon_stream_with_sink(
 
     let writer_for_ctl = Arc::clone(&writer);
     let ctl_limits = limits.clone();
-    let forward_task = tokio::spawn(async move {
+    let forward_task = AbortTaskGuard(tokio::spawn(async move {
         while let Some(ctl) = input_rx.recv().await {
             let mut w = writer_for_ctl.lock().await;
             let res = match ctl {
@@ -982,13 +982,16 @@ pub async fn run_via_daemon_stream_with_sink(
                     )
                     .await
                 }
-                RunInputControl::ClientDisconnected => break,
+                RunInputControl::ClientDisconnected => {
+                    let _ = w.shutdown().await;
+                    break;
+                }
             };
             if res.is_err() {
                 break;
             }
         }
-    });
+    }));
 
     let mut outcome: Option<Result<RunExecutionResult, Box<CoreRunError>>> = None;
     let mut git_tasks = tokio::task::JoinSet::new();
@@ -1097,7 +1100,7 @@ pub async fn run_via_daemon_stream_with_sink(
     }
     .await;
 
-    forward_task.abort();
+    drop(forward_task);
     git_tasks.abort_all();
 
     if let Err(err) = loop_res {
@@ -1142,7 +1145,7 @@ async fn execute_daemon_stream_inner(
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
     let run_started_flag = Arc::new(AtomicBool::new(false));
-    let _signal_pump = LifecycleSignalPumpGuard(spawn_lifecycle_signal_pump(
+    let _signal_pump = AbortTaskGuard(spawn_lifecycle_signal_pump(
         Arc::clone(&run_started_flag),
         use_pty,
         !quiet,
@@ -1627,6 +1630,8 @@ async fn execute_run_core_inner(
                 &rig_cfg,
                 &caps,
                 &endpoint_fp,
+                pool.as_ref()
+                    .and_then(|p| p.credential_tag(&req.provider_env)),
                 &req.layout,
                 &req.config,
                 &req.deps_env,
@@ -1836,9 +1841,10 @@ async fn execute_sync_pull_core_inner(
 
     let outcome = if let Some(ref p) = pool {
         let (slot, _run_guard) = p
-            .get_or_create_slot_for_run(
+            .get_or_create_slot_for_run_with_credential(
                 &req.rig,
                 &endpoint_fp,
+                p.credential_tag(&req.provider_env),
                 &sandbox.id.0,
                 &req.layout.worktree_hash,
             )
@@ -2194,6 +2200,7 @@ async fn acquire_sandbox_for_run(
     rig_cfg: &RigConfig,
     caps: &RigCapabilities,
     endpoint_fp: &str,
+    credential_tag: Option<[u8; 32]>,
     layout: &WorktreeLayout,
     cfg: &ResolvedConfig,
     deps_env: &[(String, String)],
@@ -2335,7 +2342,14 @@ async fn acquire_sandbox_for_run(
         // being replaced (never blocking on concurrent `--isolated` Sandboxes).
         if let Some(p) = pool {
             for old in &existing {
-                let active = p.active_runs_for_sandbox(rig, endpoint_fp, &old.id.0).await;
+                let active = p
+                    .active_runs_for_sandbox_with_credential(
+                        rig,
+                        endpoint_fp,
+                        credential_tag,
+                        &old.id.0,
+                    )
+                    .await;
                 if active > 0 {
                     return Err(OffrigError::Cli(format!(
                         "cannot `--recreate` Sandbox `{}` while {active} active Run(s) are in flight on it",
@@ -3017,9 +3031,10 @@ async fn execute_on_acquired_sandbox_core(
                 match (&pool, acquired.is_ephemeral()) {
                     (Some(p), false) => {
                         let (slot, run_guard) = p
-                            .get_or_create_slot_for_run(
+                            .get_or_create_slot_for_run_with_credential(
                                 &req.rig,
                                 endpoint_fp,
+                                p.credential_tag(&req.provider_env),
                                 &sandbox.id.0,
                                 &req.layout.worktree_hash,
                             )
@@ -3705,10 +3720,10 @@ impl Drop for ActiveLocalInput {
     }
 }
 
-/// RAII guard stopping the lifecycle-wide `SIGINT`/`SIGTERM` pump on exit or drop.
-struct LifecycleSignalPumpGuard(tokio::task::JoinHandle<()>);
+/// RAII guard aborting a spawned background task on exit, error, or future drop.
+struct AbortTaskGuard(tokio::task::JoinHandle<()>);
 
-impl Drop for LifecycleSignalPumpGuard {
+impl Drop for AbortTaskGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -4715,9 +4730,10 @@ async fn execute_forward_core_inner(
     // takes over via `active_tunnels() > 0`.
     let (slot, setup_run_guard, session, tunnels, sandbox_key) = if let Some(ref p) = pool {
         let (slot, setup_guard) = p
-            .get_or_create_slot_for_run(
+            .get_or_create_slot_for_run_with_credential(
                 &req.rig,
                 &endpoint_fp,
+                p.credential_tag(&req.provider_env),
                 &sandbox.id.0,
                 &req.layout.worktree_hash,
             )
@@ -4883,10 +4899,10 @@ pub async fn forward_with_provider(
     )?;
     let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
     let interrupted = Arc::new(AtomicBool::new(false));
-    let sig_task = spawn_forward_signal_pump(stop_tx, Arc::clone(&interrupted));
+    let _sig_task = AbortTaskGuard(spawn_forward_signal_pump(stop_tx, Arc::clone(&interrupted)));
     let mut sink = LocalForwardSink::new(rig, json);
     let res = execute_forward_core(provider, None, req, stop_rx, &mut sink).await;
-    sig_task.abort();
+    drop(_sig_task);
     res.map(|()| interrupted.load(Ordering::Acquire))
 }
 
@@ -4897,10 +4913,10 @@ pub async fn forward_via_daemon_stream(
 ) -> Result<bool, OffrigError> {
     let (stop_tx, stop_rx) = mpsc::channel::<ForwardStopSignal>(4);
     let interrupted = Arc::new(AtomicBool::new(false));
-    let sig_task = spawn_forward_signal_pump(stop_tx, Arc::clone(&interrupted));
+    let _sig_task = AbortTaskGuard(spawn_forward_signal_pump(stop_tx, Arc::clone(&interrupted)));
     let mut sink = LocalForwardSink::new(req.rig.clone(), req.json);
     let res = forward_via_daemon_stream_with_sink(stream, req, stop_rx, &mut sink).await;
-    sig_task.abort();
+    drop(_sig_task);
     res.map(|()| interrupted.load(Ordering::Acquire))
 }
 
@@ -4923,13 +4939,13 @@ pub async fn forward_via_daemon_stream_with_sink(
 
     let writer_for_stop = Arc::clone(&writer);
     let stop_limits = limits.clone();
-    let stop_task = tokio::spawn(async move {
+    let stop_task = AbortTaskGuard(tokio::spawn(async move {
         if stop_rx.recv().await.is_some() {
             let mut w = writer_for_stop.lock().await;
             let _ =
                 write_ipc_control(&mut *w, &DaemonClientControl::StopForward, &stop_limits).await;
         }
-    });
+    }));
 
     let mut result = Ok(());
     while let Some((kind, payload)) = read_ipc_envelope(&mut reader, &limits).await? {
@@ -4985,7 +5001,7 @@ pub async fn forward_via_daemon_stream_with_sink(
         }
     }
 
-    stop_task.abort();
+    drop(stop_task);
     result
 }
 
