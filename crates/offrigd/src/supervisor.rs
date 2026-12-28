@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -11,21 +12,23 @@ use offrig_protocol::{
 };
 use rustix::fs::{FlockOperation, Gid, Uid, chown, flock};
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, test_kill_process, wait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
+use crate::git_credential::{constant_time_eq, generate_random_nonce};
 use crate::memory_guard::{
     LinuxMemoryPlatform, MemoryGuard, MemoryGuardContext, MemoryGuardPlatform,
 };
 use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
 use crate::supervisor_ipc::{
-    SUPERVISOR_LOCK_NAME, SUPERVISOR_SOCK_NAME, SupervisorEnvelope, SupervisorFrame,
-    SupervisorPush, SupervisorRequest, SupervisorResponse, SyncIpcError, create_started_marker,
-    discover_supervisor_socket, probe_supervisor_sync, read_ipc_frame, resolve_runtime_dir,
-    send_supervisor_request_sync, write_ipc_frame,
+    SUPERVISOR_IPC_VERSION, SUPERVISOR_LOCK_NAME, SUPERVISOR_SOCK_NAME, SUPERVISOR_TOKEN_NAME,
+    SupervisorEnvelope, SupervisorFrame, SupervisorPush, SupervisorRequest, SupervisorResponse,
+    SyncIpcError, create_started_marker, discover_supervisor_socket, probe_supervisor_sync,
+    read_ipc_frame, read_supervisor_token, resolve_runtime_dir, send_supervisor_request_sync,
+    write_ipc_frame,
 };
 
 pub(crate) const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
@@ -44,6 +47,12 @@ const MEMORY_GUARD_INTERVAL: Duration = Duration::from_millis(250);
 const OOM_BUFFER_MAX: usize = 256;
 const HOLD_CAP_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const ENV_SUPERVISOR_MINUTE_MS: &str = "OFFRIG_SUPERVISOR_MINUTE_MS";
+const MAX_SUPERVISOR_IPC_CONNS: usize = 64;
+const MAX_CONCURRENT_SECRET_SCANS: usize = 1;
+const MAX_SECRET_SCAN_EXTRA_SECRETS: usize = 256;
+const MAX_SECRET_SCAN_EXTRA_SECRET_NAME_BYTES: usize = 256;
+const MAX_SECRET_SCAN_EXTRA_SECRET_VALUE_BYTES: usize = 64 * 1024;
+const MAX_SECRET_SCAN_EXTRA_SECRETS_TOTAL_BYTES: usize = 1024 * 1024;
 
 /// Operating mode for `offrigd supervisor` (`ADR-0008`, `ADR-0012`, `ADR-0014`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +299,8 @@ struct SharedState {
     scan_root: PathBuf,
     started_ctime: (i64, i64),
     started_marker_ns: u64,
+    auth_token: String,
+    self_fingerprint: String,
 }
 
 impl SharedState {
@@ -434,11 +445,31 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     };
 
     let sock_path = runtime_dir.join(SUPERVISOR_SOCK_NAME);
+    let token_path = runtime_dir.join(SUPERVISOR_TOKEN_NAME);
     let _ = fs::remove_file(&sock_path);
+
+    // Compute binary fingerprint once at startup so later atomic on-disk replacement
+    // (`offrigd --replace`) cannot break `/proc/self/exe` reads.
+    let self_fingerprint = crate::compute_self_fingerprint().unwrap_or_default();
+
+    // Generate per-boot 256-bit capability token owned strictly by supervisor's own euid:egid
+    // (`0600`, NEVER chowned to `--socket-user`).
+    let auth_token = match generate_random_nonce() {
+        Ok(tok) => tok,
+        Err(err) => {
+            eprintln!("offrigd supervisor: failed generating supervisor auth token: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = write_supervisor_token_atomic(&runtime_dir, &token_path, &auth_token) {
+        eprintln!("offrigd supervisor: {err}");
+        return ExitCode::from(1);
+    }
 
     let (started_ctime, started_marker_ns) = match create_started_marker(&runtime_dir) {
         Ok(pair) => pair,
         Err(err) => {
+            let _ = fs::remove_file(&token_path);
             eprintln!("offrigd supervisor: {err}");
             return ExitCode::from(1);
         }
@@ -449,6 +480,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     let supervisor_listener = match UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(err) => {
+            let _ = fs::remove_file(&token_path);
             eprintln!(
                 "offrigd supervisor: failed binding `{}`: {err}",
                 sock_path.display()
@@ -462,6 +494,7 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
             sock_path.display()
         );
         let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_file(&token_path);
         return ExitCode::from(1);
     }
 
@@ -496,6 +529,8 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
         scan_root: config.scan_root.clone(),
         started_ctime,
         started_marker_ns,
+        auth_token,
+        self_fingerprint,
     }));
 
     let (push_tx, _) = broadcast::channel::<SupervisorBroadcast>(128);
@@ -566,8 +601,48 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
     guard_task.abort();
     ipc_task.abort();
     let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_file(&token_path);
     reap_zombies();
     exit_code
+}
+
+fn write_supervisor_token_atomic(
+    runtime_dir: &Path,
+    token_path: &Path,
+    token: &str,
+) -> Result<(), String> {
+    let tmp_path = runtime_dir.join(format!(
+        ".{SUPERVISOR_TOKEN_NAME}.tmp.{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_path);
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|err| format!("failed creating `{}`: {err}", tmp_path.display()))?;
+    if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed chmod 0600 on `{}`: {err}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(err) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing `{}`: {err}", tmp_path.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, token_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed renaming `{}` -> `{}`: {err}",
+            tmp_path.display(),
+            token_path.display()
+        ));
+    }
+    Ok(())
 }
 
 struct SupervisorLockGuard(File);
@@ -594,6 +669,12 @@ fn acquire_supervisor_lock(runtime_dir: &Path) -> Result<Option<SupervisorLockGu
     }
 }
 
+struct PeerAuthContext {
+    peer_uid: u32,
+    peer_pid: Option<u32>,
+    authenticated: bool,
+}
+
 async fn run_supervisor_ipc_loop(
     listener: UnixListener,
     state: Arc<StdMutex<SharedState>>,
@@ -601,9 +682,12 @@ async fn run_supervisor_ipc_loop(
     allowed_peer_uid: Option<u32>,
 ) {
     let my_euid = rustix::process::geteuid().as_raw();
+    let conn_sem = Arc::new(Semaphore::new(MAX_SUPERVISOR_IPC_CONNS));
+    let scan_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SECRET_SCANS));
+    let reject_sem = Arc::new(Semaphore::new(16));
     let mut next_conn_id = 1u64;
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((mut stream, _)) = listener.accept().await else {
             break;
         };
         let Ok(cred) = stream.peer_cred() else {
@@ -614,12 +698,53 @@ async fn run_supervisor_ipc_loop(
         if !authorized {
             continue;
         }
+        let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            if let Ok(rej_permit) = Arc::clone(&reject_sem).try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _rej_permit = rej_permit;
+                    let req_id = match tokio::time::timeout(
+                        Duration::from_millis(50),
+                        read_ipc_frame::<_, SupervisorEnvelope>(&mut stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(env))) => env.id,
+                        _ => 1,
+                    };
+                    let err_frame = SupervisorFrame::Response {
+                        id: req_id,
+                        resp: SupervisorResponse::Error(ErrorFrame::new(
+                            ErrorCode::LimitExceeded,
+                            format!(
+                                "max_supervisor_ipc_conns exceeded ({MAX_SUPERVISOR_IPC_CONNS}; fixed internal limit)"
+                            ),
+                        )),
+                    };
+                    let _ = write_ipc_frame(&mut stream, &err_frame).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+            continue;
+        };
+        let peer_pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+        let auth = PeerAuthContext {
+            peer_uid,
+            peer_pid,
+            authenticated: peer_uid == 0,
+        };
         let conn_id = next_conn_id;
         next_conn_id = next_conn_id.wrapping_add(1);
         let state = Arc::clone(&state);
         let push_rx = push_tx.subscribe();
+        let scan_sem = Arc::clone(&scan_sem);
         tokio::spawn(handle_supervisor_connection(
-            stream, conn_id, state, push_rx,
+            stream,
+            conn_id,
+            auth,
+            conn_permit,
+            state,
+            push_rx,
+            scan_sem,
         ));
     }
 }
@@ -627,8 +752,11 @@ async fn run_supervisor_ipc_loop(
 async fn handle_supervisor_connection(
     stream: UnixStream,
     conn_id: u64,
+    mut auth: PeerAuthContext,
+    _conn_permit: tokio::sync::OwnedSemaphorePermit,
     state: Arc<StdMutex<SharedState>>,
     mut push_rx: broadcast::Receiver<SupervisorBroadcast>,
+    scan_sem: Arc<Semaphore>,
 ) {
     let _guard = WorkerConnGuard {
         conn_id,
@@ -683,9 +811,10 @@ async fn handle_supervisor_connection(
     });
 
     while let Ok(Some(env)) = read_ipc_frame::<_, SupervisorEnvelope>(&mut reader).await {
-        let resp = dispatch_supervisor_request(conn_id, env.req, &state).await;
+        let req_id = env.id;
+        let resp = dispatch_supervisor_request(conn_id, env, &mut auth, &state, &scan_sem).await;
         if frame_tx
-            .send(SupervisorFrame::Response { id: env.id, resp })
+            .send(SupervisorFrame::Response { id: req_id, resp })
             .await
             .is_err()
         {
@@ -698,12 +827,69 @@ async fn handle_supervisor_connection(
     let _ = writer_task.await;
 }
 
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_stat_ids(stat: &str) -> Option<(u32, u32, u32)> {
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat.get(rparen + 1..)?.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgid = fields.next()?.parse::<u32>().ok()?;
+    let sid = fields.next()?.parse::<u32>().ok()?;
+    Some((ppid, pgid, sid))
+}
+
+#[cfg(target_os = "linux")]
+fn is_peer_in_active_run_or_worker_descendant(
+    peer_pid: u32,
+    conn_id: u64,
+    st: &SharedState,
+) -> bool {
+    let active_pgids: HashSet<u32> = st.active_runs.values().map(|m| m.pgid).collect();
+    let active_sids: HashSet<u32> = st.active_runs.values().filter_map(|m| m.sid).collect();
+    let other_worker_pids: HashSet<u32> = st
+        .workers
+        .iter()
+        .filter(|&(&cid, _)| cid != conn_id)
+        .filter_map(|(_, w)| w.worker_pid)
+        .collect();
+    if active_pgids.is_empty() && active_sids.is_empty() && other_worker_pids.is_empty() {
+        return false;
+    }
+
+    let mut cur = peer_pid;
+    let mut visited = HashSet::new();
+    for _ in 0..64 {
+        if cur <= 1 || !visited.insert(cur) {
+            break;
+        }
+        if other_worker_pids.contains(&cur) {
+            return true;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            break;
+        };
+        let Some((ppid, pgid, sid)) = parse_linux_proc_stat_ids(&stat) else {
+            break;
+        };
+        if active_pgids.contains(&pgid) || active_sids.contains(&sid) {
+            return true;
+        }
+        if ppid == 0 || ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    false
+}
+
 async fn dispatch_supervisor_request(
     conn_id: u64,
-    req: SupervisorRequest,
+    env: SupervisorEnvelope,
+    auth: &mut PeerAuthContext,
     state: &Arc<StdMutex<SharedState>>,
+    scan_sem: &Arc<Semaphore>,
 ) -> SupervisorResponse {
-    match req {
+    match env.req {
         SupervisorRequest::Ping { .. } => {
             let st = state.lock().unwrap();
             let now = Instant::now();
@@ -732,12 +918,41 @@ async fn dispatch_supervisor_request(
                 had_run_since_boot: st.had_run_since_boot,
                 idle_minutes: st.policy.idle_minutes,
                 hold_cap_minutes: st.policy.hold_cap_minutes,
+                ipc_version: SUPERVISOR_IPC_VERSION,
+                fingerprint: st.self_fingerprint.clone(),
             }
         }
         SupervisorRequest::WorkerHello { worker_pid } => {
+            if auth.peer_pid.is_some_and(|p| p != worker_pid) {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "unauthorized supervisor IPC request",
+                ));
+            }
             let mut st = state.lock().unwrap();
+            let token_ok = auth.peer_uid == 0
+                || env
+                    .auth_token
+                    .as_deref()
+                    .is_some_and(|t| constant_time_eq(t.as_bytes(), st.auth_token.as_bytes()));
+            if !token_ok {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "unauthorized supervisor IPC request",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(peer_pid) = auth.peer_pid
+                && is_peer_in_active_run_or_worker_descendant(peer_pid, conn_id, &st)
+            {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "unauthorized supervisor IPC request",
+                ));
+            }
+            auth.authenticated = true;
             let entry = st.workers.entry(conn_id).or_default();
-            entry.worker_pid = Some(worker_pid);
+            entry.worker_pid = auth.peer_pid.or(Some(worker_pid));
             SupervisorResponse::Ok
         }
         SupervisorRequest::RunStarted {
@@ -746,6 +961,12 @@ async fn dispatch_supervisor_request(
             sid,
             secrets,
         } => {
+            if !auth.authenticated {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "supervisor IPC connection is not authenticated",
+                ));
+            }
             let mut st = state.lock().unwrap();
             let now = Instant::now();
             st.had_run_since_boot = true;
@@ -765,6 +986,12 @@ async fn dispatch_supervisor_request(
             SupervisorResponse::Ok
         }
         SupervisorRequest::RunFinished { run_id } => {
+            if !auth.authenticated {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "supervisor IPC connection is not authenticated",
+                ));
+            }
             let mut st = state.lock().unwrap();
             let now = Instant::now();
             let oom_events = if let Some(meta) = st.active_runs.remove(&(conn_id, run_id)) {
@@ -776,6 +1003,12 @@ async fn dispatch_supervisor_request(
             SupervisorResponse::RunFinished { oom_events }
         }
         SupervisorRequest::RegisterSecret { name, value } => {
+            if !auth.authenticated {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "supervisor IPC connection is not authenticated",
+                ));
+            }
             let mut st = state.lock().unwrap();
             st.secrets.register(name, value);
             SupervisorResponse::Ok
@@ -784,6 +1017,12 @@ async fn dispatch_supervisor_request(
             forward_count,
             reverse_count,
         } => {
+            if !auth.authenticated {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "supervisor IPC connection is not authenticated",
+                ));
+            }
             let mut st = state.lock().unwrap();
             let now = Instant::now();
             let entry = st.workers.entry(conn_id).or_default();
@@ -793,12 +1032,30 @@ async fn dispatch_supervisor_request(
             SupervisorResponse::Ok
         }
         SupervisorRequest::ConfigureRuntime(policy) => {
+            if !auth.authenticated {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "supervisor IPC connection is not authenticated",
+                ));
+            }
             let mut st = state.lock().unwrap();
             st.policy = policy;
             SupervisorResponse::Ok
         }
         SupervisorRequest::SecretScan(scan_req) => {
-            handle_supervisor_secret_scan(scan_req, state).await
+            let authorized = auth.authenticated || {
+                let st = state.lock().unwrap();
+                env.auth_token
+                    .as_deref()
+                    .is_some_and(|t| constant_time_eq(t.as_bytes(), st.auth_token.as_bytes()))
+            };
+            if !authorized {
+                return SupervisorResponse::Error(ErrorFrame::new(
+                    ErrorCode::InvalidRequest,
+                    "supervisor IPC connection is not authenticated",
+                ));
+            }
+            handle_supervisor_secret_scan(scan_req, state, scan_sem).await
         }
     }
 }
@@ -806,7 +1063,59 @@ async fn dispatch_supervisor_request(
 async fn handle_supervisor_secret_scan(
     req: SecretScanRequest,
     state: &Arc<StdMutex<SharedState>>,
+    scan_sem: &Arc<Semaphore>,
 ) -> SupervisorResponse {
+    if req.extra_secrets.len() > MAX_SECRET_SCAN_EXTRA_SECRETS {
+        return SupervisorResponse::Error(ErrorFrame::new(
+            ErrorCode::LimitExceeded,
+            format!(
+                "max_secret_scan_extra_secrets exceeded ({} > {MAX_SECRET_SCAN_EXTRA_SECRETS}; fixed internal limit)",
+                req.extra_secrets.len()
+            ),
+        ));
+    }
+    let mut total_extra_bytes: usize = 0;
+    for (k, v) in &req.extra_secrets {
+        if k.len() > MAX_SECRET_SCAN_EXTRA_SECRET_NAME_BYTES {
+            return SupervisorResponse::Error(ErrorFrame::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "max_secret_scan_extra_secret_bytes exceeded (name {} > {MAX_SECRET_SCAN_EXTRA_SECRET_NAME_BYTES}; fixed internal limit)",
+                    k.len()
+                ),
+            ));
+        }
+        if v.len() > MAX_SECRET_SCAN_EXTRA_SECRET_VALUE_BYTES {
+            return SupervisorResponse::Error(ErrorFrame::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "max_secret_scan_extra_secret_bytes exceeded (value {} > {MAX_SECRET_SCAN_EXTRA_SECRET_VALUE_BYTES}; fixed internal limit)",
+                    v.len()
+                ),
+            ));
+        }
+        total_extra_bytes = total_extra_bytes
+            .saturating_add(k.len())
+            .saturating_add(v.len());
+        if total_extra_bytes > MAX_SECRET_SCAN_EXTRA_SECRETS_TOTAL_BYTES {
+            return SupervisorResponse::Error(ErrorFrame::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "max_secret_scan_extra_secrets_total_bytes exceeded ({total_extra_bytes} > {MAX_SECRET_SCAN_EXTRA_SECRETS_TOTAL_BYTES}; fixed internal limit)"
+                ),
+            ));
+        }
+    }
+
+    let Ok(_scan_permit) = scan_sem.try_acquire() else {
+        return SupervisorResponse::Error(ErrorFrame::new(
+            ErrorCode::LimitExceeded,
+            format!(
+                "max_concurrent_secret_scans exceeded ({MAX_CONCURRENT_SECRET_SCANS}; fixed internal limit)"
+            ),
+        ));
+    };
+
     let (effective, opts) = {
         let st = state.lock().unwrap();
         let effective = st.secrets.effective_map(&req.extra_secrets);
@@ -1616,16 +1925,32 @@ fn format_json_opt_string(opt: Option<&str>) -> String {
 }
 
 /// Fast synchronous liveness and lifecycle probe
-/// (`offrigd probe-supervisor --socket <path> [--require-dind] [--json] [--timeout-secs <n>]`).
+/// (`offrigd probe-supervisor --socket <path> [--require-dind] [--match-self] [--expect-fingerprint <fp>] [--json] [--timeout-secs <n>]`).
 ///
 /// Replaces `/proc/$pid` checks on Daytona/Cloudflare and `wait-ready` so stale runtime files
 /// baked into **Saved Snapshots** can never cause PID-reuse false positives.
 pub(crate) fn run_probe_supervisor(
     socket_path: &Path,
     require_dind: bool,
+    match_self: bool,
+    expect_fingerprint: Option<&str>,
     json: bool,
     timeout_secs: u64,
 ) -> ExitCode {
+    let expected_fp = if let Some(fp) = expect_fingerprint {
+        Some(fp.to_string())
+    } else if match_self {
+        match crate::compute_self_fingerprint() {
+            Ok(fp) => Some(fp),
+            Err(err) => {
+                eprintln!("offrigd probe-supervisor: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     match probe_supervisor_sync(
         socket_path,
         require_dind,
@@ -1645,6 +1970,8 @@ pub(crate) fn run_probe_supervisor(
             had_run_since_boot,
             idle_minutes,
             hold_cap_minutes,
+            ipc_version,
+            fingerprint,
         }) => {
             if json {
                 let lc = if lifecycle_state.is_empty() {
@@ -1653,11 +1980,17 @@ pub(crate) fn run_probe_supervisor(
                     lifecycle_state.as_str()
                 };
                 println!(
-                    "{{\"pid\":{pid},\"started_marker_ns\":{started_marker_ns},\"dind_ready\":{dind_ready},\"dind_failed\":{},\"runtime_dir\":{},\"lifecycle_state\":{},\"phase_elapsed_ms\":{phase_elapsed_ms},\"active_runs\":{active_runs},\"forward_tunnels\":{forward_tunnels},\"reverse_tunnels\":{reverse_tunnels},\"had_run_since_boot\":{had_run_since_boot},\"idle_minutes\":{idle_minutes},\"hold_cap_minutes\":{hold_cap_minutes}}}",
+                    "{{\"pid\":{pid},\"started_marker_ns\":{started_marker_ns},\"dind_ready\":{dind_ready},\"dind_failed\":{},\"runtime_dir\":{},\"lifecycle_state\":{},\"phase_elapsed_ms\":{phase_elapsed_ms},\"active_runs\":{active_runs},\"forward_tunnels\":{forward_tunnels},\"reverse_tunnels\":{reverse_tunnels},\"had_run_since_boot\":{had_run_since_boot},\"idle_minutes\":{idle_minutes},\"hold_cap_minutes\":{hold_cap_minutes},\"ipc_version\":{ipc_version},\"fingerprint\":{}}}",
                     format_json_opt_string(dind_failed.as_deref()),
                     format_json_string(&runtime_dir),
                     format_json_string(lc),
+                    format_json_string(&fingerprint),
                 );
+            }
+            if let Some(ref want_fp) = expected_fp
+                && (ipc_version != SUPERVISOR_IPC_VERSION || fingerprint != *want_fp)
+            {
+                return ExitCode::from(3);
             }
             if !require_dind {
                 return ExitCode::SUCCESS;
@@ -1676,6 +2009,116 @@ pub(crate) fn run_probe_supervisor(
         }
         Ok(_) | Err(_) => ExitCode::from(1),
     }
+}
+
+fn is_supervisor_lock_free(socket_path: &Path) -> bool {
+    let Some(dir) = socket_path.parent() else {
+        return false;
+    };
+    let lock_path = dir.join(SUPERVISOR_LOCK_NAME);
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return true;
+    };
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            let _ = flock(&file, FlockOperation::Unlock);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Cleanly terminate ONLY the running `offrigd supervisor` PID (never `pkill`, never PID 1,
+/// never worker or unrelated processes).
+pub(crate) fn run_stop_supervisor(
+    socket_path: &Path,
+    if_stale: bool,
+    timeout_secs: u64,
+) -> ExitCode {
+    let Ok(SupervisorResponse::Pong {
+        pid,
+        ipc_version,
+        fingerprint,
+        ..
+    }) = probe_supervisor_sync(socket_path, false, Duration::from_secs(2))
+    else {
+        return ExitCode::SUCCESS;
+    };
+
+    if if_stale {
+        let self_fp = match crate::compute_self_fingerprint() {
+            Ok(fp) => fp,
+            Err(err) => {
+                eprintln!("offrigd stop-supervisor: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        if ipc_version == SUPERVISOR_IPC_VERSION && fingerprint == self_fp {
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    if pid <= 1 {
+        eprintln!("offrigd stop-supervisor: refusing to signal pid {pid}");
+        return ExitCode::from(4);
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let cmdline = String::from_utf8_lossy(&raw);
+        if !cmdline.contains("offrigd") || !cmdline.contains("supervisor") {
+            eprintln!(
+                "offrigd stop-supervisor: refusing to signal pid {pid}: /proc/{pid}/cmdline does not match `offrigd supervisor`"
+            );
+            return ExitCode::from(4);
+        }
+    }
+
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        eprintln!("offrigd stop-supervisor: invalid supervisor pid {pid}");
+        return ExitCode::from(4);
+    };
+    let Some(target_pid) = Pid::from_raw(pid_i32) else {
+        eprintln!("offrigd stop-supervisor: invalid supervisor pid {pid}");
+        return ExitCode::from(4);
+    };
+
+    match kill_process(target_pid, Signal::TERM) {
+        Ok(()) => {}
+        Err(Errno::SRCH) => return ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("offrigd stop-supervisor: failed sending SIGTERM to pid {pid}: {err}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    while Instant::now() < deadline {
+        if matches!(test_kill_process(target_pid), Err(Errno::SRCH)) {
+            return ExitCode::SUCCESS;
+        }
+        if probe_supervisor_sync(socket_path, false, Duration::from_millis(100)).is_err()
+            && is_supervisor_lock_free(socket_path)
+        {
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = kill_process(target_pid, Signal::KILL);
+    let kill_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < kill_deadline {
+        if matches!(test_kill_process(target_pid), Err(Errno::SRCH)) {
+            return ExitCode::SUCCESS;
+        }
+        if probe_supervisor_sync(socket_path, false, Duration::from_millis(50)).is_err()
+            && is_supervisor_lock_free(socket_path)
+        {
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ExitCode::SUCCESS
 }
 
 fn emit_secret_scan_error(json: bool, code: &str, message: &str) {
@@ -1707,11 +2150,17 @@ pub(crate) fn run_secret_scan_cli(
     json: bool,
 ) -> ExitCode {
     let effective_timeout = timeout_secs.max(1);
+    let auth_token = read_supervisor_token(socket_path);
     let req = SupervisorRequest::SecretScan(SecretScanRequest {
         force_full_scan: force_full,
         extra_secrets: Vec::new(),
     });
-    match send_supervisor_request_sync(socket_path, req, Duration::from_secs(effective_timeout)) {
+    match send_supervisor_request_sync(
+        socket_path,
+        req,
+        auth_token,
+        Duration::from_secs(effective_timeout),
+    ) {
         Ok(SupervisorResponse::SecretScan(resp)) => {
             let clean = resp.matches.is_empty();
             if json {
@@ -1778,14 +2227,27 @@ pub(crate) fn run_secret_scan_cli(
     }
 }
 
-/// 1-RTT readiness helper (`offrigd wait-ready [--socket <p>] [--ready <p> --failed <p>] [--timeout-secs <n>]`).
+/// 1-RTT readiness helper (`offrigd wait-ready [--socket <p> [--match-self]] [--ready <p> --failed <p>] [--timeout-secs <n>]`).
 pub(crate) fn run_wait_ready(
     ready: Option<&Path>,
     failed: Option<&Path>,
     socket: Option<&Path>,
     require_dind: bool,
+    match_self: bool,
     timeout_secs: u64,
 ) -> ExitCode {
+    let expected_fp = if match_self {
+        match crate::compute_self_fingerprint() {
+            Ok(fp) => Some(fp),
+            Err(err) => {
+                eprintln!("offrigd wait-ready: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     loop {
         if let Some(sock) = socket {
@@ -1798,13 +2260,18 @@ pub(crate) fn run_wait_ready(
                 && let Ok(SupervisorResponse::Pong {
                     dind_ready,
                     dind_failed,
+                    ipc_version,
+                    fingerprint,
                     ..
                 }) = probe_supervisor_sync(probe_path, require_dind, Duration::from_millis(500))
             {
-                if !require_dind || dind_ready {
+                if let Some(ref want_fp) = expected_fp
+                    && (ipc_version != SUPERVISOR_IPC_VERSION || fingerprint != *want_fp)
+                {
+                    // Stale supervisor is still shutting down; keep waiting for upgraded one.
+                } else if !require_dind || dind_ready {
                     return ExitCode::SUCCESS;
-                }
-                if let Some(msg) = dind_failed {
+                } else if let Some(msg) = dind_failed {
                     let trimmed = msg.trim();
                     if trimmed.is_empty() {
                         eprintln!("nested Docker initialization failed");
@@ -2020,6 +2487,147 @@ fn apply_socket_ownership_and_mode(
     Ok(())
 }
 
+/// Resolved target user/group/home/supplementary-gids for `offrigd worker --drop-user <spec>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedDropUser {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: Option<String>,
+    pub supp_gids: Vec<u32>,
+}
+
+/// Pure-Rust `--drop-user` resolver reading `/etc/passwd` and `/etc/group` directly
+/// (zero `unsafe`, zero NSS/libc dependency).
+pub(crate) fn resolve_drop_user(spec: &str) -> Result<ResolvedDropUser, String> {
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let group = fs::read_to_string("/etc/group").unwrap_or_default();
+    resolve_drop_user_from_tables(spec, &passwd, &group)
+}
+
+pub(crate) fn resolve_drop_user_from_tables(
+    spec: &str,
+    passwd_content: &str,
+    group_content: &str,
+) -> Result<ResolvedDropUser, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty `--drop-user` specification".to_string());
+    }
+
+    let (user_part, group_part) = match trimmed.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (trimmed, None),
+    };
+
+    let (uid, default_gid, uname, home) = if let Ok(num_uid) = user_part.parse::<u32>() {
+        match find_passwd_entry_by_uid(passwd_content, num_uid) {
+            Some((name, _, gid, home)) => (
+                num_uid,
+                gid,
+                Some(name.to_string()),
+                (!home.is_empty()).then(|| home.to_string()),
+            ),
+            None => (num_uid, 0, None, None),
+        }
+    } else {
+        let (name, uid, gid, home) = find_passwd_entry_by_name(passwd_content, user_part)
+            .ok_or_else(|| format!("user `{user_part}` not found in /etc/passwd"))?;
+        (
+            uid,
+            gid,
+            Some(name.to_string()),
+            (!home.is_empty()).then(|| home.to_string()),
+        )
+    };
+
+    let gid = match group_part {
+        None | Some("") => default_gid,
+        Some(g) => {
+            if let Ok(num_gid) = g.parse::<u32>() {
+                num_gid
+            } else {
+                find_group_gid_by_name(group_content, g)
+                    .ok_or_else(|| format!("group `{g}` not found in /etc/group"))?
+            }
+        }
+    };
+
+    let mut supp_gids = vec![gid];
+    if let Some(ref name) = uname {
+        for ggid in find_supplementary_gids(group_content, name) {
+            if !supp_gids.contains(&ggid) {
+                supp_gids.push(ggid);
+            }
+        }
+    }
+
+    Ok(ResolvedDropUser {
+        uid,
+        gid,
+        home,
+        supp_gids,
+    })
+}
+
+fn parse_passwd_entry(line: &str) -> Option<(&str, u32, u32, &str)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let mut fields = line.split(':');
+    let uname = fields.next()?;
+    let _pw = fields.next()?;
+    let uid = fields.next()?.parse::<u32>().ok()?;
+    let gid = fields.next()?.parse::<u32>().ok()?;
+    let _gecos = fields.next().unwrap_or("");
+    let home = fields.next().unwrap_or("");
+    Some((uname, uid, gid, home))
+}
+
+fn find_passwd_entry_by_name<'a>(
+    passwd: &'a str,
+    name: &str,
+) -> Option<(&'a str, u32, u32, &'a str)> {
+    passwd
+        .lines()
+        .filter_map(parse_passwd_entry)
+        .find(|(uname, _, _, _)| *uname == name)
+}
+
+fn find_passwd_entry_by_uid(passwd: &str, target_uid: u32) -> Option<(&str, u32, u32, &str)> {
+    passwd
+        .lines()
+        .filter_map(parse_passwd_entry)
+        .find(|(_, uid, _, _)| *uid == target_uid)
+}
+
+fn find_supplementary_gids(group: &str, username: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for line in group.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let Some(_gname) = fields.next() else {
+            continue;
+        };
+        let Some(_pw) = fields.next() else {
+            continue;
+        };
+        let Some(gid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(members) = fields.next() else {
+            continue;
+        };
+        if members.split(',').any(|m| m.trim() == username) {
+            out.push(gid);
+        }
+    }
+    out
+}
+
 /// Pure-Rust `--socket-user` resolver reading `/etc/passwd` and `/etc/group` directly
 /// (zero `unsafe`, zero NSS/libc dependency).
 pub(crate) fn resolve_socket_owner(spec: &str) -> Result<(u32, u32), String> {
@@ -2044,10 +2652,13 @@ pub(crate) fn resolve_socket_owner_from_tables(
     };
 
     let (uid, default_gid) = if let Ok(num_uid) = user_part.parse::<u32>() {
-        let matched_gid = find_passwd_gid_by_uid(passwd_content, num_uid).unwrap_or(0);
+        let matched_gid = find_passwd_entry_by_uid(passwd_content, num_uid)
+            .map(|(_, _, gid, _)| gid)
+            .unwrap_or(0);
         (num_uid, matched_gid)
     } else {
-        find_passwd_uid_gid_by_name(passwd_content, user_part)
+        find_passwd_entry_by_name(passwd_content, user_part)
+            .map(|(_, uid, gid, _)| (uid, gid))
             .ok_or_else(|| format!("user `{user_part}` not found in /etc/passwd"))?
     };
 
@@ -2064,35 +2675,6 @@ pub(crate) fn resolve_socket_owner_from_tables(
     };
 
     Ok((uid, gid))
-}
-
-fn parse_passwd_line(line: &str) -> Option<(&str, u32, u32)> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    let mut fields = line.split(':');
-    let uname = fields.next()?;
-    let _pw = fields.next()?;
-    let uid = fields.next()?.parse::<u32>().ok()?;
-    let gid = fields.next()?.parse::<u32>().ok()?;
-    Some((uname, uid, gid))
-}
-
-fn find_passwd_uid_gid_by_name(passwd: &str, name: &str) -> Option<(u32, u32)> {
-    passwd
-        .lines()
-        .filter_map(parse_passwd_line)
-        .find(|(uname, _, _)| *uname == name)
-        .map(|(_, uid, gid)| (uid, gid))
-}
-
-fn find_passwd_gid_by_uid(passwd: &str, target_uid: u32) -> Option<u32> {
-    passwd
-        .lines()
-        .filter_map(parse_passwd_line)
-        .find(|(_, uid, _)| *uid == target_uid)
-        .map(|(_, _, gid)| gid)
 }
 
 fn find_group_gid_by_name(group: &str, name: &str) -> Option<u32> {
@@ -2217,6 +2799,8 @@ mod tests {
             scan_root: runtime_dir,
             started_ctime: (0, 0),
             started_marker_ns: 0,
+            auth_token: "test-token".to_string(),
+            self_fingerprint: "1:test".to_string(),
         }))
     }
 

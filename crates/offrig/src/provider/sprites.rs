@@ -1388,10 +1388,9 @@ impl SpritesProvider {
              [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" = {} ] && \
              [ -f {SPRITE_ENV_SH_PATH} ] && \
              grep -qxF {} {SPRITE_ENV_SH_PATH} 2>/dev/null && \
-             {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} >/dev/null 2>&1; then \
-               . {SPRITE_ENV_SH_PATH}; \
+             {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --match-self >/dev/null 2>&1; then \
                printf 'OFFRIG_STREAM_GO\\n' >&2; \
-               exec {SPRITE_WORKER_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig; \
+               exec sudo sh -c '. {SPRITE_ENV_SH_PATH}; exec {SPRITE_WORKER_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig --drop-user {SPRITE_UID_GID}'; \
              else \
                printf 'OFFRIG_STREAM_COLD\\n' >&2; \
                exit 42; \
@@ -1616,11 +1615,10 @@ impl SpritesProvider {
                UPGRADED=1\n\
              fi\n\
              rm -f {SPRITE_UPLOAD_TMP_PATH}\n\
-             if [ \"$UPGRADED\" = \"1\" ] || ! {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} >/dev/null 2>&1; then\n\
-               sudo pkill -x offrigd 2>/dev/null || true\n\
-               sudo rm -f {SPRITE_SUPERVISOR_SOCKET}\n\
+             if [ \"$UPGRADED\" = \"1\" ] || ! {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --match-self >/dev/null 2>&1; then\n\
+               sudo {SPRITE_WORKER_PATH} stop-supervisor --socket {SPRITE_SUPERVISOR_SOCKET} --if-stale --timeout-secs 10 || true\n\
                sudo setsid {SPRITE_WORKER_PATH} supervisor --background{dind_flag} --socket-user {SPRITE_UID_GID} </dev/null >/tmp/offrig-supervisor.log 2>&1 &\n\
-               {SPRITE_WORKER_PATH} wait-ready --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --timeout-secs {dind_timeout}\n\
+               {SPRITE_WORKER_PATH} wait-ready --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --match-self --timeout-secs {dind_timeout}\n\
              fi",
             shell_quote(fingerprint),
         );

@@ -847,7 +847,7 @@ async fn pid1_hold_cap_grace_window_cancels_shutdown_when_new_run_starts() {
                 "sleep 0.8; echo survived-grace".into(),
             ],
             cwd: None,
-            env: Vec::new(),
+            env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
             secrets: Vec::new(),
             git_credentials_enabled: false,
             stdin_closed: true,
@@ -919,4 +919,596 @@ async fn pid1_hold_cap_grace_window_cancels_shutdown_when_new_run_starts() {
 
     let _ = session2.close().await;
     let _ = worker2.wait().await;
+}
+
+#[derive(serde::Serialize)]
+struct RawEnvelope {
+    id: u64,
+    req: RawRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_token: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RawRequest {
+    Ping {
+        require_dind: bool,
+        client_ipc_version: u32,
+    },
+    WorkerHello {
+        worker_pid: u32,
+    },
+    RegisterSecret {
+        name: String,
+        value: String,
+    },
+    SetTunnelHold {
+        forward_count: u32,
+        reverse_count: u32,
+    },
+    ConfigureRuntime(RuntimePolicy),
+    SecretScan(SecretScanRequest),
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum RawFrame {
+    Response { id: u64, resp: RawResponse },
+    Push(serde::de::IgnoredAny),
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum RawResponse {
+    Pong {
+        pid: u32,
+        idle_minutes: u64,
+        hold_cap_minutes: u64,
+        forward_tunnels: u64,
+        reverse_tunnels: u64,
+        #[serde(default)]
+        ipc_version: u32,
+        #[serde(default)]
+        fingerprint: String,
+    },
+    Ok,
+    Error(ErrorFrame),
+    #[serde(other)]
+    Other,
+}
+
+async fn send_raw_ipc(
+    stream: &mut tokio::net::UnixStream,
+    id: u64,
+    req: RawRequest,
+    auth_token: Option<String>,
+) -> RawResponse {
+    let payload = rmp_serde::to_vec_named(&RawEnvelope {
+        id,
+        req,
+        auth_token,
+    })
+    .unwrap();
+    let len = u32::try_from(payload.len()).unwrap();
+    stream.write_all(&len.to_be_bytes()).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await.unwrap();
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; resp_len];
+    stream.read_exact(&mut buf).await.unwrap();
+    match rmp_serde::from_slice::<RawFrame>(&buf).unwrap() {
+        RawFrame::Response { resp, .. } => resp,
+        RawFrame::Push(_) => panic!("unexpected push frame"),
+    }
+}
+
+#[tokio::test]
+async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_secrets() {
+    let tmp = TempDir::new("ipc-auth");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    fs::create_dir_all(&scan_root).unwrap();
+
+    let mut sup = spawn_supervisor(
+        &rt_dir,
+        &scan_root,
+        &[
+            "--background",
+            "--idle-minutes",
+            "5",
+            "--hold-cap-minutes",
+            "10",
+        ],
+        60_000,
+    )
+    .await;
+
+    let sock = rt_dir.join("supervisor.sock");
+    let token = fs::read_to_string(rt_dir.join("supervisor.token"))
+        .expect("supervisor.token must be created")
+        .trim()
+        .to_string();
+    assert!(!token.is_empty());
+
+    let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+
+    // 1. Read-only Ping succeeds without auth_token.
+    match send_raw_ipc(
+        &mut stream,
+        1,
+        RawRequest::Ping {
+            require_dind: false,
+            client_ipc_version: 2,
+        },
+        None,
+    )
+    .await
+    {
+        RawResponse::Pong {
+            idle_minutes,
+            hold_cap_minutes,
+            forward_tunnels,
+            reverse_tunnels,
+            ipc_version,
+            fingerprint,
+            ..
+        } => {
+            assert_eq!(idle_minutes, 5);
+            assert_eq!(hold_cap_minutes, 10);
+            assert_eq!(forward_tunnels, 0);
+            assert_eq!(reverse_tunnels, 0);
+            assert_eq!(ipc_version, 2);
+            assert!(!fingerprint.is_empty());
+        }
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    // 2. WorkerHello with spoofed worker_pid != own pid is rejected even with valid token.
+    match send_raw_ipc(
+        &mut stream,
+        2,
+        RawRequest::WorkerHello {
+            worker_pid: std::process::id().wrapping_add(1),
+        },
+        Some(token.clone()),
+    )
+    .await
+    {
+        RawResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest for spoofed pid, got {other:?}"),
+    }
+
+    // 3. WorkerHello without auth_token is rejected (when non-root).
+    let is_root = rustix::process::geteuid().as_raw() == 0;
+    if !is_root {
+        match send_raw_ipc(
+            &mut stream,
+            3,
+            RawRequest::WorkerHello {
+                worker_pid: std::process::id(),
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest without token, got {other:?}"),
+        }
+
+        // 4. Unauthenticated state-mutating RPCs are rejected and leave supervisor state unchanged.
+        match send_raw_ipc(
+            &mut stream,
+            4,
+            RawRequest::ConfigureRuntime(RuntimePolicy {
+                idle_minutes: 99,
+                hold_cap_minutes: 99,
+                memory_guard: MemoryGuardConfig::default(),
+            }),
+            None,
+        )
+        .await
+        {
+            RawResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest for ConfigureRuntime, got {other:?}"),
+        }
+
+        match send_raw_ipc(
+            &mut stream,
+            5,
+            RawRequest::SetTunnelHold {
+                forward_count: 5,
+                reverse_count: 3,
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest for SetTunnelHold, got {other:?}"),
+        }
+
+        match send_raw_ipc(
+            &mut stream,
+            6,
+            RawRequest::RegisterSecret {
+                name: "EVIL".into(),
+                value: "evil_secret_value_12345".into(),
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest for RegisterSecret, got {other:?}"),
+        }
+
+        match send_raw_ipc(
+            &mut stream,
+            7,
+            RawRequest::SecretScan(SecretScanRequest::default()),
+            None,
+        )
+        .await
+        {
+            RawResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest for unauth SecretScan, got {other:?}"),
+        }
+
+        // Verify supervisor state was NOT mutated by any unauthenticated call.
+        match send_raw_ipc(
+            &mut stream,
+            8,
+            RawRequest::Ping {
+                require_dind: false,
+                client_ipc_version: 2,
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Pong {
+                idle_minutes,
+                hold_cap_minutes,
+                forward_tunnels,
+                reverse_tunnels,
+                ..
+            } => {
+                assert_eq!(idle_minutes, 5);
+                assert_eq!(hold_cap_minutes, 10);
+                assert_eq!(forward_tunnels, 0);
+                assert_eq!(reverse_tunnels, 0);
+            }
+            other => panic!("expected Pong, got {other:?}"),
+        }
+    }
+
+    // 5. Valid WorkerHello authenticates connection; oversized extra_secrets (>256) returns LimitExceeded.
+    match send_raw_ipc(
+        &mut stream,
+        9,
+        RawRequest::WorkerHello {
+            worker_pid: std::process::id(),
+        },
+        Some(token),
+    )
+    .await
+    {
+        RawResponse::Ok => {}
+        other => panic!("expected Ok after valid WorkerHello, got {other:?}"),
+    }
+
+    let extra_secrets: Vec<(String, String)> = (0..257)
+        .map(|i| (format!("K{i}"), format!("secret_value_0000{i}")))
+        .collect();
+    match send_raw_ipc(
+        &mut stream,
+        10,
+        RawRequest::SecretScan(SecretScanRequest {
+            force_full_scan: false,
+            extra_secrets,
+        }),
+        None,
+    )
+    .await
+    {
+        RawResponse::Error(err) => {
+            assert_eq!(err.code, ErrorCode::LimitExceeded);
+            assert!(
+                err.message.contains("max_secret_scan_extra_secrets")
+                    && err.message.contains("fixed internal limit"),
+                "err={}",
+                err.message
+            );
+        }
+        other => panic!("expected LimitExceeded for >256 extra_secrets, got {other:?}"),
+    }
+
+    sup.kill().await.unwrap();
+    let _ = sup.wait().await;
+}
+
+#[tokio::test]
+async fn register_secret_failure_fails_closed_for_runs_and_git_credentials() {
+    #[derive(serde::Deserialize)]
+    struct InboundEnvelope {
+        id: u64,
+        req: InboundRequest,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum InboundRequest {
+        Ping {},
+        WorkerHello {},
+        RegisterSecret {},
+        RunStarted {},
+        RunFinished {},
+        #[serde(other)]
+        Other,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(tag = "frame", rename_all = "snake_case")]
+    enum OutboundFrame {
+        Response { id: u64, resp: OutboundResp },
+    }
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OutboundResp {
+        Pong {
+            pid: u32,
+            started_marker_ns: u64,
+            dind_ready: bool,
+            dind_failed: Option<String>,
+            runtime_dir: String,
+            ipc_version: u32,
+            fingerprint: String,
+        },
+        Ok,
+        RunFinished {
+            oom_events: Vec<offrig_protocol::OomEvent>,
+        },
+        Error(ErrorFrame),
+    }
+
+    let tmp = TempDir::new("fail-closed");
+    let rt_dir = tmp.path.join("rt");
+    let ws = tmp.path.join("ws");
+    let state = tmp.path.join("st");
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(rt_dir.join("supervisor.token"), "fake-sup-token-1234").unwrap();
+    let sock = rt_dir.join("supervisor.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let rt_dir_str = rt_dir.to_string_lossy().into_owned();
+
+    let fake_sup = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let rt_dir_str = rt_dir_str.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let env: InboundEnvelope = rmp_serde::from_slice(&buf).unwrap();
+                    let resp = match env.req {
+                        InboundRequest::Ping {} => OutboundResp::Pong {
+                            pid: std::process::id(),
+                            started_marker_ns: 1,
+                            dind_ready: false,
+                            dind_failed: None,
+                            runtime_dir: rt_dir_str.clone(),
+                            ipc_version: 2,
+                            fingerprint: "fake".to_string(),
+                        },
+                        InboundRequest::WorkerHello {} | InboundRequest::RunStarted {} => {
+                            OutboundResp::Ok
+                        }
+                        InboundRequest::RunFinished {} => OutboundResp::RunFinished {
+                            oom_events: Vec::new(),
+                        },
+                        InboundRequest::RegisterSecret {} => OutboundResp::Error(ErrorFrame::new(
+                            ErrorCode::Internal,
+                            "simulated register secret failure",
+                        )),
+                        InboundRequest::Other => OutboundResp::Ok,
+                    };
+                    let payload =
+                        rmp_serde::to_vec_named(&OutboundFrame::Response { id: env.id, resp })
+                            .unwrap();
+                    let out_len = u32::try_from(payload.len()).unwrap();
+                    if stream.write_all(&out_len.to_be_bytes()).await.is_err()
+                        || stream.write_all(&payload).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let handler = Arc::new(TestClientHandler {
+        allowed_bind_id: 1,
+        local_target_port: 1,
+    });
+    let (mut worker, session) = spawn_worker_with_handler(&ws, &state, &rt_dir, handler).await;
+
+    // Case 1: Run with secrets MUST abort before spawning child and never echo secret value.
+    let marker = ws.join("must-not-exist");
+    let secret_val = "fail_closed_run_secret_987654";
+    let run_res = session
+        .start_run(RunStart {
+            run_id: 1,
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("touch '{}'; echo RAN", marker.display()),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            secrets: vec![("API_SECRET".into(), secret_val.into())],
+            git_credentials_enabled: false,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await;
+    let err_str = match run_res {
+        Err(err) => err.to_string(),
+        Ok(run) => match run.wait_with_output().await {
+            Err(err) => err.to_string(),
+            Ok(out) => panic!("expected Run to fail closed, got {out:?}"),
+        },
+    };
+    assert!(
+        !marker.exists(),
+        "child command must NOT execute when RegisterSecret fails"
+    );
+    assert!(
+        !err_str.contains(secret_val),
+        "error message must NEVER echo secret value: {err_str}"
+    );
+
+    // Case 2: 0x04 git-credential grant MUST fail closed without returning password to git.
+    let git_run = session
+        .start_run(RunStart {
+            run_id: 2,
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf 'protocol=https\\nhost=github.com\\npath=org/repo.git\\n\\n' | git credential fill"
+                    .into(),
+            ],
+            cwd: None,
+            env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
+            secrets: Vec::new(),
+            git_credentials_enabled: true,
+            stdin_closed: true,
+            pty: None,
+        })
+        .await
+        .unwrap();
+    let git_out = git_run.wait_with_output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&git_out.stdout);
+    let stderr = String::from_utf8_lossy(&git_out.stderr);
+    assert_ne!(
+        git_out.complete.exit_code, 0,
+        "git credential fill must fail when supervisor rejects RegisterSecret"
+    );
+    assert!(
+        !stdout.contains("ghs_ephemeral_minted_token_987654")
+            && !stderr.contains("ghs_ephemeral_minted_token_987654"),
+        "minted git token must NEVER be granted or echoed when RegisterSecret fails: stdout={stdout} stderr={stderr}"
+    );
+
+    let _ = session.close().await;
+    let _ = worker.wait().await;
+    fake_sup.abort();
+}
+
+#[tokio::test]
+async fn versioned_probe_expect_fingerprint_and_stop_supervisor_pid_only() {
+    let tmp = TempDir::new("ver-upgrade");
+    let rt_dir = tmp.path.join("rt");
+    let scan_root = tmp.path.join("root");
+    fs::create_dir_all(&scan_root).unwrap();
+
+    let mut sup = spawn_supervisor(&rt_dir, &scan_root, &["--background"], 60_000).await;
+    let sock = rt_dir.join("supervisor.sock");
+
+    // Spawn an unrelated sibling process that MUST survive `stop-supervisor`.
+    let mut sibling = Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn sibling process");
+
+    let fp_out = Command::new(offrigd_bin())
+        .arg("--fingerprint")
+        .output()
+        .await
+        .unwrap();
+    assert!(fp_out.status.success());
+    let self_fp = String::from_utf8(fp_out.stdout).unwrap().trim().to_string();
+
+    // `probe-supervisor --json` reports `ipc_version` and `fingerprint`.
+    let probe_json = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .args(["--match-self", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(probe_json.status.code(), Some(0));
+    let json_text = String::from_utf8(probe_json.stdout).unwrap();
+    assert!(json_text.contains("\"ipc_version\":2"), "json={json_text}");
+    assert!(
+        json_text.contains(&format!("\"fingerprint\":\"{self_fp}\"")),
+        "json={json_text}"
+    );
+
+    // `--expect-fingerprint` mismatch exits 3.
+    let mismatch = Command::new(offrigd_bin())
+        .args(["probe-supervisor", "--socket"])
+        .arg(&sock)
+        .args(["--expect-fingerprint", "99:deadbeef"])
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.code(), Some(3));
+
+    // `stop-supervisor --if-stale` is a no-op when supervisor matches self.
+    let noop_stop = Command::new(offrigd_bin())
+        .args(["stop-supervisor", "--socket"])
+        .arg(&sock)
+        .args(["--if-stale", "--timeout-secs", "5"])
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(noop_stop.code(), Some(0));
+    assert!(
+        sup.try_wait().unwrap().is_none(),
+        "matching supervisor must stay alive on stop-supervisor --if-stale"
+    );
+
+    // `stop-supervisor` terminates ONLY the supervisor PID while sibling stays alive.
+    let real_stop = Command::new(offrigd_bin())
+        .args(["stop-supervisor", "--socket"])
+        .arg(&sock)
+        .args(["--timeout-secs", "5"])
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(real_stop.code(), Some(0));
+
+    let sup_status = tokio::time::timeout(Duration::from_secs(3), sup.wait())
+        .await
+        .expect("supervisor should exit cleanly after stop-supervisor")
+        .unwrap();
+    assert!(sup_status.success());
+    assert!(
+        sibling.try_wait().unwrap().is_none(),
+        "sibling process must NOT be terminated by stop-supervisor"
+    );
+    assert!(
+        !rt_dir.join("supervisor.token").exists(),
+        "supervisor.token must be removed on clean shutdown"
+    );
+
+    let _ = sibling.kill().await;
+    let _ = sibling.wait().await;
 }

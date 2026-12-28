@@ -32,8 +32,8 @@ use crate::git_credential::{
 };
 use crate::secret_scan::{SecretRegistry, SecretScanOptions, run_secret_scan};
 use crate::supervisor_ipc::{
-    SupervisorClient, SupervisorPush, SupervisorRequest, SupervisorResponse,
-    discover_supervisor_socket, read_ipc_frame, resolve_runtime_dir,
+    ENV_SUPERVISOR_TOKEN, SupervisorClient, SupervisorPush, SupervisorRequest, SupervisorResponse,
+    discover_supervisor_socket, read_ipc_frame, read_supervisor_token, resolve_runtime_dir,
     resolve_writable_worker_sock_dir, write_ipc_frame,
 };
 use crate::sync::{SyncManager, resolve_state_dir};
@@ -140,7 +140,7 @@ impl ProcessWorkerHandler {
         runtime_dir: Option<PathBuf>,
         scan_root: Option<PathBuf>,
         limits: ProtocolLimits,
-    ) -> Self {
+    ) -> Result<Self, ProtocolError> {
         let explicit_workspace = workspace.is_some();
         let workspace_root = workspace.unwrap_or_else(|| {
             let default_ws = PathBuf::from("/workspace");
@@ -155,7 +155,16 @@ impl ProcessWorkerHandler {
         let supervisor = if let Some(sock) =
             discover_supervisor_socket(runtime_dir.as_deref(), state_dir.as_deref())
         {
-            SupervisorClient::connect(&sock).await.ok()
+            let auth_token = read_supervisor_token(&sock);
+            let client = SupervisorClient::connect(&sock, auth_token)
+                .await
+                .map_err(|err| {
+                    ProtocolError::Transport(format!(
+                        "failed connecting to supervisor `{}`: {err}",
+                        sock.display()
+                    ))
+                })?;
+            Some(client)
         } else {
             None
         };
@@ -228,7 +237,7 @@ impl ProcessWorkerHandler {
             .abort_handle()
         });
 
-        Self {
+        Ok(Self {
             started_marker_ns,
             explicit_workspace,
             sync: Arc::new(SyncManager::new(workspace_root, resolved_state_dir)),
@@ -248,7 +257,7 @@ impl ProcessWorkerHandler {
             hold_cap_expired_minutes,
             hold_cap_notify,
             push_listener_task: Mutex::new(push_listener_task),
-        }
+        })
     }
 
     fn ensure_git_cred_server(&self) -> Result<PathBuf, ErrorFrame> {
@@ -382,18 +391,37 @@ async fn handle_local_git_cred_conn(
     };
 
     // Synchronously register any minted token (>= 8 bytes) in supervisor RAM *before*
-    // returning it to `git`, so a subsequent pre-snapshot SecretScan always sees it.
+    // returning it to `git`, failing closed if supervisor registration fails.
     if let GitCredentialResponse::Found { ref password, .. } = resp
         && password.len() >= crate::secret_scan::MIN_SECRET_PATTERN_LEN
     {
         let secret_name = format!("git:{host_key}");
         if let Some(sup) = &supervisor {
-            let _ = sup
+            let reg_res = sup
                 .call(SupervisorRequest::RegisterSecret {
                     name: secret_name,
                     value: password.clone(),
                 })
                 .await;
+            let err_msg = match reg_res {
+                Ok(SupervisorResponse::Ok) => None,
+                Ok(SupervisorResponse::Error(err)) => Some(format!(
+                    "failed registering git credential for `{host_key}` with supervisor: {}",
+                    err.message
+                )),
+                Ok(_) => Some(format!(
+                    "unexpected supervisor response while registering git credential for `{host_key}`"
+                )),
+                Err(msg) => Some(format!(
+                    "failed registering git credential for `{host_key}` with supervisor: {msg}"
+                )),
+            };
+            if let Some(message) = err_msg {
+                let _ =
+                    write_ipc_frame(&mut stream, &GitCredentialResponse::Error { message }).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
         } else if let Ok(mut reg) = local_secrets.lock() {
             reg.register(secret_name, password.clone());
         }
@@ -922,10 +950,13 @@ pub(crate) async fn run_stdio_worker(
     runtime_dir: Option<PathBuf>,
     scan_root: Option<PathBuf>,
 ) -> Result<(), ProtocolError> {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+
     let limits = ProtocolLimits::from_env()?;
     let handler = Arc::new(
         ProcessWorkerHandler::new(workspace, state_dir, runtime_dir, scan_root, limits.clone())
-            .await,
+            .await?,
     );
     let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     WorkerServer::serve(stdio, handler, limits).await
@@ -1115,6 +1146,45 @@ fn spawn_oom_pump(
     }))
 }
 
+async fn register_secrets_with_supervisor(
+    sup: &SupervisorClient,
+    secrets: &[(String, String)],
+) -> Result<(), ErrorFrame> {
+    for (name, value) in secrets {
+        match sup
+            .call(SupervisorRequest::RegisterSecret {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .await
+        {
+            Ok(SupervisorResponse::Ok) => {}
+            Ok(SupervisorResponse::Error(err)) => {
+                return Err(ErrorFrame::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "failed registering secret `{name}` with supervisor: {}",
+                        err.message
+                    ),
+                ));
+            }
+            Ok(_) => {
+                return Err(ErrorFrame::new(
+                    ErrorCode::Internal,
+                    format!("unexpected supervisor response while registering secret `{name}`"),
+                ));
+            }
+            Err(msg) => {
+                return Err(ErrorFrame::new(
+                    ErrorCode::Internal,
+                    format!("failed registering secret `{name}` with supervisor: {msg}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn notify_supervisor_run_started(
     supervisor: &Option<Arc<SupervisorClient>>,
     run_id: u64,
@@ -1193,17 +1263,15 @@ async fn execute_pipe_run(
     for (k, v) in &git_env {
         cmd.env(k, v);
     }
+    cmd.env_remove(ENV_SUPERVISOR_TOKEN);
 
-    // Register secrets with supervisor BEFORE spawning child so even fast crashes/writes are covered.
-    if let Some(sup) = &supervisor {
-        for (k, v) in &req.secrets {
-            let _ = sup
-                .call(SupervisorRequest::RegisterSecret {
-                    name: k.clone(),
-                    value: v.clone(),
-                })
-                .await;
-        }
+    // Register secrets with supervisor BEFORE spawning child (fail closed so an unregistered
+    // secret can never be written to disk unseen by pre-snapshot SecretScan).
+    if let Some(sup) = &supervisor
+        && let Err(err) = register_secrets_with_supervisor(sup, &req.secrets).await
+    {
+        let _ = responder.fail(err).await;
+        return;
     }
 
     let telemetry = RunTelemetrySampler::start();
@@ -1492,16 +1560,13 @@ async fn execute_pty_run(
     for (k, v) in &git_env {
         cmd = cmd.env(k, v);
     }
+    cmd = cmd.env_remove(ENV_SUPERVISOR_TOKEN);
 
-    if let Some(sup) = &supervisor {
-        for (k, v) in &req.secrets {
-            let _ = sup
-                .call(SupervisorRequest::RegisterSecret {
-                    name: k.clone(),
-                    value: v.clone(),
-                })
-                .await;
-        }
+    if let Some(sup) = &supervisor
+        && let Err(err) = register_secrets_with_supervisor(sup, &req.secrets).await
+    {
+        let _ = responder.fail(err).await;
+        return;
     }
 
     let telemetry = RunTelemetrySampler::start();

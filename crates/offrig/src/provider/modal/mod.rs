@@ -44,8 +44,8 @@ use crate::provider::modal::client::{
     BuildImageReq, ModalControlClient, TcrClient, TcrStdinMode, WorkerDuplexOutcome, rand_hex,
 };
 use crate::provider::modal::image::{
-    ModalBaseBuildPlan, build_modal_base_plan, derived_modal_image,
-    render_modal_privilege_drop_snippet, validate_modal_base_spec, validate_modal_docker_mode,
+    ModalBaseBuildPlan, build_modal_base_plan, derived_modal_image, validate_modal_base_spec,
+    validate_modal_docker_mode,
 };
 use crate::provider::modal::proto::*;
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
@@ -1407,10 +1407,17 @@ impl ModalProvider {
         } else {
             ""
         };
-        let drop_exec = render_modal_privilege_drop_snippet(
-            "/usr/local/lib/offrig/offrigd worker",
-            "'/usr/local/lib/offrig/offrigd worker'",
-            true,
+        let drop_exec = format!(
+            "if [ \"$(id -u)\" -eq 0 ] && [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+               IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+               if [ -n \"${{_uid:-}}\" ] && [ \"$_uid\" != \"0\" ]; then \
+                 HOME=\"${{_uhome:-$HOME}}\" exec /usr/local/lib/offrig/offrigd worker --drop-user \"$_uid:${{_gid:-0}}\"; \
+               else \
+                 exec /usr/local/lib/offrig/offrigd worker; \
+               fi; \
+             else \
+               exec /usr/local/lib/offrig/offrigd worker; \
+             fi"
         );
         let script = format!(
             "if [ ! -x /usr/local/lib/offrig/offrigd ] || \

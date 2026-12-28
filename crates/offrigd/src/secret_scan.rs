@@ -31,8 +31,6 @@ const SKIP_PREFIXES: &[&str] = &[
     "var/cache/offrig/mise-cache",
 ];
 
-const SKIP_DIR_NAMES: &[&str] = &[".pnpm-store", ".pnpm", ".bun"];
-
 const SYSTEM_LARGE_FILE_PREFIXES: &[&str] = &["usr/", "lib/", "lib64/", "bin/", "sbin/"];
 
 /// RAM-only registry of injected secrets and minted git tokens held inside `offrigd supervisor`.
@@ -182,11 +180,19 @@ pub(crate) fn run_secret_scan(
 
     let total_secret_names = distinct_names.len();
     let deadline = Instant::now() + options.timeout;
-    let runtime_rel = options
-        .runtime_dir
-        .as_deref()
-        .and_then(|rt| rt.strip_prefix(&options.root).ok())
-        .map(normalize_rel_path);
+    let runtime_rel = options.runtime_dir.as_deref().and_then(|rt| {
+        rt.strip_prefix(&options.root)
+            .ok()
+            .map(normalize_rel_path)
+            .or_else(|| {
+                let canon_root = fs::canonicalize(&options.root).ok()?;
+                let canon_rt = fs::canonicalize(rt).ok()?;
+                canon_rt
+                    .strip_prefix(&canon_root)
+                    .ok()
+                    .map(normalize_rel_path)
+            })
+    });
 
     let mut matches: BTreeSet<SecretMatch> = BTreeSet::new();
     let mut files_scanned = 0u64;
@@ -216,11 +222,7 @@ pub(crate) fn run_secret_scan(
             } else {
                 format!("{rel_dir}/{name_str}")
             };
-            if should_skip_path(
-                &rel_path,
-                &file_name.to_string_lossy(),
-                runtime_rel.as_deref(),
-            ) {
+            if should_skip_path(&rel_path, runtime_rel.as_deref()) {
                 continue;
             }
             let full_path = entry.path();
@@ -378,13 +380,7 @@ fn normalize_rel_path(path: &Path) -> String {
         .to_string()
 }
 
-fn should_skip_path(rel_path: &str, base_name: &str, runtime_rel: Option<&str>) -> bool {
-    if SKIP_DIR_NAMES.contains(&base_name) {
-        return true;
-    }
-    if rel_path.starts_with("tmp/offrig-run-") {
-        return true;
-    }
+fn should_skip_path(rel_path: &str, runtime_rel: Option<&str>) -> bool {
     if let Some(rt) = runtime_rel
         && !rt.is_empty()
         && (rel_path == rt || rel_path.starts_with(&format!("{rt}/")))
@@ -606,8 +602,8 @@ ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
         boundary_bytes.extend_from_slice(&[0u8, 0xff, 0xfe]); // binary bytes
         fs::write(&boundary_file, &boundary_bytes).unwrap();
 
-        // Skipped cache directory containing the secret must NOT trigger.
-        let cached = tmp.root.join("workspace/.pnpm-store/secret.txt");
+        // Skipped canonical cache directory containing the secret must NOT trigger.
+        let cached = tmp.root.join("var/cache/offrig/pnpm-store/secret.txt");
         fs::create_dir_all(cached.parent().unwrap()).unwrap();
         fs::write(&cached, secret).unwrap();
 
@@ -616,6 +612,7 @@ ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
 
         // Large file exceeding cap increments files_skipped_large.
         let big = tmp.root.join("workspace/big.bin");
+        fs::create_dir_all(big.parent().unwrap()).unwrap();
         fs::write(&big, vec![b'a'; 2048]).unwrap();
 
         let mut secrets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -745,5 +742,55 @@ ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
         let older_resp = run_secret_scan(&effective, &older_opts).unwrap();
         assert_eq!(older_resp.files_scanned, 0);
         assert!(older_resp.matches.is_empty());
+    }
+
+    #[test]
+    fn scans_workspace_dotdirs_and_non_runtime_tmp_dirs_while_skipping_canonical_cache_and_runtime_dir()
+     {
+        let tmp = ScanTempDir::new("exact-skips");
+        let secret = "offrig_exact_skip_boundary_secret_1234";
+        let runtime_dir = tmp.root.join("tmp/offrig-run-1000");
+
+        let must_detect = [
+            "workspace/.pnpm-store/a",
+            "workspace/.pnpm/a",
+            "workspace/.bun/a",
+            "workspace/tmp/offrig-run-1000/a",
+            "tmp/offrig-run-other/a",
+        ];
+        for rel in must_detect {
+            let p = tmp.root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, secret).unwrap();
+        }
+
+        let must_skip = [
+            tmp.root.join("var/cache/offrig/pnpm-store/a"),
+            runtime_dir.join("a"),
+        ];
+        for p in must_skip {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, secret).unwrap();
+        }
+
+        let mut secrets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        secrets
+            .entry("API_KEY".to_string())
+            .or_default()
+            .insert(secret.to_string());
+
+        let opts = SecretScanOptions {
+            root: tmp.root.clone(),
+            runtime_dir: Some(runtime_dir),
+            started_ctime: None,
+            full_scan: true,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            timeout: Duration::from_secs(10),
+        };
+        let resp = run_secret_scan(&secrets, &opts).unwrap();
+        let found_paths: BTreeSet<String> = resp.matches.into_iter().map(|m| m.path).collect();
+        let expected_paths: BTreeSet<String> =
+            must_detect.iter().map(|rel| format!("/{rel}")).collect();
+        assert_eq!(found_paths, expected_paths);
     }
 }

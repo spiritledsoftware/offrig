@@ -3595,7 +3595,7 @@ fn build_instavm_bootstrap_cmd(expected_fingerprint: &str, require_dind: bool) -
     let worker_snippet = resolve_worker_bin_snippet();
     let dind_probe = if require_dind {
         format!(
-            "if \"$WORKER_BIN\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind >/dev/null 2>&1; then \
+            "if \"$WORKER_BIN\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --match-self >/dev/null 2>&1; then \
                need_sup=0; need_docker=0; \
              else \
                need_sup=1; need_docker=1; \
@@ -3604,7 +3604,7 @@ fn build_instavm_bootstrap_cmd(expected_fingerprint: &str, require_dind: bool) -
     } else {
         format!(
             "need_docker=0; \
-             if \"$WORKER_BIN\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
+             if \"$WORKER_BIN\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --match-self >/dev/null 2>&1; then \
                need_sup=0; \
              else \
                need_sup=1; \
@@ -3666,16 +3666,17 @@ fn build_instavm_ensure_supervisor_cmd(
     let inner = format!(
         "mkdir -p /run/offrig; \
          start_sup() {{ \
-           if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET}{probe_flags} >/dev/null 2>&1; then \
+           if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET}{probe_flags} --match-self >/dev/null 2>&1; then \
              return 0; \
            fi; \
+           \"$2\" stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true; \
            {dind_prep}\
            if command -v setsid >/dev/null 2>&1; then \
              setsid \"$2\" supervisor --background --idle-minutes 0 --hold-cap-minutes {hold_cap_minutes}{sup_flags} --socket-user \"$1\" </dev/null >/run/offrig/supervisor.log 2>&1 9>&- & \
            else \
              nohup \"$2\" supervisor --background --idle-minutes 0 --hold-cap-minutes {hold_cap_minutes}{sup_flags} --socket-user \"$1\" </dev/null >/run/offrig/supervisor.log 2>&1 9>&- & \
            fi; \
-           \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET}{probe_flags} --timeout-secs {wait_timeout}; \
+           \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET}{probe_flags} --match-self --timeout-secs {wait_timeout}; \
          }}; \
          if command -v flock >/dev/null 2>&1; then \
            exec 9>/run/offrig/supervisor-start.lock; flock -x 9; start_sup \"$1\" \"$2\"; \
@@ -3701,23 +3702,13 @@ fn render_instavm_exec_worker_with_runtime_user() -> String {
     format!(
         "if [ \"$(id -u)\" -eq 0 ] && [ -r {WORKER_RUNTIME_USER_PATH} ]; then \
            IFS=: read -r _uid _gid _uname _uhome < {WORKER_RUNTIME_USER_PATH}; \
-           if [ -n \"$_uid\" ] && [ \"$_uid\" != \"0\" ]; then \
-             if command -v setpriv >/dev/null 2>&1; then \
-               if [ -n \"$_uname\" ]; then \
-                 HOME=\"${{_uhome:-$HOME}}\" exec setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --init-groups \"$WORKER_BIN\" worker; \
-               else \
-                 HOME=\"${{_uhome:-$HOME}}\" exec setpriv --reuid=\"$_uid\" --regid=\"$_gid\" --clear-groups \"$WORKER_BIN\" worker; \
-               fi; \
-             elif command -v chroot >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" exec chroot --userspec=\"$_uid:$_gid\" / \"$WORKER_BIN\" worker; \
-             elif [ -n \"$_uname\" ] && command -v runuser >/dev/null 2>&1; then \
-               HOME=\"${{_uhome:-$HOME}}\" exec runuser -u \"$_uname\" -- \"$WORKER_BIN\" worker; \
-             else \
-               echo 'offrig: cannot drop privileges to non-root runtime user (missing setpriv/chroot/runuser)' >&2; exit 1; \
-             fi; \
+           if [ -n \"${{_uid:-}}\" ] && [ \"$_uid\" != \"0\" ]; then \
+             HOME=\"${{_uhome:-$HOME}}\" exec \"$WORKER_BIN\" worker --drop-user \"$_uid:${{_gid:-0}}\"; \
            else \
              exec \"$WORKER_BIN\" worker; \
            fi; \
+         elif [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
+           exec sudo -n \"$WORKER_BIN\" worker --drop-user \"$(id -u):$(id -g)\"; \
          else \
            exec \"$WORKER_BIN\" worker; \
          fi"

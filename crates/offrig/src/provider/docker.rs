@@ -1910,17 +1910,42 @@ impl Provider for DockerProvider {
         // declared non-root `runtime_user` so user Runs never execute as UID 0 (ADR-0012).
         // Propagate inspect errors so transient failures never silently fail open to root.
         let (docker_mode, runtime_user) = self.inspect_container_docker_meta(&id.0).await?;
-        let worker_user = if docker_mode != DockerMode::Off {
-            runtime_user
+        let (worker_user, worker_cmd) = if docker_mode != DockerMode::Off {
+            match runtime_user.as_deref().map(str::trim) {
+                Some(ru)
+                    if !ru.is_empty()
+                        && ru != "0"
+                        && !ru.starts_with("0:")
+                        && ru != "root"
+                        && !ru.starts_with("root:") =>
+                {
+                    (
+                        Some("0".to_string()),
+                        vec![
+                            WORKER_REMOTE_PATH.to_string(),
+                            "worker".to_string(),
+                            "--drop-user".to_string(),
+                            ru.to_string(),
+                        ],
+                    )
+                }
+                _ => (
+                    runtime_user,
+                    vec![WORKER_REMOTE_PATH.to_string(), "worker".to_string()],
+                ),
+            }
         } else {
-            None
+            (
+                None,
+                vec![WORKER_REMOTE_PATH.to_string(), "worker".to_string()],
+            )
         };
 
         let exec = control
             .create_exec(
                 &id.0,
                 CreateExecOptions {
-                    cmd: Some(vec![WORKER_REMOTE_PATH.to_string(), "worker".to_string()]),
+                    cmd: Some(worker_cmd),
                     user: worker_user,
                     working_dir: Some("/workspace".to_string()),
                     attach_stdin: Some(true),

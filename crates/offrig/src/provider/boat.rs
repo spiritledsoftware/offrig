@@ -3674,19 +3674,21 @@ fn build_boat_ensure_supervisor_and_docker_cmd(
         format!(
             "mkdir -p /run/offrig /var/log; \
              start_sup_only() {{ \
-               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
+               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --match-self >/dev/null 2>&1; then \
                  return 0; \
                fi; \
+               \"$2\" stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true; \
                nohup \"$2\" supervisor --background --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
-               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --timeout-secs {ssh_timeout_secs}; \
+               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --match-self --timeout-secs {ssh_timeout_secs}; \
              }}; \
              start_sup_dind() {{ \
-               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind >/dev/null 2>&1; then \
+               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --match-self >/dev/null 2>&1; then \
                  return 0; \
                fi; \
+               \"$2\" stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true; \
                rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
                nohup \"$2\" supervisor --background --dind --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
-               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --timeout-secs {dind_timeout_secs}; \
+               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --match-self --timeout-secs {dind_timeout_secs}; \
              }}; \
              run_boot() {{ \
                MANAGED=0; \
@@ -3731,11 +3733,12 @@ fn build_boat_ensure_supervisor_and_docker_cmd(
         format!(
             "mkdir -p /run/offrig /var/log; \
              start_sup_only() {{ \
-               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
+               if \"$2\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --match-self >/dev/null 2>&1; then \
                  return 0; \
                fi; \
+               \"$2\" stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true; \
                nohup \"$2\" supervisor --background --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
-               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --timeout-secs {ssh_timeout_secs}; \
+               \"$2\" wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} --match-self --timeout-secs {ssh_timeout_secs}; \
              }}; \
              if command -v flock >/dev/null 2>&1; then \
                exec 9>/run/offrig/supervisor-start.lock; flock -x 9; start_sup_only \"$1\" \"$2\"; \
@@ -3758,19 +3761,35 @@ fn build_boat_ensure_supervisor_and_docker_cmd(
     format!("sh -eu -c {}", shell_single_quote(&outer))
 }
 
+fn render_boat_exec_worker_snippet() -> String {
+    let inner = format!(
+        "[ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; exec \"$1\" worker --drop-user \"$2\""
+    );
+    let inner_q = shell_single_quote(&inner);
+    format!(
+        "printf '{STREAM_GO_SENTINEL}\\n'; \
+         if [ \"$(id -u)\" -eq 0 ]; then \
+           if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
+           exec \"$WORKER_BIN\" worker; \
+         elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
+           exec sudo -n sh -c {inner_q} _ \"$WORKER_BIN\" \"$(id -u):$(id -g)\"; \
+         else \
+           if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
+           exec \"$WORKER_BIN\" worker; \
+         fi"
+    )
+}
+
 fn build_boat_exec_worker_cmd() -> String {
     let worker_snippet = resolve_worker_bin_snippet();
-    let body = format!(
-        "{worker_snippet}; \
-         [ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; \
-         printf '{STREAM_GO_SENTINEL}\\n'; \
-         exec \"$WORKER_BIN\" worker"
-    );
+    let exec_worker = render_boat_exec_worker_snippet();
+    let body = format!("{worker_snippet}; {exec_worker}");
     format!("sh -eu -c {}", shell_single_quote(&body))
 }
 
 fn build_boat_bootstrap_cmd(expected_fingerprint: &str, require_docker: bool) -> String {
     let worker_snippet = resolve_worker_bin_snippet();
+    let exec_worker = render_boat_exec_worker_snippet();
     let docker_check = if require_docker {
         "if docker info >/dev/null 2>&1; then need_docker=0; else need_docker=1; fi;"
     } else {
@@ -3783,16 +3802,14 @@ fn build_boat_bootstrap_cmd(expected_fingerprint: &str, require_docker: bool) ->
          else \
            need_upload=1; \
          fi; \
-         if [ \"$need_upload\" = 0 ] && \"$WORKER_BIN\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1; then \
+         if [ \"$need_upload\" = 0 ] && \"$WORKER_BIN\" probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --match-self >/dev/null 2>&1; then \
            need_sup=0; \
          else \
            need_sup=1; \
          fi; \
          {docker_check} \
          if [ \"$need_upload\" = 0 ] && [ \"$need_sup\" = 0 ] && [ \"$need_docker\" = 0 ]; then \
-           [ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; \
-           printf '{STREAM_GO_SENTINEL}\\n'; \
-           exec \"$WORKER_BIN\" worker; \
+           {exec_worker}; \
          else \
            printf '{NEED_SETUP_PREFIX}%s:%s:%s\\n' \"$need_upload\" \"$need_sup\" \"$need_docker\"; \
          fi"

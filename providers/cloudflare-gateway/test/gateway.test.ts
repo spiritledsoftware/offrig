@@ -3101,4 +3101,100 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     });
     expect((await expEntry.doObj.getDoState())?.phase).toBe("startup_grace");
   });
+
+  it("uses versioned supervisor upgrades (--match-self, stop-supervisor --if-stale) and root --drop-user worker launch", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-ver-hardening");
+
+    const startRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ver-hardening/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(startRes.status).toBe(200);
+
+    const supRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ver-hardening/supervisor", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ docker_mode: "off" }),
+      }),
+      h.env,
+    );
+    expect(supRes.status).toBe(200);
+    const startSupCall = entry.container.execCalls.find(
+      (c) => c.cmd[0] === "/bin/sh" && c.cmd[2]?.includes("supervisor --background"),
+    );
+    expect(startSupCall?.options?.user).toBe("root");
+    expect(startSupCall?.cmd[2]).toContain(
+      "stop-supervisor --socket /run/offrig/supervisor.sock --if-stale --timeout-secs 10 || true",
+    );
+    expect(startSupCall?.cmd[2]).toContain(
+      "wait-ready --socket /run/offrig/supervisor.sock --match-self --timeout-secs 30",
+    );
+
+    let resolveExit!: (code: number) => void;
+    const exitPromise = new Promise<number>((r) => {
+      resolveExit = r;
+    });
+    const streamCalls: Array<{ cmd: string[]; user?: string }> = [];
+    entry.container.setExecHandler(async (cmd, options) => {
+      streamCalls.push({ cmd, user: options?.user });
+      if (cmd[0] === "/bin/sh" && cmd[2]?.includes("probe-supervisor")) {
+        return { exitCode: 0, stdout: "1:deadbeef\n1\n" };
+      }
+      if (cmd[0] === "/bin/sh" && cmd[2]?.includes("OFFRIG_EXEC_MARKER=")) {
+        resolveExit(0);
+        return { exitCode: 0, stdout: "" };
+      }
+      if (cmd[1] === "worker") {
+        return {
+          exitCode: 0,
+          process: {
+            stdin: new WritableStream<Uint8Array>({ write() {} }),
+            stdout: new ReadableStream<Uint8Array>({ start() {} }),
+            stderr: new ReadableStream<Uint8Array>({ start() {} }),
+            exitCode: exitPromise,
+          },
+        };
+      }
+      return { exitCode: 0 };
+    });
+
+    const streamRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ver-hardening/stream", {
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "x-offrig-worker-fingerprint": "1:deadbeef",
+          "x-offrig-docker-mode": "off",
+        },
+      }),
+      h.env,
+    );
+    expect(streamRes.status).toBe(101);
+
+    const probeCall = streamCalls.find(
+      (c) => c.cmd[0] === "/bin/sh" && c.cmd[2]?.includes("probe-supervisor"),
+    );
+    expect(probeCall?.cmd[2]).toContain("--match-self");
+
+    const workerCall = streamCalls.find((c) => c.cmd[1] === "worker");
+    expect(workerCall?.user).toBe("root");
+    expect(workerCall?.cmd).toContain("--drop-user");
+    expect(workerCall?.cmd).toContain("1000:1000");
+
+    // Closing the WebSocket triggers marker cleanup as root (readable with PR_SET_DUMPABLE=0).
+    const serverWs = h.wsPairs.at(-1)!.server;
+    serverWs.close(1000, "done");
+    await exitPromise;
+    const killCall = streamCalls.find(
+      (c) => c.cmd[0] === "/bin/sh" && c.cmd[2]?.includes("OFFRIG_EXEC_MARKER="),
+    );
+    expect(killCall?.user).toBe("root");
+  });
 });
