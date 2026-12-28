@@ -10,8 +10,9 @@ mod worker;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use offrig_protocol::PROTOCOL_VERSION;
 
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
             let mut state_dir: Option<PathBuf> = None;
             let mut runtime_dir: Option<PathBuf> = None;
             let mut scan_root: Option<PathBuf> = None;
+            let mut drop_user: Option<String> = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--workspace" => match args.next() {
@@ -54,11 +56,29 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     },
+                    "--drop-user" => match args.next() {
+                        Some(spec) => drop_user = Some(spec),
+                        None => {
+                            eprintln!("offrigd worker: missing value for `--drop-user`");
+                            return ExitCode::from(2);
+                        }
+                    },
                     other => {
                         eprintln!("offrigd worker: unexpected argument `{other}`");
                         return ExitCode::from(2);
                     }
                 }
+            }
+            if let Some(spec) = drop_user
+                && let Err(code) = drop_worker_privileges_and_reexec(
+                    &spec,
+                    workspace.as_deref(),
+                    state_dir.as_deref(),
+                    runtime_dir.as_deref(),
+                    scan_root.as_deref(),
+                )
+            {
+                return code;
             }
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -91,11 +111,23 @@ fn main() -> ExitCode {
             }
         },
         Some("probe-supervisor") => match parse_probe_supervisor_args(&mut args) {
-            Ok(p) => {
-                supervisor::run_probe_supervisor(&p.socket, p.require_dind, p.json, p.timeout_secs)
-            }
+            Ok(p) => supervisor::run_probe_supervisor(
+                &p.socket,
+                p.require_dind,
+                p.match_self,
+                p.expect_fingerprint.as_deref(),
+                p.json,
+                p.timeout_secs,
+            ),
             Err(msg) => {
                 eprintln!("offrigd probe-supervisor: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some("stop-supervisor") => match parse_stop_supervisor_args(&mut args) {
+            Ok(s) => supervisor::run_stop_supervisor(&s.socket, s.if_stale, s.timeout_secs),
+            Err(msg) => {
+                eprintln!("offrigd stop-supervisor: {msg}");
                 ExitCode::from(2)
             }
         },
@@ -114,6 +146,7 @@ fn main() -> ExitCode {
                 w.failed.as_deref(),
                 w.socket.as_deref(),
                 w.require_dind,
+                w.match_self,
                 w.timeout_secs,
             ),
             Err(msg) => {
@@ -165,19 +198,20 @@ fn main() -> ExitCode {
             println!();
             println!("Usage:");
             println!(
-                "  offrigd worker [--workspace <dir>] [--state-dir <dir>] [--runtime-dir <dir>]"
+                "  offrigd worker [--workspace <dir>] [--state-dir <dir>] [--runtime-dir <dir>] [--drop-user <spec>]"
             );
             println!(
                 "  offrigd supervisor [--background] [--dind | --host-docker --upstream-socket <path>] [--runtime-dir <dir>] [--idle-minutes <n>] [--hold-cap-minutes <n>] [--socket-user <spec>]"
             );
             println!(
-                "  offrigd probe-supervisor --socket <path> [--require-dind] [--json] [--timeout-secs <n>]"
+                "  offrigd probe-supervisor --socket <path> [--require-dind] [--match-self] [--expect-fingerprint <fp>] [--json] [--timeout-secs <n>]"
             );
+            println!("  offrigd stop-supervisor --socket <path> [--if-stale] [--timeout-secs <n>]");
             println!(
                 "  offrigd secret-scan --socket <path> [--force-full] [--timeout-secs <n>] [--json]"
             );
             println!(
-                "  offrigd wait-ready [--socket <path> [--require-dind]] [--ready <path> --failed <path>] [--timeout-secs <n>]"
+                "  offrigd wait-ready [--socket <path> [--require-dind] [--match-self]] [--ready <path> --failed <path>] [--timeout-secs <n>]"
             );
             println!("  offrigd git-credential <get|store|erase>");
             println!("  offrigd --protocol-version");
@@ -332,6 +366,8 @@ fn parse_supervisor_args(
 struct ProbeSupervisorArgs {
     socket: PathBuf,
     require_dind: bool,
+    match_self: bool,
+    expect_fingerprint: Option<String>,
     json: bool,
     timeout_secs: u64,
 }
@@ -341,6 +377,8 @@ fn parse_probe_supervisor_args(
 ) -> Result<ProbeSupervisorArgs, String> {
     let mut socket: Option<PathBuf> = None;
     let mut require_dind = false;
+    let mut match_self = false;
+    let mut expect_fingerprint: Option<String> = None;
     let mut json = false;
     let mut timeout_secs: u64 = 2;
     while let Some(arg) = args.next() {
@@ -352,6 +390,13 @@ fn parse_probe_supervisor_args(
                 socket = Some(PathBuf::from(val));
             }
             "--require-dind" => require_dind = true,
+            "--match-self" => match_self = true,
+            "--expect-fingerprint" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--expect-fingerprint`".to_string())?;
+                expect_fingerprint = Some(val);
+            }
             "--json" => json = true,
             "--timeout-secs" => {
                 let val = args
@@ -370,7 +415,51 @@ fn parse_probe_supervisor_args(
     Ok(ProbeSupervisorArgs {
         socket,
         require_dind,
+        match_self,
+        expect_fingerprint,
         json,
+        timeout_secs,
+    })
+}
+
+struct StopSupervisorArgs {
+    socket: PathBuf,
+    if_stale: bool,
+    timeout_secs: u64,
+}
+
+fn parse_stop_supervisor_args(
+    args: &mut impl Iterator<Item = String>,
+) -> Result<StopSupervisorArgs, String> {
+    let mut socket: Option<PathBuf> = None;
+    let mut if_stale = false;
+    let mut timeout_secs: u64 = 10;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--socket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--socket`".to_string())?;
+                socket = Some(PathBuf::from(val));
+            }
+            "--if-stale" => if_stale = true,
+            "--timeout-secs" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
+                timeout_secs = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid `--timeout-secs` value `{val}`"))?;
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+    let socket = socket.ok_or_else(|| "missing required `--socket <path>`".to_string())?;
+    Ok(StopSupervisorArgs {
+        socket,
+        if_stale,
         timeout_secs,
     })
 }
@@ -426,6 +515,7 @@ struct WaitReadyArgs {
     failed: Option<PathBuf>,
     socket: Option<PathBuf>,
     require_dind: bool,
+    match_self: bool,
     timeout_secs: u64,
 }
 
@@ -434,6 +524,7 @@ fn parse_wait_ready_args(args: &mut impl Iterator<Item = String>) -> Result<Wait
     let mut failed: Option<PathBuf> = None;
     let mut socket: Option<PathBuf> = None;
     let mut require_dind = false;
+    let mut match_self = false;
     let mut timeout_secs: u64 = 30;
 
     while let Some(arg) = args.next() {
@@ -457,6 +548,7 @@ fn parse_wait_ready_args(args: &mut impl Iterator<Item = String>) -> Result<Wait
                 socket = Some(PathBuf::from(val));
             }
             "--require-dind" => require_dind = true,
+            "--match-self" => match_self = true,
             "--timeout-secs" => {
                 let val = args
                     .next()
@@ -479,11 +571,112 @@ fn parse_wait_ready_args(args: &mut impl Iterator<Item = String>) -> Result<Wait
         failed,
         socket,
         require_dind,
+        match_self,
         timeout_secs,
     })
 }
 
-fn compute_self_fingerprint() -> Result<String, String> {
+fn drop_worker_privileges_and_reexec(
+    spec: &str,
+    workspace: Option<&Path>,
+    state_dir: Option<&Path>,
+    runtime_dir: Option<&Path>,
+    scan_root: Option<&Path>,
+) -> Result<(), ExitCode> {
+    let euid = rustix::process::geteuid().as_raw();
+    if euid != 0 {
+        eprintln!("offrigd worker: `--drop-user` requires root privileges (current euid={euid})");
+        return Err(ExitCode::from(2));
+    }
+
+    let resolved = match supervisor::resolve_drop_user(spec) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("offrigd worker: failed resolving `--drop-user`: {err}");
+            return Err(ExitCode::from(2));
+        }
+    };
+
+    if resolved.uid == 0 {
+        return Ok(());
+    }
+
+    let token_dirs: Vec<PathBuf> = if let Some(dir) = runtime_dir {
+        vec![dir.to_path_buf()]
+    } else {
+        vec![
+            PathBuf::from(supervisor_ipc::DEFAULT_ROOT_RUNTIME_DIR),
+            PathBuf::from(supervisor_ipc::DEFAULT_NONROOT_RUNTIME_DIR),
+            PathBuf::from("/tmp/offrig-run-0"),
+        ]
+    };
+    let token = token_dirs.into_iter().find_map(|dir| {
+        fs::read_to_string(dir.join(supervisor_ipc::SUPERVISOR_TOKEN_NAME))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    #[cfg(target_os = "linux")]
+    {
+        let gids: Vec<rustix::process::Gid> = resolved
+            .supp_gids
+            .iter()
+            .copied()
+            .map(rustix::process::Gid::from_raw)
+            .collect();
+        let _ = rustix::thread::set_thread_groups(&gids);
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("offrigd worker: failed to locate self for `--drop-user`: {err}");
+            return Err(ExitCode::from(1));
+        }
+    };
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("worker");
+    if let Some(dir) = workspace {
+        cmd.arg("--workspace").arg(dir);
+    }
+    if let Some(dir) = state_dir {
+        cmd.arg("--state-dir").arg(dir);
+    }
+    if let Some(dir) = runtime_dir {
+        cmd.arg("--runtime-dir").arg(dir);
+    }
+    if let Some(dir) = scan_root {
+        cmd.arg("--scan-root").arg(dir);
+    }
+    if let Some(tok) = token {
+        cmd.env(supervisor_ipc::ENV_SUPERVISOR_TOKEN, tok);
+    }
+    if let Some(ref home) = resolved.home
+        && !home.is_empty()
+    {
+        let current_home = std::env::var("HOME").ok();
+        if current_home
+            .as_deref()
+            .is_none_or(|h| h.is_empty() || h == "/root")
+        {
+            cmd.env("HOME", home);
+        }
+    }
+    cmd.gid(resolved.gid).uid(resolved.uid);
+
+    let err = cmd.exec();
+    eprintln!(
+        "offrigd worker: failed re-execing `{}` as {}:{}: {err}",
+        exe.display(),
+        resolved.uid,
+        resolved.gid
+    );
+    Err(ExitCode::from(1))
+}
+
+pub(crate) fn compute_self_fingerprint() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|err| format!("failed to locate self: {err}"))?;
     let mut file =
         File::open(&exe).map_err(|err| format!("failed to open `{}`: {err}", exe.display()))?;

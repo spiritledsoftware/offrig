@@ -2817,10 +2817,18 @@ impl E2bProvider {
         let fp_q = shell_single_quote(&sidecar.fingerprint);
         let direct_worker =
             format!("{WORKER_REMOTE_PATH} worker --runtime-dir {SUPERVISOR_RUNTIME_DIR}");
-        let su_worker = shell_single_quote(&format!(
-            "[ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; exec {direct_worker}"
-        ));
-        let drop_exec = render_runtime_user_drop_snippet(&direct_worker, &su_worker, true);
+        let drop_exec = format!(
+            "if [ \"$(id -u)\" -eq 0 ] && [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+               IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+               if [ -n \"${{_uid:-}}\" ] && [ \"$_uid\" != \"0\" ]; then \
+                 HOME=\"${{_uhome:-$HOME}}\" exec {direct_worker} --drop-user \"$_uid:${{_gid:-0}}\"; \
+               else \
+                 exec {direct_worker}; \
+               fi; \
+             else \
+               exec {direct_worker}; \
+             fi"
+        );
 
         let bootstrap_script = format!(
             "set -eu\n\
@@ -2828,7 +2836,7 @@ impl E2bProvider {
              NEED_BIN=0\n\
              if [ ! -x {WORKER_REMOTE_PATH} ] || [ \"$({WORKER_REMOTE_PATH} --fingerprint 2>/dev/null || true)\" != \"$WANT\" ]; then NEED_BIN=1; fi\n\
              NEED_SUP=0\n\
-             if [ \"$NEED_BIN\" -eq 1 ] || ! {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} {dind_flag} >/dev/null 2>&1; then NEED_SUP=1; fi\n\
+             if [ \"$NEED_BIN\" -eq 1 ] || ! {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} {dind_flag} --match-self >/dev/null 2>&1; then NEED_SUP=1; fi\n\
              if [ \"$NEED_BIN\" -eq 1 ] || [ \"$NEED_SUP\" -eq 1 ]; then\n\
                printf '{NEED_SETUP_PREFIX}%d:%d\\n' \"$NEED_BIN\" \"$NEED_SUP\"\n\
                exit 0\n\
@@ -3307,10 +3315,11 @@ impl E2bProvider {
                    [ -n \"${{_ruid:-}}\" ] && _uid=\"$_ruid\"\n\
                    [ -n \"${{_rgid:-}}\" ] && _gid=\"$_rgid\"\n\
                  fi\n\
-                 if ! {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} >/dev/null 2>&1; then\n\
+                 if ! {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} --match-self >/dev/null 2>&1; then\n\
+                   {WORKER_REMOTE_PATH} stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true\n\
                    nohup {WORKER_REMOTE_PATH} supervisor --background --idle-minutes 0 {dind_flag} --runtime-dir {SUPERVISOR_RUNTIME_DIR} --socket-user \"$_uid:$_gid\" </dev/null >{SUPERVISOR_LOG_PATH} 2>&1 9>&- &\n\
                  fi\n\
-                 {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} --timeout-secs {wait_secs}\n"
+                 {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} --match-self --timeout-secs {wait_secs}\n"
             );
             let (limit_name, env_var) = if is_dind {
                 ("e2b_dind_timeout", ENV_E2B_DIND_TIMEOUT_SECS)

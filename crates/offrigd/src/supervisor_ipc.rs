@@ -18,14 +18,32 @@ pub(crate) const DEFAULT_ROOT_RUNTIME_DIR: &str = "/run/offrig";
 pub(crate) const DEFAULT_NONROOT_RUNTIME_DIR: &str = "/var/lib/offrig/run";
 pub(crate) const SUPERVISOR_SOCK_NAME: &str = "supervisor.sock";
 pub(crate) const SUPERVISOR_LOCK_NAME: &str = "supervisor.lock";
+pub(crate) const SUPERVISOR_TOKEN_NAME: &str = "supervisor.token";
+pub(crate) const ENV_SUPERVISOR_TOKEN: &str = "OFFRIG_SUPERVISOR_TOKEN";
 pub(crate) const STARTED_MARKER_NAME: &str = "started";
+pub(crate) const SUPERVISOR_IPC_VERSION: u32 = 2;
 
 const MAX_SUPERVISOR_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SupervisorEnvelope {
     pub id: u64,
     pub req: SupervisorRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for SupervisorEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupervisorEnvelope")
+            .field("id", &self.id)
+            .field("req", &self.req)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -33,6 +51,8 @@ pub(crate) struct SupervisorEnvelope {
 pub(crate) enum SupervisorRequest {
     Ping {
         require_dind: bool,
+        #[serde(default)]
+        client_ipc_version: u32,
     },
     WorkerHello {
         worker_pid: u32,
@@ -61,9 +81,13 @@ pub(crate) enum SupervisorRequest {
 impl std::fmt::Debug for SupervisorRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Ping { require_dind } => f
+            Self::Ping {
+                require_dind,
+                client_ipc_version,
+            } => f
                 .debug_struct("Ping")
                 .field("require_dind", require_dind)
+                .field("client_ipc_version", client_ipc_version)
                 .finish(),
             Self::WorkerHello { worker_pid } => f
                 .debug_struct("WorkerHello")
@@ -133,6 +157,10 @@ pub(crate) enum SupervisorResponse {
         idle_minutes: u64,
         #[serde(default)]
         hold_cap_minutes: u64,
+        #[serde(default)]
+        ipc_version: u32,
+        #[serde(default)]
+        fingerprint: String,
     },
     Ok,
     RunFinished {
@@ -301,11 +329,36 @@ fn is_dir_writable_by_current_user(dir: &Path) -> bool {
     }
 }
 
+fn is_absent_or_stale_socket_err(err: &io::Error, ignore_eacces: bool) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ) {
+        return true;
+    }
+    if ignore_eacces && err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    match err.raw_os_error() {
+        Some(code)
+            if code == rustix::io::Errno::NOENT.raw_os_error()
+                || code == rustix::io::Errno::CONNREFUSED.raw_os_error()
+                || code == rustix::io::Errno::NOTSOCK.raw_os_error() =>
+        {
+            true
+        }
+        Some(code) if ignore_eacces && code == rustix::io::Errno::ACCESS.raw_os_error() => true,
+        _ => false,
+    }
+}
+
 /// Discover a live `supervisor.sock` from explicit overrides or canonical locations.
 ///
-/// Actively probes each candidate with a short synchronous `Ping`/`Pong` so a stale socket
-/// file (for example left in `/run/offrig/supervisor.sock` after a Snapshot fork) never
-/// shadows a live non-root supervisor socket (`ADR-0014`).
+/// Actively tests each candidate with `StdUnixStream::connect` so stale socket files
+/// (`ENOENT`/`ECONNREFUSED`/`ENOTSOCK`) or inaccessible root-only sockets (`EACCES`) are
+/// skipped, while ANY live listener (even if busy, timing out, or returning an IPC error)
+/// is returned as `Some(path)` so `ProcessWorkerHandler::new` fails closed rather than
+/// silently downgrading to `supervisor = None`.
 pub(crate) fn discover_supervisor_socket(
     explicit_runtime: Option<&Path>,
     explicit_state: Option<&Path>,
@@ -323,16 +376,19 @@ pub(crate) fn discover_supervisor_socket(
     candidates.push(PathBuf::from(format!("/tmp/offrig-run-{euid}")).join(SUPERVISOR_SOCK_NAME));
 
     candidates.into_iter().find(|p| {
-        p.exists()
-            && matches!(
-                probe_supervisor_sync(p, false, Duration::from_millis(250)),
-                Ok(SupervisorResponse::Pong { .. })
-            )
+        if !p.exists() {
+            return false;
+        }
+        match StdUnixStream::connect(p) {
+            Ok(_) => true,
+            Err(err) => !is_absent_or_stale_socket_err(&err, true),
+        }
     })
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum SyncIpcError {
+    Unreachable(String),
     Timeout(String),
     Other(String),
 }
@@ -340,8 +396,22 @@ pub(crate) enum SyncIpcError {
 impl SyncIpcError {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Timeout(m) | Self::Other(m) => m,
+            Self::Unreachable(m) | Self::Timeout(m) | Self::Other(m) => m,
         }
+    }
+}
+
+fn map_sync_connect_error(context: &str, err: io::Error) -> SyncIpcError {
+    let msg = format!("{context}: {err}");
+    if is_absent_or_stale_socket_err(&err, false) {
+        SyncIpcError::Unreachable(msg)
+    } else if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        SyncIpcError::Timeout(msg)
+    } else {
+        SyncIpcError::Other(msg)
     }
 }
 
@@ -353,15 +423,35 @@ fn map_sync_io_error(context: &str, err: io::Error) -> SyncIpcError {
     }
 }
 
+/// Read the per-boot supervisor capability token from `OFFRIG_SUPERVISOR_TOKEN` or
+/// `<sock_dir>/supervisor.token` (returns `None` when absent or unreadable, e.g. `EACCES`).
+pub(crate) fn read_supervisor_token(socket_path: &Path) -> Option<String> {
+    if let Ok(tok) = std::env::var(ENV_SUPERVISOR_TOKEN) {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let token_path = socket_path.parent()?.join(SUPERVISOR_TOKEN_NAME);
+    let raw = fs::read_to_string(token_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Synchronous single-request RPC against `supervisor.sock` (used by `offrigd probe-supervisor`,
 /// `offrigd wait-ready --socket`, and `offrigd secret-scan`).
 pub(crate) fn send_supervisor_request_sync(
     socket_path: &Path,
     req: SupervisorRequest,
+    auth_token: Option<String>,
     timeout: Duration,
 ) -> Result<SupervisorResponse, SyncIpcError> {
     let mut stream = StdUnixStream::connect(socket_path).map_err(|err| {
-        map_sync_io_error(
+        map_sync_connect_error(
             &format!("failed connecting to `{}`", socket_path.display()),
             err,
         )
@@ -369,7 +459,11 @@ pub(crate) fn send_supervisor_request_sync(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let env = SupervisorEnvelope { id: 1, req };
+    let env = SupervisorEnvelope {
+        id: 1,
+        req,
+        auth_token,
+    };
     let payload = rmp_serde::to_vec_named(&env)
         .map_err(|err| SyncIpcError::Other(format!("failed encoding supervisor request: {err}")))?;
     let len = u32::try_from(payload.len())
@@ -413,7 +507,11 @@ pub(crate) fn probe_supervisor_sync(
 ) -> Result<SupervisorResponse, String> {
     send_supervisor_request_sync(
         socket_path,
-        SupervisorRequest::Ping { require_dind },
+        SupervisorRequest::Ping {
+            require_dind,
+            client_ipc_version: SUPERVISOR_IPC_VERSION,
+        },
+        None,
         timeout,
     )
     .map_err(|err| err.message().to_string())
@@ -493,7 +591,10 @@ pub(crate) struct SupervisorClient {
 }
 
 impl SupervisorClient {
-    pub(crate) async fn connect(socket_path: &Path) -> io::Result<Arc<Self>> {
+    pub(crate) async fn connect(
+        socket_path: &Path,
+        auth_token: Option<String>,
+    ) -> io::Result<Arc<Self>> {
         let stream = UnixStream::connect(socket_path).await?;
         let (mut reader, mut writer) = stream.into_split();
 
@@ -555,27 +656,79 @@ impl SupervisorClient {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT_RUNTIME_DIR)),
         };
 
-        // Handshake with Ping + WorkerHello to obtain started_marker_ns and register worker PID.
-        if let Ok(SupervisorResponse::Pong {
-            started_marker_ns,
-            runtime_dir,
-            ..
-        }) = client
+        // 1. Handshake with Ping to verify supervisor IPC protocol version and obtain runtime_dir.
+        match client
             .call(SupervisorRequest::Ping {
                 require_dind: false,
+                client_ipc_version: SUPERVISOR_IPC_VERSION,
             })
             .await
         {
-            client.started_marker_ns = started_marker_ns;
-            if !runtime_dir.is_empty() {
-                client.runtime_dir = PathBuf::from(runtime_dir);
+            Ok(SupervisorResponse::Pong {
+                started_marker_ns,
+                runtime_dir,
+                ipc_version,
+                ..
+            }) => {
+                if ipc_version != SUPERVISOR_IPC_VERSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "supervisor IPC protocol version mismatch (worker v{SUPERVISOR_IPC_VERSION}, running supervisor v{ipc_version}); restart or reset the Sandbox to upgrade supervisor"
+                        ),
+                    ));
+                }
+                client.started_marker_ns = started_marker_ns;
+                if !runtime_dir.is_empty() {
+                    client.runtime_dir = PathBuf::from(runtime_dir);
+                }
+            }
+            Ok(SupervisorResponse::Error(err)) => {
+                return Err(io::Error::other(format!(
+                    "supervisor Ping failed: {}",
+                    err.message
+                )));
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected supervisor response to Ping",
+                ));
+            }
+            Err(msg) => {
+                return Err(io::Error::other(format!("supervisor Ping failed: {msg}")));
             }
         }
-        let _ = client
-            .call(SupervisorRequest::WorkerHello {
-                worker_pid: std::process::id(),
-            })
-            .await;
+
+        // 2. Authenticate and register this worker PID with WorkerHello (fail closed).
+        match client
+            .call_with_token(
+                SupervisorRequest::WorkerHello {
+                    worker_pid: std::process::id(),
+                },
+                auth_token,
+            )
+            .await
+        {
+            Ok(SupervisorResponse::Ok) => {}
+            Ok(SupervisorResponse::Error(err)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("supervisor rejected WorkerHello: {}", err.message),
+                ));
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected supervisor response to WorkerHello",
+                ));
+            }
+            Err(msg) => {
+                return Err(io::Error::other(format!(
+                    "supervisor WorkerHello failed: {msg}"
+                )));
+            }
+        }
 
         Ok(Arc::new(client))
     }
@@ -593,6 +746,14 @@ impl SupervisorClient {
     }
 
     pub(crate) async fn call(&self, req: SupervisorRequest) -> Result<SupervisorResponse, String> {
+        self.call_with_token(req, None).await
+    }
+
+    async fn call_with_token(
+        &self,
+        req: SupervisorRequest,
+        auth_token: Option<String>,
+    ) -> Result<SupervisorResponse, String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("supervisor connection closed".to_string());
         }
@@ -605,7 +766,16 @@ impl SupervisorClient {
             }
             st.waiters.insert(id, reply_tx);
         }
-        if self.tx.send(SupervisorEnvelope { id, req }).await.is_err() {
+        if self
+            .tx
+            .send(SupervisorEnvelope {
+                id,
+                req,
+                auth_token,
+            })
+            .await
+            .is_err()
+        {
             self.pending.lock().await.waiters.remove(&id);
             return Err("supervisor connection closed".to_string());
         }

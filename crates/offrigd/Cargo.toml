@@ -19,7 +19,7 @@ blake3.workspace = true
 offrig-protocol.workspace = true
 pty-process.workspace = true
 rmp-serde.workspace = true
-rustix = { workspace = true, features = ["fs", "param", "process", "stdio", "termios"] }
+rustix = { workspace = true, features = ["fs", "param", "process", "stdio", "termios", "thread"] }
 serde.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 zstd.workspace = true

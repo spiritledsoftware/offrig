@@ -25,8 +25,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::config::DockerMode;
 use crate::provider::base_image::{
-    DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile, render_runtime_user_drop_snippet,
-    shell_single_quote,
+    DAYTONA_RUNTIME_USER_FILE, render_daytona_inline_dockerfile, shell_single_quote,
 };
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
@@ -2529,11 +2528,11 @@ fn unique_ephemeral_tag() -> String {
 fn supervisor_probe_expr(require_dind: bool) -> String {
     if require_dind {
         format!(
-            "{WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind >/dev/null 2>&1"
+            "{WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --require-dind --match-self >/dev/null 2>&1"
         )
     } else {
         format!(
-            "{WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} >/dev/null 2>&1"
+            "{WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --match-self >/dev/null 2>&1"
         )
     }
 }
@@ -2553,9 +2552,10 @@ fn build_ensure_supervisor_shell_cmd(enable_dind: bool, timeout_secs: u64) -> St
            if {probe_expr}; then \
              return 0; \
            fi; \
+           {WORKER_REMOTE_PATH} stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true; \
            rm -f /run/offrig/dind.ready /run/offrig/dind.failed; \
            nohup {WORKER_REMOTE_PATH} supervisor --background{dind_flag} --socket-user \"$1\" </dev/null >/var/log/offrig-supervisor.log 2>&1 9>&- & \
-           {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET}{wait_dind_flag} --timeout-secs {timeout_secs}; \
+           {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET}{wait_dind_flag} --match-self --timeout-secs {timeout_secs}; \
          }}; \
          if command -v flock >/dev/null 2>&1; then \
            exec 9>/run/offrig/supervisor-start.lock; flock -x 9; start_and_wait_supervisor \"$1\"; \
@@ -2582,10 +2582,31 @@ fn build_ensure_supervisor_shell_cmd(enable_dind: bool, timeout_secs: u64) -> St
 }
 
 fn exec_worker_snippet() -> String {
-    let direct = format!("{WORKER_REMOTE_PATH} worker");
-    let su_arg = format!("'exec {WORKER_REMOTE_PATH} worker'");
-    let drop_and_exec = render_runtime_user_drop_snippet(&direct, &su_arg, true);
-    format!("printf '{STREAM_GO_SENTINEL}\\n'; {drop_and_exec}")
+    let sudo_inner = "export PATH=\"$3\" HOME=\"$4\"; exec \"$1\" worker --drop-user \"$2\"";
+    let sudo_inner_q = shell_single_quote(sudo_inner);
+    format!(
+        "printf '{STREAM_GO_SENTINEL}\\n'; \
+         if [ \"$(id -u)\" -eq 0 ]; then \
+           if [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then \
+             IFS=: read -r _uid _gid _uname _uhome < {DAYTONA_RUNTIME_USER_FILE}; \
+             if [ -n \"${{_uid:-}}\" ] && [ \"$_uid\" != \"0\" ]; then \
+               HOME=\"${{_uhome:-$HOME}}\" exec {WORKER_REMOTE_PATH} worker --drop-user \"$_uid:${{_gid:-0}}\"; \
+             else \
+               exec {WORKER_REMOTE_PATH} worker; \
+             fi; \
+           else \
+             exec {WORKER_REMOTE_PATH} worker; \
+           fi; \
+         elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
+           if sudo -n -E true >/dev/null 2>&1; then \
+             exec sudo -n -E sh -c {sudo_inner_q} _ {WORKER_REMOTE_PATH} \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
+           else \
+             exec sudo -n sh -c {sudo_inner_q} _ {WORKER_REMOTE_PATH} \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
+           fi; \
+         else \
+           exec {WORKER_REMOTE_PATH} worker; \
+         fi"
+    )
 }
 
 fn build_bootstrap_shell_cmd(expected_fingerprint: &str, require_dind: bool) -> String {

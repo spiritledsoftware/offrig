@@ -1308,7 +1308,7 @@ export class SandboxDO {
           "--timeout-secs",
           String(timeoutSecs),
         ],
-        { user: "ubuntu" },
+        { user: "root" },
       );
       const parsed = parseSecretScanJson(res.stdout);
       if (res.exitCode === 0) {
@@ -2835,12 +2835,13 @@ export class SandboxDO {
     // `/run/offrig` with mode `0755` (allowing `ubuntu` `1000:1000` to traverse to `supervisor.sock`)
     // rather than explicit `--runtime-dir`'s `0700` mode.
     const cmd =
+      `${WORKER_REMOTE_PATH} stop-supervisor --socket ${SUPERVISOR_SOCKET_PATH} --if-stale --timeout-secs 10 || true; ` +
       `nohup ${WORKER_REMOTE_PATH} supervisor --background${dindFlag}` +
       ` --socket-user 1000:1000` +
       ` --idle-minutes ${idleMinutes}` +
       ` --hold-cap-minutes ${holdCapMinutes}` +
       ` </dev/null >/var/log/offrig-supervisor.log 2>&1 & ` +
-      `${WORKER_REMOTE_PATH} wait-ready --socket ${SUPERVISOR_SOCKET_PATH}${reqDindFlag} --timeout-secs ${timeoutSecs}`;
+      `${WORKER_REMOTE_PATH} wait-ready --socket ${SUPERVISOR_SOCKET_PATH}${reqDindFlag} --match-self --timeout-secs ${timeoutSecs}`;
 
     if (this.stopInProgress) {
       return errorResponse(
@@ -2979,7 +2980,7 @@ export class SandboxDO {
       "else",
       '  FP=""',
       "fi",
-      `if [ -n "$FP" ] && ${WORKER_REMOTE_PATH} probe-supervisor --socket ${SUPERVISOR_SOCKET_PATH}${requireDind ? " --require-dind" : ""} --timeout-secs 2 >/dev/null 2>&1; then`,
+      `if [ -n "$FP" ] && ${WORKER_REMOTE_PATH} probe-supervisor --socket ${SUPERVISOR_SOCKET_PATH}${requireDind ? " --require-dind" : ""} --match-self --timeout-secs 2 >/dev/null 2>&1; then`,
       "  SUP=1",
       "else",
       "  SUP=0",
@@ -3095,9 +3096,11 @@ export class SandboxDO {
         "/var/lib/offrig",
         "--runtime-dir",
         SUPERVISOR_RUNTIME_DIR,
+        "--drop-user",
+        "1000:1000",
       ],
       {
-        user: "ubuntu",
+        user: "root",
         cwd: "/workspace",
         env: { ...CURATED_SANDBOX_ENV, OFFRIG_EXEC_MARKER: marker },
         stdin: "pipe",
@@ -3185,7 +3188,7 @@ export class SandboxDO {
       if (this.container.running) {
         try {
           await runExecCollect(this.container, ["/bin/sh", "-c", buildMarkerKillScript(marker)], {
-            user: "ubuntu",
+            user: "root",
           });
         } catch {
           // Best-effort orphan cleanup.
