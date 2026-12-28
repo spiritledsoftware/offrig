@@ -758,7 +758,7 @@ pub async fn execute_snap_build_envelope_with_resolver(
     sink: &mut dyn ProgressSink,
 ) -> Result<SnapBuildEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
-    let _rig_cfg = cfg.validate_run_activation(&rig)?;
+    let _rig_cfg = cfg.validate_run_activation_with_cli(&rig, cli_rig)?;
     let mut tee = WarningTeeSink::new(sink);
 
     let caps = provider.probe().await?;
@@ -1053,7 +1053,7 @@ pub async fn execute_snap_rollback_envelope_with_invalidation(
     sink: &mut dyn ProgressSink,
 ) -> Result<SnapRollbackEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
-    let rig_cfg = cfg.validate_run_activation(&rig)?;
+    let rig_cfg = cfg.validate_run_activation_with_cli(&rig, cli_rig)?;
     let mut tee = WarningTeeSink::new(sink);
 
     validate_saved_snapshot_name(name)?;
@@ -1717,7 +1717,7 @@ pub async fn execute_sandbox_reset_envelope_with_options(
     sink: &mut dyn ProgressSink,
 ) -> Result<SandboxResetEnvelope, OffrigError> {
     let rig = cfg.effective_rig(cli_rig);
-    let rig_cfg = cfg.validate_run_activation(&rig)?;
+    let rig_cfg = cfg.validate_run_activation_with_cli(&rig, cli_rig)?;
     let mut tee = WarningTeeSink::new(sink);
 
     let caps = provider.probe().await?;
@@ -2086,13 +2086,15 @@ pub async fn run_sandbox_with_progress(
             rig,
             ..
         } => {
-            let rig = cfg.effective_rig(rig.as_deref());
-            let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+            let cli_rig = rig.as_deref();
+            let effective_rig = cfg.effective_rig(cli_rig);
+            let _rig_cfg = cfg.resolve_active_rig(&effective_rig)?;
             crate::runner::forward_with_provider(
                 provider,
                 cfg,
                 layout,
-                &rig,
+                &effective_rig,
+                cli_rig,
                 port,
                 reverse_port,
                 *no_ports,

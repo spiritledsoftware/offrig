@@ -192,7 +192,6 @@ impl WorkerSidecarLocator {
     pub fn locate_detailed(&self, arch: TargetArch) -> Result<WorkerSidecar, SidecarLocateError> {
         let env_override = std::env::var_os(ENV_WORKER_BIN).map(PathBuf::from);
         let current_exe = std::env::current_exe().ok();
-        let current_dir = std::env::current_dir().ok();
         let cache_dir_override = std::env::var_os(ENV_CACHE_DIR).map(PathBuf::from);
         let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
@@ -201,7 +200,7 @@ impl WorkerSidecarLocator {
             &SidecarSearchEnv {
                 env_override,
                 current_exe: current_exe.as_deref(),
-                current_dir: current_dir.as_deref(),
+                current_dir: None,
                 cache_dir_override: cache_dir_override.as_deref(),
                 xdg_cache_home: xdg_cache_home.as_deref(),
                 home_dir: home_dir.as_deref(),
@@ -238,7 +237,6 @@ impl WorkerSidecarLocator {
     ) -> Result<WorkerSidecar, SidecarLocateError> {
         let env_override = env.env_override.as_ref();
         let current_exe = env.current_exe;
-        let current_dir = env.current_dir;
         let cache_dir_override = env.cache_dir_override;
         let xdg_cache_home = env.xdg_cache_home;
         let home_dir = env.home_dir;
@@ -305,8 +303,9 @@ impl WorkerSidecarLocator {
         }
 
         // 5. Dev-mode Cargo `target/<arch>-unknown-linux-musl/{release,debug}/offrigd`
-        //    (searching ancestors of canonical_exe, current_exe, and current_dir).
-        for root in find_target_dirs(canonical_exe.as_deref(), current_exe, current_dir) {
+        //    (searching ancestors of canonical_exe and current_exe only — never `current_dir`,
+        //    so untrusted repositories cannot supply a trojanized `target/` sidecar).
+        for root in find_target_dirs(canonical_exe.as_deref(), current_exe) {
             push_unique(
                 &mut candidates,
                 root.join(triple).join("release/offrigd"),
@@ -437,16 +436,9 @@ fn host_arch_matches(arch: TargetArch) -> bool {
     TargetArch::parse(std::env::consts::ARCH) == Some(arch)
 }
 
-fn find_target_dirs(
-    canonical_exe: Option<&Path>,
-    current_exe: Option<&Path>,
-    current_dir: Option<&Path>,
-) -> Vec<PathBuf> {
+fn find_target_dirs(canonical_exe: Option<&Path>, current_exe: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for start in [canonical_exe, current_exe, current_dir]
-        .into_iter()
-        .flatten()
-    {
+    for start in [canonical_exe, current_exe].into_iter().flatten() {
         for anc in start.ancestors() {
             let candidate = if anc.file_name().and_then(|n| n.to_str()) == Some("target") {
                 anc.to_path_buf()
@@ -807,5 +799,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed["offrigd-linux-x86_64"], "a".repeat(64));
+    }
+
+    #[test]
+    fn never_searches_current_dir_target_while_preserving_current_exe_target_lookup() {
+        let tmp = TempDir::new("p1-08-no-cwd-target");
+        let untrusted_repo = tmp.0.join("untrusted-repo");
+        let untrusted_sub = untrusted_repo.join("nested");
+        let untrusted_target = untrusted_repo.join("target/x86_64-unknown-linux-musl/release");
+        let install_bin = tmp.0.join("install/bin");
+        fs::create_dir_all(&untrusted_sub).unwrap();
+        fs::create_dir_all(&untrusted_target).unwrap();
+        fs::create_dir_all(&install_bin).unwrap();
+
+        let installed_exe = install_bin.join("offrig");
+        fs::write(&installed_exe, b"cli").unwrap();
+        let bytes = fake_elf(EM_X86_64);
+        fs::write(untrusted_target.join("offrigd"), &bytes).unwrap();
+
+        // Untrusted repo's `target/.../offrigd` must never be loaded via `current_dir`.
+        let err = WorkerSidecarLocator
+            .locate_detailed_in(
+                TargetArch::X86_64,
+                &SidecarSearchEnv {
+                    current_exe: Some(&installed_exe),
+                    current_dir: Some(&untrusted_sub),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, SidecarLocateError::Missing(_)), "{err:?}");
+
+        // Dev-mode lookup relative to `current_exe` ancestors continues to work.
+        let dev_ws = tmp.0.join("dev-workspace");
+        let dev_exe_dir = dev_ws.join("target/debug");
+        let dev_sidecar_dir = dev_ws.join("target/x86_64-unknown-linux-musl/release");
+        fs::create_dir_all(&dev_exe_dir).unwrap();
+        fs::create_dir_all(&dev_sidecar_dir).unwrap();
+        let dev_exe = dev_exe_dir.join("offrig");
+        fs::write(&dev_exe, b"dev-cli").unwrap();
+        let dev_sidecar = dev_sidecar_dir.join("offrigd");
+        fs::write(&dev_sidecar, &bytes).unwrap();
+
+        let found = WorkerSidecarLocator
+            .locate_detailed_in(
+                TargetArch::X86_64,
+                &SidecarSearchEnv {
+                    current_exe: Some(&dev_exe),
+                    current_dir: Some(&untrusted_sub),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(found.origin, SidecarOrigin::CargoTarget);
+        assert_eq!(
+            fs::canonicalize(&found.path).unwrap(),
+            fs::canonicalize(&dev_sidecar).unwrap()
+        );
     }
 }

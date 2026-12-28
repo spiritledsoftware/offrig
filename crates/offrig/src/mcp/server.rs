@@ -1590,21 +1590,29 @@ async fn dispatch_management(
         ParsedToolCall::SandboxReset(args) => {
             let resolver = shared.config.secret_resolver();
             let daemon_cfg = shared.config.daemon_invalidation_config();
+            let server_default_rig = shared.config.default_rig.clone();
+            let tool_rig = args.rig.clone();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 telemetry,
                 |ctx| async move {
+                    ctx.cfg.validate_run_activation_with_cli(
+                        &ctx.rig,
+                        server_default_rig.as_deref(),
+                    )?;
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
                         None => DaemonInvalidation::Skip,
                     };
+                    let rig_override =
+                        effective_rig_arg(tool_rig.as_deref(), server_default_rig.as_deref());
                     execute_sandbox_reset_envelope_with_options(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
-                        Some(&ctx.rig),
+                        rig_override,
                         &resolver,
                         true,
                         invalidation,
@@ -1718,12 +1726,20 @@ async fn dispatch_management(
                 .map(|t| t.to_cli())
                 .unwrap_or(SnapBuildTarget::All);
             let resolver = shared.config.secret_resolver();
+            let server_default_rig = shared.config.default_rig.clone();
+            let tool_rig = args.rig.clone();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 telemetry,
                 |ctx| async move {
+                    ctx.cfg.validate_run_activation_with_cli(
+                        &ctx.rig,
+                        server_default_rig.as_deref(),
+                    )?;
+                    let rig_override =
+                        effective_rig_arg(tool_rig.as_deref(), server_default_rig.as_deref());
                     execute_snap_build_envelope_with_resolver(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
@@ -1731,7 +1747,7 @@ async fn dispatch_management(
                         target,
                         args.force,
                         args.no_cache,
-                        Some(&ctx.rig),
+                        rig_override,
                         &resolver,
                         true,
                         timing,
@@ -1771,22 +1787,30 @@ async fn dispatch_management(
 
         ParsedToolCall::SnapRollback(args) => {
             let daemon_cfg = shared.config.daemon_invalidation_config();
+            let server_default_rig = shared.config.default_rig.clone();
+            let tool_rig = args.rig.clone();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 telemetry,
                 |ctx| async move {
+                    ctx.cfg.validate_run_activation_with_cli(
+                        &ctx.rig,
+                        server_default_rig.as_deref(),
+                    )?;
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
                         None => DaemonInvalidation::Skip,
                     };
+                    let rig_override =
+                        effective_rig_arg(tool_rig.as_deref(), server_default_rig.as_deref());
                     execute_snap_rollback_envelope_with_invalidation(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
                         &args.name,
-                        Some(&ctx.rig),
+                        rig_override,
                         invalidation,
                         timing,
                         &mut sink,
@@ -2099,7 +2123,9 @@ async fn prepare_run(
     };
     let rig_override = effective_rig_arg(args.rig.as_deref(), shared.config.default_rig.as_deref());
     let effective_rig = cfg.effective_rig(rig_override);
-    let rig_cfg = match cfg.validate_run_activation(&effective_rig) {
+    let rig_cfg = match cfg
+        .validate_run_activation_with_cli(&effective_rig, shared.config.default_rig.as_deref())
+    {
         Ok(r) => r,
         Err(err) => {
             return Err(build_early_run_error(
@@ -2187,6 +2213,8 @@ async fn prepare_run(
     };
 
     // Stream stdout/stderr chunks directly to `McpExecutionSink` (zero unbounded daemon buffering).
+    daemon_req.cli_rig_override =
+        shared.config.default_rig.as_deref() == Some(effective_rig.as_str());
     daemon_req.capture_streams = false;
     daemon_req.emit_stream_events = false;
     daemon_req.quiet = false;

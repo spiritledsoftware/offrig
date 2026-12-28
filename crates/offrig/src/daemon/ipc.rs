@@ -66,6 +66,9 @@ pub struct DaemonRunRequest {
     pub layout: WorktreeLayout,
     pub config: ResolvedConfig,
     pub rig: String,
+    /// True when the user explicitly passed `--rig <name>` on the CLI for this invocation.
+    #[serde(default)]
+    pub cli_rig_override: bool,
     /// Caller's provider runtime environment (`DOCKER_HOST`, `DAYTONA_API_URL`,
     /// `DAYTONA_TARGET`, and CLI-resolved memory-only `daytona_api_key`) so the
     /// **Local daemon** never depends on ambient env vars (`ADR-0011`, `ADR-0013`).
@@ -114,6 +117,9 @@ pub struct DaemonForwardRequest {
     pub layout: WorktreeLayout,
     pub config: ResolvedConfig,
     pub rig: String,
+    /// True when the user explicitly passed `--rig <name>` on the CLI for this invocation.
+    #[serde(default)]
+    pub cli_rig_override: bool,
     #[serde(default)]
     pub provider_env: ProviderRuntimeEnv,
     pub forward_ports: Vec<ForwardPortSpec>,

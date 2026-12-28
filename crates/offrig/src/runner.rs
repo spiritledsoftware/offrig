@@ -267,7 +267,7 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     let effective_rig = cfg.effective_rig(args.rig.as_deref());
-    cfg.validate_run_activation(&effective_rig)?;
+    cfg.validate_run_activation_with_cli(&effective_rig, args.rig.as_deref())?;
 
     if let Some(ref report_path) = args.report_file {
         validate_report_file_path(report_path)?;
@@ -318,6 +318,7 @@ where
         layout: layout.clone(),
         config: cfg.clone(),
         rig: effective_rig,
+        cli_rig_override: args.rig.is_some(),
         provider_env: ProviderRuntimeEnv::from_process_env(),
         cmd: cmd.to_vec(),
         remote_env,
@@ -1174,7 +1175,10 @@ pub async fn execute_run_core_with_timing(
 
     let rig_cfg = req
         .config
-        .validate_run_activation(&req.rig)
+        .validate_run_activation_with_cli(
+            &req.rig,
+            req.cli_rig_override.then_some(req.rig.as_str()),
+        )
         .map_err(early_err)?;
     let endpoint_fp = rig_cfg.endpoint_fingerprint(&req.provider_env);
     GlobRuleSet::new(&req.pull_globs)
@@ -3741,7 +3745,31 @@ pub fn build_daemon_forward_request(
     no_ports: bool,
     json: bool,
 ) -> Result<DaemonForwardRequest, OffrigError> {
-    let _rig_cfg = cfg.validate_run_activation(rig)?;
+    build_daemon_forward_request_with_cli(
+        cfg,
+        layout,
+        rig,
+        None,
+        cli_ports,
+        cli_reverse_ports,
+        no_ports,
+        json,
+    )
+}
+
+/// Same as [`build_daemon_forward_request`], carrying an optional CLI `--rig` override.
+#[allow(clippy::too_many_arguments)]
+pub fn build_daemon_forward_request_with_cli(
+    cfg: &ResolvedConfig,
+    layout: &WorktreeLayout,
+    rig: &str,
+    cli_rig: Option<&str>,
+    cli_ports: &[String],
+    cli_reverse_ports: &[String],
+    no_ports: bool,
+    json: bool,
+) -> Result<DaemonForwardRequest, OffrigError> {
+    let _rig_cfg = cfg.validate_run_activation_with_cli(rig, cli_rig)?;
     let (forward_ports, reverse_ports) =
         resolve_tunnel_specs(&cfg.run.ports, cli_ports, cli_reverse_ports, no_ports)?;
     if forward_ports.is_empty() && reverse_ports.is_empty() {
@@ -3754,6 +3782,7 @@ pub fn build_daemon_forward_request(
         layout: layout.clone(),
         config: cfg.clone(),
         rig: rig.to_string(),
+        cli_rig_override: cli_rig.is_some(),
         provider_env: ProviderRuntimeEnv::from_process_env(),
         forward_ports,
         reverse_ports,
@@ -3796,7 +3825,10 @@ pub async fn execute_forward_core_with_timing(
         ));
     }
 
-    let rig_cfg = req.config.validate_run_activation(&req.rig)?;
+    let rig_cfg = req.config.validate_run_activation_with_cli(
+        &req.rig,
+        req.cli_rig_override.then_some(req.rig.as_str()),
+    )?;
     let endpoint_fp = rig_cfg.endpoint_fingerprint(&req.provider_env);
     let policy =
         effective_supervisor_runtime_policy(&req.config, &rig_cfg, provider, pool.is_some());
@@ -3999,15 +4031,17 @@ pub async fn forward_with_provider(
     cfg: &ResolvedConfig,
     layout: &WorktreeLayout,
     rig: &str,
+    cli_rig: Option<&str>,
     cli_ports: &[String],
     cli_reverse_ports: &[String],
     no_ports: bool,
     json: bool,
 ) -> Result<bool, OffrigError> {
-    let req = build_daemon_forward_request(
+    let req = build_daemon_forward_request_with_cli(
         cfg,
         layout,
         rig,
+        cli_rig,
         cli_ports,
         cli_reverse_ports,
         no_ports,

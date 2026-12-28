@@ -424,7 +424,10 @@ async fn handle_connection(
         DaemonRequest::Forward(fwd_req) => {
             pool.touch_activity();
             let provider = match resolve_request_provider(
-                fwd_req.config.validate_run_activation(&fwd_req.rig),
+                fwd_req.config.validate_run_activation_with_cli(
+                    &fwd_req.rig,
+                    fwd_req.cli_rig_override.then_some(fwd_req.rig.as_str()),
+                ),
                 &fwd_req.provider_env,
                 &pool,
                 &factory,
@@ -486,7 +489,10 @@ async fn handle_connection(
                 .map(|(_, v)| v.expose().to_string())
                 .collect();
             let provider = match resolve_request_provider(
-                run_req.config.validate_run_activation(&run_req.rig),
+                run_req.config.validate_run_activation_with_cli(
+                    &run_req.rig,
+                    run_req.cli_rig_override.then_some(run_req.rig.as_str()),
+                ),
                 &run_req.provider_env,
                 &pool,
                 &factory,
