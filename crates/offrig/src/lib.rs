@@ -45,7 +45,7 @@ use crate::provider::{Provider, ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
     RunIoConfig, SyncPullEnvelope, build_daemon_forward_request_with_cli, build_daemon_run_request,
     emit_error_report, forward_via_daemon_stream, forward_with_provider,
-    populate_run_request_secrets, run_prepared_with_provider_with_collector,
+    populate_run_request_secrets, run_prepared_with_owned_provider_with_collector,
     run_via_daemon_stream_with_collector, shell_args_to_run_args, shell_trampoline_argv,
     sync_pull_via_daemon_stream, sync_pull_with_provider,
 };
@@ -662,8 +662,8 @@ async fn execute_cli_run(
         }
     };
 
-    match run_prepared_with_provider_with_collector(
-        provider.as_ref(),
+    match run_prepared_with_owned_provider_with_collector(
+        provider,
         args,
         daemon_req,
         io_cfg,

@@ -498,6 +498,46 @@ pub async fn stage_and_swap_release(
     .await
 }
 
+struct SwapItem {
+    src: PathBuf,
+    staged: PathBuf,
+    target: PathBuf,
+    backup: PathBuf,
+    mode: u32,
+    had_backup: bool,
+}
+
+fn rollback_committed_items(items: &[SwapItem], committed_count: usize) -> Vec<String> {
+    let mut rollback_errors = Vec::new();
+    for prev in items[..committed_count].iter().rev() {
+        if prev.had_backup {
+            if let Err(rb_err) = fs::rename(&prev.backup, &prev.target) {
+                rollback_errors.push(format!("{}: {rb_err}", prev.target.display()));
+            }
+        } else if let Err(rm_err) = fs::remove_file(&prev.target)
+            && rm_err.kind() != io::ErrorKind::NotFound
+        {
+            rollback_errors.push(format!("{}: {rm_err}", prev.target.display()));
+        }
+    }
+    for cleanup in items {
+        let _ = fs::remove_file(&cleanup.staged);
+        let _ = fs::remove_file(&cleanup.backup);
+    }
+    rollback_errors
+}
+
+fn format_rollback_suffix(rollback_errors: &[String]) -> String {
+    if rollback_errors.is_empty() {
+        "rolled back previous files cleanly".to_string()
+    } else {
+        format!(
+            "rollback encountered errors: {}",
+            rollback_errors.join("; ")
+        )
+    }
+}
+
 pub async fn stage_and_swap_release_with_renamer<R>(
     prefix: &Path,
     extracted: &ExtractedRelease,
@@ -519,15 +559,6 @@ where
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
 
     // ADR-0015 commit order: x86_64 sidecar -> aarch64 sidecar -> offrigd.sha256 -> bin/offrig.
-    struct SwapItem {
-        src: PathBuf,
-        staged: PathBuf,
-        target: PathBuf,
-        backup: PathBuf,
-        mode: u32,
-        had_backup: bool,
-    }
-
     let mut items = vec![
         SwapItem {
             src: extracted.offrigd_x86_64.clone(),
@@ -606,30 +637,10 @@ where
     // Commit atomic renames in sidecar-first order; roll back in reverse order on any error.
     for (committed, item) in items.iter().enumerate() {
         if let Err(rename_err) = renamer(&item.staged, &item.target) {
-            let mut rollback_errors = Vec::new();
-            for prev in items[..committed].iter().rev() {
-                if prev.had_backup {
-                    if let Err(rb_err) = fs::rename(&prev.backup, &prev.target) {
-                        rollback_errors.push(format!("{}: {rb_err}", prev.target.display()));
-                    }
-                } else if let Err(rm_err) = fs::remove_file(&prev.target)
-                    && rm_err.kind() != io::ErrorKind::NotFound
-                {
-                    rollback_errors.push(format!("{}: {rm_err}", prev.target.display()));
-                }
-            }
-            for cleanup in &items {
-                let _ = fs::remove_file(&cleanup.staged);
-                let _ = fs::remove_file(&cleanup.backup);
-            }
-            let suffix = if rollback_errors.is_empty() {
-                "rolled back previous files cleanly".to_string()
-            } else {
-                format!(
-                    "rollback encountered errors: {}",
-                    rollback_errors.join("; ")
-                )
-            };
+            let rollback_errors = rollback_committed_items(&items, committed);
+            sync_dir_best_effort(&libexec_dir);
+            sync_dir_best_effort(&bin_dir);
+            let suffix = format_rollback_suffix(&rollback_errors);
             return Err(OffrigError::Sync(format!(
                 "atomic swap failed committing `{}`: {rename_err} ({suffix})",
                 item.target.display()
@@ -637,7 +648,22 @@ where
         }
     }
 
-    // Cleanup backups and fsync parent dirs best-effort.
+    sync_dir_best_effort(&libexec_dir);
+    sync_dir_best_effort(&bin_dir);
+
+    // Post-swap smoke test on final `<prefix>/bin/offrig --version` BEFORE removing backups so
+    // any post-swap failure rolls back all 4 files cleanly in reverse order.
+    if let Err(smoke_err) = smoke_test_offrig_binary(&items[3].target, target_version).await {
+        let rollback_errors = rollback_committed_items(&items, items.len());
+        sync_dir_best_effort(&libexec_dir);
+        sync_dir_best_effort(&bin_dir);
+        let suffix = format_rollback_suffix(&rollback_errors);
+        return Err(OffrigError::Sync(format!(
+            "post-swap smoke test failed: {smoke_err} ({suffix})"
+        )));
+    }
+
+    // Cleanup backups and fsync parent dirs best-effort only after post-swap smoke test succeeds.
     for item in &items {
         if item.had_backup {
             let _ = fs::remove_file(&item.backup);
@@ -645,9 +671,6 @@ where
     }
     sync_dir_best_effort(&libexec_dir);
     sync_dir_best_effort(&bin_dir);
-
-    // Post-swap smoke test on final `<prefix>/bin/offrig --version`.
-    smoke_test_offrig_binary(&items[3].target, target_version).await?;
     Ok(())
 }
 
@@ -1198,5 +1221,70 @@ mod tests {
             fs::read(prefix.join("libexec/offrigd-linux-aarch64")).unwrap(),
             fake_elf(183)
         );
+    }
+
+    #[tokio::test]
+    async fn post_swap_smoke_failure_rolls_back_all_four_files_and_cleans_backups() {
+        let tmp = PrivateTempDir::new("test-post-swap-rollback").unwrap();
+        let prefix = tmp.0.join("prefix");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(prefix.join("libexec")).unwrap();
+
+        let old_bin = b"#!/bin/sh\necho 'offrig 0.4.0 (protocol v1)'\n";
+        fs::write(prefix.join("bin/offrig"), old_bin).unwrap();
+        fs::set_permissions(prefix.join("bin/offrig"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(prefix.join("libexec/offrigd-linux-x86_64"), b"old-x86").unwrap();
+        fs::write(prefix.join("libexec/offrigd-linux-aarch64"), b"old-arm").unwrap();
+        fs::write(prefix.join("libexec/offrigd.sha256"), b"old-manifest").unwrap();
+
+        // Passes pre-swap smoke test when invoked via `.offrig.new.*`, fails post-swap as `offrig`.
+        let flaky_bin = br#"#!/bin/sh
+case "$(basename "$0")" in
+  .offrig.new.*) echo 'offrig 0.5.0 (protocol v1)'; exit 0 ;;
+  *) echo 'post-swap boom' >&2; exit 1 ;;
+esac
+"#;
+        let archive_path = tmp.0.join("flaky.tar.gz");
+        fs::write(
+            &archive_path,
+            valid_release_archive("offrig-v0.5.0-test", flaky_bin),
+        )
+        .unwrap();
+        let extracted =
+            extract_and_verify_release(&archive_path, "offrig-v0.5.0-test", 10 * 1024 * 1024)
+                .unwrap();
+
+        let err = stage_and_swap_release(&prefix, &extracted, "0.5.0")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("rolled back"),
+            "expected rollback message, got: {err}"
+        );
+
+        assert_eq!(fs::read(prefix.join("bin/offrig")).unwrap(), old_bin);
+        assert_eq!(
+            fs::read(prefix.join("libexec/offrigd-linux-x86_64")).unwrap(),
+            b"old-x86"
+        );
+        assert_eq!(
+            fs::read(prefix.join("libexec/offrigd-linux-aarch64")).unwrap(),
+            b"old-arm"
+        );
+        assert_eq!(
+            fs::read(prefix.join("libexec/offrigd.sha256")).unwrap(),
+            b"old-manifest"
+        );
+
+        for dir in [prefix.join("bin"), prefix.join("libexec")] {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".offrig-bak") && !name.contains(".new."),
+                    "leftover temp/backup file `{name}` in `{}`",
+                    dir.display()
+                );
+            }
+        }
     }
 }

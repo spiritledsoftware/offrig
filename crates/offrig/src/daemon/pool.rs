@@ -47,23 +47,25 @@ pub trait ProviderFactory: Send + Sync + 'static {
     async fn shutdown_all(&self) {}
 }
 
+type ProviderCacheKey = (String, String, Option<[u8; 32]>);
+const MAX_CACHED_PROVIDERS: usize = 64;
+
 struct CachedProvider {
-    endpoint_fingerprint: String,
-    credential_tag: Option<[u8; 32]>,
     provider: Arc<dyn Provider>,
+    last_used: Instant,
 }
 
-/// Default production `ProviderFactory` caching one `Provider` per **Rig** name keyed
-/// by `(endpoint_fingerprint, credential_tag)`, keeping `SshDockerTransport` bridges and
-/// `DaytonaProvider` HTTP pools warm across **Runs** while swapping/dropping stale
-/// instances immediately on endpoint or API-key rotation (`ADR-0013`).
+/// Default production `ProviderFactory` caching `Provider` instances keyed by
+/// `(rig.name, endpoint_fingerprint, credential_tag)`, keeping `SshDockerTransport`
+/// bridges and cloud HTTP pools warm across **Runs** without thrashing across concurrent
+/// accounts sharing a **Rig** name (`ADR-0013`).
 pub struct DefaultProviderFactory {
     cred_salt: [u8; 32],
     ssh_bin: Option<String>,
     ssh_keygen_bin: Option<String>,
     worker_bin: Option<std::path::PathBuf>,
     cache_dir: Option<std::path::PathBuf>,
-    cache: Mutex<HashMap<String, CachedProvider>>,
+    cache: Mutex<HashMap<ProviderCacheKey, CachedProvider>>,
 }
 
 impl Default for DefaultProviderFactory {
@@ -156,12 +158,11 @@ impl ProviderFactory for DefaultProviderFactory {
     ) -> Result<Arc<dyn Provider>, OffrigError> {
         let fp = rig.endpoint_fingerprint(runtime_env);
         let cred_tag = self.credential_tag(runtime_env);
+        let key: ProviderCacheKey = (rig.name.clone(), fp, cred_tag);
         {
-            let guard = self.cache.lock().await;
-            if let Some(entry) = guard.get(&rig.name)
-                && entry.endpoint_fingerprint == fp
-                && entry.credential_tag == cred_tag
-            {
+            let mut guard = self.cache.lock().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.last_used = Instant::now();
                 return Ok(Arc::clone(&entry.provider));
             }
         }
@@ -176,18 +177,23 @@ impl ProviderFactory for DefaultProviderFactory {
         )
         .await?;
         let mut guard = self.cache.lock().await;
-        if let Some(entry) = guard.get(&rig.name)
-            && entry.endpoint_fingerprint == fp
-            && entry.credential_tag == cred_tag
-        {
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.last_used = Instant::now();
             return Ok(Arc::clone(&entry.provider));
         }
+        if guard.len() >= MAX_CACHED_PROVIDERS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
         guard.insert(
-            rig.name.clone(),
+            key,
             CachedProvider {
-                endpoint_fingerprint: fp,
-                credential_tag: cred_tag,
                 provider: Arc::clone(&built),
+                last_used: Instant::now(),
             },
         );
         Ok(built)
@@ -195,7 +201,7 @@ impl ProviderFactory for DefaultProviderFactory {
 
     async fn invalidate_rig(&self, rig_name: &str) {
         let mut guard = self.cache.lock().await;
-        guard.remove(rig_name);
+        guard.retain(|(cached_rig, _, _), _| cached_rig != rig_name);
     }
 
     async fn shutdown_all(&self) {
@@ -286,6 +292,9 @@ pub struct PooledSlot {
     /// Set when a fresh slot replaced one evicted by a concurrent client idle stop, so the
     /// first `get_or_connect` transparently restarts the stopped Sandbox before connecting.
     needs_start_on_connect: AtomicBool,
+    /// Owning `Provider` bound to this slot so background lease refreshes, idle stops,
+    /// and shutdown always use the exact credentials that opened the Sandbox.
+    provider: StdMutex<Option<Arc<dyn Provider>>>,
     inner: Mutex<SlotInner>,
 }
 
@@ -317,12 +326,23 @@ impl PooledSlot {
             idle_stop_done: Notify::new(),
             lease_idle_done: Notify::new(),
             needs_start_on_connect: AtomicBool::new(needs_start_on_connect),
+            provider: StdMutex::new(None),
             inner: Mutex::new(SlotInner {
                 session: SessionState::Disconnected,
                 lease: LeaseState::new(now),
                 idle_stop: IdleStopState::Disarmed,
             }),
         }
+    }
+
+    /// Bind the owning [`Provider`] instance for this slot so background maintenance
+    /// never uses another account's credentials registered under the same Rig name.
+    pub fn set_provider(&self, provider: Arc<dyn Provider>) {
+        *self.provider.lock().expect("slot provider mutex") = Some(provider);
+    }
+
+    pub(crate) fn bound_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.provider.lock().expect("slot provider mutex").clone()
     }
 
     pub fn touch_activity_now(&self) {
@@ -732,6 +752,7 @@ impl PooledSlot {
             }
             LeaseShutdownAction::Idle => {}
         }
+        *self.provider.lock().expect("slot provider mutex") = None;
     }
 
     async fn status(&self) -> PooledSessionStatus {
@@ -803,6 +824,7 @@ pub struct DaemonPool {
     git_bridge: Arc<DaemonGitCredentialBridge>,
     next_run_id: AtomicU64,
     active_runs: Arc<AtomicUsize>,
+    admitted_ops: Arc<AtomicUsize>,
     last_activity_at: StdMutex<Instant>,
     started_at: Instant,
     client_idle_unit: StdMutex<Duration>,
@@ -823,6 +845,7 @@ impl DaemonPool {
             git_bridge: DaemonGitCredentialBridge::new(),
             next_run_id: AtomicU64::new(1),
             active_runs: Arc::new(AtomicUsize::new(0)),
+            admitted_ops: Arc::new(AtomicUsize::new(0)),
             last_activity_at: StdMutex::new(now),
             started_at: now,
             client_idle_unit: StdMutex::new(DEFAULT_CLIENT_IDLE_UNIT),
@@ -919,10 +942,11 @@ impl DaemonPool {
                 guard.idle_stop.reset_backoff_on_activity();
                 continue;
             }
-            let Some(provider) = providers
-                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
-                .cloned()
-            else {
+            let Some(provider) = slot.bound_provider().or_else(|| {
+                providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .cloned()
+            }) else {
                 // Defensive cleanup: if the provider entry was somehow cleared while a slot
                 // still had an armed idle timer, disarm it so it cannot pin DaemonServer alive.
                 let mut guard = slot.inner.lock().await;
@@ -1107,10 +1131,11 @@ impl DaemonPool {
             guard.clone()
         };
         for slot in all_slots {
-            let Some(provider) = providers
-                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
-                .cloned()
-            else {
+            let Some(provider) = slot.bound_provider().or_else(|| {
+                providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .cloned()
+            }) else {
                 continue;
             };
             let Some(interval) = provider.lease_refresh_interval() else {
@@ -1187,6 +1212,14 @@ impl DaemonPool {
 
     pub fn active_runs(&self) -> usize {
         self.active_runs.load(Ordering::Acquire)
+    }
+
+    pub fn admitted_ops(&self) -> usize {
+        self.admitted_ops.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_admitted_ops(&self, count: usize) {
+        self.admitted_ops.store(count, Ordering::Release);
     }
 
     pub fn active_tunnels(&self) -> usize {
@@ -1327,10 +1360,12 @@ impl DaemonPool {
         slots: Vec<Arc<PooledSlot>>,
     ) {
         for slot in slots {
-            let prov = providers
-                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
-                .map(|p| p.as_ref());
-            slot.shutdown_with_provider(prov).await;
+            let prov = slot.bound_provider().or_else(|| {
+                providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .cloned()
+            });
+            slot.shutdown_with_provider(prov.as_deref()).await;
             slot.wait_idle_stop_if_in_flight().await;
         }
     }
@@ -1503,8 +1538,13 @@ impl DaemonPool {
                 let Some(slot) = guard.get(&k) else {
                     continue;
                 };
-                let slot_ttl = providers
-                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                let slot_ttl = slot
+                    .bound_provider()
+                    .or_else(|| {
+                        providers
+                            .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                            .cloned()
+                    })
                     .and_then(|p| p.idle_session_ttl())
                     .map(|t| t.min(watch_ttl))
                     .unwrap_or(watch_ttl);
@@ -2702,5 +2742,146 @@ mod tests {
         .expect("shutdown_with_provider must not hang");
         assert_eq!(provider.release_lease_count(), 2);
         assert!(provider.release_lease_count() <= provider.refresh_lease_count());
+    }
+
+    #[tokio::test]
+    async fn pooled_slot_bound_provider_isolates_multi_account_leases_and_idle_stops() {
+        let pool = Arc::new(DaemonPool::new(4));
+        pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(20));
+
+        let prov_a = Arc::new(
+            MockPoolProvider::new()
+                .with_lease_timings(
+                    Some(Duration::from_secs(60)),
+                    Some(Duration::from_millis(1)),
+                )
+                .with_client_idle_stop(true),
+        );
+        let prov_b = Arc::new(
+            MockPoolProvider::new()
+                .with_lease_timings(
+                    Some(Duration::from_secs(60)),
+                    Some(Duration::from_millis(1)),
+                )
+                .with_client_idle_stop(true),
+        );
+
+        // Register prov_a then overwrite rig_providers with prov_b for the exact same
+        // (rig, endpoint_fingerprint) key, simulating two accounts sharing one Rig name.
+        pool.register_rig_provider(
+            "shared",
+            "fp-same",
+            Arc::clone(&prov_a) as Arc<dyn Provider>,
+        )
+        .await;
+        pool.register_rig_provider(
+            "shared",
+            "fp-same",
+            Arc::clone(&prov_b) as Arc<dyn Provider>,
+        )
+        .await;
+
+        let slot_a = pool
+            .get_or_create_slot("shared", "fp-same", "sb-acct-a", "wt-a")
+            .await;
+        slot_a.set_provider(Arc::clone(&prov_a) as Arc<dyn Provider>);
+
+        let slot_b = pool
+            .get_or_create_slot("shared", "fp-same", "sb-acct-b", "wt-b")
+            .await;
+        slot_b.set_provider(Arc::clone(&prov_b) as Arc<dyn Provider>);
+
+        let run_a = pool.begin_run(Some(Arc::clone(&slot_a)));
+        let run_b = pool.begin_run(Some(Arc::clone(&slot_b)));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        pool.refresh_active_leases().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (prov_a.refresh_lease_count() < 1 || prov_b.refresh_lease_count() < 1)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        slot_a.wait_lease_quiescent().await;
+        slot_b.wait_lease_quiescent().await;
+        assert_eq!(prov_a.refresh_lease_count(), 1);
+        assert_eq!(prov_b.refresh_lease_count(), 1);
+
+        drop(run_a);
+        drop(run_b);
+
+        slot_a
+            .configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        slot_b
+            .configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        pool.drive_client_idle_stops().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (prov_a.release_lease_count() < 1 || prov_b.release_lease_count() < 1)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        slot_a.wait_idle_stop_if_in_flight().await;
+        slot_b.wait_idle_stop_if_in_flight().await;
+        assert_eq!(prov_a.release_lease_count(), 1);
+        assert_eq!(prov_b.release_lease_count(), 1);
+        assert!(slot_a.bound_provider().is_none());
+        assert!(slot_b.bound_provider().is_none());
+    }
+
+    #[test]
+    fn pid_lock_try_acquire_succeeds_under_concurrent_is_pid_lock_held_polling() {
+        use crate::daemon::{DaemonPaths, PidLockGuard, is_pid_lock_held};
+
+        let tmp =
+            std::env::temp_dir().join(format!("offrig-pid-flock-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = DaemonPaths::from_socket_path(tmp.join("daemon.sock"));
+
+        // Seed the pid file so `is_pid_lock_held` exercises `flock(LOCK_SH)` immediately.
+        let initial = PidLockGuard::try_acquire(&paths)
+            .unwrap()
+            .expect("initial acquire");
+        drop(initial);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut probers = Vec::new();
+        for _ in 0..4 {
+            let p = paths.clone();
+            let s = Arc::clone(&stop);
+            probers.push(std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let _ = is_pid_lock_held(&p);
+                }
+            }));
+        }
+
+        // Repeatedly acquire & release while 4 threads tight-loop `is_pid_lock_held`.
+        for iter in 0..20 {
+            let guard = PidLockGuard::try_acquire(&paths)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "iteration {iter}: PidLockGuard::try_acquire must not fail spuriously under shared lock probes"
+                    )
+                });
+            assert!(is_pid_lock_held(&paths).unwrap());
+            assert!(
+                PidLockGuard::try_acquire(&paths).unwrap().is_none(),
+                "second exclusive acquire while held must return Ok(None)"
+            );
+            drop(guard);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in probers {
+            handle.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

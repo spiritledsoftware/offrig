@@ -549,6 +549,28 @@ fn finalize_tracked_run(
     }
 }
 
+#[derive(Clone)]
+enum ProviderRef<'a> {
+    Borrowed(&'a dyn Provider),
+    Owned(Arc<dyn Provider>),
+}
+
+impl ProviderRef<'_> {
+    fn as_provider(&self) -> &dyn Provider {
+        match self {
+            Self::Borrowed(p) => *p,
+            Self::Owned(p) => p.as_ref(),
+        }
+    }
+
+    fn cloned_arc(&self) -> Option<Arc<dyn Provider>> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned(p) => Some(Arc::clone(p)),
+        }
+    }
+}
+
 /// Direct (`--no-daemon`) **Run** engine accepting an already-built & secret-populated
 /// [`DaemonRunRequest`] (preventing double secret resolution on daemon fallback and
 /// allowing custom `GitCredentialProvider` injection in tests).
@@ -575,6 +597,67 @@ pub async fn run_prepared_with_provider(
 /// so outer error/telemetry handlers can redact dynamically minted `0x04` git credentials.
 pub async fn run_prepared_with_provider_with_collector(
     provider: &dyn Provider,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
+) -> Result<RunExecutionResult, OffrigError> {
+    run_prepared_with_provider_ref_with_collector(
+        ProviderRef::Borrowed(provider),
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        dyn_secrets,
+    )
+    .await
+}
+
+/// Owned-provider variant of [`run_prepared_with_provider`] enabling RAII `--isolated`
+/// Sandbox drop cleanup across cancellation and task aborts.
+pub async fn run_prepared_with_owned_provider(
+    provider: Arc<dyn Provider>,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+) -> Result<RunExecutionResult, OffrigError> {
+    let dyn_secrets = DynamicSecretCollector::new();
+    run_prepared_with_owned_provider_with_collector(
+        provider,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        dyn_secrets,
+    )
+    .await
+}
+
+/// Owned-provider variant of [`run_prepared_with_provider_with_collector`] preserving dynamic
+/// git-credential redaction while enabling RAII `--isolated` drop cleanup.
+pub async fn run_prepared_with_owned_provider_with_collector(
+    provider: Arc<dyn Provider>,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
+) -> Result<RunExecutionResult, OffrigError> {
+    run_prepared_with_provider_ref_with_collector(
+        ProviderRef::Owned(provider),
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        dyn_secrets,
+    )
+    .await
+}
+
+async fn run_prepared_with_provider_ref_with_collector(
+    provider: ProviderRef<'_>,
     args: &RunArgs,
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
@@ -608,6 +691,41 @@ pub async fn run_prepared_with_provider_tracked(
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
 ) -> Result<RunExecutionResult, TrackedRunFailure> {
+    run_prepared_with_provider_ref_tracked(
+        ProviderRef::Borrowed(provider),
+        args,
+        req,
+        io_cfg,
+        git_provider,
+    )
+    .await
+}
+
+/// Owned-provider variant of [`run_prepared_with_provider_tracked`].
+pub async fn run_prepared_with_owned_provider_tracked(
+    provider: Arc<dyn Provider>,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+) -> Result<RunExecutionResult, TrackedRunFailure> {
+    run_prepared_with_provider_ref_tracked(
+        ProviderRef::Owned(provider),
+        args,
+        req,
+        io_cfg,
+        git_provider,
+    )
+    .await
+}
+
+async fn run_prepared_with_provider_ref_tracked(
+    provider: ProviderRef<'_>,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+) -> Result<RunExecutionResult, TrackedRunFailure> {
     let static_secrets = extract_secret_values(&req);
     let dyn_secrets = DynamicSecretCollector::new();
     let inner = execute_prepared_with_provider_inner(
@@ -624,7 +742,7 @@ pub async fn run_prepared_with_provider_tracked(
 }
 
 async fn execute_prepared_with_provider_inner(
-    provider: &dyn Provider,
+    provider: ProviderRef<'_>,
     args: &RunArgs,
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
@@ -640,11 +758,17 @@ async fn execute_prepared_with_provider_inner(
     let static_secrets = extract_secret_values(&req);
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+    let run_started_flag = Arc::new(AtomicBool::new(false));
+    let _signal_pump = LifecycleSignalPumpGuard(spawn_lifecycle_signal_pump(
+        Arc::clone(&run_started_flag),
+        use_pty,
+        !quiet,
+        input_tx.clone(),
+    ));
     let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
         io_cfg,
         stdin_closed,
         use_pty,
-        print_signal_notice: !quiet,
         input_tx,
     });
 
@@ -656,8 +780,9 @@ async fn execute_prepared_with_provider_inner(
         suppress_progress,
         Some(deferred_input),
     )
+    .with_run_started_flag(run_started_flag)
     .with_redaction(static_secrets, Some(Arc::clone(&dyn_secrets)), use_pty);
-    let res = execute_run_core_with_dynamic_secrets(
+    let res = execute_run_core_inner(
         provider,
         None,
         req,
@@ -931,15 +1056,18 @@ pub async fn run_via_daemon_stream_with_sink(
                         }
                         DaemonEvent::Error {
                             kind,
+                            exit_code,
+                            code,
                             message,
                             sandbox,
                             sync,
                             writeback,
                             remote_exit_code,
-                            ..
                         } => {
                             let err = reconstruct_ipc_error(
                                 kind,
+                                &code,
+                                exit_code,
                                 message,
                                 writeback
                                     .as_ref()
@@ -1013,11 +1141,17 @@ async fn execute_daemon_stream_inner(
     let static_secrets = extract_secret_values(&req);
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
+    let run_started_flag = Arc::new(AtomicBool::new(false));
+    let _signal_pump = LifecycleSignalPumpGuard(spawn_lifecycle_signal_pump(
+        Arc::clone(&run_started_flag),
+        use_pty,
+        !quiet,
+        input_tx.clone(),
+    ));
     let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
         io_cfg,
         stdin_closed,
         use_pty,
-        print_signal_notice: !quiet,
         input_tx,
     });
 
@@ -1032,6 +1166,7 @@ async fn execute_daemon_stream_inner(
         suppress_progress,
         Some(deferred_input),
     )
+    .with_run_started_flag(run_started_flag)
     .with_redaction(static_secrets, Some(dyn_secrets), use_pty);
     let (res, daemon_disconnected) =
         run_via_daemon_stream_with_sink(stream, req, input_rx, recording_git_provider, &mut sink)
@@ -1110,6 +1245,8 @@ pub async fn sync_pull_via_daemon_stream_with_sink(
             }
             DaemonEvent::Error {
                 kind,
+                exit_code,
+                code,
                 message,
                 sandbox,
                 writeback,
@@ -1118,6 +1255,8 @@ pub async fn sync_pull_via_daemon_stream_with_sink(
             } => {
                 let err = reconstruct_ipc_error(
                     kind,
+                    &code,
+                    exit_code,
                     message,
                     writeback
                         .as_ref()
@@ -1155,10 +1294,20 @@ pub async fn sync_pull_via_daemon_stream(
 
 fn reconstruct_ipc_error(
     kind: DaemonErrorKind,
+    code: &str,
+    exit_code: u8,
     message: String,
     conflicts: Vec<String>,
     remote_exit_code: Option<i32>,
 ) -> OffrigError {
+    if code == "interrupted" {
+        let signal = if exit_code == 143 || message.contains("SIGTERM") {
+            "SIGTERM"
+        } else {
+            "SIGINT"
+        };
+        return OffrigError::Interrupted { signal, exit_code };
+    }
     match kind {
         DaemonErrorKind::WritebackConflict => OffrigError::WritebackConflict {
             paths: conflicts,
@@ -1293,11 +1442,100 @@ pub async fn execute_run_core_with_timing(
     .await
 }
 
+async fn wait_for_pre_run_cancel(
+    input_rx: &mut mpsc::Receiver<RunInputControl>,
+    pending: &mut Vec<RunInputControl>,
+) -> OffrigError {
+    loop {
+        match input_rx.recv().await {
+            Some(RunInputControl::ClientDisconnected) => {
+                return OffrigError::Sync("client disconnected before RunStarted".to_string());
+            }
+            Some(RunInputControl::Signal {
+                signal,
+                forced_abort,
+            }) if forced_abort || matches!(signal, RunSignalKind::Int | RunSignalKind::Term) => {
+                return match signal {
+                    RunSignalKind::Term => OffrigError::Interrupted {
+                        signal: "SIGTERM",
+                        exit_code: 143,
+                    },
+                    _ => OffrigError::Interrupted {
+                        signal: "SIGINT",
+                        exit_code: 130,
+                    },
+                };
+            }
+            Some(other) => {
+                pending.push(other);
+            }
+            None => {
+                // Sender dropped (e.g. unit tests passing dummy channels): never spuriously cancel.
+                return std::future::pending::<OffrigError>().await;
+            }
+        }
+    }
+}
+
 /// Extended **Run** core accepting an optional [`DynamicSecretCollector`] so every
 /// dynamically minted `0x04` git password is redacted from reports, deps tails, and errors.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_run_core_with_dynamic_secrets(
     provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonRunRequest,
+    input_rx: mpsc::Receiver<RunInputControl>,
+    git_cred_tx: Option<GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    dynamic_secrets: Option<Arc<DynamicSecretCollector>>,
+    timing: ProgressTiming,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    execute_run_core_inner(
+        ProviderRef::Borrowed(provider),
+        pool,
+        req,
+        input_rx,
+        git_cred_tx,
+        git_provider_override,
+        dynamic_secrets,
+        timing,
+        sink,
+    )
+    .await
+}
+
+/// Owned-provider variant of [`execute_run_core_with_dynamic_secrets`] enabling RAII
+/// `--isolated` Sandbox drop cleanup and per-slot `Provider` binding in [`DaemonPool`].
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_run_core_with_owned_provider(
+    provider: Arc<dyn Provider>,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonRunRequest,
+    input_rx: mpsc::Receiver<RunInputControl>,
+    git_cred_tx: Option<GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    dynamic_secrets: Option<Arc<DynamicSecretCollector>>,
+    timing: ProgressTiming,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    execute_run_core_inner(
+        ProviderRef::Owned(provider),
+        pool,
+        req,
+        input_rx,
+        git_cred_tx,
+        git_provider_override,
+        dynamic_secrets,
+        timing,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_run_core_inner(
+    provider_ref: ProviderRef<'_>,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonRunRequest,
     mut input_rx: mpsc::Receiver<RunInputControl>,
@@ -1307,6 +1545,7 @@ pub async fn execute_run_core_with_dynamic_secrets(
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    let provider = provider_ref.as_provider();
     let started = Instant::now();
     let dyn_secrets = dynamic_secrets.unwrap_or_default();
     let static_secret_values = extract_secret_values(&req);
@@ -1339,73 +1578,79 @@ pub async fn execute_run_core_with_dynamic_secrets(
     GlobRuleSet::new(&req.pull_globs)
         .map_err(|msg| early_err(OffrigError::Cli(format!("invalid --pull glob: {msg}"))))?;
 
-    let caps = provider
-        .probe()
-        .await
-        .map_err(OffrigError::from)
-        .map_err(early_err)?;
-    let base_spec = plan_base_snapshot(&req.layout.root, &req.config, caps.arch, false, false)
-        .map_err(early_err)?;
-    let store = SnapshotStore::with_timing(provider, timing);
-    let base_ref = store
-        .ensure_base_with_progress(&base_spec, &mut ExecutionProgressSink(sink))
-        .await
-        .map_err(early_err)?;
-    let deps_plan = resolve_deps_plan(
-        &req.layout.root,
-        &req.config.deps,
-        caps.arch,
-        &base_ref.env_hash,
-    )
-    .map_err(early_err)?;
+    let mut pending_inputs: Vec<RunInputControl> = Vec::new();
+    let (deps_plan, acquired) = {
+        let setup_phase1 = async {
+            let caps = provider.probe().await.map_err(OffrigError::from)?;
+            let base_spec =
+                plan_base_snapshot(&req.layout.root, &req.config, caps.arch, false, false)?;
+            let store = SnapshotStore::with_timing(provider, timing);
+            let base_ref = store
+                .ensure_base_with_progress(&base_spec, &mut ExecutionProgressSink(sink))
+                .await?;
+            let deps_plan = resolve_deps_plan(
+                &req.layout.root,
+                &req.config.deps,
+                caps.arch,
+                &base_ref.env_hash,
+            )?;
 
-    for warn in deps_plan.warnings() {
-        sink.warning(warn.to_string()).await.map_err(early_err)?;
-    }
+            for warn in deps_plan.warnings() {
+                sink.warning(warn.to_string()).await?;
+            }
 
-    let non_interactive = req.quiet || req.pty.is_none();
-    let builder_git_provider: Option<Arc<dyn GitCredentialProvider>> =
-        if req.config.git.credential_hosts.is_empty() {
-            None
-        } else {
-            let base: Arc<dyn GitCredentialProvider> = if let Some(ref tx) = git_cred_tx {
-                ChannelGitCredentialProvider::new(tx.clone())
-            } else if let Some(ref prov) = git_provider_override {
-                Arc::clone(prov)
-            } else {
-                Arc::new(LocalGitCredentialProvider::new(
-                    &req.config.git.credential_hosts,
-                    non_interactive,
-                ))
-            };
-            Some(RecordingGitCredentialProvider::new(
-                base,
-                Arc::clone(&dyn_secrets),
-            ))
+            let non_interactive = req.quiet || req.pty.is_none();
+            let builder_git_provider: Option<Arc<dyn GitCredentialProvider>> =
+                if req.config.git.credential_hosts.is_empty() {
+                    None
+                } else {
+                    let base: Arc<dyn GitCredentialProvider> = if let Some(ref tx) = git_cred_tx {
+                        ChannelGitCredentialProvider::new(tx.clone())
+                    } else if let Some(ref prov) = git_provider_override {
+                        Arc::clone(prov)
+                    } else {
+                        Arc::new(LocalGitCredentialProvider::new(
+                            &req.config.git.credential_hosts,
+                            non_interactive,
+                        ))
+                    };
+                    Some(RecordingGitCredentialProvider::new(
+                        base,
+                        Arc::clone(&dyn_secrets),
+                    ))
+                };
+
+            let acquired = acquire_sandbox_for_run(
+                &provider_ref,
+                pool.as_ref(),
+                &store,
+                &rig_cfg,
+                &caps,
+                &endpoint_fp,
+                &req.layout,
+                &req.config,
+                &req.deps_env,
+                &req.deps_secrets,
+                builder_git_provider,
+                &base_ref,
+                &deps_plan,
+                req.isolated,
+                req.recreate,
+                req.quiet,
+                timing,
+                sink,
+            )
+            .await?;
+            Ok::<_, OffrigError>((deps_plan, acquired))
         };
-
-    let acquired = acquire_sandbox_for_run(
-        provider,
-        pool.as_ref(),
-        &store,
-        &rig_cfg,
-        &caps,
-        &endpoint_fp,
-        &req.layout,
-        &req.config,
-        &req.deps_env,
-        &req.deps_secrets,
-        builder_git_provider,
-        &base_ref,
-        &deps_plan,
-        req.isolated,
-        req.recreate,
-        req.quiet,
-        timing,
-        sink,
-    )
-    .await
-    .map_err(early_err)?;
+        tokio::select! {
+            biased;
+            cancel_err = wait_for_pre_run_cancel(&mut input_rx, &mut pending_inputs) => {
+                return Err(early_err(cancel_err));
+            }
+            res = setup_phase1 => res.map_err(early_err)?,
+        }
+    };
 
     // Ephemeral `--isolated` Sandboxes notify `sandbox_acquired` before `start_sandbox`
     // inside `acquire_sandbox_for_run`; persistent Sandboxes notify here once acquired.
@@ -1415,7 +1660,7 @@ pub async fn execute_run_core_with_dynamic_secrets(
     let use_local_lease_refresh = pool.is_none() || acquired.is_ephemeral();
     let res = {
         let run_fut = execute_on_acquired_sandbox_core(
-            provider,
+            &provider_ref,
             pool,
             &rig_cfg,
             &req,
@@ -1428,6 +1673,7 @@ pub async fn execute_run_core_with_dynamic_secrets(
             &static_secret_values,
             Arc::clone(&dyn_secrets),
             &mut input_rx,
+            pending_inputs,
             timing,
             sink,
         );
@@ -1459,7 +1705,32 @@ pub async fn execute_sync_pull_core(
     req: DaemonSyncPullRequest,
     sink: &mut dyn ExecutionSink,
 ) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
-    execute_sync_pull_core_with_timing(provider, pool, req, ProgressTiming::default(), sink).await
+    execute_sync_pull_core_inner(
+        ProviderRef::Borrowed(provider),
+        pool,
+        req,
+        ProgressTiming::default(),
+        sink,
+    )
+    .await
+}
+
+/// Owned-provider variant of [`execute_sync_pull_core`] binding the owning `Provider` onto
+/// any acquired [`PooledSlot`].
+pub async fn execute_sync_pull_core_with_owned_provider(
+    provider: Arc<dyn Provider>,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonSyncPullRequest,
+    sink: &mut dyn ExecutionSink,
+) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
+    execute_sync_pull_core_inner(
+        ProviderRef::Owned(provider),
+        pool,
+        req,
+        ProgressTiming::default(),
+        sink,
+    )
+    .await
 }
 
 /// Same as [`execute_sync_pull_core`] with injectable [`ProgressTiming`].
@@ -1470,6 +1741,17 @@ pub async fn execute_sync_pull_core_with_timing(
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
+    execute_sync_pull_core_inner(ProviderRef::Borrowed(provider), pool, req, timing, sink).await
+}
+
+async fn execute_sync_pull_core_inner(
+    provider_ref: ProviderRef<'_>,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonSyncPullRequest,
+    timing: ProgressTiming,
+    sink: &mut dyn ExecutionSink,
+) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
+    let provider = provider_ref.as_provider();
     let early_err = |err: OffrigError| {
         Box::new(CoreSyncPullError {
             error: err,
@@ -1561,6 +1843,9 @@ pub async fn execute_sync_pull_core_with_timing(
                 &req.layout.worktree_hash,
             )
             .await;
+        if let Some(arc) = provider_ref.cloned_arc() {
+            slot.set_provider(arc);
+        }
         if provider.uses_client_idle_stop() {
             let eff_idle = req.config.effective_idle_minutes(&rig_cfg);
             slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
@@ -1678,6 +1963,51 @@ pub async fn execute_sync_pull_core_with_timing(
     }
 }
 
+struct EphemeralSandboxGuard {
+    sandbox_id: Option<SandboxId>,
+    cleanup_provider: Option<Arc<dyn Provider>>,
+}
+
+impl std::fmt::Debug for EphemeralSandboxGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralSandboxGuard")
+            .field("sandbox_id", &self.sandbox_id)
+            .field(
+                "armed",
+                &(self.sandbox_id.is_some() && self.cleanup_provider.is_some()),
+            )
+            .finish()
+    }
+}
+
+impl EphemeralSandboxGuard {
+    fn new(sandbox_id: SandboxId, cleanup_provider: Option<Arc<dyn Provider>>) -> Self {
+        Self {
+            sandbox_id: Some(sandbox_id),
+            cleanup_provider,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.sandbox_id = None;
+        self.cleanup_provider = None;
+    }
+}
+
+impl Drop for EphemeralSandboxGuard {
+    fn drop(&mut self) {
+        if let (Some(id), Some(provider)) = (self.sandbox_id.take(), self.cleanup_provider.take())
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ =
+                    tokio::time::timeout(ISOLATED_CLEANUP_TIMEOUT, provider.delete_sandbox(&id))
+                        .await;
+            });
+        }
+    }
+}
+
 /// Discriminated acquisition result for a **Run**'s **Sandbox**, making invalid flag
 /// combinations (such as a reused persistent Sandbox carrying an ephemeral cleanup ID or
 /// requiring initial incremental deps) unrepresentable and giving ephemeral `--isolated`
@@ -1694,6 +2024,7 @@ enum AcquiredSandbox {
     IsolatedEphemeral {
         sandbox: SandboxInfo,
         needs_incremental_deps: bool,
+        cleanup_guard: EphemeralSandboxGuard,
     },
 }
 
@@ -1705,10 +2036,16 @@ enum IncrementalDepsDecision {
 }
 
 impl AcquiredSandbox {
-    fn isolated(sandbox: SandboxInfo, needs_incremental_deps: bool) -> Self {
+    fn isolated(
+        sandbox: SandboxInfo,
+        needs_incremental_deps: bool,
+        cleanup_provider: Option<Arc<dyn Provider>>,
+    ) -> Self {
+        let cleanup_guard = EphemeralSandboxGuard::new(sandbox.id.clone(), cleanup_provider);
         Self::IsolatedEphemeral {
             sandbox,
             needs_incremental_deps,
+            cleanup_guard,
         }
     }
 
@@ -1764,11 +2101,17 @@ impl AcquiredSandbox {
     }
 
     /// Consume the acquired Sandbox handle and delete any owned ephemeral `--isolated`
-    /// Sandbox through the single cleanup path.
-    async fn cleanup_ephemeral(self, provider: &dyn Provider) {
-        match self {
+    /// Sandbox through the single cleanup path (disarming the RAII drop guard first to
+    /// prevent double-deletion).
+    async fn cleanup_ephemeral(mut self, provider: &dyn Provider) {
+        match &mut self {
             Self::ReusedPersistent { .. } | Self::NewPersistent { .. } => {}
-            Self::IsolatedEphemeral { sandbox, .. } => {
+            Self::IsolatedEphemeral {
+                sandbox,
+                cleanup_guard,
+                ..
+            } => {
+                cleanup_guard.disarm();
                 let _ = tokio::time::timeout(
                     ISOLATED_CLEANUP_TIMEOUT,
                     provider.delete_sandbox(&sandbox.id),
@@ -1845,7 +2188,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn acquire_sandbox_for_run(
-    provider: &dyn Provider,
+    provider_ref: &ProviderRef<'_>,
     pool: Option<&Arc<DaemonPool>>,
     store: &SnapshotStore<'_>,
     rig_cfg: &RigConfig,
@@ -1864,6 +2207,7 @@ async fn acquire_sandbox_for_run(
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<AcquiredSandbox, OffrigError> {
+    let provider = provider_ref.as_provider();
     let rig = rig_cfg.name.as_str();
     let runtime_policy = Some(effective_supervisor_runtime_policy(
         cfg,
@@ -1931,7 +2275,11 @@ async fn acquire_sandbox_for_run(
             },
         )
         .await?;
-        let acquired = AcquiredSandbox::isolated(created, parent.needs_incremental_deps);
+        let acquired = AcquiredSandbox::isolated(
+            created,
+            parent.needs_incremental_deps,
+            provider_ref.cloned_arc(),
+        );
         // Record the ephemeral Sandbox BEFORE `start_sandbox` so cancelling or timing out
         // while the Sandbox is starting can still clean it up cleanly, while preserving
         // the single `CreateSandbox` progress phase.
@@ -2359,6 +2707,65 @@ fn evaluate_run_termination(
     }
 }
 
+async fn apply_run_input_control(
+    session: &WorkerSession,
+    run_id: u64,
+    run_stdin: &mut RunStdin,
+    has_pty: bool,
+    ctl: RunInputControl,
+    forwarded_interrupt: &mut bool,
+    live_oom_events: &mut Vec<OomEvent>,
+) -> Option<RunTermination> {
+    match ctl {
+        RunInputControl::Stdin(chunk) => {
+            let _ = run_stdin.write(&chunk).await;
+            None
+        }
+        RunInputControl::StdinEof => {
+            if !has_pty {
+                let _ = run_stdin.close().await;
+            }
+            None
+        }
+        RunInputControl::ResizePty { cols, rows } => {
+            let _ = session.resize_pty(run_id, cols, rows).await;
+            None
+        }
+        RunInputControl::Signal {
+            signal,
+            forced_abort,
+        } => {
+            if forced_abort {
+                let _ = tokio::time::timeout(
+                    FORCE_KILL_TIMEOUT,
+                    session.send_signal(run_id, RunSignalKind::Kill),
+                )
+                .await;
+                let (exit_code, sig_num) = forced_abort_exit(signal);
+                Some(RunTermination::ForcedAbort {
+                    exit_code,
+                    signal: sig_num,
+                    live_oom_events: std::mem::take(live_oom_events),
+                })
+            } else {
+                if matches!(signal, RunSignalKind::Int | RunSignalKind::Term) {
+                    *forwarded_interrupt = true;
+                }
+                let _ = session.send_signal(run_id, signal).await;
+                None
+            }
+        }
+        RunInputControl::ClientDisconnected => {
+            let _ = tokio::time::timeout(
+                FORCE_KILL_TIMEOUT,
+                session.send_signal(run_id, RunSignalKind::Kill),
+            )
+            .await;
+            Some(RunTermination::ClientDisconnected)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_active_run_loop(
     session: &WorkerSession,
@@ -2366,6 +2773,7 @@ async fn drive_active_run_loop(
     mut run_stdin: RunStdin,
     mut run_output: RunOutput,
     input_rx: &mut mpsc::Receiver<RunInputControl>,
+    pending_inputs: Vec<RunInputControl>,
     has_pty: bool,
     capture_streams: bool,
     sandbox_name: &str,
@@ -2376,6 +2784,22 @@ async fn drive_active_run_loop(
     let mut live_oom_events: Vec<OomEvent> = Vec::new();
     let mut forwarded_interrupt = false;
     let mut input_closed = false;
+
+    for ctl in pending_inputs {
+        if let Some(term) = apply_run_input_control(
+            session,
+            run_id,
+            &mut run_stdin,
+            has_pty,
+            ctl,
+            &mut forwarded_interrupt,
+            &mut live_oom_events,
+        )
+        .await
+        {
+            return term;
+        }
+    }
 
     loop {
         tokio::select! {
@@ -2416,44 +2840,20 @@ async fn drive_active_run_loop(
             }
             maybe_ctl = input_rx.recv(), if !input_closed => {
                 match maybe_ctl {
-                    Some(RunInputControl::Stdin(chunk)) => {
-                        let _ = run_stdin.write(&chunk).await;
-                    }
-                    Some(RunInputControl::StdinEof) => {
-                        if !has_pty {
-                            let _ = run_stdin.close().await;
-                        }
-                    }
-                    Some(RunInputControl::ResizePty { cols, rows }) => {
-                        let _ = session.resize_pty(run_id, cols, rows).await;
-                    }
-                    Some(RunInputControl::Signal { signal, forced_abort }) => {
-                        if forced_abort {
-                            let _ = tokio::time::timeout(
-                                FORCE_KILL_TIMEOUT,
-                                session.send_signal(run_id, RunSignalKind::Kill),
-                            )
-                            .await;
-                            let (exit_code, sig_num) = forced_abort_exit(signal);
-                            break RunTermination::ForcedAbort {
-                                exit_code,
-                                signal: sig_num,
-                                live_oom_events,
-                            };
-                        } else {
-                            if matches!(signal, RunSignalKind::Int | RunSignalKind::Term) {
-                                forwarded_interrupt = true;
-                            }
-                            let _ = session.send_signal(run_id, signal).await;
-                        }
-                    }
-                    Some(RunInputControl::ClientDisconnected) => {
-                        let _ = tokio::time::timeout(
-                            FORCE_KILL_TIMEOUT,
-                            session.send_signal(run_id, RunSignalKind::Kill),
+                    Some(ctl) => {
+                        if let Some(term) = apply_run_input_control(
+                            session,
+                            run_id,
+                            &mut run_stdin,
+                            has_pty,
+                            ctl,
+                            &mut forwarded_interrupt,
+                            &mut live_oom_events,
                         )
-                        .await;
-                        break RunTermination::ClientDisconnected;
+                        .await
+                        {
+                            break term;
+                        }
                     }
                     None => {
                         input_closed = true;
@@ -2567,7 +2967,7 @@ async fn build_sync_engine(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_on_acquired_sandbox_core(
-    provider: &dyn Provider,
+    provider_ref: &ProviderRef<'_>,
     pool: Option<Arc<DaemonPool>>,
     rig_cfg: &RigConfig,
     req: &DaemonRunRequest,
@@ -2580,20 +2980,15 @@ async fn execute_on_acquired_sandbox_core(
     static_secret_values: &[String],
     dyn_secrets: Arc<DynamicSecretCollector>,
     input_rx: &mut mpsc::Receiver<RunInputControl>,
+    mut pending_inputs: Vec<RunInputControl>,
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    let provider = provider_ref.as_provider();
     let sandbox = acquired.sandbox();
     let sandbox_name = sandbox.name.clone();
 
-    let sync_engine = build_sync_engine(
-        &req.config.sync.remote_only,
-        &req.config.sync.include,
-        pool.as_ref(),
-        &req.layout,
-    )
-    .await
-    .map_err(|error| {
+    let wrap_pre_run_err = |error: OffrigError| {
         let all = merge_secret_values(static_secret_values, &dyn_secrets);
         let refs: Vec<&str> = all.iter().map(String::as_str).collect();
         Box::new(CoreRunError {
@@ -2606,63 +3001,72 @@ async fn execute_on_acquired_sandbox_core(
             stderr: String::new(),
             remote_exit_code: None,
         })
-    })?;
+    };
 
-    let (slot, _active_run_guard): (Option<Arc<PooledSlot>>, Option<ActiveRunGuard>) =
-        match (&pool, acquired.is_ephemeral()) {
-            (Some(p), false) => {
-                let (slot, run_guard) = p
-                    .get_or_create_slot_for_run(
-                        &req.rig,
-                        endpoint_fp,
-                        &sandbox.id.0,
-                        &req.layout.worktree_hash,
-                    )
-                    .await;
-                if provider.uses_client_idle_stop() {
-                    let eff_idle = req.config.effective_idle_minutes(rig_cfg);
-                    slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
-                        .await;
-                } else {
-                    slot.configure_client_idle_stop(None).await;
-                }
-                (Some(slot), Some(run_guard))
-            }
-            (Some(p), true) => (None, Some(p.begin_run(None))),
-            (None, _) => (None, None),
+    let (sync_engine, _active_run_guard, setup) = {
+        let setup_phase2 = async {
+            let sync_engine = build_sync_engine(
+                &req.config.sync.remote_only,
+                &req.config.sync.include,
+                pool.as_ref(),
+                &req.layout,
+            )
+            .await?;
+
+            let (slot, active_run_guard): (Option<Arc<PooledSlot>>, Option<ActiveRunGuard>) =
+                match (&pool, acquired.is_ephemeral()) {
+                    (Some(p), false) => {
+                        let (slot, run_guard) = p
+                            .get_or_create_slot_for_run(
+                                &req.rig,
+                                endpoint_fp,
+                                &sandbox.id.0,
+                                &req.layout.worktree_hash,
+                            )
+                            .await;
+                        if let Some(arc) = provider_ref.cloned_arc() {
+                            slot.set_provider(arc);
+                        }
+                        if provider.uses_client_idle_stop() {
+                            let eff_idle = req.config.effective_idle_minutes(rig_cfg);
+                            slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
+                                .await;
+                        } else {
+                            slot.configure_client_idle_stop(None).await;
+                        }
+                        (Some(slot), Some(run_guard))
+                    }
+                    (Some(p), true) => (None, Some(p.begin_run(None))),
+                    (None, _) => (None, None),
+                };
+
+            let setup = perform_pre_run_setup(
+                provider,
+                pool.as_ref(),
+                slot,
+                rig_cfg,
+                endpoint_fp,
+                &sync_engine,
+                req,
+                deps_plan,
+                acquired,
+                git_cred_tx.as_ref(),
+                git_provider_override,
+                Arc::clone(&dyn_secrets),
+                timing,
+                sink,
+            )
+            .await?;
+            Ok::<_, OffrigError>((sync_engine, active_run_guard, setup))
         };
-
-    let setup = perform_pre_run_setup(
-        provider,
-        pool.as_ref(),
-        slot.clone(),
-        rig_cfg,
-        endpoint_fp,
-        &sync_engine,
-        req,
-        deps_plan,
-        acquired,
-        git_cred_tx.as_ref(),
-        git_provider_override,
-        Arc::clone(&dyn_secrets),
-        timing,
-        sink,
-    )
-    .await
-    .map_err(|error| {
-        let all = merge_secret_values(static_secret_values, &dyn_secrets);
-        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
-        Box::new(CoreRunError {
-            error: error.redact_with(&refs),
-            sandbox: Some(sandbox_name.clone()),
-            sync: None,
-            writeback: None,
-            duration_ms: elapsed_ms(started),
-            stdout: String::new(),
-            stderr: String::new(),
-            remote_exit_code: None,
-        })
-    })?;
+        tokio::select! {
+            biased;
+            cancel_err = wait_for_pre_run_cancel(input_rx, &mut pending_inputs) => {
+                return Err(wrap_pre_run_err(cancel_err));
+            }
+            res = setup_phase2 => res.map_err(wrap_pre_run_err)?,
+        }
+    };
 
     let PreRunSetup {
         session,
@@ -2715,15 +3119,18 @@ async fn execute_on_acquired_sandbox_core(
 
     let run_result: Result<RunExecutionResult, Box<CoreRunError>> = async {
         if !req.forward_ports.is_empty() || !req.reverse_ports.is_empty() {
-            let leases = tunnels
-                .acquire_leases(
+            let leases = tokio::select! {
+                biased;
+                cancel_err = wait_for_pre_run_cancel(input_rx, &mut pending_inputs) => {
+                    return Err(fail_with(cancel_err, &[], &[], None, None));
+                }
+                res = tunnels.acquire_leases(
                     sandbox_key.clone(),
                     Arc::clone(&session),
                     &req.forward_ports,
                     &req.reverse_ports,
-                )
-                .await
-                .map_err(|err| fail_with(err, &[], &[], None, None))?;
+                ) => res.map_err(|err| fail_with(err, &[], &[], None, None))?,
+            };
             cleanup.set_tunnel_leases(leases);
         }
 
@@ -2744,8 +3151,12 @@ async fn execute_on_acquired_sandbox_core(
             .collect();
         let git_credentials_enabled = !req.config.git.credential_hosts.is_empty();
 
-        let run = session
-            .start_run(RunStart {
+        let run = tokio::select! {
+            biased;
+            cancel_err = wait_for_pre_run_cancel(input_rx, &mut pending_inputs) => {
+                return Err(fail_with(cancel_err, &[], &[], None, None));
+            }
+            res = session.start_run(RunStart {
                 run_id: allocated_run_id,
                 argv: req.cmd.clone(),
                 cwd: req.layout.relative_cwd.clone(),
@@ -2754,9 +3165,8 @@ async fn execute_on_acquired_sandbox_core(
                 git_credentials_enabled,
                 stdin_closed: req.stdin_closed,
                 pty: req.pty,
-            })
-            .await
-            .map_err(|err| fail_with(err.into(), &[], &[], None, None))?;
+            }) => res.map_err(|err| fail_with(err.into(), &[], &[], None, None))?,
+        };
         let run_id = run.run_id();
         sink.run_started(run_id, &sandbox_name)
             .await
@@ -2772,6 +3182,7 @@ async fn execute_on_acquired_sandbox_core(
             run_stdin,
             run_output,
             input_rx,
+            pending_inputs,
             req.pty.is_some(),
             req.capture_streams,
             &sandbox_name,
@@ -3274,14 +3685,13 @@ struct LocalInputActivationConfig {
     io_cfg: RunIoConfig,
     stdin_closed: bool,
     use_pty: bool,
-    print_signal_notice: bool,
     input_tx: mpsc::Sender<RunInputControl>,
 }
 
 struct ActiveLocalInput {
     _raw_guard: Option<RawTerminalGuard>,
     stdin_pump: Option<tokio::task::JoinHandle<()>>,
-    signal_pump: tokio::task::JoinHandle<()>,
+    sigwinch_pump: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for ActiveLocalInput {
@@ -3289,13 +3699,23 @@ impl Drop for ActiveLocalInput {
         if let Some(h) = self.stdin_pump.take() {
             h.abort();
         }
-        self.signal_pump.abort();
+        if let Some(h) = self.sigwinch_pump.take() {
+            h.abort();
+        }
     }
 }
 
-/// Defers entering raw terminal mode, stdin pumping, and signal interception until
-/// `RunStarted` fires so pre-run stderr progress never staircases and Ctrl-C isn't
-/// swallowed during cold Snapshot builds or Sandbox startup.
+/// RAII guard stopping the lifecycle-wide `SIGINT`/`SIGTERM` pump on exit or drop.
+struct LifecycleSignalPumpGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for LifecycleSignalPumpGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Defers entering raw terminal mode, stdin pumping, and `SIGWINCH` handling until
+/// `RunStarted` fires so pre-run stderr progress never staircases.
 struct DeferredLocalInput {
     config: Option<LocalInputActivationConfig>,
     active: Option<ActiveLocalInput>,
@@ -3331,16 +3751,13 @@ impl DeferredLocalInput {
             cfg.use_pty,
             cfg.input_tx.clone(),
         );
-        let signal_pump = spawn_local_signal_pump(
-            cfg.use_pty,
-            cfg.io_cfg.stdin_is_tty,
-            cfg.print_signal_notice,
-            cfg.input_tx,
-        );
+        let sigwinch_pump = cfg
+            .use_pty
+            .then(|| spawn_local_sigwinch_pump(cfg.io_cfg.stdin_is_tty, cfg.input_tx));
         self.active = Some(ActiveLocalInput {
             _raw_guard: raw_guard,
             stdin_pump,
-            signal_pump,
+            sigwinch_pump,
         });
     }
 
@@ -3362,6 +3779,7 @@ struct LocalTerminalSink {
     quiet: bool,
     suppress_progress: bool,
     deferred_input: Option<DeferredLocalInput>,
+    run_started_flag: Option<Arc<AtomicBool>>,
     remote_command_started: bool,
     stdout: tokio::io::Stdout,
     stderr: tokio::io::Stderr,
@@ -3390,6 +3808,7 @@ impl LocalTerminalSink {
             quiet,
             suppress_progress,
             deferred_input,
+            run_started_flag: None,
             remote_command_started: false,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
@@ -3401,6 +3820,11 @@ impl LocalTerminalSink {
             static_secrets: Vec::new(),
             dynamic_secrets: None,
         }
+    }
+
+    fn with_run_started_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.run_started_flag = Some(flag);
+        self
     }
 
     fn with_redaction(
@@ -3533,6 +3957,9 @@ impl ExecutionSink for LocalTerminalSink {
 
     async fn run_started(&mut self, run_id: u64, sandbox: &str) -> Result<(), OffrigError> {
         self.remote_command_started = true;
+        if let Some(ref flag) = self.run_started_flag {
+            flag.store(true, Ordering::Release);
+        }
         if let Some(ref mut input) = self.deferred_input {
             input.activate();
         }
@@ -3694,9 +4121,33 @@ fn spawn_local_stdin_pump(
     }))
 }
 
-fn spawn_local_signal_pump(
-    use_pty: bool,
+fn spawn_local_sigwinch_pump(
     stdin_is_tty: bool,
+    tx: mpsc::Sender<RunInputControl>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut sigwinch) = signal(SignalKind::window_change()) else {
+            return;
+        };
+        while sigwinch.recv().await.is_some() {
+            let sz = query_terminal_size(stdin_is_tty);
+            if tx
+                .send(RunInputControl::ResizePty {
+                    cols: sz.cols,
+                    rows: sz.rows,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_lifecycle_signal_pump(
+    run_started: Arc<AtomicBool>,
+    use_pty: bool,
     print_notice: bool,
     tx: mpsc::Sender<RunInputControl>,
 ) -> tokio::task::JoinHandle<()> {
@@ -3707,23 +4158,43 @@ fn spawn_local_signal_pump(
         let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
             return;
         };
-        let mut sigwinch = if use_pty {
-            signal(SignalKind::window_change()).ok()
-        } else {
-            None
-        };
+        let mut pre_start_signaled = false;
         let mut int_count: u8 = 0;
         let mut term_count: u8 = 0;
 
         loop {
             tokio::select! {
                 _ = sigint.recv() => {
+                    if !run_started.load(Ordering::Acquire) {
+                        if pre_start_signaled {
+                            break;
+                        }
+                        pre_start_signaled = true;
+                        if tx
+                            .send(RunInputControl::Signal {
+                                signal: RunSignalKind::Int,
+                                forced_abort: true,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     int_count = int_count.saturating_add(1);
                     let forced_abort = !use_pty && int_count >= 2;
                     if forced_abort && print_notice {
                         eprintln!("offrig: received second SIGINT; aborting Run");
                     }
-                    if tx.send(RunInputControl::Signal { signal: RunSignalKind::Int, forced_abort }).await.is_err() {
+                    if tx
+                        .send(RunInputControl::Signal {
+                            signal: RunSignalKind::Int,
+                            forced_abort,
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     if forced_abort {
@@ -3731,27 +4202,39 @@ fn spawn_local_signal_pump(
                     }
                 }
                 _ = sigterm.recv() => {
+                    if !run_started.load(Ordering::Acquire) {
+                        if pre_start_signaled {
+                            break;
+                        }
+                        pre_start_signaled = true;
+                        if tx
+                            .send(RunInputControl::Signal {
+                                signal: RunSignalKind::Term,
+                                forced_abort: true,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     term_count = term_count.saturating_add(1);
                     let forced_abort = term_count >= 2;
                     if forced_abort && print_notice {
                         eprintln!("offrig: received second SIGTERM; aborting Run");
                     }
-                    if tx.send(RunInputControl::Signal { signal: RunSignalKind::Term, forced_abort }).await.is_err() {
+                    if tx
+                        .send(RunInputControl::Signal {
+                            signal: RunSignalKind::Term,
+                            forced_abort,
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     if forced_abort {
-                        break;
-                    }
-                }
-                _ = async {
-                    if let Some(ref mut s) = sigwinch {
-                        s.recv().await
-                    } else {
-                        std::future::pending::<Option<()>>().await
-                    }
-                } => {
-                    let sz = query_terminal_size(stdin_is_tty);
-                    if tx.send(RunInputControl::ResizePty { cols: sz.cols, rows: sz.rows }).await.is_err() {
                         break;
                     }
                 }
@@ -4106,8 +4589,28 @@ pub async fn execute_forward_core(
     stop_rx: mpsc::Receiver<ForwardStopSignal>,
     sink: &mut dyn ForwardSink,
 ) -> Result<(), OffrigError> {
-    execute_forward_core_with_timing(
-        provider,
+    execute_forward_core_inner(
+        ProviderRef::Borrowed(provider),
+        pool,
+        req,
+        stop_rx,
+        ProgressTiming::default(),
+        sink,
+    )
+    .await
+}
+
+/// Owned-provider variant of [`execute_forward_core`] binding the owning `Provider` onto
+/// any acquired [`PooledSlot`].
+pub async fn execute_forward_core_with_owned_provider(
+    provider: Arc<dyn Provider>,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonForwardRequest,
+    stop_rx: mpsc::Receiver<ForwardStopSignal>,
+    sink: &mut dyn ForwardSink,
+) -> Result<(), OffrigError> {
+    execute_forward_core_inner(
+        ProviderRef::Owned(provider),
         pool,
         req,
         stop_rx,
@@ -4122,10 +4625,30 @@ pub async fn execute_forward_core_with_timing(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonForwardRequest,
+    stop_rx: mpsc::Receiver<ForwardStopSignal>,
+    timing: ProgressTiming,
+    sink: &mut dyn ForwardSink,
+) -> Result<(), OffrigError> {
+    execute_forward_core_inner(
+        ProviderRef::Borrowed(provider),
+        pool,
+        req,
+        stop_rx,
+        timing,
+        sink,
+    )
+    .await
+}
+
+async fn execute_forward_core_inner(
+    provider_ref: ProviderRef<'_>,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonForwardRequest,
     mut stop_rx: mpsc::Receiver<ForwardStopSignal>,
     timing: ProgressTiming,
     sink: &mut dyn ForwardSink,
 ) -> Result<(), OffrigError> {
+    let provider = provider_ref.as_provider();
     if req.forward_ports.is_empty() && req.reverse_ports.is_empty() {
         return Err(OffrigError::Cli(
             "no ports configured to forward; pass `-p` / `-R` or configure `[run].ports` in `offrig.toml`"
@@ -4199,6 +4722,9 @@ pub async fn execute_forward_core_with_timing(
                 &req.layout.worktree_hash,
             )
             .await;
+        if let Some(arc) = provider_ref.cloned_arc() {
+            slot.set_provider(arc);
+        }
         if provider.uses_client_idle_stop() {
             let eff_idle = req.config.effective_idle_minutes(&rig_cfg);
             slot.configure_client_idle_stop(p.client_idle_duration(eff_idle))
@@ -4438,6 +4964,8 @@ pub async fn forward_via_daemon_stream_with_sink(
             }
             DaemonEvent::Error {
                 kind,
+                exit_code,
+                code,
                 message,
                 writeback,
                 remote_exit_code,
@@ -4445,6 +4973,8 @@ pub async fn forward_via_daemon_stream_with_sink(
             } => {
                 result = Err(reconstruct_ipc_error(
                     kind,
+                    &code,
+                    exit_code,
                     message,
                     writeback.map(|w| w.conflicts).unwrap_or_default(),
                     remote_exit_code,
@@ -4499,7 +5029,6 @@ mod tests {
             io_cfg,
             stdin_closed: true,
             use_pty: true,
-            print_signal_notice: true,
             input_tx: tx,
         });
         let mut sink = LocalTerminalSink::new(
@@ -5036,6 +5565,8 @@ mod tests {
         behavior: MockRunBehavior,
         recorder: Arc<LifecycleRecorder>,
         fail_start_sandbox: bool,
+        start_sandbox_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        deleted_notify: Option<Arc<tokio::sync::Notify>>,
         deleted_sandboxes: std::sync::Mutex<Vec<SandboxId>>,
     }
 
@@ -5055,6 +5586,8 @@ mod tests {
                 behavior,
                 recorder,
                 fail_start_sandbox: false,
+                start_sandbox_gate: None,
+                deleted_notify: None,
                 deleted_sandboxes: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -5138,6 +5671,13 @@ mod tests {
         }
 
         async fn start_sandbox(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+            if let Some((ref entered, ref gate)) = self.start_sandbox_gate {
+                let wait = gate.notified();
+                tokio::pin!(wait);
+                wait.as_mut().enable();
+                entered.notify_waiters();
+                wait.await;
+            }
             if self.fail_start_sandbox {
                 return Err(ProviderError::Transport("start_sandbox failed".to_string()));
             }
@@ -5150,6 +5690,9 @@ mod tests {
 
         async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
             self.deleted_sandboxes.lock().unwrap().push(id.clone());
+            if let Some(ref notify) = self.deleted_notify {
+                notify.notify_waiters();
+            }
             Ok(())
         }
 
@@ -5746,5 +6289,135 @@ mod tests {
         pool.invalidate_sandbox("local", Some("sb-persist"), None)
             .await;
         recorder.wait_session_closed().await;
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_with_owned_provider_drops_isolated_sandbox_on_future_cancel() {
+        let tmp = TestTempDir::new();
+        let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
+        let recorder = LifecycleRecorder::new();
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let start_gate = Arc::new(tokio::sync::Notify::new());
+        let deleted_notify = Arc::new(tokio::sync::Notify::new());
+
+        let mut mock = LifecycleMockProvider::new(
+            &layout.worktree_hash,
+            MockRunBehavior::DropWithoutComplete,
+            Arc::clone(&recorder),
+        );
+        mock.start_sandbox_gate = Some((Arc::clone(&start_entered), Arc::clone(&start_gate)));
+        mock.deleted_notify = Some(Arc::clone(&deleted_notify));
+        let provider = Arc::new(mock);
+
+        let (_tx, rx) = mpsc::channel(4);
+        let entered_fut = start_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let deleted_fut = deleted_notify.notified();
+        tokio::pin!(deleted_fut);
+        deleted_fut.as_mut().enable();
+
+        let prov_for_task: Arc<dyn Provider> = Arc::clone(&provider) as Arc<dyn Provider>;
+        let handle = tokio::spawn(async move {
+            let mut sink = RecordingSink::default();
+            let _ = execute_run_core_with_owned_provider(
+                prov_for_task,
+                None,
+                req,
+                rx,
+                None,
+                None,
+                None,
+                ProgressTiming::default(),
+                &mut sink,
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("should reach start_sandbox");
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::timeout(Duration::from_secs(2), deleted_fut)
+            .await
+            .expect("EphemeralSandboxGuard::drop must delete isolated Sandbox on task abort");
+        assert_eq!(
+            provider.deleted(),
+            vec![SandboxId("sb-isolated".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_run_core_pre_run_client_disconnect_aborts_setup_and_cleans_up_isolated() {
+        let tmp = TestTempDir::new();
+        let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
+        let recorder = LifecycleRecorder::new();
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let start_gate = Arc::new(tokio::sync::Notify::new());
+        let deleted_notify = Arc::new(tokio::sync::Notify::new());
+
+        let mut mock = LifecycleMockProvider::new(
+            &layout.worktree_hash,
+            MockRunBehavior::WaitForever {
+                live_oom_events: Vec::new(),
+            },
+            Arc::clone(&recorder),
+        );
+        mock.start_sandbox_gate = Some((Arc::clone(&start_entered), Arc::clone(&start_gate)));
+        mock.deleted_notify = Some(Arc::clone(&deleted_notify));
+        let provider = Arc::new(mock);
+
+        let (tx, rx) = mpsc::channel(4);
+        let entered_fut = start_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let deleted_fut = deleted_notify.notified();
+        tokio::pin!(deleted_fut);
+        deleted_fut.as_mut().enable();
+
+        let prov_for_run: Arc<dyn Provider> = Arc::clone(&provider) as Arc<dyn Provider>;
+        let run_task = tokio::spawn(async move {
+            let mut sink = RecordingSink::default();
+            execute_run_core_with_owned_provider(
+                prov_for_run,
+                None,
+                req,
+                rx,
+                None,
+                None,
+                None,
+                ProgressTiming::default(),
+                &mut sink,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("should reach start_sandbox");
+        tx.send(RunInputControl::ClientDisconnected).await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), run_task)
+            .await
+            .expect("ClientDisconnected before RunStarted must cancel promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.error
+                .to_string()
+                .contains("client disconnected before RunStarted"),
+            "err={}",
+            err.error
+        );
+        tokio::time::timeout(Duration::from_secs(2), deleted_fut)
+            .await
+            .expect("ephemeral Sandbox created before disconnect must be deleted");
+        assert_eq!(
+            provider.deleted(),
+            vec![SandboxId("sb-isolated".to_string())]
+        );
+        assert!(recorder.events().is_empty());
     }
 }

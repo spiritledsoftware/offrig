@@ -51,7 +51,7 @@ use crate::provider::{Provider, ProviderRuntimeEnv, SandboxId, SandboxInfo, reso
 use crate::runner::{
     CoreRunError, CoreSyncPullError, ExecutionSink, RunExecutionResult, RunInputControl,
     RunIoConfig, SyncPullEnvelope, build_daemon_run_request_with_env,
-    execute_run_core_with_dynamic_secrets, populate_run_request_secrets,
+    execute_run_core_with_owned_provider, populate_run_request_secrets,
     run_via_daemon_stream_with_sink, sync_pull_via_daemon_stream_with_sink,
     sync_pull_with_provider_and_sink,
 };
@@ -2463,8 +2463,8 @@ async fn dispatch_run(
             } else {
                 let provider =
                     direct_provider.expect("direct provider built when no daemon stream");
-                Ok(execute_run_core_with_dynamic_secrets(
-                    provider.as_ref(),
+                Ok(execute_run_core_with_owned_provider(
+                    provider,
                     None,
                     daemon_req,
                     input_rx,
