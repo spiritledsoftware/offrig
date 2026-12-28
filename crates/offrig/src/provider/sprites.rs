@@ -1390,7 +1390,7 @@ impl SpritesProvider {
              grep -qxF {} {SPRITE_ENV_SH_PATH} 2>/dev/null && \
              {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --match-self >/dev/null 2>&1; then \
                printf 'OFFRIG_STREAM_GO\\n' >&2; \
-               exec sudo sh -c '. {SPRITE_ENV_SH_PATH}; exec {SPRITE_WORKER_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig --drop-user {SPRITE_UID_GID}'; \
+               exec sudo -n sh -c 'export PATH=\"$1\" HOME=\"$2\"; . {SPRITE_ENV_SH_PATH}; exec {SPRITE_WORKER_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig --drop-user {SPRITE_UID_GID}' _ \"$PATH\" \"$HOME\"; \
              else \
                printf 'OFFRIG_STREAM_COLD\\n' >&2; \
                exit 42; \

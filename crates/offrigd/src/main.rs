@@ -601,13 +601,21 @@ fn drop_worker_privileges_and_reexec(
         return Ok(());
     }
 
-    let token_dir = runtime_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(supervisor_ipc::DEFAULT_ROOT_RUNTIME_DIR));
-    let token = fs::read_to_string(token_dir.join(supervisor_ipc::SUPERVISOR_TOKEN_NAME))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let token_dirs: Vec<PathBuf> = if let Some(dir) = runtime_dir {
+        vec![dir.to_path_buf()]
+    } else {
+        vec![
+            PathBuf::from(supervisor_ipc::DEFAULT_ROOT_RUNTIME_DIR),
+            PathBuf::from(supervisor_ipc::DEFAULT_NONROOT_RUNTIME_DIR),
+            PathBuf::from("/tmp/offrig-run-0"),
+        ]
+    };
+    let token = token_dirs.into_iter().find_map(|dir| {
+        fs::read_to_string(dir.join(supervisor_ipc::SUPERVISOR_TOKEN_NAME))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     #[cfg(target_os = "linux")]
     {

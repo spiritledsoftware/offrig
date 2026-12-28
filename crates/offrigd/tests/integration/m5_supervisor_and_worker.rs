@@ -1084,11 +1084,20 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
         other => panic!("expected InvalidRequest for spoofed pid, got {other:?}"),
     }
 
-    // 3. WorkerHello without auth_token is rejected (when non-root).
+    // 3. After 2 unauthenticated frames on one connection, supervisor closes the connection.
     let is_root = rustix::process::geteuid().as_raw() == 0;
     if !is_root {
+        let mut eof_probe = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut eof_probe))
+            .await
+            .expect("supervisor must close connection after 2 unauthenticated frames")
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF after 2 unauthenticated frames");
+
+        // WorkerHello without auth_token is rejected.
+        let mut s_no_tok = tokio::net::UnixStream::connect(&sock).await.unwrap();
         match send_raw_ipc(
-            &mut stream,
+            &mut s_no_tok,
             3,
             RawRequest::WorkerHello {
                 worker_pid: std::process::id(),
@@ -1103,7 +1112,7 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
 
         // 4. Unauthenticated state-mutating RPCs are rejected and leave supervisor state unchanged.
         match send_raw_ipc(
-            &mut stream,
+            &mut s_no_tok,
             4,
             RawRequest::ConfigureRuntime(RuntimePolicy {
                 idle_minutes: 99,
@@ -1118,8 +1127,9 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
             other => panic!("expected InvalidRequest for ConfigureRuntime, got {other:?}"),
         }
 
+        let mut s_mut2 = tokio::net::UnixStream::connect(&sock).await.unwrap();
         match send_raw_ipc(
-            &mut stream,
+            &mut s_mut2,
             5,
             RawRequest::SetTunnelHold {
                 forward_count: 5,
@@ -1134,7 +1144,7 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
         }
 
         match send_raw_ipc(
-            &mut stream,
+            &mut s_mut2,
             6,
             RawRequest::RegisterSecret {
                 name: "EVIL".into(),
@@ -1148,8 +1158,9 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
             other => panic!("expected InvalidRequest for RegisterSecret, got {other:?}"),
         }
 
+        let mut s_scan = tokio::net::UnixStream::connect(&sock).await.unwrap();
         match send_raw_ipc(
-            &mut stream,
+            &mut s_scan,
             7,
             RawRequest::SecretScan(SecretScanRequest::default()),
             None,
@@ -1162,7 +1173,7 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
 
         // Verify supervisor state was NOT mutated by any unauthenticated call.
         match send_raw_ipc(
-            &mut stream,
+            &mut s_scan,
             8,
             RawRequest::Ping {
                 require_dind: false,
@@ -1189,8 +1200,9 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
     }
 
     // 5. Valid WorkerHello authenticates connection; oversized extra_secrets (>256) returns LimitExceeded.
+    let mut auth_stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
     match send_raw_ipc(
-        &mut stream,
+        &mut auth_stream,
         9,
         RawRequest::WorkerHello {
             worker_pid: std::process::id(),
@@ -1207,7 +1219,7 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
         .map(|i| (format!("K{i}"), format!("secret_value_0000{i}")))
         .collect();
     match send_raw_ipc(
-        &mut stream,
+        &mut auth_stream,
         10,
         RawRequest::SecretScan(SecretScanRequest {
             force_full_scan: false,
@@ -1229,8 +1241,164 @@ async fn supervisor_ipc_rejects_unauthenticated_wrong_pid_and_oversized_extra_se
         other => panic!("expected LimitExceeded for >256 extra_secrets, got {other:?}"),
     }
 
+    // 6. Unauthenticated sub-semaphore cap (16) + stop-supervisor fails loud (exit 1, not 0)
+    //    + idle unauthenticated sockets are reaped after the 2s read timeout.
+    if !is_root {
+        let mut idle_conns = Vec::new();
+        for _ in 0..16 {
+            idle_conns.push(tokio::net::UnixStream::connect(&sock).await.unwrap());
+        }
+        let mut overflow = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        match send_raw_ipc(
+            &mut overflow,
+            11,
+            RawRequest::Ping {
+                require_dind: false,
+                client_ipc_version: 2,
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Error(err) => {
+                assert_eq!(err.code, ErrorCode::LimitExceeded);
+                assert!(
+                    err.message.contains("max_unauth_supervisor_ipc_conns")
+                        && err.message.contains("fixed internal limit"),
+                    "err={}",
+                    err.message
+                );
+            }
+            other => panic!("expected LimitExceeded on 17th unauth conn, got {other:?}"),
+        }
+
+        // `stop-supervisor` must NOT treat `LimitExceeded` on a live socket as unreachable (exit 0).
+        let stop_busy = Command::new(offrigd_bin())
+            .args(["stop-supervisor", "--socket"])
+            .arg(&sock)
+            .args(["--timeout-secs", "2"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            stop_busy.status.code(),
+            Some(1),
+            "stop-supervisor must exit 1 on live LimitExceeded socket, stderr={}",
+            String::from_utf8_lossy(&stop_busy.stderr)
+        );
+
+        // Existing authenticated worker stream STILL works while unauth pool is saturated!
+        match send_raw_ipc(
+            &mut auth_stream,
+            12,
+            RawRequest::Ping {
+                require_dind: false,
+                client_ipc_version: 2,
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Pong { .. } => {}
+            other => panic!("authenticated connection must stay responsive, got {other:?}"),
+        }
+
+        // Wait past the 2s unauthenticated read timeout: idle connections are reaped by supervisor.
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        let mut recovered = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        match send_raw_ipc(
+            &mut recovered,
+            13,
+            RawRequest::Ping {
+                require_dind: false,
+                client_ipc_version: 2,
+            },
+            None,
+        )
+        .await
+        {
+            RawResponse::Pong { .. } => {}
+            other => panic!("expected Pong after idle unauth timeout reap, got {other:?}"),
+        }
+        drop(idle_conns);
+    }
+
     sup.kill().await.unwrap();
     let _ = sup.wait().await;
+}
+
+#[tokio::test]
+async fn worker_fails_closed_when_live_supervisor_socket_rejects_or_errors() {
+    let tmp = TempDir::new("live-fail-closed");
+    let rt_dir = tmp.path.join("rt");
+    let ws = tmp.path.join("ws");
+    let state = tmp.path.join("st");
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    // Live listener that immediately replies with LimitExceeded (must NOT be treated as absent!).
+    let sock = rt_dir.join("supervisor.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let busy_sup = tokio::spawn(async move {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "frame", rename_all = "snake_case")]
+        enum OutFrame {
+            Response { id: u64, resp: OutResp },
+        }
+        #[derive(serde::Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OutResp {
+            Error(ErrorFrame),
+        }
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    let _ = stream.read_exact(&mut buf).await;
+                }
+                let payload = rmp_serde::to_vec_named(&OutFrame::Response {
+                    id: 1,
+                    resp: OutResp::Error(ErrorFrame::new(
+                        ErrorCode::LimitExceeded,
+                        "max_unauth_supervisor_ipc_conns exceeded (16; fixed internal limit)",
+                    )),
+                })
+                .unwrap();
+                let out_len = u32::try_from(payload.len()).unwrap();
+                let _ = stream.write_all(&out_len.to_be_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let out = Command::new(offrigd_bin())
+        .arg("worker")
+        .arg("--workspace")
+        .arg(&ws)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&rt_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "worker must fail closed when live supervisor.sock returns LimitExceeded (never silently downgrade to supervisor=None)"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed connecting to supervisor"),
+        "expected supervisor connect error on stderr, got: {stderr}"
+    );
+    busy_sup.abort();
 }
 
 #[tokio::test]

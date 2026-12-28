@@ -3763,7 +3763,7 @@ fn build_boat_ensure_supervisor_and_docker_cmd(
 
 fn render_boat_exec_worker_snippet() -> String {
     let inner = format!(
-        "[ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; exec \"$1\" worker --drop-user \"$2\""
+        "export PATH=\"$3\" HOME=\"$4\"; [ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; exec \"$1\" worker --drop-user \"$2\""
     );
     let inner_q = shell_single_quote(&inner);
     format!(
@@ -3772,7 +3772,7 @@ fn render_boat_exec_worker_snippet() -> String {
            if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
            exec \"$WORKER_BIN\" worker; \
          elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
-           exec sudo -n sh -c {inner_q} _ \"$WORKER_BIN\" \"$(id -u):$(id -g)\"; \
+           exec sudo -n sh -c {inner_q} _ \"$WORKER_BIN\" \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
          else \
            if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
            exec \"$WORKER_BIN\" worker; \

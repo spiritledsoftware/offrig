@@ -951,7 +951,11 @@ pub(crate) async fn run_stdio_worker(
     scan_root: Option<PathBuf>,
 ) -> Result<(), ProtocolError> {
     #[cfg(target_os = "linux")]
-    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    {
+        let _ =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+        let _ = rustix::process::set_child_subreaper(Some(rustix::process::getpid()));
+    }
 
     let limits = ProtocolLimits::from_env()?;
     let handler = Arc::new(

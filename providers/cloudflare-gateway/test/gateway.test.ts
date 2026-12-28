@@ -3196,5 +3196,28 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       (c) => c.cmd[0] === "/bin/sh" && c.cmd[2]?.includes("OFFRIG_EXEC_MARKER="),
     );
     expect(killCall?.user).toBe("root");
+
+    // Pre-snapshot `secret-scan` during stop MUST run as `root` so it can read 0600 supervisor.token.
+    const stopCalls: Array<{ cmd: string[]; user?: string }> = [];
+    entry.container.setExecHandler(async (cmd, options) => {
+      stopCalls.push({ cmd, user: options?.user });
+      if (cmd[1] === "probe-supervisor") {
+        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+      }
+      if (cmd[1] === "secret-scan") {
+        return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
+      }
+      return { exitCode: 0 };
+    });
+    const stopRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ver-hardening/stop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(stopRes.status).toBe(200);
+    const scanCall = stopCalls.find((c) => c.cmd[1] === "secret-scan");
+    expect(scanCall?.user).toBe("root");
   });
 });

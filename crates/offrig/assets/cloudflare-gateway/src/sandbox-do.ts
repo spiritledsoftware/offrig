@@ -1308,7 +1308,7 @@ export class SandboxDO {
           "--timeout-secs",
           String(timeoutSecs),
         ],
-        { user: "ubuntu" },
+        { user: "root" },
       );
       const parsed = parseSecretScanJson(res.stdout);
       if (res.exitCode === 0) {

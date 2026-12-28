@@ -2582,6 +2582,8 @@ fn build_ensure_supervisor_shell_cmd(enable_dind: bool, timeout_secs: u64) -> St
 }
 
 fn exec_worker_snippet() -> String {
+    let sudo_inner = "export PATH=\"$3\" HOME=\"$4\"; exec \"$1\" worker --drop-user \"$2\"";
+    let sudo_inner_q = shell_single_quote(sudo_inner);
     format!(
         "printf '{STREAM_GO_SENTINEL}\\n'; \
          if [ \"$(id -u)\" -eq 0 ]; then \
@@ -2596,7 +2598,11 @@ fn exec_worker_snippet() -> String {
              exec {WORKER_REMOTE_PATH} worker; \
            fi; \
          elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
-           exec sudo -n {WORKER_REMOTE_PATH} worker --drop-user \"$(id -u):$(id -g)\"; \
+           if sudo -n -E true >/dev/null 2>&1; then \
+             exec sudo -n -E {WORKER_REMOTE_PATH} worker --drop-user \"$(id -u):$(id -g)\"; \
+           else \
+             exec sudo -n sh -c {sudo_inner_q} _ {WORKER_REMOTE_PATH} \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
+           fi; \
          else \
            exec {WORKER_REMOTE_PATH} worker; \
          fi"

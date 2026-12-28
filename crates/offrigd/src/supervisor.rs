@@ -48,6 +48,9 @@ const OOM_BUFFER_MAX: usize = 256;
 const HOLD_CAP_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const ENV_SUPERVISOR_MINUTE_MS: &str = "OFFRIG_SUPERVISOR_MINUTE_MS";
 const MAX_SUPERVISOR_IPC_CONNS: usize = 64;
+const MAX_UNAUTH_SUPERVISOR_IPC_CONNS: usize = 16;
+const UNAUTH_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_UNAUTH_IPC_FRAMES: usize = 2;
 const MAX_CONCURRENT_SECRET_SCANS: usize = 1;
 const MAX_SECRET_SCAN_EXTRA_SECRETS: usize = 256;
 const MAX_SECRET_SCAN_EXTRA_SECRET_NAME_BYTES: usize = 256;
@@ -675,6 +678,29 @@ struct PeerAuthContext {
     authenticated: bool,
 }
 
+fn spawn_ipc_limit_reject(reject_sem: &Arc<Semaphore>, mut stream: UnixStream, message: String) {
+    if let Ok(rej_permit) = Arc::clone(reject_sem).try_acquire_owned() {
+        tokio::spawn(async move {
+            let _rej_permit = rej_permit;
+            let req_id = match tokio::time::timeout(
+                Duration::from_millis(50),
+                read_ipc_frame::<_, SupervisorEnvelope>(&mut stream),
+            )
+            .await
+            {
+                Ok(Ok(Some(env))) => env.id,
+                _ => 1,
+            };
+            let err_frame = SupervisorFrame::Response {
+                id: req_id,
+                resp: SupervisorResponse::Error(ErrorFrame::new(ErrorCode::LimitExceeded, message)),
+            };
+            let _ = write_ipc_frame(&mut stream, &err_frame).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
 async fn run_supervisor_ipc_loop(
     listener: UnixListener,
     state: Arc<StdMutex<SharedState>>,
@@ -683,11 +709,12 @@ async fn run_supervisor_ipc_loop(
 ) {
     let my_euid = rustix::process::geteuid().as_raw();
     let conn_sem = Arc::new(Semaphore::new(MAX_SUPERVISOR_IPC_CONNS));
+    let unauth_sem = Arc::new(Semaphore::new(MAX_UNAUTH_SUPERVISOR_IPC_CONNS));
     let scan_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SECRET_SCANS));
     let reject_sem = Arc::new(Semaphore::new(16));
     let mut next_conn_id = 1u64;
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
+        let Ok((stream, _)) = listener.accept().await else {
             break;
         };
         let Ok(cred) = stream.peer_cred() else {
@@ -698,32 +725,32 @@ async fn run_supervisor_ipc_loop(
         if !authorized {
             continue;
         }
-        let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
-            if let Ok(rej_permit) = Arc::clone(&reject_sem).try_acquire_owned() {
-                tokio::spawn(async move {
-                    let _rej_permit = rej_permit;
-                    let req_id = match tokio::time::timeout(
-                        Duration::from_millis(50),
-                        read_ipc_frame::<_, SupervisorEnvelope>(&mut stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(Some(env))) => env.id,
-                        _ => 1,
-                    };
-                    let err_frame = SupervisorFrame::Response {
-                        id: req_id,
-                        resp: SupervisorResponse::Error(ErrorFrame::new(
-                            ErrorCode::LimitExceeded,
-                            format!(
-                                "max_supervisor_ipc_conns exceeded ({MAX_SUPERVISOR_IPC_CONNS}; fixed internal limit)"
-                            ),
-                        )),
-                    };
-                    let _ = write_ipc_frame(&mut stream, &err_frame).await;
-                    let _ = stream.shutdown().await;
-                });
+        let unauth_permit = if peer_uid != 0 {
+            match Arc::clone(&unauth_sem).try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    spawn_ipc_limit_reject(
+                        &reject_sem,
+                        stream,
+                        format!(
+                            "max_unauth_supervisor_ipc_conns exceeded ({MAX_UNAUTH_SUPERVISOR_IPC_CONNS}; fixed internal limit)"
+                        ),
+                    );
+                    continue;
+                }
             }
+        } else {
+            None
+        };
+        let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            drop(unauth_permit);
+            spawn_ipc_limit_reject(
+                &reject_sem,
+                stream,
+                format!(
+                    "max_supervisor_ipc_conns exceeded ({MAX_SUPERVISOR_IPC_CONNS}; fixed internal limit)"
+                ),
+            );
             continue;
         };
         let peer_pid = cred.pid().and_then(|p| u32::try_from(p).ok());
@@ -742,6 +769,7 @@ async fn run_supervisor_ipc_loop(
             conn_id,
             auth,
             conn_permit,
+            unauth_permit,
             state,
             push_rx,
             scan_sem,
@@ -749,11 +777,13 @@ async fn run_supervisor_ipc_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_supervisor_connection(
     stream: UnixStream,
     conn_id: u64,
     mut auth: PeerAuthContext,
     _conn_permit: tokio::sync::OwnedSemaphorePermit,
+    mut unauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     state: Arc<StdMutex<SharedState>>,
     mut push_rx: broadcast::Receiver<SupervisorBroadcast>,
     scan_sem: Arc<Semaphore>,
@@ -810,9 +840,29 @@ async fn handle_supervisor_connection(
         }
     });
 
-    while let Ok(Some(env)) = read_ipc_frame::<_, SupervisorEnvelope>(&mut reader).await {
+    let mut unauth_frames: usize = 0;
+    loop {
+        let read_res = if auth.authenticated {
+            read_ipc_frame::<_, SupervisorEnvelope>(&mut reader).await
+        } else {
+            match tokio::time::timeout(
+                UNAUTH_IPC_READ_TIMEOUT,
+                read_ipc_frame::<_, SupervisorEnvelope>(&mut reader),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => break,
+            }
+        };
+        let Ok(Some(env)) = read_res else {
+            break;
+        };
         let req_id = env.id;
         let resp = dispatch_supervisor_request(conn_id, env, &mut auth, &state, &scan_sem).await;
+        if auth.authenticated {
+            unauth_permit = None;
+        }
         if frame_tx
             .send(SupervisorFrame::Response { id: req_id, resp })
             .await
@@ -820,22 +870,29 @@ async fn handle_supervisor_connection(
         {
             break;
         }
+        if !auth.authenticated {
+            unauth_frames += 1;
+            if unauth_frames >= MAX_UNAUTH_IPC_FRAMES {
+                break;
+            }
+        }
     }
 
+    drop(unauth_permit);
     push_task.abort();
     drop(frame_tx);
     let _ = writer_task.await;
 }
 
 #[cfg(target_os = "linux")]
-fn parse_linux_proc_stat_ids(stat: &str) -> Option<(u32, u32, u32)> {
+fn parse_linux_proc_stat_state_and_ids(stat: &str) -> Option<(char, u32, u32, u32)> {
     let rparen = stat.rfind(')')?;
     let mut fields = stat.get(rparen + 1..)?.split_whitespace();
-    let _state = fields.next()?;
+    let state = fields.next()?.chars().next()?;
     let ppid = fields.next()?.parse::<u32>().ok()?;
     let pgid = fields.next()?.parse::<u32>().ok()?;
     let sid = fields.next()?.parse::<u32>().ok()?;
-    Some((ppid, pgid, sid))
+    Some((state, ppid, pgid, sid))
 }
 
 #[cfg(target_os = "linux")]
@@ -859,27 +916,31 @@ fn is_peer_in_active_run_or_worker_descendant(
     let mut cur = peer_pid;
     let mut visited = HashSet::new();
     for _ in 0..64 {
-        if cur <= 1 || !visited.insert(cur) {
-            break;
+        if cur <= 1 {
+            return false;
+        }
+        if !visited.insert(cur) {
+            return true;
         }
         if other_worker_pids.contains(&cur) {
             return true;
         }
         let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
-            break;
+            return false;
         };
-        let Some((ppid, pgid, sid)) = parse_linux_proc_stat_ids(&stat) else {
-            break;
+        let Some((_state, ppid, pgid, sid)) = parse_linux_proc_stat_state_and_ids(&stat) else {
+            return true;
         };
         if active_pgids.contains(&pgid) || active_sids.contains(&sid) {
             return true;
         }
-        if ppid == 0 || ppid == cur {
-            break;
+        if ppid <= 1 || ppid == cur {
+            return false;
         }
         cur = ppid;
     }
-    false
+    // Fail closed if the ancestry chain exceeds 64 hops without reaching PID 1.
+    true
 }
 
 async fn dispatch_supervisor_request(
@@ -1045,9 +1106,18 @@ async fn dispatch_supervisor_request(
         SupervisorRequest::SecretScan(scan_req) => {
             let authorized = auth.authenticated || {
                 let st = state.lock().unwrap();
-                env.auth_token
+                let token_ok = env
+                    .auth_token
                     .as_deref()
-                    .is_some_and(|t| constant_time_eq(t.as_bytes(), st.auth_token.as_bytes()))
+                    .is_some_and(|t| constant_time_eq(t.as_bytes(), st.auth_token.as_bytes()));
+                #[cfg(target_os = "linux")]
+                let descendant_blocked = auth.peer_uid != 0
+                    && auth.peer_pid.is_some_and(|p| {
+                        is_peer_in_active_run_or_worker_descendant(p, conn_id, &st)
+                    });
+                #[cfg(not(target_os = "linux"))]
+                let descendant_blocked = false;
+                token_ok && !descendant_blocked
             };
             if !authorized {
                 return SupervisorResponse::Error(ErrorFrame::new(
@@ -2028,6 +2098,36 @@ fn is_supervisor_lock_free(socket_path: &Path) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn verify_linux_supervisor_pid(pid: u32) -> Result<bool, String> {
+    match fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(raw) if raw.is_empty() => {
+            // An exited zombie (`Z`) has an empty cmdline; treat it as already exited.
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((state, _, _, _)) = parse_linux_proc_stat_state_and_ids(&stat)
+                && state == 'Z'
+            {
+                return Ok(false);
+            }
+            Err(format!(
+                "refusing to signal pid {pid}: /proc/{pid}/cmdline is empty and process is not a zombie"
+            ))
+        }
+        Ok(raw) => {
+            let cmdline = String::from_utf8_lossy(&raw);
+            if cmdline.contains("offrigd") && cmdline.contains("supervisor") {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "refusing to signal pid {pid}: /proc/{pid}/cmdline does not match `offrigd supervisor`"
+                ))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Ok(true),
+    }
+}
+
 /// Cleanly terminate ONLY the running `offrigd supervisor` PID (never `pkill`, never PID 1,
 /// never worker or unrelated processes).
 pub(crate) fn run_stop_supervisor(
@@ -2035,14 +2135,37 @@ pub(crate) fn run_stop_supervisor(
     if_stale: bool,
     timeout_secs: u64,
 ) -> ExitCode {
-    let Ok(SupervisorResponse::Pong {
-        pid,
-        ipc_version,
-        fingerprint,
-        ..
-    }) = probe_supervisor_sync(socket_path, false, Duration::from_secs(2))
-    else {
-        return ExitCode::SUCCESS;
+    let (pid, ipc_version, fingerprint) = match send_supervisor_request_sync(
+        socket_path,
+        SupervisorRequest::Ping {
+            require_dind: false,
+            client_ipc_version: SUPERVISOR_IPC_VERSION,
+        },
+        None,
+        Duration::from_secs(2),
+    ) {
+        Ok(SupervisorResponse::Pong {
+            pid,
+            ipc_version,
+            fingerprint,
+            ..
+        }) => (pid, ipc_version, fingerprint),
+        Err(SyncIpcError::Unreachable(_)) => return ExitCode::SUCCESS,
+        Ok(SupervisorResponse::Error(err)) => {
+            eprintln!(
+                "offrigd stop-supervisor: supervisor probe error ({:?}): {}",
+                err.code, err.message
+            );
+            return ExitCode::from(1);
+        }
+        Ok(_) => {
+            eprintln!("offrigd stop-supervisor: unexpected supervisor response to Ping");
+            return ExitCode::from(1);
+        }
+        Err(SyncIpcError::Timeout(msg)) | Err(SyncIpcError::Other(msg)) => {
+            eprintln!("offrigd stop-supervisor: {msg}");
+            return ExitCode::from(1);
+        }
     };
 
     if if_stale {
@@ -2064,12 +2187,11 @@ pub(crate) fn run_stop_supervisor(
     }
 
     #[cfg(target_os = "linux")]
-    if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
-        let cmdline = String::from_utf8_lossy(&raw);
-        if !cmdline.contains("offrigd") || !cmdline.contains("supervisor") {
-            eprintln!(
-                "offrigd stop-supervisor: refusing to signal pid {pid}: /proc/{pid}/cmdline does not match `offrigd supervisor`"
-            );
+    match verify_linux_supervisor_pid(pid) {
+        Ok(true) => {}
+        Ok(false) => return ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("offrigd stop-supervisor: {msg}");
             return ExitCode::from(4);
         }
     }
@@ -2103,6 +2225,17 @@ pub(crate) fn run_stop_supervisor(
             return ExitCode::SUCCESS;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Re-verify target PID identity before escalating to SIGKILL to guard against PID reuse.
+    #[cfg(target_os = "linux")]
+    match verify_linux_supervisor_pid(pid) {
+        Ok(true) => {}
+        Ok(false) => return ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("offrigd stop-supervisor: {msg}");
+            return ExitCode::from(4);
+        }
     }
 
     let _ = kill_process(target_pid, Signal::KILL);
@@ -2220,7 +2353,7 @@ pub(crate) fn run_secret_scan_cli(
             emit_secret_scan_error(json, "timeout", &detailed);
             ExitCode::from(11)
         }
-        Err(SyncIpcError::Other(msg)) => {
+        Err(SyncIpcError::Unreachable(msg)) | Err(SyncIpcError::Other(msg)) => {
             emit_secret_scan_error(json, "supervisor_error", &msg);
             ExitCode::from(1)
         }

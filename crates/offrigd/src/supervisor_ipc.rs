@@ -329,11 +329,36 @@ fn is_dir_writable_by_current_user(dir: &Path) -> bool {
     }
 }
 
+fn is_absent_or_stale_socket_err(err: &io::Error, ignore_eacces: bool) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ) {
+        return true;
+    }
+    if ignore_eacces && err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    match err.raw_os_error() {
+        Some(code)
+            if code == rustix::io::Errno::NOENT.raw_os_error()
+                || code == rustix::io::Errno::CONNREFUSED.raw_os_error()
+                || code == rustix::io::Errno::NOTSOCK.raw_os_error() =>
+        {
+            true
+        }
+        Some(code) if ignore_eacces && code == rustix::io::Errno::ACCESS.raw_os_error() => true,
+        _ => false,
+    }
+}
+
 /// Discover a live `supervisor.sock` from explicit overrides or canonical locations.
 ///
-/// Actively probes each candidate with a short synchronous `Ping`/`Pong` so a stale socket
-/// file (for example left in `/run/offrig/supervisor.sock` after a Snapshot fork) never
-/// shadows a live non-root supervisor socket (`ADR-0014`).
+/// Actively tests each candidate with `StdUnixStream::connect` so stale socket files
+/// (`ENOENT`/`ECONNREFUSED`/`ENOTSOCK`) or inaccessible root-only sockets (`EACCES`) are
+/// skipped, while ANY live listener (even if busy, timing out, or returning an IPC error)
+/// is returned as `Some(path)` so `ProcessWorkerHandler::new` fails closed rather than
+/// silently downgrading to `supervisor = None`.
 pub(crate) fn discover_supervisor_socket(
     explicit_runtime: Option<&Path>,
     explicit_state: Option<&Path>,
@@ -351,16 +376,19 @@ pub(crate) fn discover_supervisor_socket(
     candidates.push(PathBuf::from(format!("/tmp/offrig-run-{euid}")).join(SUPERVISOR_SOCK_NAME));
 
     candidates.into_iter().find(|p| {
-        p.exists()
-            && matches!(
-                probe_supervisor_sync(p, false, Duration::from_millis(250)),
-                Ok(SupervisorResponse::Pong { .. })
-            )
+        if !p.exists() {
+            return false;
+        }
+        match StdUnixStream::connect(p) {
+            Ok(_) => true,
+            Err(err) => !is_absent_or_stale_socket_err(&err, true),
+        }
     })
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum SyncIpcError {
+    Unreachable(String),
     Timeout(String),
     Other(String),
 }
@@ -368,8 +396,22 @@ pub(crate) enum SyncIpcError {
 impl SyncIpcError {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Timeout(m) | Self::Other(m) => m,
+            Self::Unreachable(m) | Self::Timeout(m) | Self::Other(m) => m,
         }
+    }
+}
+
+fn map_sync_connect_error(context: &str, err: io::Error) -> SyncIpcError {
+    let msg = format!("{context}: {err}");
+    if is_absent_or_stale_socket_err(&err, false) {
+        SyncIpcError::Unreachable(msg)
+    } else if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        SyncIpcError::Timeout(msg)
+    } else {
+        SyncIpcError::Other(msg)
     }
 }
 
@@ -409,7 +451,7 @@ pub(crate) fn send_supervisor_request_sync(
     timeout: Duration,
 ) -> Result<SupervisorResponse, SyncIpcError> {
     let mut stream = StdUnixStream::connect(socket_path).map_err(|err| {
-        map_sync_io_error(
+        map_sync_connect_error(
             &format!("failed connecting to `{}`", socket_path.display()),
             err,
         )

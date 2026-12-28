@@ -3625,7 +3625,6 @@ fn build_instavm_bootstrap_cmd(expected_fingerprint: &str, require_dind: bool) -
            {dind_probe}; \
          fi; \
          if [ \"$need_upload\" = 0 ] && [ \"$need_sup\" = 0 ] && [ \"$need_docker\" = 0 ]; then \
-           if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
            printf '{STREAM_GO_SENTINEL}\\n'; \
            {exec_worker}; \
          fi; \
@@ -3699,17 +3698,29 @@ fn build_instavm_ensure_supervisor_cmd(
 }
 
 fn render_instavm_exec_worker_with_runtime_user() -> String {
+    let sudo_inner = format!(
+        "export PATH=\"$3\" HOME=\"$4\"; \
+         [ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; \
+         exec \"$1\" worker --drop-user \"$2\""
+    );
+    let sudo_inner_q = shell_single_quote(&sudo_inner);
     format!(
-        "if [ \"$(id -u)\" -eq 0 ] && [ -r {WORKER_RUNTIME_USER_PATH} ]; then \
-           IFS=: read -r _uid _gid _uname _uhome < {WORKER_RUNTIME_USER_PATH}; \
-           if [ -n \"${{_uid:-}}\" ] && [ \"$_uid\" != \"0\" ]; then \
-             HOME=\"${{_uhome:-$HOME}}\" exec \"$WORKER_BIN\" worker --drop-user \"$_uid:${{_gid:-0}}\"; \
+        "if [ \"$(id -u)\" -eq 0 ]; then \
+           if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
+           if [ -r {WORKER_RUNTIME_USER_PATH} ]; then \
+             IFS=: read -r _uid _gid _uname _uhome < {WORKER_RUNTIME_USER_PATH}; \
+             if [ -n \"${{_uid:-}}\" ] && [ \"$_uid\" != \"0\" ]; then \
+               HOME=\"${{_uhome:-$HOME}}\" exec \"$WORKER_BIN\" worker --drop-user \"$_uid:${{_gid:-0}}\"; \
+             else \
+               exec \"$WORKER_BIN\" worker; \
+             fi; \
            else \
              exec \"$WORKER_BIN\" worker; \
            fi; \
-         elif [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
-           exec sudo -n \"$WORKER_BIN\" worker --drop-user \"$(id -u):$(id -g)\"; \
+         elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
+           exec sudo -n sh -c {sudo_inner_q} _ \"$WORKER_BIN\" \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
          else \
+           if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
            exec \"$WORKER_BIN\" worker; \
          fi"
     )
@@ -3720,7 +3731,6 @@ fn build_instavm_exec_worker_cmd() -> String {
     let exec_worker = render_instavm_exec_worker_with_runtime_user();
     let body = format!(
         "{worker_snippet}; \
-         if [ -r {WORKER_ENV_SCRIPT_PATH} ]; then . {WORKER_ENV_SCRIPT_PATH}; fi; \
          printf '{STREAM_GO_SENTINEL}\\n'; \
          {exec_worker}"
     );
