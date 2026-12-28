@@ -857,7 +857,7 @@ enum WatcherMode {
         config_key: SyncConfigKey,
         rescan_state: RescanState,
         #[cfg(not(target_os = "macos"))]
-        watched_dirs: BTreeSet<PathBuf>,
+        watched_dirs: BTreeMap<PathBuf, (u64, u64)>,
     },
     DegradedPolling {
         config_key: SyncConfigKey,
@@ -908,11 +908,143 @@ fn max_files_watch_warning() -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn watch_auxiliary_dir(watcher: &mut dyn WorktreeWatcher, path: &Path) -> notify::Result<()> {
     match watcher.watch(path, RecursiveMode::NonRecursive) {
         Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => Err(err),
         Ok(()) | Err(_) => Ok(()),
     }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn dir_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_dir() {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn should_watch_subdir(rel: &str, rules: &RemoteOnlyRules) -> bool {
+    if is_writeback_temp_path(rel) {
+        return false;
+    }
+    if rel == ".git/objects" || rel.starts_with(".git/objects/") {
+        return false;
+    }
+    if has_git_segment(rel) && rel != ".git" && rel != ".git/info" && !rel.starts_with(".git/refs")
+    {
+        return false;
+    }
+    if !has_git_segment(rel) && rules.should_prune_dir(rel) {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn collect_subtree_watch_dirs(
+    root_abs: &Path,
+    root_rel: &str,
+    rules: &RemoteOnlyRules,
+    desired: &mut BTreeMap<PathBuf, (u64, u64)>,
+) {
+    if !root_rel.is_empty() && !should_watch_subdir(root_rel, rules) {
+        return;
+    }
+    let mut stack = vec![(root_abs.to_path_buf(), root_rel.to_string())];
+    while let Some((dir_abs, dir_rel)) = stack.pop() {
+        let Some(dev_ino) = dir_dev_ino(&dir_abs) else {
+            continue;
+        };
+        desired.insert(dir_abs.clone(), dev_ino);
+        let Ok(rd) = fs::read_dir(&dir_abs) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let rel = if dir_rel.is_empty() {
+                name
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            if !should_watch_subdir(&rel, rules) {
+                continue;
+            }
+            stack.push((item.path(), rel));
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn collect_non_recursive_watch_dirs(
+    worktree_root: &Path,
+    remote_only: &[String],
+    git_dirs: Option<&GitDirs>,
+) -> BTreeMap<PathBuf, (u64, u64)> {
+    let mut desired = BTreeMap::new();
+    let rules = RemoteOnlyRules::new(remote_only).unwrap_or_else(|_| RemoteOnlyRules::builtin());
+    collect_subtree_watch_dirs(worktree_root, "", &rules, &mut desired);
+    if let Some(dirs) = git_dirs
+        && dirs.is_linked_worktree
+    {
+        for aux in [
+            dirs.git_dir.clone(),
+            dirs.common_dir.clone(),
+            dirs.common_dir.join("refs"),
+            dirs.common_dir.join("info"),
+        ] {
+            if let Some(dev_ino) = dir_dev_ino(&aux) {
+                desired.insert(aux, dev_ino);
+            }
+        }
+    }
+    desired
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn reconcile_non_recursive_watches(
+    watcher: &mut dyn WorktreeWatcher,
+    watched_dirs: &mut BTreeMap<PathBuf, (u64, u64)>,
+    desired_dirs: &BTreeMap<PathBuf, (u64, u64)>,
+) -> notify::Result<()> {
+    watched_dirs.retain(|p, _| desired_dirs.contains_key(p));
+    for (path, &dev_ino) in desired_dirs {
+        if watched_dirs.get(path) == Some(&dev_ino) {
+            continue;
+        }
+        match watcher.watch(path, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                watched_dirs.insert(path.clone(), dev_ino);
+            }
+            Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
+                return Err(err);
+            }
+            Err(err)
+                if matches!(err.kind, notify::ErrorKind::PathNotFound)
+                    || matches!(
+                        &err.kind,
+                        notify::ErrorKind::Io(io_err)
+                            if matches!(
+                                io_err.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::PermissionDenied
+                            )
+                    ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn watch_error_warning(err: &notify::Error) -> String {
@@ -1269,6 +1401,10 @@ impl WatchedState {
             if refs_dir.is_dir() {
                 watch_auxiliary_dir(watcher, &refs_dir)?;
             }
+            let info_dir = dirs.common_dir.join("info");
+            if info_dir.is_dir() {
+                watch_auxiliary_dir(watcher, &info_dir)?;
+            }
         }
         Ok(())
     }
@@ -1278,53 +1414,14 @@ impl WatchedState {
         &self,
         watcher: &mut dyn WorktreeWatcher,
         remote_only: &[String],
-    ) -> notify::Result<BTreeSet<PathBuf>> {
-        let mut watched_dirs = BTreeSet::new();
-        let rules =
-            RemoteOnlyRules::new(remote_only).unwrap_or_else(|_| RemoteOnlyRules::builtin());
-        let mut stack = vec![(self.worktree_root.clone(), String::new())];
-        while let Some((dir_abs, dir_rel)) = stack.pop() {
-            watcher.watch(&dir_abs, RecursiveMode::NonRecursive)?;
-            watched_dirs.insert(dir_abs.clone());
-            let Ok(rd) = fs::read_dir(&dir_abs) else {
-                continue;
-            };
-            for item in rd.flatten() {
-                let Ok(ft) = item.file_type() else {
-                    continue;
-                };
-                if !ft.is_dir() {
-                    continue;
-                }
-                let Some(name) = item.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let rel = if dir_rel.is_empty() {
-                    name
-                } else {
-                    format!("{dir_rel}/{name}")
-                };
-                if is_writeback_temp_path(&rel) {
-                    continue;
-                }
-                if rel == ".git/objects" || rel.starts_with(".git/objects/") {
-                    continue;
-                }
-                if has_git_segment(&rel) && rel != ".git" && !rel.starts_with(".git/refs") {
-                    continue;
-                }
-                if !has_git_segment(&rel) && rules.should_prune_dir(&rel) {
-                    continue;
-                }
-                stack.push((item.path(), rel));
-            }
-        }
-        if let Some(ref dirs) = self.git_dirs
-            && dirs.is_linked_worktree
-        {
-            watch_auxiliary_dir(watcher, &dirs.git_dir)?;
-            watch_auxiliary_dir(watcher, &dirs.common_dir)?;
-        }
+    ) -> notify::Result<BTreeMap<PathBuf, (u64, u64)>> {
+        let mut watched_dirs = BTreeMap::new();
+        let desired_dirs = collect_non_recursive_watch_dirs(
+            &self.worktree_root,
+            remote_only,
+            self.git_dirs.as_ref(),
+        );
+        reconcile_non_recursive_watches(watcher, &mut watched_dirs, &desired_dirs)?;
         Ok(watched_dirs)
     }
 
@@ -1354,8 +1451,35 @@ impl WatchedState {
             .map(|e| (e.path.clone(), e.kind.clone()))
             .collect();
         let arc_manifest = Arc::new(manifest);
-        if let WatcherMode::Watching { rescan_state, .. } = &mut self.mode {
+        #[cfg(not(target_os = "macos"))]
+        let mut degrade_warning: Option<String> = None;
+        if let WatcherMode::Watching {
+            rescan_state,
+            #[cfg(not(target_os = "macos"))]
+            watcher,
+            #[cfg(not(target_os = "macos"))]
+            watched_dirs,
+            ..
+        } = &mut self.mode
+        {
             *rescan_state = RescanState::Clean(Arc::clone(&arc_manifest));
+            #[cfg(not(target_os = "macos"))]
+            {
+                let desired_dirs = collect_non_recursive_watch_dirs(
+                    &self.worktree_root,
+                    &cfg.remote_only,
+                    self.git_dirs.as_ref(),
+                );
+                if let Err(err) =
+                    reconcile_non_recursive_watches(watcher.as_mut(), watched_dirs, &desired_dirs)
+                {
+                    degrade_warning = Some(watch_error_warning(&err));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(warning) = degrade_warning {
+            self.enter_degraded_polling(cfg, warning);
         }
         if let Some(ref p) = self.cache_path.clone() {
             self.hash_cache.save_if_dirty(p);
@@ -1643,6 +1767,7 @@ impl WatchedState {
         }
         if let Some(ref dirs) = self.git_dirs
             && (abs_path == dirs.git_dir.join("index")
+                || abs_path == dirs.common_dir.join("info")
                 || abs_path == dirs.common_dir.join("info/exclude"))
         {
             return true;
@@ -1662,24 +1787,27 @@ impl WatchedState {
                 watched_dirs,
                 ..
             } => {
-                if watched_dirs.contains(abs_path) {
-                    return;
-                }
                 let rules = RemoteOnlyRules::new(&config_key.remote_only)
                     .unwrap_or_else(|_| RemoteOnlyRules::builtin());
-                if rules.should_prune_dir(rel_posix) {
-                    return;
-                }
-                match watcher.watch(abs_path, RecursiveMode::NonRecursive) {
-                    Ok(()) => {
-                        watched_dirs.insert(abs_path.to_path_buf());
-                        None
+                let mut subtree = BTreeMap::new();
+                collect_subtree_watch_dirs(abs_path, rel_posix, &rules, &mut subtree);
+                let mut hit_limit = false;
+                for (path, dev_ino) in subtree {
+                    if watched_dirs.get(&path) == Some(&dev_ino) {
+                        continue;
                     }
-                    Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
-                        Some(config_key.clone())
+                    match watcher.watch(&path, RecursiveMode::NonRecursive) {
+                        Ok(()) => {
+                            watched_dirs.insert(path, dev_ino);
+                        }
+                        Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
+                            hit_limit = true;
+                            break;
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => None,
                 }
+                hit_limit.then(|| config_key.clone())
             }
             WatcherMode::Uninitialized | WatcherMode::DegradedPolling { .. } => None,
         };
@@ -2394,5 +2522,139 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("MaxFilesWatch"));
         assert!(manifest.entries.iter().any(|e| e.path == "a.txt"));
+    }
+
+    #[test]
+    fn non_recursive_watch_reconciliation_handles_nested_recreate_and_git_info_dirs() {
+        struct RecordingWatcher {
+            watched: Vec<PathBuf>,
+            fail_on: Option<(PathBuf, notify::ErrorKind)>,
+        }
+
+        impl WorktreeWatcher for RecordingWatcher {
+            fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
+                assert_eq!(recursive_mode, RecursiveMode::NonRecursive);
+                if let Some((ref fail_path, ref kind)) = self.fail_on
+                    && fail_path == path
+                {
+                    return Err(match kind {
+                        notify::ErrorKind::MaxFilesWatch => {
+                            notify::Error::new(notify::ErrorKind::MaxFilesWatch)
+                        }
+                        notify::ErrorKind::Io(io_err) => {
+                            notify::Error::io(std::io::Error::from(io_err.kind()))
+                        }
+                        _ => notify::Error::generic("scripted watch error"),
+                    });
+                }
+                self.watched.push(path.to_path_buf());
+                Ok(())
+            }
+        }
+
+        // 1. Standard repo: `.git/info`, multi-level `a/b/c`, and `rm -rf a && mkdir a` inode churn.
+        let tmp = TestTempDir::new("reconcile-std");
+        fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+        fs::create_dir_all(tmp.path().join(".git/objects")).unwrap();
+        fs::create_dir_all(tmp.path().join("a/b/c")).unwrap();
+
+        let git_dirs = discover_git_dirs(tmp.path());
+        let mut watched_dirs = BTreeMap::new();
+        let mut watcher = RecordingWatcher {
+            watched: Vec::new(),
+            fail_on: None,
+        };
+
+        let desired1 = collect_non_recursive_watch_dirs(tmp.path(), &[], git_dirs.as_ref());
+        assert!(desired1.contains_key(&tmp.path().join(".git/info")));
+        assert!(!desired1.contains_key(&tmp.path().join(".git/objects")));
+        assert!(desired1.contains_key(&tmp.path().join("a")));
+        assert!(desired1.contains_key(&tmp.path().join("a/b")));
+        assert!(desired1.contains_key(&tmp.path().join("a/b/c")));
+
+        reconcile_non_recursive_watches(&mut watcher, &mut watched_dirs, &desired1).unwrap();
+        assert_eq!(watched_dirs.len(), desired1.len());
+
+        // Reconciling again with no changes issues zero extra watch calls.
+        watcher.watched.clear();
+        reconcile_non_recursive_watches(&mut watcher, &mut watched_dirs, &desired1).unwrap();
+        assert!(watcher.watched.is_empty());
+
+        // Replace `a` with a fresh inode (`rm -rf a && mkdir a`) while holding an extra
+        // dir to guarantee a distinct inode even on filesystems that recycle immediately.
+        let old_a_ino = watched_dirs[&tmp.path().join("a")];
+        let old_b = tmp.path().join("a/b");
+        let old_c = tmp.path().join("a/b/c");
+        fs::remove_dir_all(tmp.path().join("a")).unwrap();
+        let decoy = tmp.path().join("decoy");
+        fs::create_dir(&decoy).unwrap();
+        fs::create_dir(tmp.path().join("a")).unwrap();
+        let new_a_ino = dir_dev_ino(&tmp.path().join("a")).unwrap();
+        if new_a_ino == old_a_ino {
+            // Fallback in case inode happened to match: create a second decoy and recreate.
+            fs::remove_dir(tmp.path().join("a")).unwrap();
+            fs::create_dir(tmp.path().join("decoy2")).unwrap();
+            fs::create_dir(tmp.path().join("a")).unwrap();
+        }
+        let desired2 = collect_non_recursive_watch_dirs(tmp.path(), &[], git_dirs.as_ref());
+        assert_ne!(desired2[&tmp.path().join("a")], old_a_ino);
+
+        watcher.watched.clear();
+        reconcile_non_recursive_watches(&mut watcher, &mut watched_dirs, &desired2).unwrap();
+        assert!(!watched_dirs.contains_key(&old_b));
+        assert!(!watched_dirs.contains_key(&old_c));
+        assert!(watcher.watched.contains(&tmp.path().join("a")));
+        assert_eq!(
+            watched_dirs[&tmp.path().join("a")],
+            desired2[&tmp.path().join("a")]
+        );
+
+        // Per-dir PermissionDenied is skipped so remaining directories still get watched.
+        let mut perm_watcher = RecordingWatcher {
+            watched: Vec::new(),
+            fail_on: Some((
+                tmp.path().join("a"),
+                notify::ErrorKind::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            )),
+        };
+        let mut perm_watched = BTreeMap::new();
+        reconcile_non_recursive_watches(&mut perm_watcher, &mut perm_watched, &desired2)
+            .expect("PermissionDenied on one dir must not abort remaining watches");
+        assert!(!perm_watched.contains_key(&tmp.path().join("a")));
+        assert!(perm_watched.contains_key(&tmp.path().join(".git/info")));
+
+        // 2. Linked worktree: watches `common_dir/info` and propagates `MaxFilesWatch`.
+        let linked = TestTempDir::new("reconcile-linked");
+        let common_dir = linked.path().join("repo.git");
+        let git_dir = common_dir.join("worktrees").join("wt1");
+        let wt_root = linked.path().join("wt1");
+        fs::create_dir_all(common_dir.join("refs")).unwrap();
+        fs::create_dir_all(common_dir.join("info")).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+        fs::write(git_dir.join("commondir"), b"../..\n").unwrap();
+        fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+
+        let linked_git = discover_git_dirs(&wt_root).expect("linked git dirs");
+        let canonical_info = fs::canonicalize(common_dir.join("info")).unwrap();
+        let desired_linked = collect_non_recursive_watch_dirs(&wt_root, &[], Some(&linked_git));
+        assert!(desired_linked.contains_key(&canonical_info));
+
+        let mut limit_watcher = RecordingWatcher {
+            watched: Vec::new(),
+            fail_on: Some((canonical_info, notify::ErrorKind::MaxFilesWatch)),
+        };
+        let mut linked_watched = BTreeMap::new();
+        let err = reconcile_non_recursive_watches(
+            &mut limit_watcher,
+            &mut linked_watched,
+            &desired_linked,
+        )
+        .expect_err("MaxFilesWatch must propagate");
+        assert!(matches!(err.kind, notify::ErrorKind::MaxFilesWatch));
     }
 }
