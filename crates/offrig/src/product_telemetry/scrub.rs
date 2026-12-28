@@ -188,6 +188,7 @@ fn replace_header_value_ci(
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
+    let mut enclosing_quote: Option<u8> = None;
     let mut i = 0;
     while i < input.len() {
         if lower[i..].starts_with(name_lower) {
@@ -198,23 +199,32 @@ fn replace_header_value_ci(
             if boundary_ok {
                 let mut j = i + name_lower.len();
                 // Allow optional matching closing quote on JSON-quoted header names (`"Authorization": "..."`).
-                if i > 0
+                let closed_key_quote = if i > 0
                     && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'')
                     && j < bytes.len()
                     && bytes[j] == bytes[i - 1]
                 {
                     j += 1;
-                }
+                    true
+                } else {
+                    false
+                };
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b':' {
+                    if closed_key_quote && enclosing_quote == Some(bytes[i - 1]) {
+                        enclosing_quote = None;
+                    }
                     j += 1;
                     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
                     }
                     out.push_str(&input[i..j]);
-                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    if closed_key_quote
+                        && j < bytes.len()
+                        && (bytes[j] == b'"' || bytes[j] == b'\'')
+                    {
                         let q = bytes[j];
                         out.push(q as char);
                         j += 1;
@@ -240,18 +250,53 @@ fn replace_header_value_ci(
                         continue;
                     } else {
                         let val_start = j;
-                        if input[val_start..].starts_with(replacement) {
-                            out.push_str(replacement);
-                            i = val_start + replacement.len();
-                            continue;
-                        }
-                        while j < bytes.len()
-                            && !matches!(
-                                bytes[j],
-                                b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']' | b')'
-                            )
-                        {
-                            j += 1;
+                        if let Some(eq) = enclosing_quote {
+                            while j < bytes.len() {
+                                if bytes[j] == b'\\'
+                                    && j + 1 < bytes.len()
+                                    && !matches!(bytes[j + 1], b'\r' | b'\n')
+                                {
+                                    j += 2;
+                                    continue;
+                                }
+                                if bytes[j] == eq || matches!(bytes[j], b'\r' | b'\n') {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        } else {
+                            while j < bytes.len() {
+                                let b = bytes[j];
+                                if matches!(b, b'\r' | b'\n' | b'}' | b']' | b')') {
+                                    break;
+                                }
+                                if b == b'"' || b == b'\'' {
+                                    // Consume balanced inline quoted parameters (`username="alice"`,
+                                    // `sid="s3cr3t"`) up to the closing quote or line end so
+                                    // quoted credentials never bypass header redaction.
+                                    let inner_q = b;
+                                    j += 1;
+                                    while j < bytes.len() {
+                                        if bytes[j] == b'\\'
+                                            && j + 1 < bytes.len()
+                                            && !matches!(bytes[j + 1], b'\r' | b'\n')
+                                        {
+                                            j += 2;
+                                            continue;
+                                        }
+                                        if matches!(bytes[j], b'\r' | b'\n') {
+                                            break;
+                                        }
+                                        if bytes[j] == inner_q {
+                                            j += 1;
+                                            break;
+                                        }
+                                        j += 1;
+                                    }
+                                    continue;
+                                }
+                                j += 1;
+                            }
                         }
                         if j > val_start {
                             out.push_str(replacement);
@@ -262,7 +307,32 @@ fn replace_header_value_ci(
                 }
             }
         }
+        if enclosing_quote.is_some()
+            && bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'"' | b'\'' | b'\\')
+        {
+            out.push('\\');
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
         let ch = input[i..].chars().next().unwrap();
+        if matches!(ch, '\r' | '\n') {
+            enclosing_quote = None;
+        } else if ch == '"' {
+            enclosing_quote = match enclosing_quote {
+                Some(b'"') => None,
+                None => Some(b'"'),
+                other => other,
+            };
+        } else if ch == '\'' {
+            enclosing_quote = match enclosing_quote {
+                Some(b'\'') => None,
+                None if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() => Some(b'\''),
+                other => other,
+            };
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -286,12 +356,14 @@ fn replace_prefixed_token_ci(input: &str, prefix_lower: &str, replacement: &str)
                     j += 1;
                 }
                 let tok_start = j;
-                if input[tok_start..].starts_with(replacement) {
-                    out.push_str(replacement);
-                    i = tok_start + replacement.len();
-                    continue;
-                }
-                while j < bytes.len() && !is_token_delimiter(bytes[j]) {
+                while j < bytes.len() {
+                    if input[j..].starts_with(replacement) {
+                        j += replacement.len();
+                        continue;
+                    }
+                    if is_token_delimiter(bytes[j]) {
+                        break;
+                    }
                     j += 1;
                 }
                 if j > tok_start {
@@ -324,7 +396,9 @@ fn replace_secret_kv_ci(input: &str, key_lower: &str, replacement: &str) -> Stri
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                if j < bytes.len()
+                    && (bytes[j] == b'=' || (bytes[j] == b':' && bytes.get(j + 1) != Some(&b':')))
+                {
                     j += 1;
                     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
@@ -340,11 +414,6 @@ fn replace_secret_kv_ci(input: &str, key_lower: &str, replacement: &str) -> Stri
                         None
                     };
                     let val_start = j;
-                    if quote.is_none() && input[val_start..].starts_with(replacement) {
-                        out.push_str(replacement);
-                        i = val_start + replacement.len();
-                        continue;
-                    }
                     while j < bytes.len() {
                         if let Some(q) = quote {
                             if bytes[j] == b'\\' && j + 1 < bytes.len() {
@@ -354,8 +423,14 @@ fn replace_secret_kv_ci(input: &str, key_lower: &str, replacement: &str) -> Stri
                             if bytes[j] == q {
                                 break;
                             }
-                        } else if is_token_delimiter(bytes[j]) || bytes[j] == b'&' {
-                            break;
+                        } else {
+                            if input[j..].starts_with(replacement) {
+                                j += replacement.len();
+                                continue;
+                            }
+                            if is_token_delimiter(bytes[j]) || bytes[j] == b'&' {
+                                break;
+                            }
                         }
                         j += 1;
                     }

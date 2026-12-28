@@ -592,9 +592,9 @@ pub async fn run_prepared_with_provider_with_collector(
         Arc::clone(&dyn_secrets),
     )
     .await;
-    let res = inner.result?;
     let all_secrets = merge_secret_values(&static_secrets, &dyn_secrets);
     let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
+    let res = inner.result.map_err(|e| e.redact_with(&secret_refs))?;
     finalize_run_output(args, &effective_rig, res, &secret_refs)
 }
 
@@ -763,9 +763,9 @@ async fn run_via_daemon_stream_with_git_provider_and_collector(
         Arc::clone(&dyn_secrets),
     )
     .await;
-    let final_res = inner.result?;
     let all_secrets = merge_secret_values(&static_secrets, &dyn_secrets);
     let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
+    let final_res = inner.result.map_err(|e| e.redact_with(&secret_refs))?;
     finalize_run_output(args, &effective_rig, final_res, &secret_refs)
 }
 
@@ -3646,6 +3646,7 @@ impl ExecutionSink for LocalTerminalSink {
         stats: &WritebackStats,
     ) -> Result<(), OffrigError> {
         if self.json_mode == Some(JsonMode::Stream) {
+            self.finish_streams().await?;
             emit_ndjson(&StreamEvent::WritebackComplete {
                 schema_version: TELEMETRY_SCHEMA_VERSION,
                 rig: self.rig.clone(),
