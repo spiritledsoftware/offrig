@@ -534,25 +534,30 @@ where
     if len == 0 {
         return Ok((lease, Vec::new()));
     }
-    let mut payload = Vec::new();
-    let mut scratch = [0u8; INCREMENTAL_READ_CHUNK_BYTES];
-    let mut remaining = len;
-    while remaining > 0 {
-        let to_read = remaining.min(scratch.len());
-        let n = reader.read(&mut scratch[..to_read]).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF while reading framed payload",
-            )
-            .into());
+    // Wait for the first byte on the stack so stalled peers allocate 0 heap bytes
+    // while keeping the async Future state small (no large stack scratch array).
+    let mut first_byte = [0u8; 1];
+    reader.read_exact(&mut first_byte).await?;
+    lease.reserve(1)?;
+    let mut payload = Vec::with_capacity(len.min(INCREMENTAL_READ_CHUNK_BYTES));
+    payload.push(first_byte[0]);
+    let mut remaining = len - 1;
+    if remaining > 0 {
+        let mut scratch = vec![0u8; remaining.min(INCREMENTAL_READ_CHUNK_BYTES)];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading framed payload",
+                )
+                .into());
+            }
+            lease.reserve(n)?;
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
         }
-        lease.reserve(n)?;
-        if payload.is_empty() {
-            payload.reserve(len.min(INCREMENTAL_READ_CHUNK_BYTES));
-        }
-        payload.extend_from_slice(&scratch[..n]);
-        remaining -= n;
     }
     Ok((lease, payload))
 }
@@ -577,28 +582,30 @@ pub fn read_exact_bounded_sync<R: Read>(
     if len == 0 {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    let mut scratch = [0u8; INCREMENTAL_READ_CHUNK_BYTES];
-    let mut remaining = len;
-    while remaining > 0 {
-        let to_read = remaining.min(scratch.len());
-        let n = match reader.read(&mut scratch[..to_read]) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF while reading bounded payload",
-                )
-                .into());
-            }
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if out.is_empty() {
-            out.reserve(len.min(INCREMENTAL_READ_CHUNK_BYTES));
+    let mut first_byte = [0u8; 1];
+    reader.read_exact(&mut first_byte)?;
+    let mut out = Vec::with_capacity(len.min(INCREMENTAL_READ_CHUNK_BYTES));
+    out.push(first_byte[0]);
+    let mut remaining = len - 1;
+    if remaining > 0 {
+        let mut scratch = vec![0u8; remaining.min(INCREMENTAL_READ_CHUNK_BYTES)];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = match reader.read(&mut scratch[..to_read]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading bounded payload",
+                    )
+                    .into());
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+            out.extend_from_slice(&scratch[..n]);
+            remaining -= n;
         }
-        out.extend_from_slice(&scratch[..n]);
-        remaining -= n;
     }
     Ok(out)
 }

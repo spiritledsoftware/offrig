@@ -402,10 +402,17 @@ where
             },
         ));
     }
-    let mut payload = Vec::new();
-    if len > 0 {
-        let mut scratch = [0u8; 16 * 1024];
-        let mut remaining = len;
+    const IPC_READ_CHUNK_BYTES: usize = 16 * 1024;
+    if len == 0 {
+        return Ok(Some((kind, Vec::new())));
+    }
+    let mut first_byte = [0u8; 1];
+    reader.read_exact(&mut first_byte).await?;
+    let mut payload = Vec::with_capacity(len.min(IPC_READ_CHUNK_BYTES));
+    payload.push(first_byte[0]);
+    let mut remaining = len - 1;
+    if remaining > 0 {
+        let mut scratch = vec![0u8; remaining.min(IPC_READ_CHUNK_BYTES)];
         while remaining > 0 {
             let to_read = remaining.min(scratch.len());
             let n = reader.read(&mut scratch[..to_read]).await?;
@@ -414,9 +421,6 @@ where
                     std::io::ErrorKind::UnexpectedEof,
                     "unexpected EOF while reading daemon IPC payload",
                 )));
-            }
-            if payload.is_empty() {
-                payload.reserve(len.min(scratch.len()));
             }
             payload.extend_from_slice(&scratch[..n]);
             remaining -= n;
