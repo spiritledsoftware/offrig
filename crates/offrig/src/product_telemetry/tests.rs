@@ -648,4 +648,24 @@ fn scrub_message_redacts_http_headers_and_prefixed_or_json_kv_secrets() {
 
     let embedded = scrub_message("msg=\"Authorization: Token s3cr3t\" ok", &[], None);
     assert_eq!(embedded, "msg=\"Authorization: <redacted>\" ok");
+
+    // Multi-byte UTF-8 characters inside bearer/kv/header values must never panic on char boundaries.
+    let utf8_cases = [
+        ("Bearer héllo", "Bearer <redacted>"),
+        ("password=pässwörd", "password=<redacted>"),
+        ("Authorization: Token sêcrét", "Authorization: <redacted>"),
+        ("Cookie: sid=\"sêcrét\"", "Cookie: <redacted>"),
+        (
+            "\"Authorization\": \"sê\\écrét\"",
+            "\"Authorization\": \"<redacted>\"",
+        ),
+        ("password=\"päs\\éwörd\"", "password=\"<redacted>\""),
+    ];
+    for (raw, expected) in utf8_cases {
+        assert_eq!(
+            scrub_message(raw, &[], None),
+            expected,
+            "unexpected UTF-8 scrub output for `{raw}`"
+        );
+    }
 }

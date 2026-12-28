@@ -230,7 +230,7 @@ fn replace_header_value_ci(
                         j += 1;
                         let val_start = j;
                         while j < bytes.len() {
-                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1].is_ascii() {
                                 j += 2;
                                 continue;
                             }
@@ -254,6 +254,7 @@ fn replace_header_value_ci(
                             while j < bytes.len() {
                                 if bytes[j] == b'\\'
                                     && j + 1 < bytes.len()
+                                    && bytes[j + 1].is_ascii()
                                     && !matches!(bytes[j + 1], b'\r' | b'\n')
                                 {
                                     j += 2;
@@ -279,6 +280,7 @@ fn replace_header_value_ci(
                                     while j < bytes.len() {
                                         if bytes[j] == b'\\'
                                             && j + 1 < bytes.len()
+                                            && bytes[j + 1].is_ascii()
                                             && !matches!(bytes[j + 1], b'\r' | b'\n')
                                         {
                                             j += 2;
@@ -357,7 +359,7 @@ fn replace_prefixed_token_ci(input: &str, prefix_lower: &str, replacement: &str)
                 }
                 let tok_start = j;
                 while j < bytes.len() {
-                    if input[j..].starts_with(replacement) {
+                    if bytes[j..].starts_with(replacement.as_bytes()) {
                         j += replacement.len();
                         continue;
                     }
@@ -416,7 +418,7 @@ fn replace_secret_kv_ci(input: &str, key_lower: &str, replacement: &str) -> Stri
                     let val_start = j;
                     while j < bytes.len() {
                         if let Some(q) = quote {
-                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1].is_ascii() {
                                 j += 2;
                                 continue;
                             }
@@ -424,7 +426,7 @@ fn replace_secret_kv_ci(input: &str, key_lower: &str, replacement: &str) -> Stri
                                 break;
                             }
                         } else {
-                            if input[j..].starts_with(replacement) {
+                            if bytes[j..].starts_with(replacement.as_bytes()) {
                                 j += replacement.len();
                                 continue;
                             }
