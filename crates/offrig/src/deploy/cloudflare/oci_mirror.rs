@@ -25,6 +25,7 @@ const DEFAULT_PATCH_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 const BLOB_RETRY_ATTEMPTS: usize = 3;
+const MAX_SOURCE_REDIRECTS: usize = 5;
 
 const ACCEPT_MANIFEST_HEADER: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json, \
@@ -202,31 +203,86 @@ impl ReqwestOciMirror {
         accept: Option<&str>,
         bearer: &mut Option<SecretValue>,
     ) -> Result<reqwest::Response, OffrigError> {
-        for attempt in 0..2 {
-            let mut req = client.get(url);
-            if let Some(a) = accept {
-                req = req.header(header::ACCEPT, a);
+        let initial_url = Url::parse(url)
+            .map_err(|err| OffrigError::Config(format!("invalid OCI source URL `{url}`: {err}")))?;
+
+        'auth_attempt: for attempt in 0..2 {
+            let mut current_url = initial_url.clone();
+            let mut send_auth = true;
+
+            for hop in 0..=MAX_SOURCE_REDIRECTS {
+                let mut req = client.get(current_url.clone());
+                if let Some(a) = accept {
+                    req = req.header(header::ACCEPT, a);
+                }
+                if send_auth && let Some(tok) = bearer.as_ref() {
+                    req = req.bearer_auth(tok.expose());
+                }
+                let resp = req.send().await.map_err(|err| {
+                    OffrigError::Config(format!(
+                        "OCI source request failed for `{current_url}`: {err}"
+                    ))
+                })?;
+
+                if resp.status() == StatusCode::UNAUTHORIZED
+                    && attempt == 0
+                    && hop == 0
+                    && let Some(www) = resp
+                        .headers()
+                        .get(header::WWW_AUTHENTICATE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                    && let Some(token) =
+                        fetch_anonymous_bearer_token(client, &www, &self.source_scheme).await?
+                {
+                    *bearer = Some(token);
+                    continue 'auth_attempt;
+                }
+
+                if matches!(
+                    resp.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                ) {
+                    if hop == MAX_SOURCE_REDIRECTS {
+                        return Err(OffrigError::Config(format!(
+                            "OCI source redirect limit exceeded (max_oci_source_redirects={MAX_SOURCE_REDIRECTS}; fixed safety cap) for `{url}`"
+                        )));
+                    }
+                    let location = resp
+                        .headers()
+                        .get(header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            OffrigError::Config(format!(
+                                "OCI source redirect HTTP {} missing valid `Location` header for `{current_url}`",
+                                resp.status().as_u16()
+                            ))
+                        })?;
+                    let next_url = current_url.join(location).map_err(|err| {
+                        OffrigError::Config(format!(
+                            "invalid OCI source redirect `Location` `{location}`: {err}"
+                        ))
+                    })?;
+                    if next_url.scheme() != self.source_scheme {
+                        return Err(OffrigError::Config(format!(
+                            "refusing OCI source redirect to scheme `{}` (expected `{}`)",
+                            next_url.scheme(),
+                            self.source_scheme
+                        )));
+                    }
+                    if next_url.origin() != current_url.origin() {
+                        send_auth = false;
+                    }
+                    current_url = next_url;
+                    continue;
+                }
+
+                return Ok(resp);
             }
-            if let Some(tok) = bearer.as_ref() {
-                req = req.bearer_auth(tok.expose());
-            }
-            let resp = req.send().await.map_err(|err| {
-                OffrigError::Config(format!("OCI source request failed for `{url}`: {err}"))
-            })?;
-            if resp.status() == StatusCode::UNAUTHORIZED
-                && attempt == 0
-                && let Some(www) = resp
-                    .headers()
-                    .get(header::WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-                && let Some(token) =
-                    fetch_anonymous_bearer_token(client, &www, &self.source_scheme).await?
-            {
-                *bearer = Some(token);
-                continue;
-            }
-            return Ok(resp);
         }
         Err(OffrigError::Config(format!(
             "OCI source registry rejected authentication for `{url}`"
@@ -1236,4 +1292,123 @@ struct ImageConfigDto {
     os: Option<String>,
     #[serde(default)]
     architecture: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn source_get_with_bearer_follows_same_scheme_307_and_strips_auth_cross_origin() {
+        // CDN target server on a distinct origin (distinct port).
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_seen_req: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let cdn_seen_clone = Arc::clone(&cdn_seen_req);
+        let cdn_task = tokio::spawn(async move {
+            let (mut sock, _) = cdn_listener.accept().await.unwrap();
+            let req = read_http_head(&mut sock).await;
+            *cdn_seen_clone.lock().unwrap() = Some(req);
+            let body = b"blob-payload-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+        });
+
+        // Source registry returning 307 to CDN target.
+        let src_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let src_addr = src_listener.local_addr().unwrap();
+        let src_seen_req: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let src_seen_clone = Arc::clone(&src_seen_req);
+        let src_task = tokio::spawn(async move {
+            let (mut sock, _) = src_listener.accept().await.unwrap();
+            let req = read_http_head(&mut sock).await;
+            *src_seen_clone.lock().unwrap() = Some(req);
+            let loc = format!("http://{cdn_addr}/signed-blob?sig=1");
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mirror = ReqwestOciMirror::for_local_test(format!("http://{src_addr}"), 1024, 2048);
+        let client = mirror.build_http_client().unwrap();
+        let mut bearer = Some(SecretValue::new("oci_source_bearer_secret_42".to_string()));
+        let url = format!("http://{src_addr}/v2/org/repo/blobs/sha256:abc");
+
+        let resp = mirror
+            .source_get_with_bearer(&client, &url, None, &mut bearer)
+            .await
+            .expect("307 cross-origin same-scheme blob redirect should succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), b"blob-payload-ok");
+
+        src_task.await.unwrap();
+        cdn_task.await.unwrap();
+
+        let src_req = src_seen_req.lock().unwrap().clone().unwrap();
+        assert!(
+            src_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer oci_source_bearer_secret_42"),
+            "source registry should receive bearer auth: {src_req}"
+        );
+        let cdn_req = cdn_seen_req.lock().unwrap().clone().unwrap();
+        assert!(
+            !cdn_req.to_ascii_lowercase().contains("authorization:")
+                && !cdn_req.contains("oci_source_bearer_secret_42"),
+            "cross-origin CDN redirect MUST NOT receive Authorization header: {cdn_req}"
+        );
+
+        // Scheme mismatch (e.g., HTTPS -> HTTP downgrade or unexpected scheme) is refused.
+        let downgrade_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let downgrade_addr = downgrade_listener.local_addr().unwrap();
+        let downgrade_task = tokio::spawn(async move {
+            let (mut sock, _) = downgrade_listener.accept().await.unwrap();
+            let _ = read_http_head(&mut sock).await;
+            let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://127.0.0.1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let downgrade_err = mirror
+            .source_get_with_bearer(
+                &client,
+                &format!("http://{downgrade_addr}/v2/org/repo/blobs/sha256:def"),
+                None,
+                &mut bearer,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            downgrade_err
+                .to_string()
+                .contains("refusing OCI source redirect to scheme"),
+            "expected scheme refusal, got: {downgrade_err}"
+        );
+        downgrade_task.await.unwrap();
+    }
 }

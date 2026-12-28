@@ -71,10 +71,11 @@ pub fn ensure_rustls_crypto_provider() {
 }
 
 /// Return a `reqwest::ClientBuilder` after ensuring the `ring` TLS crypto
-/// provider is installed once for this process.
+/// provider is installed once for this process, with automatic HTTP redirects
+/// disabled by default so custom auth headers are never forwarded cross-origin.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
     ensure_rustls_crypto_provider();
-    reqwest::Client::builder()
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
 }
 
 /// Sticky Sandbox label populated when an auto-snapshot on idle stop was skipped
@@ -152,6 +153,60 @@ impl ProviderError {
             Self::SnapshotNotFound(_) => "snapshot_not_found",
             Self::SnapshotInUse(_) => "snapshot_in_use",
             Self::Other(_) => "provider_error",
+        }
+    }
+
+    /// Redact any secret values (raw + RFC 4648 base64) in place while preserving the
+    /// exact `ProviderError` variant and classification.
+    pub fn redact_with(self, secret_values: &[&str]) -> Self {
+        if secret_values.is_empty() {
+            return self;
+        }
+        let redact = |s: String| crate::secrets::redact_secrets_with_base64(&s, secret_values);
+        match self {
+            Self::Unsupported {
+                provider,
+                operation,
+            } => {
+                let cleaned =
+                    crate::secrets::redact_secrets_with_base64(operation.as_ref(), secret_values);
+                let operation = if cleaned == operation.as_ref() {
+                    operation
+                } else {
+                    Cow::Owned(cleaned)
+                };
+                Self::Unsupported {
+                    provider,
+                    operation,
+                }
+            }
+            Self::DaemonUnreachable(msg) => Self::DaemonUnreachable(redact(msg)),
+            Self::Transport(msg) => Self::Transport(redact(msg)),
+            Self::Timeout {
+                limit,
+                timeout_secs,
+                env_var,
+            } => Self::Timeout {
+                limit,
+                timeout_secs,
+                env_var,
+            },
+            Self::InvalidEnv {
+                env_var,
+                value,
+                reason,
+            } => Self::InvalidEnv {
+                env_var,
+                value: redact(value),
+                reason: redact(reason),
+            },
+            Self::InvalidResource(msg) => Self::InvalidResource(redact(msg)),
+            Self::ImageBuild(msg) => Self::ImageBuild(redact(msg)),
+            Self::WorkerSidecar(msg) => Self::WorkerSidecar(redact(msg)),
+            Self::SandboxNotFound(msg) => Self::SandboxNotFound(redact(msg)),
+            Self::SnapshotNotFound(msg) => Self::SnapshotNotFound(redact(msg)),
+            Self::SnapshotInUse(msg) => Self::SnapshotInUse(redact(msg)),
+            Self::Other(msg) => Self::Other(redact(msg)),
         }
     }
 }

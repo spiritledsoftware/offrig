@@ -33,8 +33,8 @@ use crate::daemon::pool::{
 };
 use crate::error::OffrigError;
 use crate::git_cred::{
-    ChannelGitCredentialProvider, GitCredCallbackSender, GitCredentialProvider,
-    LocalGitCredentialProvider,
+    ChannelGitCredentialProvider, DynamicSecretCollector, GitCredCallbackSender,
+    GitCredentialProvider, LocalGitCredentialProvider, RecordingGitCredentialProvider,
 };
 use crate::progress::{
     ProgressEvent, ProgressPhase, ProgressSink, ProgressTiming, render_progress_event,
@@ -45,10 +45,13 @@ use crate::provider::{
     SandboxFilter, SandboxId, SandboxInfo, SandboxKind, SandboxState, SnapshotRef,
     hash_prefix_matches,
 };
-use crate::secrets::{LocalSecretResolver, SecretResolver, SecretValue, resolve_named_secrets};
+use crate::secrets::{
+    LocalSecretResolver, SecretResolver, SecretValue, StreamingSecretRedactor,
+    redact_secrets_with_base64, resolve_named_secrets,
+};
 use crate::snapshot::{
     DepsPlan, SnapshotStore, plan_base_snapshot, resolve_deps_plan,
-    run_deps_command_on_session_with_events,
+    run_deps_command_on_session_with_dynamic_secrets,
 };
 use crate::sync::writeback::{WritebackOptions, WritebackOutcome, skipped_writeback_stats};
 use crate::sync::{LocalManifest, SyncEngine, SyncStats, WorktreeLayout};
@@ -506,10 +509,21 @@ struct InnerRunOutcome {
 }
 
 fn extract_secret_values(req: &DaemonRunRequest) -> Vec<String> {
-    req.secrets
+    let mut vals: Vec<String> = req
+        .secrets
         .iter()
         .map(|(_, v)| v.expose().to_string())
-        .collect()
+        .collect();
+    for s in req.provider_env.secret_values() {
+        vals.push(s.to_string());
+    }
+    vals
+}
+
+fn merge_secret_values(static_values: &[String], dynamic: &DynamicSecretCollector) -> Vec<String> {
+    let mut merged = static_values.to_vec();
+    dynamic.extend_into(&mut merged);
+    merged
 }
 
 fn finalize_tracked_run(
@@ -518,7 +532,10 @@ fn finalize_tracked_run(
 ) -> Result<RunExecutionResult, TrackedRunFailure> {
     let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
     match inner.result {
-        Ok(Ok(exec)) => Ok(exec),
+        Ok(Ok(mut exec)) => {
+            exec.report.redact_with(&secret_refs);
+            Ok(exec)
+        }
         Ok(Err(core_err)) => Err(TrackedRunFailure {
             error: core_err.error.redact_with(&secret_refs),
             remote_command_started: inner.remote_command_started,
@@ -542,12 +559,42 @@ pub async fn run_prepared_with_provider(
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
 ) -> Result<RunExecutionResult, OffrigError> {
+    let dyn_secrets = DynamicSecretCollector::new();
+    run_prepared_with_provider_with_collector(
+        provider,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        dyn_secrets,
+    )
+    .await
+}
+
+/// Same as [`run_prepared_with_provider`], sharing a caller-supplied [`DynamicSecretCollector`]
+/// so outer error/telemetry handlers can redact dynamically minted `0x04` git credentials.
+pub async fn run_prepared_with_provider_with_collector(
+    provider: &dyn Provider,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Option<Arc<dyn GitCredentialProvider>>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
+) -> Result<RunExecutionResult, OffrigError> {
     let effective_rig = req.rig.clone();
-    let secret_values = extract_secret_values(&req);
-    let inner =
-        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider).await;
+    let static_secrets = extract_secret_values(&req);
+    let inner = execute_prepared_with_provider_inner(
+        provider,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        Arc::clone(&dyn_secrets),
+    )
+    .await;
     let res = inner.result?;
-    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    let all_secrets = merge_secret_values(&static_secrets, &dyn_secrets);
+    let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
     finalize_run_output(args, &effective_rig, res, &secret_refs)
 }
 
@@ -561,10 +608,19 @@ pub async fn run_prepared_with_provider_tracked(
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
 ) -> Result<RunExecutionResult, TrackedRunFailure> {
-    let secret_values = extract_secret_values(&req);
-    let inner =
-        execute_prepared_with_provider_inner(provider, args, req, io_cfg, git_provider).await;
-    finalize_tracked_run(inner, &secret_values)
+    let static_secrets = extract_secret_values(&req);
+    let dyn_secrets = DynamicSecretCollector::new();
+    let inner = execute_prepared_with_provider_inner(
+        provider,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        Arc::clone(&dyn_secrets),
+    )
+    .await;
+    let all_secrets = merge_secret_values(&static_secrets, &dyn_secrets);
+    finalize_tracked_run(inner, &all_secrets)
 }
 
 async fn execute_prepared_with_provider_inner(
@@ -573,6 +629,7 @@ async fn execute_prepared_with_provider_inner(
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
     git_provider: Option<Arc<dyn GitCredentialProvider>>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
 ) -> InnerRunOutcome {
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
@@ -580,6 +637,7 @@ async fn execute_prepared_with_provider_inner(
     let quiet = req.quiet;
     let suppress_progress = req.suppress_progress;
     let stdin_closed = req.stdin_closed;
+    let static_secrets = extract_secret_values(&req);
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
     let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
@@ -597,21 +655,24 @@ async fn execute_prepared_with_provider_inner(
         quiet,
         suppress_progress,
         Some(deferred_input),
-    );
-    let res = execute_run_core_with_git_callbacks(
+    )
+    .with_redaction(static_secrets, Some(Arc::clone(&dyn_secrets)), use_pty);
+    let res = execute_run_core_with_dynamic_secrets(
         provider,
         None,
         req,
         input_rx,
         None,
         git_provider,
+        Some(dyn_secrets),
+        ProgressTiming::default(),
         &mut sink,
     )
     .await;
 
     sink.deactivate_input();
     let remote_command_started = sink.remote_command_started;
-    let result = match sink.finish_streams() {
+    let result = match sink.finish_streams().await {
         Ok(()) => Ok(res),
         Err(err) => Err(err),
     };
@@ -633,12 +694,33 @@ pub async fn run_via_daemon_stream(
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
 ) -> Result<RunExecutionResult, OffrigError> {
+    let dyn_secrets = DynamicSecretCollector::new();
+    run_via_daemon_stream_with_collector(stream, args, req, io_cfg, dyn_secrets).await
+}
+
+/// Same as [`run_via_daemon_stream`], sharing a caller-supplied [`DynamicSecretCollector`]
+/// so outer error/telemetry handlers can redact dynamically minted `0x04` git credentials.
+pub async fn run_via_daemon_stream_with_collector(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    dyn_secrets: Arc<DynamicSecretCollector>,
+) -> Result<RunExecutionResult, OffrigError> {
     let non_interactive = req.quiet || req.pty.is_none();
     let git_provider: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
         &req.config.git.credential_hosts,
         non_interactive,
     ));
-    run_via_daemon_stream_with_git_provider(stream, args, req, io_cfg, git_provider).await
+    run_via_daemon_stream_with_git_provider_and_collector(
+        stream,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        dyn_secrets,
+    )
+    .await
 }
 
 /// Same as [`run_via_daemon_stream`], accepting a custom [`GitCredentialProvider`] for
@@ -650,11 +732,40 @@ pub async fn run_via_daemon_stream_with_git_provider(
     io_cfg: RunIoConfig,
     git_provider: Arc<dyn GitCredentialProvider>,
 ) -> Result<RunExecutionResult, OffrigError> {
+    let dyn_secrets = DynamicSecretCollector::new();
+    run_via_daemon_stream_with_git_provider_and_collector(
+        stream,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        dyn_secrets,
+    )
+    .await
+}
+
+async fn run_via_daemon_stream_with_git_provider_and_collector(
+    stream: UnixStream,
+    args: &RunArgs,
+    req: DaemonRunRequest,
+    io_cfg: RunIoConfig,
+    git_provider: Arc<dyn GitCredentialProvider>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
+) -> Result<RunExecutionResult, OffrigError> {
     let effective_rig = req.rig.clone();
-    let secret_values = extract_secret_values(&req);
-    let inner = execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider).await;
+    let static_secrets = extract_secret_values(&req);
+    let inner = execute_daemon_stream_inner(
+        stream,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        Arc::clone(&dyn_secrets),
+    )
+    .await;
     let final_res = inner.result?;
-    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    let all_secrets = merge_secret_values(&static_secrets, &dyn_secrets);
+    let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
     finalize_run_output(args, &effective_rig, final_res, &secret_refs)
 }
 
@@ -671,9 +782,19 @@ pub async fn run_via_daemon_stream_tracked(
         &req.config.git.credential_hosts,
         non_interactive,
     ));
-    let secret_values = extract_secret_values(&req);
-    let inner = execute_daemon_stream_inner(stream, args, req, io_cfg, git_provider).await;
-    finalize_tracked_run(inner, &secret_values)
+    let static_secrets = extract_secret_values(&req);
+    let dyn_secrets = DynamicSecretCollector::new();
+    let inner = execute_daemon_stream_inner(
+        stream,
+        args,
+        req,
+        io_cfg,
+        git_provider,
+        Arc::clone(&dyn_secrets),
+    )
+    .await;
+    let all_secrets = merge_secret_values(&static_secrets, &dyn_secrets);
+    finalize_tracked_run(inner, &all_secrets)
 }
 
 /// Proxy a **Run** over an already-connected `daemon.sock` stream using a caller-supplied
@@ -881,6 +1002,7 @@ async fn execute_daemon_stream_inner(
     req: DaemonRunRequest,
     io_cfg: RunIoConfig,
     git_provider: Arc<dyn GitCredentialProvider>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
 ) -> InnerRunOutcome {
     let use_pty = req.pty.is_some();
     let effective_rig = req.rig.clone();
@@ -888,6 +1010,7 @@ async fn execute_daemon_stream_inner(
     let quiet = req.quiet;
     let suppress_progress = req.suppress_progress;
     let stdin_closed = req.stdin_closed;
+    let static_secrets = extract_secret_values(&req);
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(32);
     let deferred_input = DeferredLocalInput::new(LocalInputActivationConfig {
@@ -898,6 +1021,9 @@ async fn execute_daemon_stream_inner(
         input_tx,
     });
 
+    let recording_git_provider: Arc<dyn GitCredentialProvider> =
+        RecordingGitCredentialProvider::new(git_provider, Arc::clone(&dyn_secrets));
+
     let mut sink = LocalTerminalSink::new(
         args.json,
         &effective_rig,
@@ -905,13 +1031,15 @@ async fn execute_daemon_stream_inner(
         quiet,
         suppress_progress,
         Some(deferred_input),
-    );
+    )
+    .with_redaction(static_secrets, Some(dyn_secrets), use_pty);
     let (res, daemon_disconnected) =
-        run_via_daemon_stream_with_sink(stream, req, input_rx, git_provider, &mut sink).await;
+        run_via_daemon_stream_with_sink(stream, req, input_rx, recording_git_provider, &mut sink)
+            .await;
 
     sink.deactivate_input();
     let remote_command_started = sink.remote_command_started;
-    let finish_res = sink.finish_streams();
+    let finish_res = sink.finish_streams().await;
 
     if let Err(err) = res {
         return InnerRunOutcome {
@@ -1063,7 +1191,8 @@ fn finalize_run_output(
     secret_values: &[&str],
 ) -> Result<RunExecutionResult, OffrigError> {
     match res {
-        Ok(exec) => {
+        Ok(mut exec) => {
+            exec.report.redact_with(secret_values);
             if let Some(ref report_path) = args.report_file {
                 write_report_file_atomic(report_path, &exec.report)?;
             }
@@ -1091,8 +1220,8 @@ fn finalize_run_output(
             core_err.sync,
             core_err.writeback,
             core_err.duration_ms,
-            core_err.stdout,
-            core_err.stderr,
+            redact_secrets_with_base64(&core_err.stdout, secret_values),
+            redact_secrets_with_base64(&core_err.stderr, secret_values),
             core_err.error.redact_with(secret_values),
         ),
     }
@@ -1144,20 +1273,46 @@ pub async fn execute_run_core_with_timing(
     provider: &dyn Provider,
     pool: Option<Arc<DaemonPool>>,
     req: DaemonRunRequest,
-    mut input_rx: mpsc::Receiver<RunInputControl>,
+    input_rx: mpsc::Receiver<RunInputControl>,
     git_cred_tx: Option<GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<RunExecutionResult, Box<CoreRunError>> {
+    execute_run_core_with_dynamic_secrets(
+        provider,
+        pool,
+        req,
+        input_rx,
+        git_cred_tx,
+        git_provider_override,
+        None,
+        timing,
+        sink,
+    )
+    .await
+}
+
+/// Extended **Run** core accepting an optional [`DynamicSecretCollector`] so every
+/// dynamically minted `0x04` git password is redacted from reports, deps tails, and errors.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_run_core_with_dynamic_secrets(
+    provider: &dyn Provider,
+    pool: Option<Arc<DaemonPool>>,
+    req: DaemonRunRequest,
+    mut input_rx: mpsc::Receiver<RunInputControl>,
+    git_cred_tx: Option<GitCredCallbackSender>,
+    git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    dynamic_secrets: Option<Arc<DynamicSecretCollector>>,
+    timing: ProgressTiming,
+    sink: &mut dyn ExecutionSink,
+) -> Result<RunExecutionResult, Box<CoreRunError>> {
     let started = Instant::now();
-    let secret_values: Vec<String> = req
-        .secrets
-        .iter()
-        .map(|(_, v)| v.expose().to_string())
-        .collect();
+    let dyn_secrets = dynamic_secrets.unwrap_or_default();
+    let static_secret_values = extract_secret_values(&req);
     let redact_err = |err: OffrigError| -> OffrigError {
-        let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+        let all = merge_secret_values(&static_secret_values, &dyn_secrets);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
         err.redact_with(&refs)
     };
     let early_err = |err: OffrigError| {
@@ -1212,15 +1367,21 @@ pub async fn execute_run_core_with_timing(
     let builder_git_provider: Option<Arc<dyn GitCredentialProvider>> =
         if req.config.git.credential_hosts.is_empty() {
             None
-        } else if let Some(ref tx) = git_cred_tx {
-            Some(ChannelGitCredentialProvider::new(tx.clone()))
-        } else if let Some(ref prov) = git_provider_override {
-            Some(Arc::clone(prov))
         } else {
-            Some(Arc::new(LocalGitCredentialProvider::new(
-                &req.config.git.credential_hosts,
-                non_interactive,
-            )))
+            let base: Arc<dyn GitCredentialProvider> = if let Some(ref tx) = git_cred_tx {
+                ChannelGitCredentialProvider::new(tx.clone())
+            } else if let Some(ref prov) = git_provider_override {
+                Arc::clone(prov)
+            } else {
+                Arc::new(LocalGitCredentialProvider::new(
+                    &req.config.git.credential_hosts,
+                    non_interactive,
+                ))
+            };
+            Some(RecordingGitCredentialProvider::new(
+                base,
+                Arc::clone(&dyn_secrets),
+            ))
         };
 
     let acquired = acquire_sandbox_for_run(
@@ -1264,6 +1425,8 @@ pub async fn execute_run_core_with_timing(
             started,
             git_cred_tx,
             git_provider_override,
+            &static_secret_values,
+            Arc::clone(&dyn_secrets),
             &mut input_rx,
             timing,
             sink,
@@ -2414,6 +2577,8 @@ async fn execute_on_acquired_sandbox_core(
     started: Instant,
     git_cred_tx: Option<GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    static_secret_values: &[String],
+    dyn_secrets: Arc<DynamicSecretCollector>,
     input_rx: &mut mpsc::Receiver<RunInputControl>,
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
@@ -2429,8 +2594,10 @@ async fn execute_on_acquired_sandbox_core(
     )
     .await
     .map_err(|error| {
+        let all = merge_secret_values(static_secret_values, &dyn_secrets);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
         Box::new(CoreRunError {
-            error,
+            error: error.redact_with(&refs),
             sandbox: Some(sandbox_name.clone()),
             sync: None,
             writeback: None,
@@ -2477,13 +2644,16 @@ async fn execute_on_acquired_sandbox_core(
         acquired,
         git_cred_tx.as_ref(),
         git_provider_override,
+        Arc::clone(&dyn_secrets),
         timing,
         sink,
     )
     .await
     .map_err(|error| {
+        let all = merge_secret_values(static_secret_values, &dyn_secrets);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
         Box::new(CoreRunError {
-            error,
+            error: error.redact_with(&refs),
             sandbox: Some(sandbox_name.clone()),
             sync: None,
             writeback: None,
@@ -2508,14 +2678,18 @@ async fn execute_on_acquired_sandbox_core(
                      captured_stderr: &[u8],
                      writeback: Option<WritebackStats>,
                      remote_exit_code: Option<i32>| {
+        let all = merge_secret_values(static_secret_values, &dyn_secrets);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let stdout_raw = String::from_utf8_lossy(captured_stdout);
+        let stderr_raw = String::from_utf8_lossy(captured_stderr);
         Box::new(CoreRunError {
-            error,
+            error: error.redact_with(&refs),
             sandbox: Some(sandbox_name.clone()),
             sync: sync_stats.clone(),
             writeback,
             duration_ms: elapsed_ms(started),
-            stdout: String::from_utf8_lossy(captured_stdout).into_owned(),
-            stderr: String::from_utf8_lossy(captured_stderr).into_owned(),
+            stdout: redact_secrets_with_base64(&stdout_raw, &refs),
+            stderr: redact_secrets_with_base64(&stderr_raw, &refs),
             remote_exit_code,
         })
     };
@@ -2724,7 +2898,7 @@ async fn execute_on_acquired_sandbox_core(
                 };
 
                 let duration_ms = elapsed_ms(started);
-                let report = RunReport {
+                let mut report = RunReport {
                     schema_version: TELEMETRY_SCHEMA_VERSION,
                     exit_code,
                     signal: sig_num,
@@ -2747,6 +2921,9 @@ async fn execute_on_acquired_sandbox_core(
                     },
                     error: None,
                 };
+                let all_secrets = merge_secret_values(static_secret_values, &dyn_secrets);
+                let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
+                report.redact_with(&secret_refs);
 
                 let exit_u8 = u8::try_from(exit_code).unwrap_or(1);
                 Ok(RunExecutionResult {
@@ -2775,6 +2952,7 @@ async fn perform_pre_run_setup(
     acquired: &AcquiredSandbox,
     git_cred_tx: Option<&GitCredCallbackSender>,
     git_provider_override: Option<Arc<dyn GitCredentialProvider>>,
+    dyn_secrets: Arc<DynamicSecretCollector>,
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<PreRunSetup, OffrigError> {
@@ -2817,7 +2995,7 @@ async fn perform_pre_run_setup(
         let local_tunnels = TunnelManager::new();
         let sb_key = format!("{}:{}:{}", req.rig, endpoint_fp, acquired.sandbox_id().0);
         let non_interactive = req.quiet || req.pty.is_none();
-        let git_prov: Arc<dyn GitCredentialProvider> = if let Some(tx) = git_cred_tx {
+        let base_git_prov: Arc<dyn GitCredentialProvider> = if let Some(tx) = git_cred_tx {
             ChannelGitCredentialProvider::new(tx.clone())
         } else if let Some(prov) = git_provider_override {
             prov
@@ -2827,6 +3005,8 @@ async fn perform_pre_run_setup(
                 non_interactive,
             ))
         };
+        let git_prov: Arc<dyn GitCredentialProvider> =
+            RecordingGitCredentialProvider::new(base_git_prov, Arc::clone(&dyn_secrets));
         let handler =
             SessionClientInboundHandler::new(sb_key.clone(), git_prov, Arc::clone(&local_tunnels));
         let sess = run_phase_with_heartbeat(
@@ -2859,6 +3039,7 @@ async fn perform_pre_run_setup(
         acquired,
         local_manifest.as_deref(),
         git_cred_tx,
+        &dyn_secrets,
         timing,
         sink,
     )
@@ -2891,6 +3072,7 @@ async fn perform_pre_run_setup(
                     acquired,
                     local_manifest.as_deref(),
                     git_cred_tx,
+                    &dyn_secrets,
                     timing,
                     sink,
                 )
@@ -2928,6 +3110,7 @@ async fn run_pre_command_sync_and_deps(
     acquired: &AcquiredSandbox,
     local_manifest: Option<&LocalManifest>,
     git_cred_tx: Option<&GitCredCallbackSender>,
+    dyn_secrets: &DynamicSecretCollector,
     timing: ProgressTiming,
     sink: &mut dyn ExecutionSink,
 ) -> Result<Option<SyncStats>, OffrigError> {
@@ -3051,7 +3234,7 @@ async fn run_pre_command_sync_and_deps(
                 Duration::ZERO,
                 timing.heartbeat,
                 |side_tx| async move {
-                    run_deps_command_on_session_with_events(
+                    run_deps_command_on_session_with_dynamic_secrets(
                         session,
                         deps_run_id,
                         deps_cmd,
@@ -3060,6 +3243,7 @@ async fn run_pre_command_sync_and_deps(
                         git_enabled,
                         &sb_name_owned,
                         Some(&side_tx),
+                        Some(dyn_secrets),
                     )
                     .await?;
                     session.record_lock_hash(target_lock_hash.clone()).await?;
@@ -3183,6 +3367,11 @@ struct LocalTerminalSink {
     stderr: tokio::io::Stderr,
     stdout_carry: Utf8StreamCarry,
     stderr_carry: Utf8StreamCarry,
+    redact_streams: bool,
+    stdout_redactor: StreamingSecretRedactor,
+    stderr_redactor: StreamingSecretRedactor,
+    static_secrets: Vec<String>,
+    dynamic_secrets: Option<Arc<DynamicSecretCollector>>,
 }
 
 impl LocalTerminalSink {
@@ -3206,7 +3395,29 @@ impl LocalTerminalSink {
             stderr: tokio::io::stderr(),
             stdout_carry: Utf8StreamCarry::default(),
             stderr_carry: Utf8StreamCarry::default(),
+            redact_streams: false,
+            stdout_redactor: StreamingSecretRedactor::new(&[], None),
+            stderr_redactor: StreamingSecretRedactor::new(&[], None),
+            static_secrets: Vec::new(),
+            dynamic_secrets: None,
         }
+    }
+
+    fn with_redaction(
+        mut self,
+        static_secrets: Vec<String>,
+        dynamic_secrets: Option<Arc<DynamicSecretCollector>>,
+        use_pty: bool,
+    ) -> Self {
+        let refs: Vec<&str> = static_secrets.iter().map(String::as_str).collect();
+        self.stdout_redactor = StreamingSecretRedactor::new(&refs, dynamic_secrets.clone());
+        self.stderr_redactor = StreamingSecretRedactor::new(&refs, dynamic_secrets.clone());
+        self.static_secrets = static_secrets;
+        self.dynamic_secrets = dynamic_secrets;
+        // Bypass streaming redaction for interactive PTY raw terminal bytes so keystroke
+        // echo never lags behind the redactor's lookahead window.
+        self.redact_streams = !use_pty;
+        self
     }
 
     fn should_emit_progress(&self) -> bool {
@@ -3219,15 +3430,63 @@ impl LocalTerminalSink {
         }
     }
 
-    fn finish_streams(&mut self) -> Result<(), OffrigError> {
-        if self.json_mode == Some(JsonMode::Stream) {
-            let tail_out = self.stdout_carry.finish();
-            if !tail_out.is_empty() {
-                emit_ndjson(&StreamEvent::Stdout { data: tail_out })?;
+    async fn finish_streams(&mut self) -> Result<(), OffrigError> {
+        match self.json_mode {
+            None => {
+                if self.redact_streams {
+                    let mut out_tail = Vec::new();
+                    self.stdout_redactor
+                        .finish(|chunk| out_tail.extend_from_slice(chunk));
+                    if !out_tail.is_empty() {
+                        self.stdout.write_all(&out_tail).await?;
+                        self.stdout.flush().await?;
+                    }
+                    let mut err_tail = Vec::new();
+                    self.stderr_redactor
+                        .finish(|chunk| err_tail.extend_from_slice(chunk));
+                    if !err_tail.is_empty() {
+                        self.stderr.write_all(&err_tail).await?;
+                        self.stderr.flush().await?;
+                    }
+                }
             }
-            let tail_err = self.stderr_carry.finish();
-            if !tail_err.is_empty() {
-                emit_ndjson(&StreamEvent::Stderr { data: tail_err })?;
+            Some(JsonMode::Summary) => {}
+            Some(JsonMode::Stream) => {
+                let mut out_buf = String::new();
+                {
+                    let carry = &mut self.stdout_carry;
+                    self.stdout_redactor.finish(|chunk| {
+                        let s = carry.push(chunk);
+                        if !s.is_empty() {
+                            out_buf.push_str(&s);
+                        }
+                    });
+                }
+                let tail_out = self.stdout_carry.finish();
+                if !tail_out.is_empty() {
+                    out_buf.push_str(&tail_out);
+                }
+                if !out_buf.is_empty() {
+                    emit_ndjson(&StreamEvent::Stdout { data: out_buf })?;
+                }
+
+                let mut err_buf = String::new();
+                {
+                    let carry = &mut self.stderr_carry;
+                    self.stderr_redactor.finish(|chunk| {
+                        let s = carry.push(chunk);
+                        if !s.is_empty() {
+                            err_buf.push_str(&s);
+                        }
+                    });
+                }
+                let tail_err = self.stderr_carry.finish();
+                if !tail_err.is_empty() {
+                    err_buf.push_str(&tail_err);
+                }
+                if !err_buf.is_empty() {
+                    emit_ndjson(&StreamEvent::Stderr { data: err_buf })?;
+                }
             }
         }
         Ok(())
@@ -3245,7 +3504,17 @@ impl ExecutionSink for LocalTerminalSink {
 
     async fn warning(&mut self, message: String) -> Result<(), OffrigError> {
         if !self.quiet {
-            eprintln!("offrig: warning: {message}");
+            let mut all = self.static_secrets.clone();
+            if let Some(ref dyn_col) = self.dynamic_secrets {
+                dyn_col.extend_into(&mut all);
+            }
+            let clean = if all.is_empty() {
+                message
+            } else {
+                let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+                redact_secrets_with_base64(&message, &refs)
+            };
+            eprintln!("offrig: warning: {clean}");
         }
         Ok(())
     }
@@ -3302,12 +3571,31 @@ impl ExecutionSink for LocalTerminalSink {
     async fn stdout(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
         match self.json_mode {
             None => {
-                self.stdout.write_all(bytes).await?;
-                self.stdout.flush().await?;
+                if self.redact_streams {
+                    let mut redacted = Vec::new();
+                    self.stdout_redactor
+                        .push(bytes, |chunk| redacted.extend_from_slice(chunk));
+                    if !redacted.is_empty() {
+                        self.stdout.write_all(&redacted).await?;
+                        self.stdout.flush().await?;
+                    }
+                } else {
+                    self.stdout.write_all(bytes).await?;
+                    self.stdout.flush().await?;
+                }
             }
             Some(JsonMode::Summary) => {}
             Some(JsonMode::Stream) => {
-                let text = self.stdout_carry.push(bytes);
+                let mut text = String::new();
+                {
+                    let carry = &mut self.stdout_carry;
+                    self.stdout_redactor.push(bytes, |chunk| {
+                        let s = carry.push(chunk);
+                        if !s.is_empty() {
+                            text.push_str(&s);
+                        }
+                    });
+                }
                 if !text.is_empty() {
                     emit_ndjson(&StreamEvent::Stdout { data: text })?;
                 }
@@ -3319,12 +3607,31 @@ impl ExecutionSink for LocalTerminalSink {
     async fn stderr(&mut self, bytes: &[u8]) -> Result<(), OffrigError> {
         match self.json_mode {
             None => {
-                self.stderr.write_all(bytes).await?;
-                self.stderr.flush().await?;
+                if self.redact_streams {
+                    let mut redacted = Vec::new();
+                    self.stderr_redactor
+                        .push(bytes, |chunk| redacted.extend_from_slice(chunk));
+                    if !redacted.is_empty() {
+                        self.stderr.write_all(&redacted).await?;
+                        self.stderr.flush().await?;
+                    }
+                } else {
+                    self.stderr.write_all(bytes).await?;
+                    self.stderr.flush().await?;
+                }
             }
             Some(JsonMode::Summary) => {}
             Some(JsonMode::Stream) => {
-                let text = self.stderr_carry.push(bytes);
+                let mut text = String::new();
+                {
+                    let carry = &mut self.stderr_carry;
+                    self.stderr_redactor.push(bytes, |chunk| {
+                        let s = carry.push(chunk);
+                        if !s.is_empty() {
+                            text.push_str(&s);
+                        }
+                    });
+                }
                 if !text.is_empty() {
                     emit_ndjson(&StreamEvent::Stderr { data: text })?;
                 }

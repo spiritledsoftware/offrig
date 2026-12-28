@@ -40,13 +40,14 @@ use crate::daemon::ipc::DaemonSyncPullRequest;
 use crate::daemon::pool::DefaultProviderFactory;
 use crate::daemon::server::BoundDaemonServer;
 use crate::error::OffrigError;
+use crate::git_cred::DynamicSecretCollector;
 use crate::provider::{Provider, ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
     RunIoConfig, SyncPullEnvelope, build_daemon_forward_request_with_cli, build_daemon_run_request,
     emit_error_report, forward_via_daemon_stream, forward_with_provider,
-    populate_run_request_secrets, run_prepared_with_provider, run_via_daemon_stream,
-    shell_args_to_run_args, shell_trampoline_argv, sync_pull_via_daemon_stream,
-    sync_pull_with_provider,
+    populate_run_request_secrets, run_prepared_with_provider_with_collector,
+    run_via_daemon_stream_with_collector, shell_args_to_run_args, shell_trampoline_argv,
+    sync_pull_via_daemon_stream, sync_pull_with_provider,
 };
 use crate::secrets::LocalSecretResolver;
 use crate::sync::WorktreeLayout;
@@ -567,17 +568,28 @@ async fn execute_cli_run(
         Some("daemon")
     };
 
+    let dyn_secrets = DynamicSecretCollector::new();
+
     // Route through the Local daemon unless `--no-daemon` was passed.
     if !args.no_daemon {
         match DaemonConfig::from_env() {
             Ok(daemon_cfg) => match connect_or_start(&daemon_cfg, false).await {
                 Ok(DaemonConnectOutcome::Connected { stream, .. }) => {
-                    return match run_via_daemon_stream(stream, args, daemon_req, io_cfg).await {
+                    return match run_via_daemon_stream_with_collector(
+                        stream,
+                        args,
+                        daemon_req,
+                        io_cfg,
+                        Arc::clone(&dyn_secrets),
+                    )
+                    .await
+                    {
                         Ok(res) => CliOutcome::from_remote_code(res.exit_code)
                             .with_provider_kind(provider_kind)
                             .with_execution_mode(execution_mode)
                             .with_oom_killed(!res.report.telemetry.oom_events.is_empty()),
                         Err(err) => {
+                            dyn_secrets.extend_into(&mut secret_values);
                             let refs: Vec<&str> =
                                 secret_values.iter().map(String::as_str).collect();
                             let err = err.redact_with(&refs);
@@ -650,12 +662,22 @@ async fn execute_cli_run(
         }
     };
 
-    match run_prepared_with_provider(provider.as_ref(), args, daemon_req, io_cfg, None).await {
+    match run_prepared_with_provider_with_collector(
+        provider.as_ref(),
+        args,
+        daemon_req,
+        io_cfg,
+        None,
+        Arc::clone(&dyn_secrets),
+    )
+    .await
+    {
         Ok(res) => CliOutcome::from_remote_code(res.exit_code)
             .with_provider_kind(provider_kind)
             .with_execution_mode(execution_mode)
             .with_oom_killed(!res.report.telemetry.oom_events.is_empty()),
         Err(err) => {
+            dyn_secrets.extend_into(&mut secret_values);
             let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
             let err = err.redact_with(&refs);
             emit_error_report(

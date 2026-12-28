@@ -1,8 +1,9 @@
 //! CLI-local ephemeral git credential provider (`0x04` callback) and **Local daemon**
 //! routing bridge (`ADR-0005`, `ADR-0011`, `ADR-0014`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,10 +14,79 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::normalize_credential_host;
+use crate::secrets::SecretValue;
 
 pub const ENV_GIT_CRED_TIMEOUT_SECS: &str = "OFFRIG_GIT_CRED_TIMEOUT_SECS";
 pub const DEFAULT_GIT_CRED_TIMEOUT_SECS: u64 = 30;
 const MAX_GIT_CRED_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_DYNAMIC_SECRETS: usize = 256;
+
+/// Thread-safe per-Run collector for dynamically minted `0x04` git credentials so host
+/// stream redactors, reports, errors, and telemetry scrubbers redact them immediately.
+#[derive(Debug, Default)]
+pub struct DynamicSecretCollector {
+    values: Mutex<Vec<SecretValue>>,
+    generation: AtomicU64,
+}
+
+impl DynamicSecretCollector {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn record(&self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let mut list = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        if list.iter().any(|s| s.expose() == value) || list.len() >= MAX_DYNAMIC_SECRETS {
+            return;
+        }
+        list.push(SecretValue::new(value.to_string()));
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot_strings(&self) -> Vec<String> {
+        let list = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().map(|s| s.expose().to_string()).collect()
+    }
+
+    pub fn extend_into(&self, target: &mut Vec<String>) {
+        let list = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        target.extend(list.iter().map(|s| s.expose().to_string()));
+    }
+}
+
+/// Recording wrapper around any [`GitCredentialProvider`] that records minted `Found`
+/// passwords into a [`DynamicSecretCollector`] synchronously before returning them.
+pub struct RecordingGitCredentialProvider {
+    inner: Arc<dyn GitCredentialProvider>,
+    collector: Arc<DynamicSecretCollector>,
+}
+
+impl RecordingGitCredentialProvider {
+    pub fn new(
+        inner: Arc<dyn GitCredentialProvider>,
+        collector: Arc<DynamicSecretCollector>,
+    ) -> Arc<Self> {
+        Arc::new(Self { inner, collector })
+    }
+}
+
+#[async_trait]
+impl GitCredentialProvider for RecordingGitCredentialProvider {
+    async fn fill(&self, req: GitCredentialRequest) -> GitCredentialResponse {
+        let resp = self.inner.fill(req).await;
+        if let GitCredentialResponse::Found { ref password, .. } = resp {
+            self.collector.record(password);
+        }
+        resp
+    }
+}
 
 /// Injectable seam for answering Worker-initiated `0x04` `GitCredential` lookups.
 #[async_trait]
@@ -32,6 +102,7 @@ pub struct LocalGitCredentialProvider {
     non_interactive: bool,
     timeout: Duration,
     git_bin: String,
+    env_overrides: Option<BTreeMap<String, String>>,
 }
 
 impl LocalGitCredentialProvider {
@@ -50,6 +121,7 @@ impl LocalGitCredentialProvider {
             non_interactive,
             timeout: Duration::from_secs(timeout_secs),
             git_bin: "git".to_string(),
+            env_overrides: None,
         }
     }
 
@@ -60,6 +132,11 @@ impl LocalGitCredentialProvider {
     ) -> Self {
         self.git_bin = git_bin.into();
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_env_overrides(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env_overrides = Some(env);
         self
     }
 
@@ -96,6 +173,9 @@ impl GitCredentialProvider for LocalGitCredentialProvider {
         input.push('\n');
 
         let mut cmd = Command::new(&self.git_bin);
+        if let Some(ref env_map) = self.env_overrides {
+            cmd.envs(env_map);
+        }
         cmd.args(["credential", "fill"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("OFFRIG_SHIM", "off")

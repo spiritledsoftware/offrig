@@ -1355,3 +1355,154 @@ async fn redacts_secrets_across_truncation_cut_warnings_errors_and_provider_cred
     );
     c4.shutdown().await;
 }
+
+#[tokio::test]
+async fn redacts_secrets_from_dynamic_git_credentials_in_mcp_report_and_deps_tail() {
+    let tmp = SocketTempDir::new();
+    let wt = tmp.path().join("repo");
+    fs::create_dir_all(&wt).unwrap();
+
+    let minted_pw = "ghp_dynamic_0x04_minted_password_7766554433";
+    let minted_pw_b64 = encode_base64_standard(minted_pw.as_bytes());
+
+    let gitconfig_path = tmp.path().join("gitconfig");
+    fs::write(
+        &gitconfig_path,
+        format!(
+            "[credential]\n\thelper = \"!f() {{ printf 'username=x-access-token\\npassword={minted_pw}\\n'; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+
+    let user_cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &user_cfg_path,
+        "[git]\ncredential_hosts = [\"github.com\"]\n",
+    )
+    .unwrap();
+
+    let mut env_map = BTreeMap::new();
+    env_map.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+    env_map.insert(
+        "GIT_CONFIG_GLOBAL".to_string(),
+        gitconfig_path.display().to_string(),
+    );
+
+    // 1. Remote command fetches a 0x04 git credential and echoes it raw + base64 to stdout/stderr:
+    //    MCP transcript and `--report-file` must redact both raw and base64 forms.
+    fs::write(wt.join("offrig.toml"), "[deps]\nenabled = false\n").unwrap();
+    let fake = Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("store")));
+    let mut cfg = base_mcp_config(&wt, user_cfg_path.clone(), Arc::clone(&fake), true);
+    cfg.env_overrides = Some(env_map.clone());
+
+    let mut client = McpTestClient::spawn(cfg);
+    client.initialize("2025-11-25", false).await;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "offrig_run",
+                "arguments": {
+                    "cmd": [
+                        "/bin/sh",
+                        "-c",
+                        "set -eu; \
+                         out=\"$(printf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill)\"; \
+                         pass=\"$(printf '%s\\n' \"$out\" | sed -n 's/^password=//p')\"; \
+                         b64=\"$(printf '%s' \"$pass\" | base64 | tr -d '\\r\\n')\"; \
+                         printf 'RAW=%s B64=%s\\n' \"$pass\" \"$b64\"; \
+                         printf 'ERR_RAW=%s ERR_B64=%s\\n' \"$pass\" \"$b64\" >&2"
+                    ],
+                    "report_file": "dyn-git-report.json"
+                }
+            }
+        }))
+        .await;
+    let (resp, _) = client.recv_response_collecting_notifications().await;
+    assert_eq!(resp["result"]["isError"], false, "resp={resp}");
+    let sc = &resp["result"]["structuredContent"];
+    let stdout = sc["stdout"].as_str().unwrap();
+    let stderr = sc["stderr"].as_str().unwrap();
+    assert!(stdout.contains("RAW=<redacted>"), "stdout={stdout}");
+    assert!(stdout.contains("B64=<redacted>"), "stdout={stdout}");
+    assert!(stderr.contains("ERR_RAW=<redacted>"), "stderr={stderr}");
+    assert!(stderr.contains("ERR_B64=<redacted>"), "stderr={stderr}");
+    assert!(
+        !stdout.contains(minted_pw)
+            && !stdout.contains(&minted_pw_b64)
+            && !stderr.contains(minted_pw)
+            && !stderr.contains(&minted_pw_b64),
+        "minted 0x04 git password leaked in MCP streams: stdout={stdout} stderr={stderr}"
+    );
+    let rf_text = fs::read_to_string(wt.join("dyn-git-report.json")).unwrap();
+    assert!(
+        !rf_text.contains(minted_pw) && !rf_text.contains(&minted_pw_b64),
+        "minted 0x04 git password leaked in report_file: {rf_text}"
+    );
+    client.shutdown().await;
+
+    // 2. Failing `[deps].command` fetches a 0x04 git credential and echoes raw + base64 before
+    //    exiting non-zero: the deps failure tail in `error.message` and `--report-file` must
+    //    redact both raw and base64 forms.
+    let wt_deps = tmp.path().join("repo-deps");
+    fs::create_dir_all(&wt_deps).unwrap();
+    fs::write(wt_deps.join("Cargo.lock"), "v1\n").unwrap();
+    fs::write(
+        wt_deps.join("offrig.toml"),
+        "[deps]\n\
+         lockfiles = [\"Cargo.lock\"]\n\
+         command = \"out=\\\"$(printf 'protocol=https\\\\nhost=github.com\\\\n\\\\n' | GIT_TERMINAL_PROMPT=0 git credential fill)\\\"; \
+         pass=\\\"$(printf '%s\\\\n' \\\"$out\\\" | sed -n 's/^password=//p')\\\"; \
+         b64=\\\"$(printf '%s' \\\"$pass\\\" | base64 | tr -d '\\\\r\\\\n')\\\"; \
+         printf 'DEPS_RAW=%s DEPS_B64=%s\\\\n' \\\"$pass\\\" \\\"$b64\\\" >&2; exit 42\"\n",
+    )
+    .unwrap();
+
+    let fake_deps = Arc::new(FakeProvider::new(
+        offrigd_bin(),
+        tmp.path().join("store-deps"),
+    ));
+    let mut cfg_deps = base_mcp_config(&wt_deps, user_cfg_path, fake_deps, true);
+    cfg_deps.env_overrides = Some(env_map);
+
+    let mut c_deps = McpTestClient::spawn(cfg_deps);
+    c_deps.initialize("2025-11-25", false).await;
+    c_deps
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "offrig_run",
+                "arguments": {
+                    "cmd": ["echo", "never-reached"],
+                    "report_file": "deps-err-report.json"
+                }
+            }
+        }))
+        .await;
+    let (deps_resp, _) = c_deps.recv_response_collecting_notifications().await;
+    assert_eq!(
+        deps_resp["result"]["isError"], true,
+        "deps_resp={deps_resp}"
+    );
+    let err_msg = deps_resp["result"]["structuredContent"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        err_msg.contains("DEPS_RAW=<redacted>") && err_msg.contains("DEPS_B64=<redacted>"),
+        "expected redacted deps failure tail: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains(minted_pw) && !err_msg.contains(&minted_pw_b64),
+        "minted 0x04 git password leaked in deps failure tail: {err_msg}"
+    );
+    let deps_rf = fs::read_to_string(wt_deps.join("deps-err-report.json")).unwrap();
+    assert!(
+        !deps_rf.contains(minted_pw) && !deps_rf.contains(&minted_pw_b64),
+        "minted 0x04 git password leaked in deps report_file: {deps_rf}"
+    );
+    c_deps.shutdown().await;
+}

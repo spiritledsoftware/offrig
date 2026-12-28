@@ -534,3 +534,49 @@ fn scrub_ips_redacts_ipv4_after_hex_separators_and_preserves_boundaries() {
         );
     }
 }
+
+#[test]
+fn scrub_message_redacts_http_headers_and_prefixed_or_json_kv_secrets() {
+    let cases = [
+        ("Authorization: Token s3cr3t", &["s3cr3t"][..]),
+        ("Proxy-Authorization: Custom abc", &["abc"][..]),
+        ("Cookie: sid=123; csrf=456", &["sid=123", "csrf=456"][..]),
+        (
+            "Set-Cookie: sid=123; HttpOnly",
+            &["sid=123", "HttpOnly"][..],
+        ),
+        (
+            "CF-Access-Client-Secret: cf_super_secret",
+            &["cf_super_secret"][..],
+        ),
+        ("\"Authorization\": \"Token s3cr3t\"", &["s3cr3t"][..]),
+        ("auth_token=xyz", &["xyz"][..]),
+        ("client_secret=xyz", &["xyz"][..]),
+        ("db_password=xyz", &["xyz"][..]),
+        ("{\"api_key\": \"xyz\"}", &["xyz"][..]),
+    ];
+
+    for (raw, forbidden_list) in cases {
+        let scrubbed = scrub_message(raw, &[], None);
+        assert!(
+            scrubbed.contains("<redacted>"),
+            "expected <redacted> in `{scrubbed}` for `{raw}`"
+        );
+        assert!(
+            !scrubbed.contains("<redacted>>"),
+            "malformed double-angle redaction in `{scrubbed}` for `{raw}`"
+        );
+        for forbidden in forbidden_list {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "scrubbed `{raw}` still leaked `{forbidden}`: `{scrubbed}`"
+            );
+        }
+    }
+
+    // Mid-word false positive guard: `notatoken=keepme` must stay intact.
+    assert_eq!(
+        scrub_message("notatoken=keepme", &[], None),
+        "notatoken=keepme"
+    );
+}

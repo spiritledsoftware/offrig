@@ -158,6 +158,24 @@ impl RunReport {
         cloned.stderr = None;
         cloned
     }
+
+    /// Redact any secret values (raw + RFC 4648 base64) from `stdout`, `stderr`, and
+    /// `error.message` in place.
+    pub fn redact_with(&mut self, secret_values: &[&str]) {
+        if secret_values.is_empty() {
+            return;
+        }
+        if let Some(ref mut out) = self.stdout {
+            *out = crate::secrets::redact_secrets_with_base64(out, secret_values);
+        }
+        if let Some(ref mut err) = self.stderr {
+            *err = crate::secrets::redact_secrets_with_base64(err, secret_values);
+        }
+        if let Some(ref mut rep_err) = self.error {
+            rep_err.message =
+                crate::secrets::redact_secrets_with_base64(&rep_err.message, secret_values);
+        }
+    }
 }
 
 /// NDJSON event variants emitted under `--json=stream`.
