@@ -66,11 +66,12 @@ async function handleEnsureBaseSnapshot(request: Request, env: GatewayEnv): Prom
     const lookupRes = await reg.fetch(
       `https://registry.internal/internal/snapshots/base-lookup?env_hash=${encodeURIComponent(body.env_hash)}&arch=${encodeURIComponent(body.arch)}&image_digest=${encodeURIComponent(imageDigest)}`,
     );
-    if (lookupRes.ok) {
-      const { snapshot } = (await lookupRes.json()) as { snapshot: SnapshotRecord | null };
-      if (snapshot) {
-        return jsonResponse(snapshot, 200);
-      }
+    if (!lookupRes.ok) {
+      return lookupRes;
+    }
+    const { snapshot } = (await lookupRes.json()) as { snapshot: SnapshotRecord | null };
+    if (snapshot) {
+      return jsonResponse(snapshot, 200);
     }
   }
 
@@ -111,6 +112,9 @@ async function handleEnsureBaseSnapshot(request: Request, env: GatewayEnv): Prom
         error_message: null,
       }),
     });
+    if (!regRes.ok) {
+      return regRes;
+    }
     const created = (await regRes.json()) as SnapshotRecord;
     return jsonResponse(created, 200);
   }
@@ -142,6 +146,9 @@ async function handleEnsureBaseSnapshot(request: Request, env: GatewayEnv): Prom
       error_message: null,
     }),
   });
+  if (!regRes.ok) {
+    return regRes;
+  }
   const pendingSnap = (await regRes.json()) as SnapshotRecord;
 
   const builderDoName = `builder-${snapId}`;
@@ -154,12 +161,52 @@ async function handleEnsureBaseSnapshot(request: Request, env: GatewayEnv): Prom
     setup,
     resources,
   };
-  const buildRes = await builder.fetch("https://sandbox.internal/internal/build-base", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(buildJob),
-  });
+  const cleanupBuildingRow = async (reason: string) => {
+    try {
+      const delRes = await reg.fetch(
+        `https://registry.internal/internal/snapshots/${encodeURIComponent(snapId)}`,
+        { method: "DELETE" },
+      );
+      if (delRes.ok) {
+        return;
+      }
+    } catch {
+      // Fall through to best-effort PATCH failed status.
+    }
+    try {
+      await reg.fetch(
+        `https://registry.internal/internal/snapshots/${encodeURIComponent(snapId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            status: "failed",
+            error_message: reason,
+          }),
+        },
+      );
+    } catch {
+      // Best-effort cleanup only.
+    }
+  };
+
+  let buildRes: Response;
+  try {
+    buildRes = await builder.fetch("https://sandbox.internal/internal/build-base", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(buildJob),
+    });
+  } catch (err) {
+    await cleanupBuildingRow(
+      `failed scheduling base snapshot build: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    throw err;
+  }
   if (!buildRes.ok) {
+    await cleanupBuildingRow(
+      `failed scheduling base snapshot build (HTTP ${buildRes.status})`,
+    );
     return buildRes;
   }
 
@@ -179,23 +226,8 @@ async function handleCreateSandbox(request: Request, env: GatewayEnv): Promise<R
     body.resources,
     body.default_disk_mib ?? DEFAULT_DISK_MIB,
   );
+  const imageDigest = await resolveCurrentImageDigest(env);
   const reg = registryStub(env);
-
-  // Verify source snapshot exists.
-  const snapRes = await reg.fetch(
-    `https://registry.internal/internal/snapshots/${encodeURIComponent(body.snapshot_id)}`,
-  );
-  if (!snapRes.ok) {
-    return errorResponse(404, "snapshot_not_found", `Snapshot \`${body.snapshot_id}\` not found`);
-  }
-  const snap = (await snapRes.json()) as SnapshotRecord;
-  if (snap.status !== "ready") {
-    return errorResponse(
-      409,
-      "snapshot_not_ready",
-      `Snapshot \`${body.snapshot_id}\` is in state \`${snap.status}\``,
-    );
-  }
 
   const sandboxId = `cf-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
   const shortWt = body.worktree_hash.slice(0, 12);
@@ -235,10 +267,14 @@ async function handleCreateSandbox(request: Request, env: GatewayEnv): Promise<R
         "dev.offrig.kind": body.kind,
       },
       source_snapshot_id: body.snapshot_id,
+      current_image_digest: imageDigest,
       latest_cf_snapshot_id: null,
       last_stop_warning: null,
     }),
   });
+  if (!regCreate.ok) {
+    return regCreate;
+  }
   const created = (await regCreate.json()) as SandboxRecord;
   return jsonResponse(created, 201);
 }
@@ -326,10 +362,13 @@ export async function handleGatewayRequest(request: Request, env: GatewayEnv): P
       }
       if (method === "DELETE") {
         const stub = sandboxStub(env, sbId);
-        await stub.fetch(
+        const destroyRes = await stub.fetch(
           `https://sandbox.internal/internal/destroy?sandbox_id=${encodeURIComponent(sbId)}`,
           { method: "POST" },
         );
+        if (!destroyRes.ok) {
+          return destroyRes;
+        }
         return await registryStub(env).fetch(
           `https://registry.internal/internal/sandboxes/${encodeURIComponent(sbId)}`,
           { method: "DELETE" },

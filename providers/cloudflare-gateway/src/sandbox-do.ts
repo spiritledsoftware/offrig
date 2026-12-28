@@ -1111,7 +1111,28 @@ export class SandboxDO {
         snapshotToRestore = { cfId: sb.latest_cf_snapshot_id, isLayer2: true };
       } else {
         const sourceSnap = await this.getSnapshotRecord(sb.source_snapshot_id);
-        if (sourceSnap && sourceSnap.cf_snapshot_id) {
+        if (!sourceSnap) {
+          throw new GatewayHttpError(
+            410,
+            "snapshot_not_found",
+            `Source Snapshot \`${sb.source_snapshot_id}\` for Sandbox \`${sb.name}\` no longer exists; run \`offrig sandbox reset\` to recreate it cleanly`,
+          );
+        }
+        if (sourceSnap.status !== "ready") {
+          throw new GatewayHttpError(
+            409,
+            "snapshot_not_ready",
+            `Source Snapshot \`${sb.source_snapshot_id}\` for Sandbox \`${sb.name}\` is in state \`${sourceSnap.status}\``,
+          );
+        }
+        if (sourceSnap.image_digest !== this.getBaseImageDigest()) {
+          throw new GatewayHttpError(
+            410,
+            "snapshot_stale",
+            `Source Snapshot \`${sb.source_snapshot_id}\` for Sandbox \`${sb.name}\` belongs to an older base image digest; run \`offrig sandbox reset\` to recreate it cleanly`,
+          );
+        }
+        if (sourceSnap.cf_snapshot_id) {
           snapshotToRestore = {
             cfId: sourceSnap.cf_snapshot_id,
             catalogId: sourceSnap.id,
@@ -2962,6 +2983,15 @@ export class SandboxDO {
    * is not yet ready (`ADR-0017`).
    */
   private async handleStream(sandboxId: string, request: Request): Promise<Response> {
+    if (request.headers.get("upgrade")?.trim().toLowerCase() !== "websocket") {
+      const res = errorResponse(
+        426,
+        "upgrade_required",
+        "GET /v1/sandboxes/:id/stream requires a WebSocket upgrade (`Upgrade: websocket`)",
+      );
+      res.headers.set("upgrade", "websocket");
+      return res;
+    }
     await this.guardAndReconcileSandboxState(sandboxId);
 
     const sb = await this.getSandboxRecord(sandboxId);
@@ -3836,6 +3866,9 @@ export class SandboxDO {
         error_message: null,
       }),
     });
+    if (!regRes.ok) {
+      return regRes;
+    }
     const saved = (await regRes.json()) as SnapshotRecord;
     return jsonResponse(saved, 200);
   }

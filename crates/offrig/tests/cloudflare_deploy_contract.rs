@@ -22,8 +22,8 @@ use offrig::deploy::cloudflare::probe::{
     classify_pending_token_probes,
 };
 use offrig::deploy::cloudflare::wrangler::{
-    ProcessWranglerRunner, RegistryCredentials, WranglerContainerApp, WranglerDeployOutput,
-    WranglerInvocation, WranglerRunner,
+    ProcessWranglerRunner, RegistryCredentials, WorkerCollisionStatus, WranglerContainerApp,
+    WranglerDeployOutput, WranglerInvocation, WranglerRunner,
 };
 use offrig::deploy::cloudflare::{CloudflareDeployTimings, CloudflareGatewayDeployer};
 use offrig::deploy::fake::{FakeGatewayProber, FakeOciMirror, FakePrompt, FakeWranglerRunner};
@@ -2297,4 +2297,795 @@ async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation()
     assert!(!warnings.is_empty());
     assert!(!json_out.output.contains(old_tok));
     assert!(!json_out.output.contains(stale_pending_tok));
+}
+
+// ---------------------------------------------------------------------------
+// 14. Deploy WAL hardening (#221: P1-37, P1-38, P1-39)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct SequencedWranglerRunner {
+    inner: FakeWranglerRunner,
+    collision_queue: Arc<Mutex<std::collections::VecDeque<Result<WorkerCollisionStatus, String>>>>,
+    deploy_interrupted: Arc<Mutex<std::collections::VecDeque<bool>>>,
+}
+
+impl SequencedWranglerRunner {
+    fn new(inner: FakeWranglerRunner) -> Self {
+        Self {
+            inner,
+            collision_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            deploy_interrupted: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WranglerRunner for SequencedWranglerRunner {
+    async fn check_version(&self) -> Result<String, offrig::error::OffrigError> {
+        self.inner.check_version().await
+    }
+
+    async fn whoami(
+        &self,
+    ) -> Result<offrig::deploy::cloudflare::wrangler::WranglerWhoami, offrig::error::OffrigError>
+    {
+        self.inner.whoami().await
+    }
+
+    async fn login(&self) -> Result<(), offrig::error::OffrigError> {
+        self.inner.login().await
+    }
+
+    async fn check_worker_exists(
+        &self,
+        account_id: &str,
+        worker_name: &str,
+    ) -> Result<WorkerCollisionStatus, offrig::error::OffrigError> {
+        if let Some(next) = self.collision_queue.lock().unwrap().pop_front() {
+            return next.map_err(offrig::error::OffrigError::Config);
+        }
+        self.inner
+            .check_worker_exists(account_id, worker_name)
+            .await
+    }
+
+    async fn deploy(
+        &self,
+        account_id: &str,
+        config_path: &std::path::Path,
+        secrets_file: Option<&std::path::Path>,
+        output_ndjson_path: &std::path::Path,
+    ) -> Result<WranglerDeployOutput, offrig::error::OffrigError> {
+        if self
+            .deploy_interrupted
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(false)
+        {
+            return Err(offrig::error::OffrigError::Interrupted {
+                signal: "SIGINT",
+                exit_code: 130,
+            });
+        }
+        self.inner
+            .deploy(account_id, config_path, secrets_file, output_ndjson_path)
+            .await
+    }
+
+    async fn secret_put(
+        &self,
+        account_id: &str,
+        worker_name: &str,
+        secret_name: &str,
+        secret_value: &SecretValue,
+    ) -> Result<(), offrig::error::OffrigError> {
+        self.inner
+            .secret_put(account_id, worker_name, secret_name, secret_value)
+            .await
+    }
+
+    async fn containers_list(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<WranglerContainerApp>, offrig::error::OffrigError> {
+        self.inner.containers_list(account_id).await
+    }
+
+    async fn containers_delete(
+        &self,
+        account_id: &str,
+        app_id: &str,
+    ) -> Result<bool, offrig::error::OffrigError> {
+        self.inner.containers_delete(account_id, app_id).await
+    }
+
+    async fn delete_worker(
+        &self,
+        account_id: &str,
+        worker_name: &str,
+    ) -> Result<bool, offrig::error::OffrigError> {
+        self.inner.delete_worker(account_id, worker_name).await
+    }
+
+    async fn registry_credentials(
+        &self,
+        account_id: &str,
+        domain: &str,
+        expiration_minutes: u32,
+    ) -> Result<RegistryCredentials, offrig::error::OffrigError> {
+        self.inner
+            .registry_credentials(account_id, domain, expiration_minutes)
+            .await
+    }
+}
+
+fn base_deploy_cmd(name: &str, force: bool) -> RigCommand {
+    RigCommand::Deploy {
+        name: name.to_string(),
+        provider: RigProviderArg::Cloudflare,
+        default: false,
+        worker_name: None,
+        account_id: None,
+        custom_domain: None,
+        route: None,
+        token_env: None,
+        token_file: None,
+        cf_access_client_id_env: None,
+        cf_access_client_id_file: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_secret_file: None,
+        default_disk_mib: None,
+        idle_minutes: None,
+        base_image: None,
+        build_local: false,
+        force,
+        non_interactive: true,
+        json: true,
+    }
+}
+
+#[tokio::test]
+async fn p1_37_pre_deploy_wal_retention_cleanup_and_empty_url_resume_and_destroy() {
+    let dirs = TestSandboxDirs::new("p1-37-wal");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let prebuilt = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // A. Fresh deploy fails in `wrangler deploy` and post-deploy check confirms Absent -> cleans up WAL & `.token.pending`.
+    let inner_a = FakeWranglerRunner::authenticated(acct, "Main");
+    inner_a
+        .state
+        .lock()
+        .unwrap()
+        .deploy_results
+        .push_back(Err("simulated deploy failure before upload".to_string()));
+    let wr_a = SequencedWranglerRunner::new(inner_a);
+    {
+        let mut q = wr_a.collision_queue.lock().unwrap();
+        q.push_back(Ok(WorkerCollisionStatus::Absent)); // pre-deploy check
+        q.push_back(Ok(WorkerCollisionStatus::Absent)); // post-failure probe
+    }
+    let deployer_a = CloudflareGatewayDeployer::with_components(
+        wr_a,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+    let mut sink = NullProgressSink;
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &base_deploy_cmd("cleanfail", false),
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_a,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "cleanfail")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Absent
+    );
+    assert!(!pending_credential_path(&dirs.state_dir, "cleanfail").exists());
+
+    // B. Fresh deploy fails AFTER Worker is created (post-failure check returns Exists) ->
+    //    preserves `Deploying` WAL (empty URL) AND `.token.pending`; subsequent `deploy` (no --force)
+    //    reuses `.token.pending` and recovers cleanly without hitting collision!
+    let inner_b = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = inner_b.state.lock().unwrap();
+        st.deploy_results
+            .push_back(Err("wrangler crashed after uploading worker".to_string()));
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-resume".to_string()),
+            version_id: Some("ver-resume".to_string()),
+            targets: vec!["https://offrig-gw-resume.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-resume-1".to_string(),
+                name: "offrig-gw-resume-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+    let wr_b = SequencedWranglerRunner::new(inner_b.clone());
+    {
+        let mut q = wr_b.collision_queue.lock().unwrap();
+        q.push_back(Ok(WorkerCollisionStatus::Absent)); // 1st deploy pre-check
+        q.push_back(Ok(WorkerCollisionStatus::Exists)); // 1st deploy post-failure probe
+        q.push_back(Ok(WorkerCollisionStatus::Exists)); // 2nd deploy resume pre-check (must be allowed without --force!)
+    }
+    let deployer_b = CloudflareGatewayDeployer::with_components(
+        wr_b,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &base_deploy_cmd("resume", false),
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_b,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    let mid_state = load_gateway_state(&dirs.state_dir, "resume")
+        .unwrap()
+        .expect("pre-deploy Deploying WAL must be preserved when Worker exists");
+    assert_eq!(
+        mid_state.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Deploying
+    );
+    assert!(mid_state.url.is_empty());
+    let saved_pending =
+        fs::read_to_string(pending_credential_path(&dirs.state_dir, "resume")).unwrap();
+    assert!(!saved_pending.trim().is_empty());
+
+    // Resume without `--force` succeeds and promotes the exact same pending token.
+    run_rig_lifecycle_with_deployer(
+        &base_deploy_cmd("resume", false),
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_b,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert!(!pending_credential_path(&dirs.state_dir, "resume").exists());
+    assert_eq!(
+        fs::read_to_string(managed_credential_path(&dirs.state_dir, "resume")).unwrap(),
+        saved_pending
+    );
+    assert_eq!(
+        inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "resume")
+            .unwrap()
+            .recovery_state(),
+        ManagedGatewayRecoveryState::Clean
+    );
+
+    // C. External-token deploy whose post-failure probe errors preserves `Deploying` WAL,
+    //    and `destroy --yes` (non-force) fails closed when Worker Exists, or skips delete_worker
+    //    and cleans up local WAL when Worker is Absent.
+    let ext_tok_path = dirs.root.join("ext.token");
+    fs::write(
+        &ext_tok_path,
+        "external-token-value-123456789012345678901234567890\n",
+    )
+    .unwrap();
+    let inner_c = FakeWranglerRunner::authenticated(acct, "Main");
+    inner_c
+        .state
+        .lock()
+        .unwrap()
+        .deploy_results
+        .push_back(Err("network timeout".to_string()));
+    inner_c
+        .state
+        .lock()
+        .unwrap()
+        .containers_list_results
+        .push_back(Ok(Vec::new()));
+    let wr_c = SequencedWranglerRunner::new(inner_c.clone());
+    {
+        let mut q = wr_c.collision_queue.lock().unwrap();
+        q.push_back(Ok(WorkerCollisionStatus::Absent)); // pre-deploy
+        q.push_back(Err("cloudflare API unreachable".to_string())); // post-failure probe
+        q.push_back(Ok(WorkerCollisionStatus::Exists)); // destroy Guard 4 (non-force -> refuse)
+        q.push_back(Ok(WorkerCollisionStatus::Absent)); // destroy Guard 4 (Absent -> clean local WAL)
+    }
+    let deployer_c = CloudflareGatewayDeployer::with_components(
+        wr_c,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+
+    let mut ext_cmd = base_deploy_cmd("extfail", false);
+    if let RigCommand::Deploy {
+        ref mut token_file, ..
+    } = ext_cmd
+    {
+        *token_file = Some(ext_tok_path.to_string_lossy().into_owned());
+    }
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &ext_cmd,
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_c,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    let ext_state = load_gateway_state(&dirs.state_dir, "extfail")
+        .unwrap()
+        .expect("external-token Deploying WAL must be preserved when absence probe errors");
+    assert_eq!(
+        ext_state.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Deploying
+    );
+    assert!(ext_state.url.is_empty());
+    assert!(!ext_state.token_managed);
+
+    let destroy_non_force = RigCommand::Destroy {
+        name: "extfail".to_string(),
+        yes: true,
+        force: false,
+        container_app_id: None,
+        non_interactive: true,
+        json: true,
+    };
+    let err_exists = run_rig_lifecycle_with_deployer(
+        &destroy_non_force,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_c,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_exists.to_string().contains("--yes --force"),
+        "err={err_exists}"
+    );
+
+    let destroy_ok = run_rig_lifecycle_with_deployer(
+        &destroy_non_force,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_c,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let destroy_json: serde_json::Value = serde_json::from_str(&destroy_ok.output).unwrap();
+    assert_eq!(destroy_json["worker_deleted"], false);
+    assert_eq!(destroy_json["state_removed"], true);
+    assert!(inner_c.state.lock().unwrap().delete_worker_calls.is_empty());
+
+    // D. Signal interruption (`OffrigError::Interrupted`) preserves `Deploying` WAL & `.token.pending`
+    //    without rolling back even if remote Worker is absent.
+    let inner_d = FakeWranglerRunner::authenticated(acct, "Main");
+    let wr_d = SequencedWranglerRunner::new(inner_d);
+    wr_d.collision_queue
+        .lock()
+        .unwrap()
+        .push_back(Ok(WorkerCollisionStatus::Absent));
+    wr_d.deploy_interrupted.lock().unwrap().push_back(true);
+    let deployer_d = CloudflareGatewayDeployer::with_components(
+        wr_d,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+    let int_err = run_rig_lifecycle_with_deployer(
+        &base_deploy_cmd("sigint", false),
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_d,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(int_err.exit_code(), 130);
+    assert!(
+        load_gateway_state(&dirs.state_dir, "sigint")
+            .unwrap()
+            .is_some()
+    );
+    assert!(pending_credential_path(&dirs.state_dir, "sigint").exists());
+}
+
+#[tokio::test]
+async fn p1_38_deploy_force_preserves_saved_account_and_worker_name_and_rejects_mismatches() {
+    let dirs = TestSandboxDirs::new("p1-38-mismatch");
+    let acct_a = "4a76f86b5f2f8ed38206c6813459df1d";
+    let acct_b = "99999999999999999999999999999999";
+    let prebuilt = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let wrangler = FakeWranglerRunner::authenticated(acct_a, "Primary");
+    {
+        let mut st = wrangler.state.lock().unwrap();
+        st.whoami_queue.front_mut().unwrap().accounts.push(
+            offrig::deploy::cloudflare::wrangler::WranglerAccount {
+                id: acct_b.to_string(),
+                name: "Secondary".to_string(),
+            },
+        );
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("custom-gw-worker".to_string()),
+            version_id: Some("ver-1".to_string()),
+            targets: vec!["https://custom-gw-worker.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-custom-1".to_string(),
+                name: "custom-gw-worker-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("custom-gw-worker".to_string()),
+            version_id: Some("ver-2".to_string()),
+            targets: vec!["https://custom-gw-worker.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-custom-1".to_string(),
+                name: "custom-gw-worker-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+
+    let mut env_a = HashMap::new();
+    env_a.insert("CLOUDFLARE_ACCOUNT_ID".to_string(), acct_a.to_string());
+    let deployer_init = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()))
+    .with_env_overrides(env_a);
+
+    let mut sink = NullProgressSink;
+    let mut init_cmd = base_deploy_cmd("pinned", false);
+    if let RigCommand::Deploy {
+        ref mut worker_name,
+        ref mut account_id,
+        ..
+    } = init_cmd
+    {
+        *worker_name = Some("custom-gw-worker".to_string());
+        *account_id = Some(acct_a.to_string());
+    }
+    run_rig_lifecycle_with_deployer(
+        &init_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_init,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+
+    // Even when ambient CLOUDFLARE_ACCOUNT_ID switches to acct_b, `deploy --force` omitting
+    // `--account-id` and `--worker-name` inherits saved `acct_a` and `custom-gw-worker`.
+    let mut env_b = HashMap::new();
+    env_b.insert("CLOUDFLARE_ACCOUNT_ID".to_string(), acct_b.to_string());
+    let deployer_redeploy = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()))
+    .with_env_overrides(env_b);
+
+    run_rig_lifecycle_with_deployer(
+        &base_deploy_cmd("pinned", true),
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_redeploy,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let calls = wrangler.state.lock().unwrap().deploy_calls.clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].account_id, acct_a);
+    assert!(calls[1].wrangler_jsonc.contains("custom-gw-worker"));
+
+    // Explicit `--account-id` mismatch fails closed even with `--force`.
+    let mut bad_acct_cmd = base_deploy_cmd("pinned", true);
+    if let RigCommand::Deploy {
+        ref mut account_id, ..
+    } = bad_acct_cmd
+    {
+        *account_id = Some(acct_b.to_string());
+    }
+    let err_acct = run_rig_lifecycle_with_deployer(
+        &bad_acct_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_redeploy,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_acct.to_string().contains(acct_a), "err={err_acct}");
+    assert!(err_acct.to_string().contains(acct_b), "err={err_acct}");
+    assert!(
+        err_acct
+            .to_string()
+            .contains("offrig rig destroy pinned --yes"),
+        "err={err_acct}"
+    );
+
+    // Explicit `--worker-name` mismatch fails closed even with `--force`.
+    let mut bad_worker_cmd = base_deploy_cmd("pinned", true);
+    if let RigCommand::Deploy {
+        ref mut worker_name,
+        ..
+    } = bad_worker_cmd
+    {
+        *worker_name = Some("different-worker".to_string());
+    }
+    let err_worker = run_rig_lifecycle_with_deployer(
+        &bad_worker_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_redeploy,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_worker.to_string().contains("custom-gw-worker"),
+        "err={err_worker}"
+    );
+    assert!(
+        err_worker
+            .to_string()
+            .contains("offrig rig destroy pinned --yes"),
+        "err={err_worker}"
+    );
+    // Neither mismatch triggered an extra wrangler deploy call.
+    assert_eq!(wrangler.state.lock().unwrap().deploy_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn p1_39_orphaned_pending_token_preserves_token_and_supports_force_destroy() {
+    let dirs = TestSandboxDirs::new("p1-39-orphan");
+    let acct = "4a76f86b5f2f8ed38206c6813459df1d";
+    let prebuilt = "ghcr.io/spiritledsoftware/offrig-cloudflare-gateway-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. Seed OrphanedPendingToken and verify recovery hint mentions both deploy --force and destroy --yes --force.
+    let orphan_tok = "orphan-token-secret-value-0123456789abcdef0123456789abcdef";
+    let pending_path = pending_credential_path(&dirs.state_dir, "orphan");
+    fs::create_dir_all(pending_path.parent().unwrap()).unwrap();
+    fs::write(&pending_path, format!("{orphan_tok}\n")).unwrap();
+
+    let wal = inspect_gateway_wal(&dirs.state_dir, Some(&dirs.config_path), "orphan").unwrap();
+    let hint = wal.recovery_hint().expect("hint expected");
+    assert!(
+        hint.contains("offrig rig deploy orphan --provider cloudflare --force"),
+        "hint={hint}"
+    );
+    assert!(
+        hint.contains("offrig rig destroy orphan --yes --force"),
+        "hint={hint}"
+    );
+
+    // 2. Existing Worker without `--force` fails closed AND preserves `.token.pending`.
+    let wrangler = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wrangler.state.lock().unwrap();
+        st.collision_status = Some(Ok(WorkerCollisionStatus::Exists));
+        st.deploy_results
+            .push_back(Err("simulated deploy error".to_string()));
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-orphan".to_string()),
+            version_id: Some("ver-orphan".to_string()),
+            targets: vec!["https://offrig-gw-orphan.acct.workers.dev".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-orphan-1".to_string(),
+                name: "offrig-gw-orphan-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+    let deployer = CloudflareGatewayDeployer::with_components(
+        wrangler.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+
+    let mut sink = NullProgressSink;
+    let err_collision = run_rig_lifecycle_with_deployer(
+        &base_deploy_cmd("orphan", false),
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_collision.to_string().contains("--force"),
+        "err={err_collision}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pending_path).unwrap().trim(),
+        orphan_tok
+    );
+
+    // 3. `deploy --force` fails in `wrangler deploy` -> `.token.pending` STILL survives!
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &base_deploy_cmd("orphan", true),
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(&pending_path).unwrap().trim(),
+        orphan_tok
+    );
+
+    // 4. Subsequent `deploy --force` succeeds reusing and promoting `.token.pending`!
+    run_rig_lifecycle_with_deployer(
+        &base_deploy_cmd("orphan", true),
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert!(!pending_path.exists());
+    assert_eq!(
+        fs::read_to_string(managed_credential_path(&dirs.state_dir, "orphan"))
+            .unwrap()
+            .trim(),
+        orphan_tok
+    );
+
+    // 5. OrphanedPendingToken `rig destroy --yes --force` flow:
+    let pending_del = pending_credential_path(&dirs.state_dir, "orphandel");
+    fs::write(&pending_del, format!("{orphan_tok}\n")).unwrap();
+    let wr_del = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wr_del.state.lock().unwrap();
+        st.collision_status = Some(Ok(WorkerCollisionStatus::Exists));
+        st.containers_list_results
+            .push_back(Err("containers API unavailable".to_string()));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-orphandel-1".to_string(),
+                name: "offrig-gw-orphandel-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+    let deployer_del = CloudflareGatewayDeployer::with_components(
+        wr_del.clone(),
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    );
+
+    // Without `--force`, destroy fails closed preserving `.token.pending`.
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &RigCommand::Destroy {
+                name: "orphandel".to_string(),
+                yes: true,
+                force: false,
+                container_app_id: None,
+                non_interactive: true,
+                json: true,
+            },
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_del,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    assert!(pending_del.exists());
+
+    // With `--yes --force`, when Worker exists and `containers_list` fails -> fail closed before deleting Worker!
+    let destroy_force_cmd = RigCommand::Destroy {
+        name: "orphandel".to_string(),
+        yes: true,
+        force: true,
+        container_app_id: None,
+        non_interactive: true,
+        json: true,
+    };
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &destroy_force_cmd,
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_del,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    assert!(wr_del.state.lock().unwrap().delete_worker_calls.is_empty());
+    assert!(pending_del.exists());
+
+    // Retry when `containers_list` succeeds -> deletes Worker + Container app, then scrubs `.token.pending`.
+    let out = run_rig_lifecycle_with_deployer(
+        &destroy_force_cmd,
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_del,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&out.output).unwrap();
+    assert_eq!(json["worker_deleted"], true);
+    assert_eq!(json["container_app_deleted"], true);
+    assert_eq!(json["credential_removed"], true);
+    assert_eq!(json["state_removed"], false);
+    assert!(!pending_del.exists());
+    assert_eq!(wr_del.state.lock().unwrap().delete_worker_calls.len(), 1);
+    assert_eq!(
+        wr_del.state.lock().unwrap().containers_delete_calls.len(),
+        1
+    );
 }

@@ -784,6 +784,153 @@ where
         }
         result
     }
+
+    /// Force-destroy an `OrphanedPendingToken` state (`.token.pending` without `gateways/<rig>.json`):
+    /// enforces Guard 3 confirmation, resolves Cloudflare account & default worker name, deletes any
+    /// remote Worker and Container app (failing closed if Container absence cannot be verified while
+    /// Worker exists), and scrubs `.token.pending` / removes config only after remote cleanup succeeds.
+    async fn destroy_orphaned_pending_token(
+        &self,
+        req: &DestroyRequest,
+        wal: &ManagedGatewayWalSnapshot,
+        sink: &mut dyn ProgressSink,
+    ) -> Result<DestroyOutcome, OffrigError> {
+        let worker_name = default_worker_name(&req.rig_name);
+        let container_app_name = format!("{worker_name}-sandboxdo");
+
+        // Guard 3: require `--yes` or interactive typed `<worker_name>` confirmation.
+        if !req.yes {
+            if req.non_interactive || !self.prompt.is_tty() {
+                return Err(OffrigError::Cli(format!(
+                    "`offrig rig destroy {}` is destructive and requires `--yes` in non-interactive mode",
+                    req.rig_name
+                )));
+            }
+            let confirmed = self
+                .prompt
+                .confirm_typed(
+                    &format!(
+                        "This will permanently delete Cloudflare Worker `{worker_name}` (if present), \
+                         its Container application (if present), and the orphaned pending token for Rig `{}`.\n\
+                         Type `{worker_name}` to confirm: ",
+                        req.rig_name
+                    ),
+                    &worker_name,
+                )
+                .await?;
+            if !confirmed {
+                return Err(OffrigError::Cli(format!(
+                    "aborted destroying Rig `{}`: confirmation did not match `{worker_name}`",
+                    req.rig_name
+                )));
+            }
+        }
+
+        let (account_id, _) = self
+            .authenticate_and_resolve_account(None, None, req.non_interactive, sink)
+            .await?;
+
+        let worker_exists = matches!(
+            self.wrangler
+                .check_worker_exists(&account_id, &worker_name)
+                .await?,
+            WorkerCollisionStatus::Exists
+        );
+
+        let container_app_id: Option<String> = if let Some(ref explicit) = req.container_app_id {
+            Some(explicit.clone())
+        } else {
+            match self.wrangler.containers_list(&account_id).await {
+                Ok(apps) => {
+                    let matches: Vec<_> = apps
+                        .into_iter()
+                        .filter(|a| a.name.eq_ignore_ascii_case(&container_app_name))
+                        .collect();
+                    match matches.as_slice() {
+                        [only] => Some(only.id.clone()),
+                        [] => None,
+                        _ => {
+                            return Err(OffrigError::Config(format!(
+                                "ambiguous Container applications matching `{container_app_name}` in account `{account_id}`; \
+                                 retry with `--container-app-id <id>` (kept `{}` intact)",
+                                wal.pending_token_path.display()
+                            )));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if worker_exists {
+                        return Err(OffrigError::Config(format!(
+                            "could not verify Container application absence for `{container_app_name}` via \
+                             `wrangler containers list --json` ({err}); refusing to delete Cloudflare Worker \
+                             `{worker_name}` to avoid orphaning a billed Container application. Retry with \
+                             `offrig rig destroy {} --container-app-id <id> --yes --force`",
+                            req.rig_name
+                        )));
+                    }
+                    None
+                }
+            }
+        };
+
+        let (worker_deleted, container_app_deleted) = if worker_exists || container_app_id.is_some()
+        {
+            run_phase_with_heartbeat(
+                sink,
+                ProgressPhase::DestroyGateway,
+                Some(worker_name.clone()),
+                Duration::ZERO,
+                self.timings.heartbeat,
+                async {
+                    let w_del = if worker_exists {
+                        self.wrangler
+                            .delete_worker(&account_id, &worker_name)
+                            .await?;
+                        true
+                    } else {
+                        false
+                    };
+                    let c_del = if let Some(ref cid) = container_app_id {
+                        self.wrangler.containers_delete(&account_id, cid).await?;
+                        true
+                    } else {
+                        false
+                    };
+                    Ok((w_del, c_del))
+                },
+            )
+            .await?
+        } else {
+            (false, false)
+        };
+
+        let cfg = crate::deploy::wal::load_user_config_allowing_missing(&req.config_path)?;
+        let (config_removed, cleared_default) = if cfg.rigs.contains_key(&req.rig_name) {
+            let rm_out = remove_rig(&req.config_path, &req.rig_name, true)?;
+            (true, rm_out.cleared_default)
+        } else {
+            (false, false)
+        };
+
+        let credential_removed = scrub_and_remove_file(&wal.pending_token_path);
+
+        if req.notify_daemon {
+            best_effort_invalidate_sandbox(&req.rig_name, None, None).await;
+        }
+
+        Ok(DestroyOutcome {
+            rig: req.rig_name.clone(),
+            provider: "cloudflare".to_string(),
+            worker_name,
+            container_app_id: container_app_id.unwrap_or_default(),
+            worker_deleted,
+            container_app_deleted,
+            config_removed,
+            credential_removed,
+            state_removed: false,
+            cleared_default,
+        })
+    }
 }
 
 #[async_trait]
@@ -823,14 +970,9 @@ where
             validate_cloudflare_default_disk_mib(disk).map_err(OffrigError::Config)?;
         }
 
-        let worker_name = match &req.worker_name {
-            Some(w) => {
-                validate_worker_name(w)?;
-                w.clone()
-            }
-            None => default_worker_name(&req.rig_name),
-        };
-        let container_app_name = format!("{worker_name}-sandboxdo");
+        if let Some(ref w) = req.worker_name {
+            validate_worker_name(w)?;
+        }
 
         let _lock = GatewayLockGuard::acquire(&req.state_dir, &req.rig_name)?;
         reap_stale_staging_dirs(&req.state_dir);
@@ -839,17 +981,22 @@ where
         let wal = inspect_gateway_wal(&req.state_dir, Some(&req.config_path), &req.rig_name)?;
         let recovery = wal.recovery_state();
         let mut had_orphaned_pending_token = false;
+        let mut allow_existing_worker_for_resume = false;
+        let mut custom_domain = custom_domain;
+        let mut route = route;
+        let mut resume_external_token_source: Option<SecretSource> = None;
 
         match &recovery {
             ManagedGatewayRecoveryState::PartialDestroy { .. } => {
                 let hint = recovery
                     .recovery_hint(&req.rig_name, "cloudflare")
                     .unwrap_or_default();
+                let fallback_worker = default_worker_name(&req.rig_name);
                 let worker = wal
                     .state
                     .as_ref()
                     .map(|s| s.worker_name.as_str())
-                    .unwrap_or(&worker_name);
+                    .unwrap_or(&fallback_worker);
                 return Err(OffrigError::Config(format!(
                     "managed Cloudflare Gateway `{worker}` for Rig `{}` is half-destroyed \
                      (Cloudflare Worker deleted; Container application cleanup pending); {hint}",
@@ -907,32 +1054,56 @@ where
                     route.as_deref(),
                     &state,
                 )?;
-                let resolver = LocalSecretResolver::new();
-                let (gateway_token, token_source) =
-                    resolve_resume_gateway_token(req, &wal, &state, &resolver).await?;
-                let (cf_access_id_val, cf_access_secret_val) =
-                    resolve_resume_cf_access(req, wal.rig_config.as_ref(), &resolver).await?;
-                let mut secrets_for_redaction = vec![gateway_token.expose().to_string()];
-                if let Some(ref v) = cf_access_id_val {
-                    secrets_for_redaction.push(v.expose().to_string());
+                if !state.url.is_empty() {
+                    let resolver = LocalSecretResolver::new();
+                    let (gateway_token, token_source) =
+                        resolve_resume_gateway_token(req, &wal, &state, &resolver).await?;
+                    let (cf_access_id_val, cf_access_secret_val) =
+                        resolve_resume_cf_access(req, wal.rig_config.as_ref(), &resolver).await?;
+                    let mut secrets_for_redaction = vec![gateway_token.expose().to_string()];
+                    if let Some(ref v) = cf_access_id_val {
+                        secrets_for_redaction.push(v.expose().to_string());
+                    }
+                    if let Some(ref v) = cf_access_secret_val {
+                        secrets_for_redaction.push(v.expose().to_string());
+                    }
+                    let ctx = DeployFinalizeContext {
+                        existing_rig_cfg: wal.rig_config.as_ref(),
+                        gateway_token: &gateway_token,
+                        token_source: &token_source,
+                        cf_access_id: cf_access_id_val.as_ref(),
+                        cf_access_secret: cf_access_secret_val.as_ref(),
+                        container_list_image: None,
+                        secrets_for_redaction: &secrets_for_redaction,
+                        warnings: Vec::new(),
+                        allow_overwrite_rig_config: true,
+                    };
+                    return self
+                        .finalize_deployed_gateway(req, &mut state, ctx, sink)
+                        .await;
                 }
-                if let Some(ref v) = cf_access_secret_val {
-                    secrets_for_redaction.push(v.expose().to_string());
+                // Pre-URL `Deploying` WAL (`wrangler deploy` was interrupted before targets/URL
+                // were recorded): fall through to re-run `wrangler deploy` reusing saved
+                // `account_id`, `worker_name`, and token without requiring `--force`.
+                if custom_domain.is_none() && route.is_none() {
+                    custom_domain = state.custom_domain.clone();
+                    route = state.route.clone();
                 }
-                let ctx = DeployFinalizeContext {
-                    existing_rig_cfg: wal.rig_config.as_ref(),
-                    gateway_token: &gateway_token,
-                    token_source: &token_source,
-                    cf_access_id: cf_access_id_val.as_ref(),
-                    cf_access_secret: cf_access_secret_val.as_ref(),
-                    container_list_image: None,
-                    secrets_for_redaction: &secrets_for_redaction,
-                    warnings: Vec::new(),
-                    allow_overwrite_rig_config: true,
-                };
-                return self
-                    .finalize_deployed_gateway(req, &mut state, ctx, sink)
-                    .await;
+                if !state.token_managed && req.token_source.is_none() {
+                    resume_external_token_source =
+                        wal.rig_config.as_ref().and_then(|cfg| match &cfg.provider {
+                            RigProviderConfig::Cloudflare { token, .. } => token.clone(),
+                            _ => None,
+                        });
+                    if resume_external_token_source.is_none() {
+                        return Err(OffrigError::Config(format!(
+                            "cannot resume deploy for Rig `{}`: Gateway uses an externally managed token; \
+                             pass `--token-env <VAR>` or `--token-file <PATH>` to resume",
+                            req.rig_name
+                        )));
+                    }
+                }
+                allow_existing_worker_for_resume = true;
             }
             ManagedGatewayRecoveryState::PartialDeploy {
                 reason: PartialDeployReason::MissingRigConfig,
@@ -997,25 +1168,69 @@ where
             } => {}
         }
 
-        // Authenticate & resolve Cloudflare account ID.
+        // P1-38: Preserve & guard `worker_name` when managed Gateway WAL already exists.
+        let worker_name = if let Some(ref existing) = wal.state {
+            if let Some(ref requested) = req.worker_name
+                && requested != &existing.worker_name
+            {
+                return Err(OffrigError::Config(format!(
+                    "managed Cloudflare Gateway for Rig `{}` already tracks Cloudflare Worker `{}` \
+                     in account `{}`; refusing to silently abandon it by switching to `--worker-name {requested}` \
+                     (even with `--force`). Run `offrig rig destroy {} --yes` first.",
+                    req.rig_name, existing.worker_name, existing.account_id, req.rig_name
+                )));
+            }
+            existing.worker_name.clone()
+        } else {
+            match &req.worker_name {
+                Some(w) => w.clone(),
+                None => default_worker_name(&req.rig_name),
+            }
+        };
+        let container_app_name = format!("{worker_name}-sandboxdo");
+
+        // Authenticate & resolve Cloudflare account ID, preserving saved `account_id` when WAL exists.
+        let saved_account_id = wal.state.as_ref().map(|s| s.account_id.as_str());
         let (account_id, account_name) = self
             .authenticate_and_resolve_account(
                 req.account_id.as_deref(),
-                None,
+                saved_account_id,
                 req.non_interactive,
                 sink,
             )
             .await?;
 
+        if let Some(ref existing) = wal.state
+            && account_id != existing.account_id
+        {
+            return Err(OffrigError::Config(format!(
+                "managed Cloudflare Gateway `{}` for Rig `{}` is deployed in Cloudflare account `{}`, \
+                 not `{account_id}`; refusing to silently abandon the live Worker by switching accounts \
+                 (even with `--force`). Run `offrig rig destroy {} --yes` first.",
+                existing.worker_name, req.rig_name, existing.account_id, req.rig_name
+            )));
+        }
+
         // Pre-deploy Cloudflare Worker collision check (R6.3): fail closed unless [code: 10007]
-        // (allow `--force` to redeploy/recover an existing Cloudflare Worker per `rig doctor` hint).
+        // (allow `--force` or empty-URL `Deploying` resume to reconcile an existing Cloudflare Worker).
         match self
             .wrangler
             .check_worker_exists(&account_id, &worker_name)
             .await?
         {
             WorkerCollisionStatus::Absent => {}
-            WorkerCollisionStatus::Exists if req.force => {}
+            WorkerCollisionStatus::Exists if req.force || allow_existing_worker_for_resume => {}
+            WorkerCollisionStatus::Exists if had_orphaned_pending_token => {
+                return Err(OffrigError::Config(format!(
+                    "Cloudflare Worker `{worker_name}` already exists in account `{account_id}` \
+                     alongside an orphaned pending credential `{}`; run \
+                     `offrig rig deploy {} --provider cloudflare --force` to adopt/reconcile reusing \
+                     the pending token, or `offrig rig destroy {} --yes --force` to tear it down",
+                    wal.pending_token_path.display(),
+                    req.rig_name,
+                    req.rig_name
+                )));
+            }
             WorkerCollisionStatus::Exists => {
                 return Err(OffrigError::Config(format!(
                     "Cloudflare Worker `{worker_name}` already exists in account `{account_id}` \
@@ -1023,9 +1238,6 @@ where
                      or register it with `offrig rig add`)"
                 )));
             }
-        }
-        if had_orphaned_pending_token {
-            scrub_and_remove_file(&wal.pending_token_path);
         }
 
         // Resolve optional Cloudflare Access headers before deploying.
@@ -1046,7 +1258,11 @@ where
         let pending_path = pending_credential_path(&req.state_dir, &req.rig_name);
         let live_cred_path = wal.live_token_path.clone();
 
-        let (gateway_token, token_source) = match &req.token_source {
+        let effective_token_source = req
+            .token_source
+            .as_ref()
+            .or(resume_external_token_source.as_ref());
+        let (gateway_token, token_source) = match effective_token_source {
             Some(SecretSource::Env { var }) => {
                 let val = resolver
                     .resolve("GATEWAY_TOKEN", &SecretSource::Env { var: var.clone() })
@@ -1159,6 +1375,54 @@ where
         let mut staging = StagingDir::stage(&req.state_dir, &render_spec, Some(&gateway_token))
             .map_err(fail_pre_deploy)?;
 
+        // P1-37: Persist a `Deploying` WAL checkpoint BEFORE invoking `wrangler deploy` whenever
+        // no WAL state exists yet or a new `.token.pending` was minted, so an interrupted or failed
+        // deploy never strands a live remote Worker without local recovery state.
+        let need_pre_deploy_wal = wal.state.is_none() || wrote_pending_token;
+        let workers_dev = custom_domain.is_none() && route.is_none();
+        let pre_deploy_now = now_rfc3339();
+        let created_at = wal
+            .state
+            .as_ref()
+            .map(|s| s.created_at.clone())
+            .unwrap_or_else(|| pre_deploy_now.clone());
+        if need_pre_deploy_wal {
+            let pre_deploy_url = if let Some(domain) = custom_domain.as_deref() {
+                normalize_cloudflare_url(&format!("https://{domain}")).unwrap_or_default()
+            } else if let Some(ref existing) = wal.state {
+                existing.url.clone()
+            } else {
+                String::new()
+            };
+            let pre_deploy_state = ManagedGatewayState {
+                schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
+                rig_name: req.rig_name.clone(),
+                provider: "cloudflare".to_string(),
+                account_id: account_id.clone(),
+                account_name: account_name.clone(),
+                worker_name: worker_name.clone(),
+                url: pre_deploy_url,
+                workers_dev,
+                custom_domain: custom_domain.clone(),
+                route: route.clone(),
+                container_app_name: container_app_name.clone(),
+                container_app_id: wal.state.as_ref().and_then(|s| s.container_app_id.clone()),
+                deployed_offrig_version: env!("CARGO_PKG_VERSION").to_string(),
+                worker_version_id: wal.state.as_ref().and_then(|s| s.worker_version_id.clone()),
+                gateway_bundle_digest: GATEWAY_BUNDLE_DIGEST.to_string(),
+                gateway_worker_digest: GATEWAY_WORKER_DIGEST.to_string(),
+                gateway_dockerfile_digest: GATEWAY_DOCKERFILE_DIGEST.to_string(),
+                image_ref: resolved_image_ref.clone(),
+                image_source,
+                token_managed,
+                managed_token_path: managed_token_path_str.clone(),
+                lifecycle_phase: ManagedGatewayLifecyclePhase::Deploying,
+                created_at: created_at.clone(),
+                updated_at: pre_deploy_now,
+            };
+            save_gateway_state(&req.state_dir, &pre_deploy_state).map_err(fail_pre_deploy)?;
+        }
+
         let deploy_detail = if image_source == ImageSourceKind::LocalBuild {
             format!("{worker_name} (building base image locally)")
         } else {
@@ -1175,24 +1439,32 @@ where
         .await;
         staging.cleanup();
 
-        let deploy_out = deploy_out.map_err(fail_pre_deploy)?;
-
-        // If a newly minted `.token.pending` was just uploaded for an already-recorded gateway
-        // (e.g. switching an external-token Active gateway to a managed token or recovering
-        // `MissingManagedToken` via `deploy --force`), transition the WAL state to `Deploying`
-        // before post-deploy steps so any error before the full state write classifies as
-        // `InterruptedDeploy` (preserving the live remote token) instead of `PendingTokenRotation`.
-        if wrote_pending_token
-            && let Some(mut prev_state) = wal.state.clone()
-            && prev_state.lifecycle_phase != ManagedGatewayLifecyclePhase::Deploying
-        {
-            prev_state.lifecycle_phase = ManagedGatewayLifecyclePhase::Deploying;
-            prev_state.token_managed = token_managed;
-            prev_state.managed_token_path = managed_token_path_str.clone();
-            prev_state.worker_version_id = deploy_out.version_id.clone();
-            prev_state.updated_at = now_rfc3339();
-            let _ = save_gateway_state(&req.state_dir, &prev_state);
-        }
+        let deploy_out = match deploy_out {
+            Ok(out) => out,
+            Err(err) => {
+                if need_pre_deploy_wal {
+                    // Only roll back the pre-deploy WAL (and newly minted `.token.pending`) when
+                    // the command was not interrupted, no prior WAL existed, and remote absence
+                    // is positively confirmed.
+                    let confirmed_absent = !matches!(err, OffrigError::Interrupted { .. })
+                        && wal.state.is_none()
+                        && matches!(
+                            self.wrangler
+                                .check_worker_exists(&account_id, &worker_name)
+                                .await,
+                            Ok(WorkerCollisionStatus::Absent)
+                        );
+                    if confirmed_absent {
+                        let _ = remove_gateway_state(&req.state_dir, &req.rig_name);
+                        if wrote_pending_token {
+                            scrub_and_remove_file(&pending_path);
+                        }
+                    }
+                }
+                let refs: Vec<&str> = secrets_for_redaction.iter().map(String::as_str).collect();
+                return Err(err.redact_with(&refs));
+            }
+        };
 
         // Determine Gateway URL.
         let raw_url = resolve_deployed_url(
@@ -1250,7 +1522,8 @@ where
         // Checkpoint `Deploying` WAL state immediately after `wrangler deploy` succeeds
         // so any readiness failure, timeout, or signal interrupt never orphans a live Gateway.
         let now = now_rfc3339();
-        let workers_dev = custom_domain.is_none() && route.is_none();
+        let container_app_id = container_app_id
+            .or_else(|| wal.state.as_ref().and_then(|s| s.container_app_id.clone()));
         let mut state = ManagedGatewayState {
             schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
             rig_name: req.rig_name.clone(),
@@ -1274,13 +1547,15 @@ where
             token_managed,
             managed_token_path: managed_token_path_str,
             lifecycle_phase: ManagedGatewayLifecyclePhase::Deploying,
-            created_at: now.clone(),
+            created_at,
             updated_at: now,
         };
         save_gateway_state(&req.state_dir, &state)?;
 
         let ctx = DeployFinalizeContext {
-            existing_rig_cfg: None,
+            existing_rig_cfg: allow_existing_worker_for_resume
+                .then_some(wal.rig_config.as_ref())
+                .flatten(),
             gateway_token: &gateway_token,
             token_source: &token_source,
             cf_access_id: cf_access_id_val.as_ref(),
@@ -1288,7 +1563,7 @@ where
             container_list_image: container_list_image.as_deref(),
             secrets_for_redaction: &secrets_for_redaction,
             warnings,
-            allow_overwrite_rig_config: req.force,
+            allow_overwrite_rig_config: req.force || allow_existing_worker_for_resume,
         };
         self.finalize_deployed_gateway(req, &mut state, ctx, sink)
             .await
@@ -2063,12 +2338,15 @@ where
             ManagedGatewayRecoveryState::PartialDeploy {
                 reason: PartialDeployReason::OrphanedPendingToken,
             } => {
-                let hint = wal.recovery_hint().unwrap_or_default();
-                return Err(OffrigError::Config(format!(
-                    "Rig `{}` has an orphaned pending token `{}` without managed Gateway metadata; {hint}",
-                    req.rig_name,
-                    wal.pending_token_path.display()
-                )));
+                if !req.force {
+                    let hint = wal.recovery_hint().unwrap_or_default();
+                    return Err(OffrigError::Config(format!(
+                        "Rig `{}` has an orphaned pending token `{}` without managed Gateway metadata; {hint}",
+                        req.rig_name,
+                        wal.pending_token_path.display()
+                    )));
+                }
+                return self.destroy_orphaned_pending_token(req, &wal, sink).await;
             }
             ManagedGatewayRecoveryState::Clean
             | ManagedGatewayRecoveryState::TlsPendingProvisioned { .. }
@@ -2122,105 +2400,162 @@ where
             }
         }
 
+        let is_empty_url_deploying = state.lifecycle_phase
+            == ManagedGatewayLifecyclePhase::Deploying
+            && state.url.is_empty();
+        let mut skip_worker_delete = worker_already_deleted;
+        let mut resolved_account_id: Option<String> = None;
+
         // Guard 4: check for active Sandboxes unless `--force` or Phase 1 already deleted the Cloudflare Worker.
         // Fail CLOSED if credentials cannot be resolved (even after `offrig rig rm`), falling back
         // to the managed credential file (or `.token.pending` on interrupted deploy) when `state.token_managed`.
         if !req.force && !worker_already_deleted {
-            let creds = match cfg.resolve_rig(&req.rig_name) {
-                Ok(rig_cfg) => resolve_rig_cloudflare_secrets(&rig_cfg).await,
-                Err(_) if state.token_managed => {
-                    let token_path = if wal.has_live_token {
-                        wal.live_token_path.clone()
-                    } else if wal.has_pending_token {
-                        wal.pending_token_path.clone()
-                    } else {
-                        wal.live_token_path.clone()
-                    };
-                    let resolver = LocalSecretResolver::new();
-                    resolver
-                        .resolve(
-                            "GATEWAY_TOKEN",
-                            &SecretSource::File {
-                                path: token_path.to_string_lossy().into_owned(),
-                            },
-                        )
-                        .await
-                        .map(|tok| (tok, None, None))
-                }
-                Err(err) => Err(err),
-            };
-            let (token_val, cf_id_val, cf_sec_val) = creds.map_err(|err| {
-                OffrigError::Config(format!(
-                    "could not resolve credentials to verify whether Cloudflare Gateway `{}` has active Sandboxes ({err}); \
-                     restore the token source or pass `--force` to destroy anyway",
-                    state.worker_name
-                ))
-            })?;
-            match self
-                .prober
-                .list_sandboxes(
-                    &state.url,
-                    &token_val,
-                    cf_id_val.as_ref(),
-                    cf_sec_val.as_ref(),
-                )
-                .await
-            {
-                Ok(sandboxes) => {
-                    let active: Vec<_> = sandboxes
-                        .into_iter()
-                        .filter(|s| s.state.eq_ignore_ascii_case("running"))
-                        .collect();
-                    if !active.is_empty() {
+            if is_empty_url_deploying {
+                let (acct_id, _) = self
+                    .authenticate_and_resolve_account(
+                        None,
+                        Some(&state.account_id),
+                        req.non_interactive,
+                        sink,
+                    )
+                    .await?;
+                match self
+                    .wrangler
+                    .check_worker_exists(&acct_id, &state.worker_name)
+                    .await
+                {
+                    Ok(WorkerCollisionStatus::Absent) => {
+                        skip_worker_delete = true;
+                        resolved_account_id = Some(acct_id);
+                    }
+                    Ok(WorkerCollisionStatus::Exists) => {
                         return Err(OffrigError::Config(format!(
-                            "Cloudflare Gateway `{}` has {} active Sandbox(es); stop/remove them first or pass `--force`",
-                            state.worker_name,
-                            active.len()
+                            "Cloudflare Worker `{}` exists for interrupted pre-URL deploy of Rig `{}`, \
+                             but its URL was never recorded so active Sandboxes cannot be probed; \
+                             run `offrig rig destroy {} --yes --force` to tear it down",
+                            state.worker_name, req.rig_name, req.rig_name
+                        )));
+                    }
+                    Err(err) => {
+                        return Err(OffrigError::Config(format!(
+                            "could not verify whether Cloudflare Worker `{}` exists for interrupted \
+                             pre-URL deploy of Rig `{}` ({err}); pass `--force` to destroy anyway",
+                            state.worker_name, req.rig_name
                         )));
                     }
                 }
-                Err(err) => {
-                    return Err(OffrigError::Config(format!(
-                        "could not verify whether Cloudflare Gateway `{}` has active Sandboxes ({err}); \
-                         pass `--force` to destroy anyway",
+            } else {
+                let creds = match cfg.resolve_rig(&req.rig_name) {
+                    Ok(rig_cfg) => resolve_rig_cloudflare_secrets(&rig_cfg).await,
+                    Err(_) if state.token_managed => {
+                        let token_path = if wal.has_live_token {
+                            wal.live_token_path.clone()
+                        } else if wal.has_pending_token {
+                            wal.pending_token_path.clone()
+                        } else {
+                            wal.live_token_path.clone()
+                        };
+                        let resolver = LocalSecretResolver::new();
+                        resolver
+                            .resolve(
+                                "GATEWAY_TOKEN",
+                                &SecretSource::File {
+                                    path: token_path.to_string_lossy().into_owned(),
+                                },
+                            )
+                            .await
+                            .map(|tok| (tok, None, None))
+                    }
+                    Err(err) => Err(err),
+                };
+                let (token_val, cf_id_val, cf_sec_val) = creds.map_err(|err| {
+                    OffrigError::Config(format!(
+                        "could not resolve credentials to verify whether Cloudflare Gateway `{}` has active Sandboxes ({err}); \
+                         restore the token source or pass `--force` to destroy anyway",
                         state.worker_name
-                    )));
+                    ))
+                })?;
+                match self
+                    .prober
+                    .list_sandboxes(
+                        &state.url,
+                        &token_val,
+                        cf_id_val.as_ref(),
+                        cf_sec_val.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(sandboxes) => {
+                        let active: Vec<_> = sandboxes
+                            .into_iter()
+                            .filter(|s| s.state.eq_ignore_ascii_case("running"))
+                            .collect();
+                        if !active.is_empty() {
+                            return Err(OffrigError::Config(format!(
+                                "Cloudflare Gateway `{}` has {} active Sandbox(es); stop/remove them first or pass `--force`",
+                                state.worker_name,
+                                active.len()
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(OffrigError::Config(format!(
+                            "could not verify whether Cloudflare Gateway `{}` has active Sandboxes ({err}); \
+                             pass `--force` to destroy anyway",
+                            state.worker_name
+                        )));
+                    }
                 }
             }
         }
 
         // Authenticate & resolve account.
-        let (account_id, _) = self
-            .authenticate_and_resolve_account(
-                None,
-                Some(&state.account_id),
-                req.non_interactive,
-                sink,
-            )
-            .await?;
+        let account_id = match resolved_account_id {
+            Some(id) => id,
+            None => {
+                self.authenticate_and_resolve_account(
+                    None,
+                    Some(&state.account_id),
+                    req.non_interactive,
+                    sink,
+                )
+                .await?
+                .0
+            }
+        };
 
         // Pre-flight Container app ID resolution BEFORE deleting anything (D6.1.1).
         // Precedence: 1. `--container-app-id`, 2. `state.container_app_id`, 3. single `containers list --json`.
-        let container_app_id = if let Some(ref explicit) = req.container_app_id {
-            explicit.clone()
+        let container_app_id: Option<String> = if let Some(ref explicit) = req.container_app_id {
+            Some(explicit.clone())
         } else if let Some(ref saved) = state.container_app_id {
-            saved.clone()
+            Some(saved.clone())
         } else {
-            let list_res = self.wrangler.containers_list(&account_id).await;
-            let matched = list_res.ok().and_then(|apps| {
-                let mut found = apps
-                    .into_iter()
-                    .filter(|a| a.name.eq_ignore_ascii_case(&state.container_app_name));
-                let first = found.next()?;
-                if found.next().is_some() {
-                    None
-                } else {
-                    Some(first.id)
+            match self.wrangler.containers_list(&account_id).await {
+                Ok(apps) => {
+                    let matches: Vec<_> = apps
+                        .into_iter()
+                        .filter(|a| a.name.eq_ignore_ascii_case(&state.container_app_name))
+                        .collect();
+                    match matches.as_slice() {
+                        [only] => Some(only.id.clone()),
+                        [] if is_empty_url_deploying => None,
+                        _ => {
+                            return Err(OffrigError::Config(format!(
+                                "could not resolve Container application ID for `{}` via `wrangler containers list --json`; \
+                                 refusing to delete Cloudflare Worker `{}` to avoid orphaning a billed Container application.\n\
+                                 Retry with:\n  offrig rig destroy {} --container-app-id <id> --yes\n\
+                                 Or clean up manually:\n  wrangler delete {} --force\n  wrangler containers delete <id>\n  offrig rig rm {}",
+                                state.container_app_name,
+                                state.worker_name,
+                                req.rig_name,
+                                state.worker_name,
+                                req.rig_name
+                            )));
+                        }
+                    }
                 }
-            });
-            match matched {
-                Some(id) => id,
-                None => {
+                Err(_) => {
                     return Err(OffrigError::Config(format!(
                         "could not resolve Container application ID for `{}` via `wrangler containers list --json`; \
                          refusing to delete Cloudflare Worker `{}` to avoid orphaning a billed Container application.\n\
@@ -2237,33 +2572,47 @@ where
         };
 
         // Phase 1 + Phase 2 under DestroyGateway progress phase.
-        let (worker_deleted, container_app_deleted) = run_phase_with_heartbeat(
-            sink,
-            ProgressPhase::DestroyGateway,
-            Some(state.worker_name.clone()),
-            Duration::ZERO,
-            self.timings.heartbeat,
-            async {
-                // Phase 1: delete Cloudflare Worker and checkpoint `DestroyPendingContainer` WAL.
-                if !worker_already_deleted {
-                    self.wrangler
-                        .delete_worker(&account_id, &state.worker_name)
-                        .await?;
-                    state.lifecycle_phase = ManagedGatewayLifecyclePhase::DestroyPendingContainer;
-                    state.container_app_id = Some(container_app_id.clone());
-                    state.updated_at = now_rfc3339();
-                    save_gateway_state(&req.state_dir, &state)?;
-                }
+        let (worker_deleted, container_app_deleted) =
+            if !skip_worker_delete || container_app_id.is_some() {
+                run_phase_with_heartbeat(
+                    sink,
+                    ProgressPhase::DestroyGateway,
+                    Some(state.worker_name.clone()),
+                    Duration::ZERO,
+                    self.timings.heartbeat,
+                    async {
+                        // Phase 1: delete Cloudflare Worker and checkpoint `DestroyPendingContainer` WAL.
+                        let w_del = if !skip_worker_delete {
+                            self.wrangler
+                                .delete_worker(&account_id, &state.worker_name)
+                                .await?;
+                            if let Some(ref cid) = container_app_id {
+                                state.lifecycle_phase =
+                                    ManagedGatewayLifecyclePhase::DestroyPendingContainer;
+                                state.container_app_id = Some(cid.clone());
+                                state.updated_at = now_rfc3339();
+                                save_gateway_state(&req.state_dir, &state)?;
+                            }
+                            true
+                        } else {
+                            worker_already_deleted
+                        };
 
-                // Phase 2: delete Container application (CI=true, APPLICATION_NOT_FOUND idempotent).
-                let _deleted_now = self
-                    .wrangler
-                    .containers_delete(&account_id, &container_app_id)
-                    .await?;
-                Ok((true, true))
-            },
-        )
-        .await?;
+                        // Phase 2: delete Container application (CI=true, APPLICATION_NOT_FOUND idempotent).
+                        let c_del = if let Some(ref cid) = container_app_id {
+                            let _deleted_now =
+                                self.wrangler.containers_delete(&account_id, cid).await?;
+                            true
+                        } else {
+                            false
+                        };
+                        Ok((w_del, c_del))
+                    },
+                )
+                .await?
+            } else {
+                (worker_already_deleted, false)
+            };
 
         // Phase 3: Local cleanup (config.toml, managed credential ONLY, state file, daemon invalidation).
         let (config_removed, cleared_default) = if cfg.rigs.contains_key(&req.rig_name) {
@@ -2282,7 +2631,9 @@ where
             let cred_path = state.live_credential_path(&req.state_dir);
             credential_removed = scrub_and_remove_file(&cred_path);
         }
-        scrub_and_remove_file(&pending_credential_path(&req.state_dir, &req.rig_name));
+        let pending_removed =
+            scrub_and_remove_file(&pending_credential_path(&req.state_dir, &req.rig_name));
+        credential_removed = credential_removed || pending_removed;
         let state_removed = remove_gateway_state(&req.state_dir, &req.rig_name)?;
 
         if req.notify_daemon {
@@ -2293,7 +2644,7 @@ where
             rig: req.rig_name.clone(),
             provider: "cloudflare".to_string(),
             worker_name: state.worker_name,
-            container_app_id,
+            container_app_id: container_app_id.unwrap_or_default(),
             worker_deleted,
             container_app_deleted,
             config_removed,
@@ -2504,8 +2855,8 @@ fn validate_resume_request_matches_wal(
     {
         return Err(OffrigError::Config(format!(
             "cannot resume `{}` deploy with `--worker-name {w}` (WAL records Cloudflare Worker `{}`); \
-             omit `--worker-name` to resume or pass `--force` to redeploy",
-            req.rig_name, state.worker_name
+             omit `--worker-name` to resume or run `offrig rig destroy {} --yes` first",
+            req.rig_name, state.worker_name, req.rig_name
         )));
     }
     if let Some(ref acct) = req.account_id
@@ -2513,10 +2864,11 @@ fn validate_resume_request_matches_wal(
     {
         return Err(OffrigError::Config(format!(
             "cannot resume `{}` deploy with `--account-id {}` (WAL records account `{}`); \
-             omit `--account-id` to resume or pass `--force` to redeploy",
+             omit `--account-id` to resume or run `offrig rig destroy {} --yes` first",
             req.rig_name,
             acct.trim(),
-            state.account_id
+            state.account_id,
+            req.rig_name
         )));
     }
     if let Some(domain) = custom_domain

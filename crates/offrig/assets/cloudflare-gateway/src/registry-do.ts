@@ -111,6 +111,7 @@ export interface CreateSandboxCatalogInput {
   hold_cap_minutes?: number;
   labels?: Record<string, string>;
   source_snapshot_id: string;
+  current_image_digest?: string;
   latest_cf_snapshot_id?: string | null;
   last_stop_warning?: string | null;
 }
@@ -543,6 +544,35 @@ export class RegistryDO {
   createSandbox(input: CreateSandboxCatalogInput): SandboxRecord {
     this.ensureSchema();
     return this.ctx.storage.transactionSync(() => {
+      const snap = this.getSnapshot(input.source_snapshot_id);
+      if (!snap) {
+        throw new GatewayHttpError(
+          404,
+          "snapshot_not_found",
+          `Snapshot \`${input.source_snapshot_id}\` not found`,
+        );
+      }
+      if (snap.status !== "ready") {
+        throw new GatewayHttpError(
+          409,
+          "snapshot_not_ready",
+          `Snapshot \`${input.source_snapshot_id}\` is in state \`${snap.status}\``,
+        );
+      }
+      if (input.current_image_digest && snap.image_digest !== input.current_image_digest) {
+        throw new GatewayHttpError(
+          410,
+          "snapshot_stale",
+          `Snapshot \`${input.source_snapshot_id}\` belongs to an older base image digest; rebuild or run \`offrig sandbox reset\``,
+        );
+      }
+      if (isSnapshotExpired(snap, this.now())) {
+        throw new GatewayHttpError(
+          410,
+          "snapshot_expired",
+          `Snapshot \`${input.source_snapshot_id}\` expired; rebuild or run \`offrig sandbox reset\``,
+        );
+      }
       this.ctx.storage.sql.exec(
         `INSERT INTO sandboxes (
            id, name, kind, state, env_hash, lock_hash, applied_lock_hash,
