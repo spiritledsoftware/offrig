@@ -156,17 +156,34 @@ pub(crate) enum SupervisorFrame {
     Push(SupervisorPush),
 }
 
+/// Compute the directory mode for an explicit `--runtime-dir` path.
+///
+/// When `offrigd supervisor` runs as root (`euid == 0`) with a non-root `--socket-user`,
+/// the runtime directory must be `0755` so the non-root worker can traverse it to reach
+/// `supervisor.sock` (which stays `0600`, owned by `--socket-user`). Otherwise `0700`.
+fn explicit_runtime_dir_mode(euid: u32, socket_user_uid: Option<u32>) -> u32 {
+    if euid == 0 && socket_user_uid.is_some_and(|uid| uid != 0) {
+        0o755
+    } else {
+        0o700
+    }
+}
+
 /// Deterministically resolve the per-Sandbox runtime directory (`supervisor.sock`, `started`, `supervisor.lock`).
-pub(crate) fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_runtime_dir(
+    explicit: Option<PathBuf>,
+    socket_user_uid: Option<u32>,
+) -> Result<PathBuf, String> {
+    let euid = rustix::process::geteuid().as_raw();
     if let Some(dir) = explicit {
-        ensure_dir_mode(&dir, 0o700)?;
+        let mode = explicit_runtime_dir_mode(euid, socket_user_uid);
+        ensure_owned_dir(&dir, euid, mode)?;
         return Ok(dir);
     }
 
-    let euid = rustix::process::geteuid().as_raw();
     if euid == 0 {
         let root_dir = PathBuf::from(DEFAULT_ROOT_RUNTIME_DIR);
-        if ensure_dir_mode(&root_dir, 0o755).is_ok() {
+        if ensure_owned_dir(&root_dir, 0, 0o755).is_ok() {
             return Ok(root_dir);
         }
     }
@@ -179,13 +196,6 @@ pub(crate) fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<PathBuf, 
     let tmp_dir = PathBuf::from(format!("/tmp/offrig-run-{euid}"));
     ensure_owned_dir(&tmp_dir, euid, 0o700)?;
     Ok(tmp_dir)
-}
-
-fn ensure_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
-    fs::create_dir_all(path)
-        .map_err(|err| format!("failed creating runtime dir `{}`: {err}", path.display()))?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    Ok(())
 }
 
 fn ensure_owned_dir(path: &Path, expected_uid: u32, mode: u32) -> Result<(), String> {
@@ -203,7 +213,8 @@ fn ensure_owned_dir(path: &Path, expected_uid: u32, mode: u32) -> Result<(), Str
                 meta.uid()
             ));
         }
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| format!("failed chmod on runtime dir `{}`: {err}", path.display()))?;
         return Ok(());
     }
     fs::create_dir_all(path)
@@ -597,4 +608,57 @@ pub(crate) fn create_started_marker(runtime_dir: &Path) -> Result<((i64, i64), u
         .saturating_mul(1_000_000_000)
         .saturating_add(u64::try_from(ctime_nsec.max(0)).unwrap_or(0));
     Ok(((ctime_sec, ctime_nsec), ns))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn explicit_runtime_dir_mode_allows_traversal_only_for_root_with_nonroot_socket_user() {
+        assert_eq!(explicit_runtime_dir_mode(0, Some(1000)), 0o755);
+        assert_eq!(explicit_runtime_dir_mode(0, Some(0)), 0o700);
+        assert_eq!(explicit_runtime_dir_mode(0, None), 0o700);
+        assert_eq!(explicit_runtime_dir_mode(1000, Some(1000)), 0o700);
+        assert_eq!(explicit_runtime_dir_mode(1000, Some(2000)), 0o700);
+    }
+
+    #[test]
+    fn ensure_owned_dir_enforces_mode_ownership_and_non_symlink() {
+        static NONCE: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "offrig-rtdir-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let euid = rustix::process::geteuid().as_raw();
+        let target = root.join("run");
+
+        // Creating with 0700 then re-running with 0755 upgrades permissions (repairs root lockout).
+        ensure_owned_dir(&target, euid, 0o700).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        ensure_owned_dir(&target, euid, 0o755).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Wrong expected UID fails ownership check.
+        let wrong_uid = euid.wrapping_add(1);
+        assert!(ensure_owned_dir(&target, wrong_uid, 0o755).is_err());
+
+        // Symlink fails non-symlink check.
+        let link = root.join("link");
+        symlink(&target, &link).unwrap();
+        assert!(ensure_owned_dir(&link, euid, 0o755).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

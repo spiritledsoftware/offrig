@@ -391,7 +391,29 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
         Err(code) => return code,
     };
 
-    let runtime_dir = match resolve_runtime_dir(config.runtime_dir.clone()) {
+    let effective_socket_user = config.socket_user.as_deref().or(match &config.mode {
+        SupervisorMode::Dind { socket_user, .. }
+        | SupervisorMode::HostDocker { socket_user, .. } => socket_user.as_deref(),
+        SupervisorMode::Basic => None,
+    });
+    let mut resolved_socket_owner: Option<(u32, u32)> = None;
+    if let Some(spec) = effective_socket_user
+        && !spec.trim().is_empty()
+    {
+        match resolve_socket_owner(spec) {
+            Ok((uid, gid)) => {
+                resolved_socket_owner = Some((uid, gid));
+            }
+            Err(err) => {
+                eprintln!("offrigd supervisor: warning resolving `--socket-user`: {err}");
+            }
+        }
+    }
+
+    let runtime_dir = match resolve_runtime_dir(
+        config.runtime_dir.clone(),
+        resolved_socket_owner.map(|(uid, _)| uid),
+    ) {
         Ok(dir) => dir,
         Err(err) => {
             eprintln!("offrigd supervisor: {err}");
@@ -443,28 +465,14 @@ async fn run_supervisor_async(config: SupervisorConfig) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let effective_socket_user = config.socket_user.as_deref().or(match &config.mode {
-        SupervisorMode::Dind { socket_user, .. }
-        | SupervisorMode::HostDocker { socket_user, .. } => socket_user.as_deref(),
-        SupervisorMode::Basic => None,
-    });
     let mut allowed_peer_uid: Option<u32> = None;
-    if let Some(spec) = effective_socket_user
-        && !spec.trim().is_empty()
-    {
-        match resolve_socket_owner(spec) {
-            Ok((uid, gid)) => {
-                allowed_peer_uid = Some(uid);
-                let _ = chown(
-                    &sock_path,
-                    Some(Uid::from_raw(uid)),
-                    Some(Gid::from_raw(gid)),
-                );
-            }
-            Err(err) => {
-                eprintln!("offrigd supervisor: warning resolving `--socket-user`: {err}");
-            }
-        }
+    if let Some((uid, gid)) = resolved_socket_owner {
+        allowed_peer_uid = Some(uid);
+        let _ = chown(
+            &sock_path,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+        );
     }
 
     let minute_ms = std::env::var(ENV_SUPERVISOR_MINUTE_MS)
