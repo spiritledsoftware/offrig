@@ -89,8 +89,8 @@ const STREAM_GO_MARKER: &[u8] = b"OFFRIG_STREAM_GO";
 const STREAM_COLD_MARKER: &[u8] = b"OFFRIG_STREAM_COLD";
 const SPRITE_SUPERVISOR_SOCKET: &str = "/run/offrig/supervisor.sock";
 const SPRITE_WORKER_PATH: &str = "/usr/local/bin/offrigd";
-const SPRITE_WORKER_STAGING_PATH: &str = "/usr/local/bin/.offrigd.new";
-const SPRITE_UPLOAD_TMP_PATH: &str = "/tmp/offrigd.upload";
+const SPRITE_WORKER_STAGING_PREFIX: &str = "/usr/local/bin/.offrigd.new.";
+const SPRITE_UPLOAD_TMP_PREFIX: &str = "/tmp/offrigd.upload.";
 const SPRITE_ENV_SH_PATH: &str = "/usr/local/lib/offrig/env.sh";
 const SPRITE_ENV_SH_MARKER: &str = "# offrig-sprite-env-v2";
 const SPRITE_UID_GID: &str = "1001:1001";
@@ -1589,7 +1589,10 @@ impl SpritesProvider {
         fingerprint: &str,
         docker_mode: DockerMode,
     ) -> Result<(), ProviderError> {
-        self.upload_bytes_fs_write(sprite_name, SPRITE_UPLOAD_TMP_PATH, "0755", sidecar_bytes)
+        let nonce = next_hex_nonce(12);
+        let upload_tmp = format!("{SPRITE_UPLOAD_TMP_PREFIX}{nonce}");
+        let staging_prefix = format!("{SPRITE_WORKER_STAGING_PREFIX}{nonce}");
+        self.upload_bytes_fs_write(sprite_name, &upload_tmp, "0755", sidecar_bytes)
             .await?;
 
         let dind_flag = if docker_mode == DockerMode::Dind {
@@ -1603,23 +1606,60 @@ impl SpritesProvider {
             ""
         };
         let dind_timeout = self.limits.dind.as_secs();
-        // Atomic same-directory rename (`install` -> `mv -f`) and restart supervisor whenever
-        // the installed `offrigd` binary changed OR `probe-supervisor` is not ready.
+        // Serialize atomic binary installation + supervisor check/restart inside a single root
+        // `flock` critical section (with `mkdir` lockdir fallback), unique per-call temp paths,
+        // `EXIT` cleanup, and `9>&-` on `setsid ... supervisor` so the daemon never inherits fd 9.
         let preamble = sprite_base_bootstrap_preamble();
-        let setup_cmd = format!(
-            "{preamble}\
+        let inner_script = format!(
+            "UPLOAD_TMP=\"$1\"\n\
+             STAGING=\"$2.$$\"\n\
+             EXPECTED_FP=\"$3\"\n\
+             LOCK_FILE=\"/run/offrig/worker-provision.lock\"\n\
+             LOCK_DIR=\"/run/offrig/worker-provision.lockdir\"\n\
+             LOCKED_DIR=0\n\
+             cleanup() {{\n\
+               rm -f \"$UPLOAD_TMP\" \"$STAGING\" 2>/dev/null || true\n\
+               if [ \"$LOCKED_DIR\" = \"1\" ]; then\n\
+                 rmdir \"$LOCK_DIR\" 2>/dev/null || true\n\
+               fi\n\
+             }}\n\
+             trap cleanup EXIT\n\
+             if command -v flock >/dev/null 2>&1; then\n\
+               exec 9>\"$LOCK_FILE\"\n\
+               flock -x 9\n\
+             else\n\
+               i=0\n\
+               while ! mkdir \"$LOCK_DIR\" 2>/dev/null; do\n\
+                 i=$((i + 1))\n\
+                 if [ \"$i\" -ge 300 ]; then\n\
+                   echo \"timed out waiting for $LOCK_DIR\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 sleep 0.1\n\
+               done\n\
+               LOCKED_DIR=1\n\
+             fi\n\
              UPGRADED=0\n\
-             if [ ! -x {SPRITE_WORKER_PATH} ] || [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null)\" != {} ]; then\n\
-               sudo install -m 0755 {SPRITE_UPLOAD_TMP_PATH} {SPRITE_WORKER_STAGING_PATH}\n\
-               sudo mv -f {SPRITE_WORKER_STAGING_PATH} {SPRITE_WORKER_PATH}\n\
+             if [ ! -x {SPRITE_WORKER_PATH} ] || [ \"$({SPRITE_WORKER_PATH} --fingerprint 2>/dev/null || true)\" != \"$EXPECTED_FP\" ]; then\n\
+               install -m 0755 \"$UPLOAD_TMP\" \"$STAGING\"\n\
+               mv -f \"$STAGING\" {SPRITE_WORKER_PATH}\n\
                UPGRADED=1\n\
              fi\n\
-             rm -f {SPRITE_UPLOAD_TMP_PATH}\n\
+             rm -f \"$UPLOAD_TMP\"\n\
              if [ \"$UPGRADED\" = \"1\" ] || ! {SPRITE_WORKER_PATH} probe-supervisor --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --match-self >/dev/null 2>&1; then\n\
-               sudo {SPRITE_WORKER_PATH} stop-supervisor --socket {SPRITE_SUPERVISOR_SOCKET} --if-stale --timeout-secs 10 || true\n\
-               sudo setsid {SPRITE_WORKER_PATH} supervisor --background{dind_flag} --socket-user {SPRITE_UID_GID} </dev/null >/tmp/offrig-supervisor.log 2>&1 &\n\
+               {SPRITE_WORKER_PATH} stop-supervisor --socket {SPRITE_SUPERVISOR_SOCKET} --if-stale --timeout-secs 10 || true\n\
+               setsid {SPRITE_WORKER_PATH} supervisor --background{dind_flag} --socket-user {SPRITE_UID_GID} </dev/null >/tmp/offrig-supervisor.log 2>&1 9>&- &\n\
                {SPRITE_WORKER_PATH} wait-ready --socket {SPRITE_SUPERVISOR_SOCKET}{require_dind} --match-self --timeout-secs {dind_timeout}\n\
-             fi",
+             fi"
+        );
+        let upload_tmp_q = shell_quote(&upload_tmp);
+        let setup_cmd = format!(
+            "{preamble}\
+             UPLOAD_TMP={upload_tmp_q}\n\
+             trap 'rm -f \"$UPLOAD_TMP\" 2>/dev/null || true' EXIT\n\
+             sudo sh -eu -c {} _ \"$UPLOAD_TMP\" {} {}",
+            shell_quote(&inner_script),
+            shell_quote(&staging_prefix),
             shell_quote(fingerprint),
         );
         let (code, _out, err) = self
@@ -1982,6 +2022,11 @@ impl Provider for SpritesProvider {
             ProviderError::Other(format!("failed serializing Saved Snapshot metadata: {err}"))
         })?;
 
+        // Attach presence-only `offrig:has_saved=1` BEFORE `POST /checkpoint` so a label
+        // write failure never orphans an invisible billable checkpoint (`ADR-0020`).
+        self.upsert_sprite_label(&sandbox_id.0, LBL_SPRITES_HAS_SAVED, "1")
+            .await?;
+
         let path = format!("/v1/sprites/{}/checkpoint", percent_encode(&sandbox_id.0));
         let events = self
             .stream_ndjson_action(
@@ -2020,11 +2065,6 @@ impl Provider for SpritesProvider {
                 sandbox_id.0
             ))
         })?;
-
-        // Attach presence-only `offrig:has_saved=1` via read-modify-write PUT so `list_snapshots`
-        // finds this Sprite without waking unrelated sleeping Sprites.
-        self.upsert_sprite_label(&sandbox_id.0, LBL_SPRITES_HAS_SAVED, "1")
-            .await?;
 
         // Best-effort cleanup of superseded checkpoint(s) on same-Sandbox `--force` overwrite.
         let new_id = SpriteCheckpointRef::new(&sandbox_id.0, &cp_id).to_snapshot_id();

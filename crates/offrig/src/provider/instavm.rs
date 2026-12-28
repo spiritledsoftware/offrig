@@ -2914,32 +2914,47 @@ impl Provider for InstaVmProvider {
         }
         self.remember_hint(&logical_id, &created);
 
-        let st = created.status.to_ascii_lowercase();
-        let ready = if matches!(st.as_str(), "active" | "running") || st.is_empty() {
-            if st.is_empty() {
-                created.status = "active".to_string();
-            }
-            created
-        } else {
-            self.wait_vm_status(
-                &created.vm_id,
-                &logical_id,
-                &["active", "running"],
-                TimeoutBudget {
-                    duration: self.timeouts.sandbox,
-                    limit_name: "instavm_sandbox_timeout",
-                    env_var: ENV_INSTAVM_SANDBOX_TIMEOUT_SECS,
-                },
-                "create_sandbox",
-            )
-            .await?
-        };
+        let sandbox_id = SandboxId(logical_id.clone());
+        let post_create = async {
+            let st = created.status.to_ascii_lowercase();
+            let ready = if matches!(st.as_str(), "active" | "running") || st.is_empty() {
+                if st.is_empty() {
+                    created.status = "active".to_string();
+                }
+                created
+            } else {
+                self.wait_vm_status(
+                    &created.vm_id,
+                    &logical_id,
+                    &["active", "running"],
+                    TimeoutBudget {
+                        duration: self.timeouts.sandbox,
+                        limit_name: "instavm_sandbox_timeout",
+                        env_var: ENV_INSTAVM_SANDBOX_TIMEOUT_SECS,
+                    },
+                    "create_sandbox",
+                )
+                .await?
+            };
 
-        self.vm_dto_to_sandbox_info(&ready).ok_or_else(|| {
-            ProviderError::Other(format!(
-                "newly created InstaVM Sandbox `{logical_id}` missing expected offrig metadata"
-            ))
-        })
+            self.vm_dto_to_sandbox_info(&ready).ok_or_else(|| {
+                ProviderError::Other(format!(
+                    "newly created InstaVM Sandbox `{logical_id}` missing expected offrig metadata"
+                ))
+            })
+        }
+        .await;
+        match post_create {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                let _ = tokio::time::timeout(
+                    self.timeouts.http.min(Duration::from_secs(30)),
+                    self.delete_sandbox(&sandbox_id),
+                )
+                .await;
+                Err(err)
+            }
+        }
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
@@ -3561,21 +3576,25 @@ fn resolve_worker_bin_snippet() -> String {
 }
 
 fn build_instavm_upload_worker_cmd(nonce: u64) -> String {
+    let inner = format!(
+        "TMP=\"$1\"; \
+         trap 'rm -f \"$TMP\" 2>/dev/null || true' EXIT; \
+         mkdir -p /usr/local/lib/offrig /run/offrig; \
+         install_bin() {{ \
+           cat > \"$TMP\" && chown 0:0 \"$TMP\" && chmod 0755 \"$TMP\" && mv -f \"$TMP\" {WORKER_REMOTE_PATH}; \
+         }}; \
+         if command -v flock >/dev/null 2>&1; then \
+           exec 9>/run/offrig/worker-upload.lock; flock -x 9; install_bin; \
+         else \
+           install_bin; \
+         fi"
+    );
+    let inner_q = shell_single_quote(&inner);
     let body = format!(
         "if [ \"$(id -u)\" -eq 0 ] || sudo -n true 2>/dev/null; then \
            SUDO=\"\"; [ \"$(id -u)\" -eq 0 ] || SUDO=\"sudo -n\"; \
-           $SUDO mkdir -p /usr/local/lib/offrig /run/offrig; \
            TMP=\"/usr/local/lib/offrig/.offrigd.tmp.{nonce}.$$\"; \
-           install_bin() {{ \
-             if ! $SUDO sh -eu -c \"cat > \\\"$TMP\\\" && chown 0:0 \\\"$TMP\\\" && chmod 0755 \\\"$TMP\\\" && mv -f \\\"$TMP\\\" {WORKER_REMOTE_PATH}\"; then \
-               $SUDO rm -f \"$TMP\" 2>/dev/null || true; exit 1; \
-             fi; \
-           }}; \
-           if command -v flock >/dev/null 2>&1; then \
-             exec 9>/run/offrig/worker-upload.lock; flock -x 9; install_bin; \
-           else \
-             install_bin; \
-           fi; \
+           $SUDO sh -eu -c {inner_q} _ \"$TMP\"; \
            {WORKER_REMOTE_PATH} --fingerprint; \
          else \
            DEST_DIR=\"$HOME/.local/lib/offrig\"; \
@@ -4498,5 +4517,90 @@ mod tests {
             );
         }
         assert!(crate::config::validate_instavm_ssh_host("-oProxyCommand=id").is_err());
+    }
+
+    #[test]
+    fn upload_worker_cmd_runs_flock_inside_sudo_and_streams_stdin() {
+        let cmd = build_instavm_upload_worker_cmd(42);
+        // Must pass real POSIX `sh -n` syntax validation.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", &cmd])
+            .status()
+            .expect("spawn /bin/sh -n");
+        assert!(
+            status.success(),
+            "upload worker command failed sh -n: {cmd}"
+        );
+        // Must run mkdir, flock on /run/offrig/worker-upload.lock, and install inside `$SUDO sh -eu -c`.
+        assert!(cmd.contains("$SUDO sh -eu -c "));
+        assert!(cmd.contains("exec 9>/run/offrig/worker-upload.lock; flock -x 9; install_bin;"));
+        assert!(cmd.contains("trap "));
+        assert!(cmd.contains("mkdir -p /usr/local/lib/offrig /run/offrig;"));
+        // Verify non-root sudo image flow: stdin streams cleanly through `$SUDO sh -eu -c` into `cat`.
+        let tmp = std::env::temp_dir().join(format!(
+            "offrig-instavm-upload-test-{}-{}",
+            std::process::id(),
+            42
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_bin = tmp.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let out_file = tmp.join("installed.bin");
+        let lock_log = tmp.join("sudo.log");
+        // Fake `sudo` records that it was invoked with `sh -eu -c ...`, checks flock line is inside
+        // the sudo payload, and streams stdin into `out_file`.
+        let fake_sudo = fake_bin.join("sudo");
+        std::fs::write(
+            &fake_sudo,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 if [ \"${{1:-}}\" = \"-n\" ] && [ \"${{2:-}}\" = \"true\" ]; then exit 0; fi\n\
+                 printf '%s\\n' \"$*\" > \"{}\"\n\
+                 cat > \"{}\"\n",
+                lock_log.display(),
+                out_file.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Replace final fingerprint call with `true` so we can execute the outer script cleanly.
+        let patched_cmd = cmd.replace(&format!("{WORKER_REMOTE_PATH} --fingerprint"), "true");
+        let path_env = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &patched_cmd])
+            .env("PATH", path_env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"ELF_PAYLOAD_BYTES").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "script failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let sudo_args = std::fs::read_to_string(&lock_log).unwrap();
+        assert!(
+            sudo_args.contains("exec 9>/run/offrig/worker-upload.lock"),
+            "flock must run inside sudo payload: {sudo_args}"
+        );
+        assert_eq!(std::fs::read(&out_file).unwrap(), b"ELF_PAYLOAD_BYTES");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

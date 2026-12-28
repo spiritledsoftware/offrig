@@ -276,6 +276,9 @@ struct MockDaytonaState {
     duplicate_list_id_on_next_page: Option<String>,
     next_create_visibility_delay: usize,
     next_create_list_state: Option<String>,
+    next_create_state: Option<String>,
+    deleted_snapshot_ids: Vec<String>,
+    deleted_sandbox_ids: Vec<String>,
 }
 
 impl MockDaytonaState {
@@ -328,6 +331,9 @@ impl MockDaytonaState {
             duplicate_list_id_on_next_page: None,
             next_create_visibility_delay: 0,
             next_create_list_state: None,
+            next_create_state: None,
+            deleted_snapshot_ids: Vec::new(),
+            deleted_sandbox_ids: Vec::new(),
         }
     }
 
@@ -640,6 +646,7 @@ fn handle_mock_request(
         }
         ("DELETE", p) if p.starts_with("/snapshots/") => {
             let key = pct_decode(&p["/snapshots/".len()..]);
+            guard.deleted_snapshot_ids.push(key.clone());
             if let Some(s) = guard
                 .snapshots
                 .iter_mut()
@@ -735,10 +742,15 @@ fn handle_mock_request(
             let visibility_delay = guard.next_create_visibility_delay;
             guard.next_create_visibility_delay = 0;
             let list_state_override = guard.next_create_list_state.take();
+            let initial_state = guard
+                .next_create_state
+                .take()
+                .unwrap_or_else(|| "started".to_string());
+            let error_reason = (initial_state == "error").then(|| "mock create failed".to_string());
             let sb = MockSandbox {
                 id: id.clone(),
                 name: v["name"].as_str().unwrap_or(&id).to_string(),
-                state: "started".to_string(),
+                state: initial_state,
                 snapshot: snap_name,
                 target: v["target"].as_str().unwrap_or("us").to_string(),
                 cpu,
@@ -752,7 +764,7 @@ fn handle_mock_request(
                 list_visibility_polls_left: visibility_delay,
                 delete_polls_left: 0,
                 delete_terminal_state: None,
-                error_reason: None,
+                error_reason,
                 get_status_override: None,
             };
             let out = sandbox_to_json(&sb).to_string();
@@ -829,6 +841,7 @@ fn handle_mock_request(
         }
         ("DELETE", p) if p.starts_with("/sandbox/") => {
             let id = pct_decode(&p["/sandbox/".len()..]);
+            guard.deleted_sandbox_ids.push(id.clone());
             if let Some(sb) = guard.sandboxes.get_mut(&id) {
                 if sb.delete_polls_left > 0 || sb.delete_terminal_state.is_some() {
                     sb.state = "destroying".to_string();
@@ -2033,4 +2046,137 @@ async fn daytona_provider_conformance_suite() {
         &fixture,
     )
     .await;
+}
+
+#[tokio::test]
+async fn daytona_saved_snapshot_overwrite_failure_preserves_previous_and_create_rolls_back() {
+    let secret = "dtn_p1_26_28_secret";
+    let state = Arc::new(Mutex::new(MockDaytonaState::new(secret, "ssh-tok-p1")));
+    let (base_url, _srv) = start_mock_daytona_server(Arc::clone(&state)).await;
+    let provider = DaytonaProvider::new(DaytonaProviderConfig {
+        rig_name: "daytona-p1".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(secret.to_string()),
+        api_key_descriptor: "env:DAYTONA_API_KEY".to_string(),
+        target: Some("us".to_string()),
+        auto_stop_minutes: None,
+        auto_archive_days: None,
+        ssh_bin: None,
+        worker_bin: None,
+    })
+    .unwrap();
+
+    let base = provider
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    // P1-26: Post-create wait failure must roll back via DELETE /sandbox/{id}.
+    state.lock().unwrap().next_create_state = Some("error".to_string());
+    let create_req = CreateSandboxReq {
+        kind: SandboxKind::Sandbox,
+        snapshot: base.clone(),
+        worktree_hash: "1111111111111111111111111111111111111111111111111111111111111111"
+            .to_string(),
+        worktree_path: "/tmp/wt".to_string(),
+        repo_id: "my-repo".to_string(),
+        repo_slug: "my-repo".to_string(),
+        lock_hash: "2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+        resources: ResourceSpec::default(),
+        docker_mode: DockerMode::Off,
+        allow_host_docker: false,
+        quiet_warnings: true,
+        runtime_policy: None,
+    };
+    let err = provider.create_sandbox(&create_req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("error") || err.to_string().contains("failed"),
+        "unexpected create error: {err}"
+    );
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.deleted_sandbox_ids.len(),
+            1,
+            "failed post-create wait must roll back the created sandbox"
+        );
+        assert!(st.sandboxes.is_empty(), "rolled-back sandbox must be gone");
+    }
+
+    // Create a healthy sandbox for P1-28 Saved Snapshot overwrite tests.
+    let sb = provider.create_sandbox(&create_req).await.unwrap();
+    let saved_meta = offrig::provider::SnapshotMeta {
+        kind: offrig::provider::SnapshotKind::Saved,
+        arch: TargetArch::X86_64,
+        env_hash: base.env_hash.clone(),
+        lock_hash: Some(create_req.lock_hash.clone()),
+        repo: Some(create_req.repo_id.clone()),
+        name: Some("checkpoint-a".to_string()),
+        source_sandbox: None,
+    };
+
+    let first = provider
+        .capture_snapshot(&sb.id, &saved_meta)
+        .await
+        .unwrap();
+    assert!(first.tag.contains("-r7g"));
+
+    // Overwrite failure MUST NOT delete the previously active Saved Snapshot.
+    state.lock().unwrap().next_capture_error = Some("transient snapshot failure".to_string());
+    assert!(
+        provider
+            .capture_snapshot(&sb.id, &saved_meta)
+            .await
+            .is_err()
+    );
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.deleted_snapshot_ids.is_empty(),
+            "failed Saved Snapshot overwrite must not delete prior generation"
+        );
+    }
+    let listed_after_fail = provider
+        .list_snapshots(&offrig::provider::SnapshotFilter {
+            kind: Some(offrig::provider::SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed_after_fail.len(), 1);
+    assert_eq!(listed_after_fail[0].id, first.id);
+
+    // Subsequent successful overwrite captures a new generation first, then deletes the old ID.
+    let second = provider
+        .capture_snapshot(&sb.id, &saved_meta)
+        .await
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    assert_ne!(second.tag, first.tag);
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.deleted_snapshot_ids.contains(&first.id.0),
+            "superseded Saved Snapshot ID must be deleted after new generation becomes active"
+        );
+    }
+    let listed_after_ok = provider
+        .list_snapshots(&offrig::provider::SnapshotFilter {
+            kind: Some(offrig::provider::SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed_after_ok.len(), 1);
+    assert_eq!(listed_after_ok[0].id, second.id);
 }

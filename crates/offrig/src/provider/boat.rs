@@ -2615,13 +2615,28 @@ impl Provider for BoatProvider {
         })?;
         let sandbox_id = SandboxId(created_env.sandbox.id);
         self.record_sandbox_ttl(&sandbox_id.0, ttl_seconds);
-        let ready = self.wait_sandbox_ready_and_hydrated(&sandbox_id).await?;
-        self.sandbox_dto_to_info(&ready).ok_or_else(|| {
-            ProviderError::Other(format!(
-                "newly created Boat Sandbox `{}` missing expected offrig labels",
-                sandbox_id.0
-            ))
-        })
+        let post_create = async {
+            let ready = self.wait_sandbox_ready_and_hydrated(&sandbox_id).await?;
+            self.sandbox_dto_to_info(&ready).ok_or_else(|| {
+                ProviderError::Other(format!(
+                    "newly created Boat Sandbox `{}` missing expected offrig labels",
+                    sandbox_id.0
+                ))
+            })
+        }
+        .await;
+        match post_create {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                let _ = tokio::time::timeout(
+                    self.timeouts.http.min(Duration::from_secs(30)),
+                    self.delete_sandbox(&sandbox_id),
+                )
+                .await;
+                self.forget_sandbox_ttl(&sandbox_id.0);
+                Err(err)
+            }
+        }
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {

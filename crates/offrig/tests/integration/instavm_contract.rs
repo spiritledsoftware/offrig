@@ -311,6 +311,8 @@ struct MockInstaVmState {
     enforce_free_tier_2vcpu: bool,
     /// When true, `POST /v1/vms/{id}/suspend` transitions `suspending` -> `snapshot_volume_transition` -> `suspended`.
     use_snapshot_volume_transition: bool,
+    /// When true, `POST /v1/vms` returns empty `metadata: {}` on an `active` VM to exercise rollback.
+    strip_next_create_metadata: bool,
 }
 
 struct MockInstaVmServer {
@@ -677,6 +679,10 @@ fn dispatch_mock_request(
             copy_dir_recursive(&snap_fs, &vm_fs);
         }
 
+        if st.strip_next_create_metadata {
+            st.strip_next_create_metadata = false;
+            metadata.clear();
+        }
         let vm = MockVm {
             vm_id: vm_id.clone(),
             session_id: session_id.clone(),
@@ -1757,4 +1763,62 @@ async fn instavm_provider_conformance_suite() {
         &fixture,
     )
     .await;
+}
+
+#[tokio::test]
+async fn instavm_create_sandbox_rolls_back_on_post_create_metadata_failure() {
+    let harness = TestHarness::new("rollback").await;
+    let base = harness
+        .provider
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    harness
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .strip_next_create_metadata = true;
+    let err = harness
+        .provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            worktree_path: "/tmp/wt".to_string(),
+            repo_id: "my-repo".to_string(),
+            repo_slug: "my-repo".to_string(),
+            lock_hash: "2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("missing expected offrig metadata"),
+        "expected missing metadata error: {err}"
+    );
+    let st = harness.server.state.lock().unwrap();
+    assert!(
+        st.requests
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && p.starts_with("/v1/vms/")),
+        "failed post-create validation must roll back via DELETE /v1/vms/{{id}}"
+    );
 }
