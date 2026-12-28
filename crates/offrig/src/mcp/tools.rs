@@ -1218,8 +1218,8 @@ pub fn parse_tool_call(
         }
         "offrig_snap_prune" => {
             let args: SnapPruneToolArgs = de(name, args_val)?;
-            if args.older_than.as_deref().is_some_and(|s| s.len() < 2) {
-                return Err("`older_than` must be `<pos_int><m|h|d|w>`".to_string());
+            if let Some(ref older) = args.older_than {
+                crate::snapshot::parse_older_than(older).map_err(|err| err.to_string())?;
             }
             Ok(ParsedToolCall::SnapPrune(args))
         }
@@ -1231,5 +1231,34 @@ pub fn parse_tool_call(
             Ok(ParsedToolCall::SnapRm(args))
         }
         _ => Err(format!("unknown MCP tool `{name}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offrig_snap_prune_validates_older_than_safely() {
+        let limits = OutputByteLimits::from_lookup(|_| None).unwrap();
+        for bad in ["🔥", "999999999999999w"] {
+            let err = parse_tool_call(
+                "offrig_snap_prune",
+                json!({ "older_than": bad }),
+                false,
+                limits,
+            )
+            .expect_err(&format!("expected Err for older_than={bad}"));
+            assert!(!err.is_empty());
+        }
+        assert!(
+            parse_tool_call(
+                "offrig_snap_prune",
+                json!({ "older_than": "7d" }),
+                false,
+                limits
+            )
+            .is_ok()
+        );
     }
 }

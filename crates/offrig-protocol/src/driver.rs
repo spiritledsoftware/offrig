@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, ConnectionError, Mode};
 
-use crate::wire::{SUBSTREAM_ERROR_KIND, read_envelope};
+use crate::wire::{FrameBudget, SUBSTREAM_ERROR_KIND, decode_msgpack_bounded, read_envelope};
 use crate::{ErrorFrame, ProtocolError, ProtocolLimits};
 
 /// Extra yamux stream headroom above `ProtocolLimits::max_concurrent_streams` so
@@ -63,21 +63,30 @@ impl Drop for StreamPermit {
 pub struct Substream {
     inner: YamuxStream,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     _permit: StreamPermit,
 }
 
 impl Substream {
-    pub(crate) fn new(inner: YamuxStream, limits: ProtocolLimits, permit: StreamPermit) -> Self {
+    pub(crate) fn new(
+        inner: YamuxStream,
+        limits: ProtocolLimits,
+        budget: Arc<FrameBudget>,
+        permit: StreamPermit,
+    ) -> Self {
         Self {
             inner,
             limits,
+            budget,
             _permit: permit,
         }
     }
 
     /// Read a structured `ErrorFrame` returned by the **Worker** on a rejected substream.
     pub async fn read_error(&mut self) -> Result<ErrorFrame, ProtocolError> {
-        let Some((kind, payload)) = read_envelope(&mut self.inner, &self.limits).await? else {
+        let Some((kind, payload, _lease)) =
+            read_envelope(&mut self.inner, &self.limits, &self.budget).await?
+        else {
             return Err(ProtocolError::InvalidFrame(
                 "substream closed without error frame".to_string(),
             ));
@@ -87,7 +96,9 @@ impl Substream {
                 "expected substream error frame (0x{SUBSTREAM_ERROR_KIND:02x}), got 0x{kind:02x}"
             )));
         }
-        Ok(rmp_serde::from_slice(&payload)?)
+        let decoded = decode_msgpack_bounded(&payload, &self.limits)?;
+        drop(payload);
+        Ok(decoded)
     }
 }
 
@@ -136,6 +147,7 @@ pub(crate) struct YamuxHandle {
     active_streams: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
 }
 
 impl YamuxHandle {
@@ -147,6 +159,10 @@ impl YamuxHandle {
         &self.active_streams
     }
 
+    pub(crate) fn budget(&self) -> &Arc<FrameBudget> {
+        &self.budget
+    }
+
     pub(crate) async fn open_stream(&self) -> Result<Substream, ProtocolError> {
         let permit = StreamPermit::try_acquire(&self.active_streams, &self.limits)?;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -155,7 +171,12 @@ impl YamuxHandle {
             .await
             .map_err(|_| ProtocolError::SessionClosed)?;
         let stream = reply_rx.await.map_err(|_| ProtocolError::SessionClosed)??;
-        Ok(Substream::new(stream, self.limits.clone(), permit))
+        Ok(Substream::new(
+            stream,
+            self.limits.clone(),
+            Arc::clone(&self.budget),
+            permit,
+        ))
     }
 
     pub(crate) async fn close(&self) -> Result<(), ProtocolError> {
@@ -171,6 +192,7 @@ pub(crate) fn spawn_yamux_driver<T>(
     io: T,
     mode: Mode,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     inbound_tx: Option<mpsc::UnboundedSender<YamuxStream>>,
 ) -> (
     YamuxHandle,
@@ -320,6 +342,7 @@ where
             active_streams,
             closed,
             limits,
+            budget,
         },
         join,
     )

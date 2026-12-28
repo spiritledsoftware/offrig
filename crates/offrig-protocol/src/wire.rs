@@ -1,13 +1,26 @@
 use std::fmt;
+use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::limits::{
+    ENV_MAX_DECODED_COLLECTION_LEN, ENV_MAX_DECODED_FRAME_BYTES, ENV_MAX_INFLIGHT_FRAME_BYTES,
+};
 use crate::sync::{
     SyncPlanRequest, SyncPlanResponse, WritebackCommitRequest, WritebackCommitResponse,
     WritebackHashEntry, WritebackPlanRequest, WritebackPlanResponse,
 };
 use crate::{ErrorFrame, ProtocolError, ProtocolLimits};
+
+/// Maximum incremental read chunk size used when reading framed payloads so stalled
+/// peers cannot force large upfront allocations.
+const INCREMENTAL_READ_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Maximum nesting depth permitted in a decoded MessagePack payload.
+const MAX_MSGPACK_DEPTH: usize = 64;
 
 /// Wire protocol version negotiated during `ServerHello` / `ClientHello`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -416,6 +429,416 @@ pub(crate) const RUN_WORKER_OOM: u8 = 0x04;
 /// Universal structured error envelope kind for non-`0x01` substreams.
 pub(crate) const SUBSTREAM_ERROR_KIND: u8 = 0xFF;
 
+/// Connection-wide byte budget tracking total in-flight frame payload bytes across all
+/// substreams on a single `WorkerSession` or `WorkerServer` connection.
+pub(crate) struct FrameBudget {
+    in_flight: AtomicUsize,
+    max: usize,
+}
+
+impl FrameBudget {
+    pub(crate) fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            in_flight: AtomicUsize::new(0),
+            max,
+        })
+    }
+
+    pub(crate) fn max(&self) -> usize {
+        self.max
+    }
+}
+
+/// RAII reservation against a connection's [`FrameBudget`].
+///
+/// Automatically releases every reserved byte on drop (including cancellation, EOF, or
+/// decode failure).
+pub(crate) struct FrameBudgetLease {
+    budget: Arc<FrameBudget>,
+    reserved: usize,
+}
+
+impl FrameBudgetLease {
+    fn new(budget: Arc<FrameBudget>) -> Self {
+        Self {
+            budget,
+            reserved: 0,
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) -> Result<(), ProtocolError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let mut current = self.budget.in_flight.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(additional) else {
+                return Err(ProtocolError::LimitExceeded {
+                    limit: "max_inflight_frame_bytes",
+                    actual: usize::MAX,
+                    max: self.budget.max,
+                    env_var: ENV_MAX_INFLIGHT_FRAME_BYTES,
+                });
+            };
+            if next > self.budget.max {
+                return Err(ProtocolError::LimitExceeded {
+                    limit: "max_inflight_frame_bytes",
+                    actual: next,
+                    max: self.budget.max,
+                    env_var: ENV_MAX_INFLIGHT_FRAME_BYTES,
+                });
+            }
+            match self.budget.in_flight.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.reserved += additional;
+                    return Ok(());
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for FrameBudgetLease {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.budget
+                .in_flight
+                .fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
+
+async fn read_exact_incremental<R>(
+    reader: &mut R,
+    len: usize,
+    budget: &Arc<FrameBudget>,
+) -> Result<(FrameBudgetLease, Vec<u8>), ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    if len > budget.max() {
+        return Err(ProtocolError::LimitExceeded {
+            limit: "max_inflight_frame_bytes",
+            actual: len,
+            max: budget.max(),
+            env_var: ENV_MAX_INFLIGHT_FRAME_BYTES,
+        });
+    }
+    let mut lease = FrameBudgetLease::new(Arc::clone(budget));
+    if len == 0 {
+        return Ok((lease, Vec::new()));
+    }
+    // Wait for the first byte on the stack so stalled peers allocate 0 heap bytes
+    // while keeping the async Future state small (no large stack scratch array).
+    let mut first_byte = [0u8; 1];
+    reader.read_exact(&mut first_byte).await?;
+    lease.reserve(1)?;
+    let mut payload = Vec::with_capacity(len.min(INCREMENTAL_READ_CHUNK_BYTES));
+    payload.push(first_byte[0]);
+    let mut remaining = len - 1;
+    if remaining > 0 {
+        let mut scratch = vec![0u8; remaining.min(INCREMENTAL_READ_CHUNK_BYTES)];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading framed payload",
+                )
+                .into());
+            }
+            lease.reserve(n)?;
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
+    }
+    Ok((lease, payload))
+}
+
+/// Incrementally read exactly `len` bytes from a synchronous reader, enforcing
+/// `len <= max_bytes` before any allocation and never pre-allocating `len` upfront.
+pub fn read_exact_bounded_sync<R: Read>(
+    reader: &mut R,
+    len: usize,
+    max_bytes: usize,
+    limit_name: &'static str,
+    env_var: &'static str,
+) -> Result<Vec<u8>, ProtocolError> {
+    if len > max_bytes {
+        return Err(ProtocolError::LimitExceeded {
+            limit: limit_name,
+            actual: len,
+            max: max_bytes,
+            env_var,
+        });
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut first_byte = [0u8; 1];
+    reader.read_exact(&mut first_byte)?;
+    let mut out = Vec::with_capacity(len.min(INCREMENTAL_READ_CHUNK_BYTES));
+    out.push(first_byte[0]);
+    let mut remaining = len - 1;
+    if remaining > 0 {
+        let mut scratch = vec![0u8; remaining.min(INCREMENTAL_READ_CHUNK_BYTES)];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = match reader.read(&mut scratch[..to_read]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading bounded payload",
+                    )
+                    .into());
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+            out.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a MessagePack wire payload against collection-length, nesting-depth, and
+/// decoded-footprint limits before running `rmp_serde::from_slice`.
+pub fn decode_msgpack_bounded<T: DeserializeOwned>(
+    payload: &[u8],
+    limits: &ProtocolLimits,
+) -> Result<T, ProtocolError> {
+    validate_msgpack_limits(payload, limits)?;
+    Ok(rmp_serde::from_slice(payload)?)
+}
+
+fn validate_msgpack_limits(payload: &[u8], limits: &ProtocolLimits) -> Result<(), ProtocolError> {
+    let mut cursor = 0usize;
+    let mut estimated_decoded_bytes = 0usize;
+    // Stack holds remaining values to read in each open container; slot 0 is the root value.
+    // Leaving a container's slot on the stack until all its children finish ensures tail-nested
+    // containers (`[[[...[1]...]]]`) accurately count toward `MAX_MSGPACK_DEPTH`.
+    let mut stack: Vec<usize> = Vec::with_capacity(16);
+    stack.push(1);
+
+    let read_u8 = |cursor: &mut usize| -> Result<u8, ProtocolError> {
+        let byte = *payload.get(*cursor).ok_or_else(|| {
+            ProtocolError::InvalidFrame("truncated MessagePack frame".to_string())
+        })?;
+        *cursor += 1;
+        Ok(byte)
+    };
+    let read_u16 = |cursor: &mut usize| -> Result<usize, ProtocolError> {
+        let end = cursor
+            .checked_add(2)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| {
+                ProtocolError::InvalidFrame("truncated MessagePack length".to_string())
+            })?;
+        let val = u16::from_be_bytes([payload[*cursor], payload[*cursor + 1]]) as usize;
+        *cursor = end;
+        Ok(val)
+    };
+    let read_u32 = |cursor: &mut usize| -> Result<usize, ProtocolError> {
+        let end = cursor
+            .checked_add(4)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| {
+                ProtocolError::InvalidFrame("truncated MessagePack length".to_string())
+            })?;
+        let val = u32::from_be_bytes([
+            payload[*cursor],
+            payload[*cursor + 1],
+            payload[*cursor + 2],
+            payload[*cursor + 3],
+        ]) as usize;
+        *cursor = end;
+        Ok(val)
+    };
+    let skip_bytes = |cursor: &mut usize, n: usize, label: &str| -> Result<(), ProtocolError> {
+        let end = cursor
+            .checked_add(n)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| ProtocolError::InvalidFrame(format!("truncated MessagePack {label}")))?;
+        *cursor = end;
+        Ok(())
+    };
+
+    while let Some(rem) = stack.last_mut() {
+        if *rem == 0 {
+            stack.pop();
+            continue;
+        }
+        *rem -= 1;
+
+        let marker = read_u8(&mut cursor)?;
+        match marker {
+            // Positive fixint, negative fixint, nil, false, true
+            0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => {
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(1);
+            }
+            // Unused marker
+            0xc1 => {
+                return Err(ProtocolError::InvalidFrame(
+                    "invalid MessagePack marker 0xc1".to_string(),
+                ));
+            }
+            // uint8, int8
+            0xcc | 0xd0 => {
+                skip_bytes(&mut cursor, 1, "integer")?;
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(1);
+            }
+            // uint16, int16
+            0xcd | 0xd1 => {
+                skip_bytes(&mut cursor, 2, "integer")?;
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(2);
+            }
+            // float32, uint32, int32
+            0xca | 0xce | 0xd2 => {
+                skip_bytes(&mut cursor, 4, "scalar")?;
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(4);
+            }
+            // float64, uint64, int64
+            0xcb | 0xcf | 0xd3 => {
+                skip_bytes(&mut cursor, 8, "scalar")?;
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(8);
+            }
+            // fixstr, str8, str16, str32
+            0xa0..=0xbf | 0xd9..=0xdb => {
+                let len = match marker {
+                    0xa0..=0xbf => (marker & 0x1f) as usize,
+                    0xd9 => read_u8(&mut cursor)? as usize,
+                    0xda => read_u16(&mut cursor)?,
+                    0xdb => read_u32(&mut cursor)?,
+                    _ => unreachable!(),
+                };
+                skip_bytes(&mut cursor, len, "string")?;
+                estimated_decoded_bytes =
+                    estimated_decoded_bytes.saturating_add(24usize.saturating_add(len));
+            }
+            // bin8, bin16, bin32
+            0xc4..=0xc6 => {
+                let len = match marker {
+                    0xc4 => read_u8(&mut cursor)? as usize,
+                    0xc5 => read_u16(&mut cursor)?,
+                    0xc6 => read_u32(&mut cursor)?,
+                    _ => unreachable!(),
+                };
+                skip_bytes(&mut cursor, len, "binary")?;
+                estimated_decoded_bytes =
+                    estimated_decoded_bytes.saturating_add(24usize.saturating_add(len));
+            }
+            // ext8, ext16, ext32, fixext1..=16 (each carries 1-byte ext type + payload)
+            0xc7..=0xc9 | 0xd4..=0xd8 => {
+                let len = match marker {
+                    0xc7 => read_u8(&mut cursor)? as usize,
+                    0xc8 => read_u16(&mut cursor)?,
+                    0xc9 => read_u32(&mut cursor)?,
+                    0xd4 => 1,
+                    0xd5 => 2,
+                    0xd6 => 4,
+                    0xd7 => 8,
+                    0xd8 => 16,
+                    _ => unreachable!(),
+                };
+                let total = len.checked_add(1).ok_or_else(|| {
+                    ProtocolError::InvalidFrame("truncated MessagePack ext".to_string())
+                })?;
+                skip_bytes(&mut cursor, total, "ext")?;
+                estimated_decoded_bytes =
+                    estimated_decoded_bytes.saturating_add(24usize.saturating_add(len));
+            }
+            // fixarray, array16, array32
+            0x90..=0x9f | 0xdc | 0xdd => {
+                if stack.len() > MAX_MSGPACK_DEPTH {
+                    return Err(ProtocolError::InvalidFrame(format!(
+                        "max_msgpack_depth limit exceeded (> {MAX_MSGPACK_DEPTH}; fixed internal limit)"
+                    )));
+                }
+                let count = match marker {
+                    0x90..=0x9f => (marker & 0x0f) as usize,
+                    0xdc => read_u16(&mut cursor)?,
+                    0xdd => read_u32(&mut cursor)?,
+                    _ => unreachable!(),
+                };
+                if count > limits.max_decoded_collection_len {
+                    return Err(ProtocolError::LimitExceeded {
+                        limit: "max_decoded_collection_len",
+                        actual: count,
+                        max: limits.max_decoded_collection_len,
+                        env_var: ENV_MAX_DECODED_COLLECTION_LEN,
+                    });
+                }
+                if count > payload.len() - cursor {
+                    return Err(ProtocolError::InvalidFrame(
+                        "truncated MessagePack array".to_string(),
+                    ));
+                }
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(24);
+                if count > 0 {
+                    stack.push(count);
+                }
+            }
+            // fixmap, map16, map32
+            0x80..=0x8f | 0xde | 0xdf => {
+                if stack.len() > MAX_MSGPACK_DEPTH {
+                    return Err(ProtocolError::InvalidFrame(format!(
+                        "max_msgpack_depth limit exceeded (> {MAX_MSGPACK_DEPTH}; fixed internal limit)"
+                    )));
+                }
+                let count = match marker {
+                    0x80..=0x8f => (marker & 0x0f) as usize,
+                    0xde => read_u16(&mut cursor)?,
+                    0xdf => read_u32(&mut cursor)?,
+                    _ => unreachable!(),
+                };
+                if count > limits.max_decoded_collection_len {
+                    return Err(ProtocolError::LimitExceeded {
+                        limit: "max_decoded_collection_len",
+                        actual: count,
+                        max: limits.max_decoded_collection_len,
+                        env_var: ENV_MAX_DECODED_COLLECTION_LEN,
+                    });
+                }
+                let remaining = payload.len() - cursor;
+                let Some(slots) = count.checked_mul(2) else {
+                    return Err(ProtocolError::InvalidFrame(
+                        "truncated MessagePack map".to_string(),
+                    ));
+                };
+                if slots > remaining {
+                    return Err(ProtocolError::InvalidFrame(
+                        "truncated MessagePack map".to_string(),
+                    ));
+                }
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(48);
+                if slots > 0 {
+                    stack.push(slots);
+                }
+            }
+        }
+
+        if estimated_decoded_bytes > limits.max_decoded_frame_bytes {
+            return Err(ProtocolError::LimitExceeded {
+                limit: "max_decoded_frame_bytes",
+                actual: estimated_decoded_bytes,
+                max: limits.max_decoded_frame_bytes,
+                env_var: ENV_MAX_DECODED_FRAME_BYTES,
+            });
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) async fn write_msgpack_frame<W, T>(
     writer: &mut W,
     value: &T,
@@ -436,6 +859,7 @@ where
 pub(crate) async fn read_msgpack_frame<R, T>(
     reader: &mut R,
     limits: &ProtocolLimits,
+    budget: &Arc<FrameBudget>,
 ) -> Result<T, ProtocolError>
 where
     R: AsyncRead + Unpin,
@@ -445,9 +869,10 @@ where
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
     limits.check_frame_len(len)?;
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(rmp_serde::from_slice(&payload)?)
+    let (_lease, payload) = read_exact_incremental(reader, len, budget).await?;
+    let decoded = decode_msgpack_bounded(&payload, limits)?;
+    drop(payload);
+    Ok(decoded)
 }
 
 pub(crate) async fn write_envelope<W>(
@@ -474,7 +899,8 @@ where
 pub(crate) async fn read_envelope<R>(
     reader: &mut R,
     limits: &ProtocolLimits,
-) -> Result<Option<(u8, Vec<u8>)>, ProtocolError>
+    budget: &Arc<FrameBudget>,
+) -> Result<Option<(u8, Vec<u8>, FrameBudgetLease)>, ProtocolError>
 where
     R: AsyncRead + Unpin,
 {
@@ -488,11 +914,8 @@ where
     let kind = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     limits.check_frame_len(len)?;
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut payload).await?;
-    }
-    Ok(Some((kind, payload)))
+    let (lease, payload) = read_exact_incremental(reader, len, budget).await?;
+    Ok(Some((kind, payload, lease)))
 }
 
 pub(crate) async fn write_chunked_envelope<W>(

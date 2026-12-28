@@ -402,9 +402,29 @@ where
             },
         ));
     }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut payload).await?;
+    const IPC_READ_CHUNK_BYTES: usize = 16 * 1024;
+    if len == 0 {
+        return Ok(Some((kind, Vec::new())));
+    }
+    let mut first_byte = [0u8; 1];
+    reader.read_exact(&mut first_byte).await?;
+    let mut payload = Vec::with_capacity(len.min(IPC_READ_CHUNK_BYTES));
+    payload.push(first_byte[0]);
+    let mut remaining = len - 1;
+    if remaining > 0 {
+        let mut scratch = vec![0u8; remaining.min(IPC_READ_CHUNK_BYTES)];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                return Err(OffrigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading daemon IPC payload",
+                )));
+            }
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
     }
     Ok(Some((kind, payload)))
 }
@@ -427,6 +447,8 @@ where
             "expected daemon IPC control frame (0x01), got 0x{kind:02x}"
         )));
     }
-    rmp_serde::from_slice(&payload)
-        .map_err(|err| OffrigError::Sync(format!("malformed daemon IPC control frame: {err}")))
+    offrig_protocol::decode_msgpack_bounded(&payload, limits).map_err(|err| match err {
+        offrig_protocol::ProtocolError::LimitExceeded { .. } => OffrigError::Protocol(err),
+        other => OffrigError::Sync(format!("malformed daemon IPC control frame: {other}")),
+    })
 }

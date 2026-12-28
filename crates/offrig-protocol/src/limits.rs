@@ -4,11 +4,17 @@ pub const DEFAULT_MAX_PREAMBLE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 256;
 pub const DEFAULT_MAX_WRITEBACK_ENTRIES: usize = 50_000;
+pub const DEFAULT_MAX_INFLIGHT_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_DECODED_COLLECTION_LEN: usize = 250_000;
+pub const DEFAULT_MAX_DECODED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub const ENV_MAX_PREAMBLE_BYTES: &str = "OFFRIG_MAX_PREAMBLE_BYTES";
 pub const ENV_MAX_FRAME_BYTES: &str = "OFFRIG_MAX_FRAME_BYTES";
 pub const ENV_MAX_STREAMS: &str = "OFFRIG_MAX_STREAMS";
 pub const ENV_MAX_WRITEBACK_ENTRIES: &str = "OFFRIG_MAX_WRITEBACK_ENTRIES";
+pub const ENV_MAX_INFLIGHT_FRAME_BYTES: &str = "OFFRIG_MAX_INFLIGHT_FRAME_BYTES";
+pub const ENV_MAX_DECODED_COLLECTION_LEN: &str = "OFFRIG_MAX_DECODED_COLLECTION_LEN";
+pub const ENV_MAX_DECODED_FRAME_BYTES: &str = "OFFRIG_MAX_DECODED_FRAME_BYTES";
 
 /// Configurable wire-protocol safety limits enforced by `WorkerSession` and `WorkerServer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +27,12 @@ pub struct ProtocolLimits {
     pub max_concurrent_streams: usize,
     /// Maximum Pass B newly-created entries returned by `WritebackPlan`.
     pub max_writeback_entries: usize,
+    /// Maximum combined in-flight frame payload bytes across all substreams on one connection.
+    pub max_inflight_frame_bytes: usize,
+    /// Maximum element or entry count for any single decoded MessagePack array or map.
+    pub max_decoded_collection_len: usize,
+    /// Maximum estimated decoded byte footprint for a single MessagePack frame.
+    pub max_decoded_frame_bytes: usize,
 }
 
 impl Default for ProtocolLimits {
@@ -30,6 +42,9 @@ impl Default for ProtocolLimits {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
             max_writeback_entries: DEFAULT_MAX_WRITEBACK_ENTRIES,
+            max_inflight_frame_bytes: DEFAULT_MAX_INFLIGHT_FRAME_BYTES,
+            max_decoded_collection_len: DEFAULT_MAX_DECODED_COLLECTION_LEN,
+            max_decoded_frame_bytes: DEFAULT_MAX_DECODED_FRAME_BYTES,
         }
     }
 }
@@ -57,6 +72,22 @@ impl ProtocolLimits {
         }
         if let Some(v) = parse_env_usize(ENV_MAX_WRITEBACK_ENTRIES, &mut lookup)? {
             limits.max_writeback_entries = v;
+        }
+        if let Some(v) = parse_env_usize(ENV_MAX_INFLIGHT_FRAME_BYTES, &mut lookup)? {
+            limits.max_inflight_frame_bytes = v;
+        } else {
+            limits.max_inflight_frame_bytes =
+                limits.max_inflight_frame_bytes.max(limits.max_frame_bytes);
+        }
+        if let Some(v) = parse_env_usize(ENV_MAX_DECODED_COLLECTION_LEN, &mut lookup)? {
+            limits.max_decoded_collection_len = v;
+        }
+        if let Some(v) = parse_env_usize(ENV_MAX_DECODED_FRAME_BYTES, &mut lookup)? {
+            limits.max_decoded_frame_bytes = v;
+        } else {
+            limits.max_decoded_frame_bytes = limits
+                .max_decoded_frame_bytes
+                .max(limits.max_frame_bytes.saturating_mul(4));
         }
         Ok(limits)
     }
