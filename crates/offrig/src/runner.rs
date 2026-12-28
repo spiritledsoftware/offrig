@@ -4031,15 +4031,17 @@ pub async fn forward_with_provider(
     cfg: &ResolvedConfig,
     layout: &WorktreeLayout,
     rig: &str,
+    cli_rig: Option<&str>,
     cli_ports: &[String],
     cli_reverse_ports: &[String],
     no_ports: bool,
     json: bool,
 ) -> Result<bool, OffrigError> {
-    let req = build_daemon_forward_request(
+    let req = build_daemon_forward_request_with_cli(
         cfg,
         layout,
         rig,
+        cli_rig,
         cli_ports,
         cli_reverse_ports,
         no_ports,

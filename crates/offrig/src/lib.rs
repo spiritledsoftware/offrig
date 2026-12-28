@@ -1004,6 +1004,7 @@ async fn handle_sandbox_forward(
                     &cfg,
                     &layout,
                     &effective_rig,
+                    rig.as_deref(),
                     &port,
                     &reverse_port,
                     no_ports,

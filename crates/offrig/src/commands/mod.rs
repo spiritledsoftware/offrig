@@ -2086,13 +2086,15 @@ pub async fn run_sandbox_with_progress(
             rig,
             ..
         } => {
-            let rig = cfg.effective_rig(rig.as_deref());
-            let _rig_cfg = cfg.resolve_active_rig(&rig)?;
+            let cli_rig = rig.as_deref();
+            let effective_rig = cfg.effective_rig(cli_rig);
+            let _rig_cfg = cfg.resolve_active_rig(&effective_rig)?;
             crate::runner::forward_with_provider(
                 provider,
                 cfg,
                 layout,
-                &rig,
+                &effective_rig,
+                cli_rig,
                 port,
                 reverse_port,
                 *no_ports,

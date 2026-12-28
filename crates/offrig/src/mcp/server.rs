@@ -1590,21 +1590,29 @@ async fn dispatch_management(
         ParsedToolCall::SandboxReset(args) => {
             let resolver = shared.config.secret_resolver();
             let daemon_cfg = shared.config.daemon_invalidation_config();
+            let server_default_rig = shared.config.default_rig.clone();
+            let tool_rig = args.rig.clone();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 telemetry,
                 |ctx| async move {
+                    ctx.cfg.validate_run_activation_with_cli(
+                        &ctx.rig,
+                        server_default_rig.as_deref(),
+                    )?;
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
                         None => DaemonInvalidation::Skip,
                     };
+                    let rig_override =
+                        effective_rig_arg(tool_rig.as_deref(), server_default_rig.as_deref());
                     execute_sandbox_reset_envelope_with_options(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
-                        Some(&ctx.rig),
+                        rig_override,
                         &resolver,
                         true,
                         invalidation,
@@ -1718,12 +1726,20 @@ async fn dispatch_management(
                 .map(|t| t.to_cli())
                 .unwrap_or(SnapBuildTarget::All);
             let resolver = shared.config.secret_resolver();
+            let server_default_rig = shared.config.default_rig.clone();
+            let tool_rig = args.rig.clone();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 telemetry,
                 |ctx| async move {
+                    ctx.cfg.validate_run_activation_with_cli(
+                        &ctx.rig,
+                        server_default_rig.as_deref(),
+                    )?;
+                    let rig_override =
+                        effective_rig_arg(tool_rig.as_deref(), server_default_rig.as_deref());
                     execute_snap_build_envelope_with_resolver(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
@@ -1731,7 +1747,7 @@ async fn dispatch_management(
                         target,
                         args.force,
                         args.no_cache,
-                        Some(&ctx.rig),
+                        rig_override,
                         &resolver,
                         true,
                         timing,
@@ -1771,22 +1787,30 @@ async fn dispatch_management(
 
         ParsedToolCall::SnapRollback(args) => {
             let daemon_cfg = shared.config.daemon_invalidation_config();
+            let server_default_rig = shared.config.default_rig.clone();
+            let tool_rig = args.rig.clone();
             run_worktree_tool(
                 &shared,
                 args.cwd.as_deref(),
                 args.rig.as_deref(),
                 telemetry,
                 |ctx| async move {
+                    ctx.cfg.validate_run_activation_with_cli(
+                        &ctx.rig,
+                        server_default_rig.as_deref(),
+                    )?;
                     let invalidation = match daemon_cfg.as_ref() {
                         Some(cfg) => DaemonInvalidation::Explicit(cfg),
                         None => DaemonInvalidation::Skip,
                     };
+                    let rig_override =
+                        effective_rig_arg(tool_rig.as_deref(), server_default_rig.as_deref());
                     execute_snap_rollback_envelope_with_invalidation(
                         ctx.provider.as_ref(),
                         &ctx.cfg,
                         &ctx.layout,
                         &args.name,
-                        Some(&ctx.rig),
+                        rig_override,
                         invalidation,
                         timing,
                         &mut sink,
