@@ -14,9 +14,11 @@ mod wire;
 pub use driver::Substream;
 pub use error::{ErrorCode, ErrorFrame, ProtocolError};
 pub use limits::{
-    DEFAULT_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PREAMBLE_BYTES,
-    DEFAULT_MAX_WRITEBACK_ENTRIES, ENV_MAX_FRAME_BYTES, ENV_MAX_PREAMBLE_BYTES, ENV_MAX_STREAMS,
-    ENV_MAX_WRITEBACK_ENTRIES, ProtocolLimits,
+    DEFAULT_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_DECODED_COLLECTION_LEN,
+    DEFAULT_MAX_DECODED_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_INFLIGHT_FRAME_BYTES,
+    DEFAULT_MAX_PREAMBLE_BYTES, DEFAULT_MAX_WRITEBACK_ENTRIES, ENV_MAX_DECODED_COLLECTION_LEN,
+    ENV_MAX_DECODED_FRAME_BYTES, ENV_MAX_FRAME_BYTES, ENV_MAX_INFLIGHT_FRAME_BYTES,
+    ENV_MAX_PREAMBLE_BYTES, ENV_MAX_STREAMS, ENV_MAX_WRITEBACK_ENTRIES, ProtocolLimits,
 };
 pub use remote_only::{GlobRuleSet, RemoteOnlyMatch, RemoteOnlyRules};
 pub use server::{
@@ -41,5 +43,5 @@ pub use wire::{
     HoldCapOutcome, MAGIC_BANNER, MAX_STDIO_CHUNK_BYTES, MemoryGuardConfig, OomEvent, OomTrigger,
     PROTOCOL_VERSION, PtySpec, RunComplete, RunSignalKind, RunStart, RuntimePolicy, SecretMatch,
     SecretScanRequest, SecretScanResponse, ServerHello, StreamTag, TcpForwardOpen, TcpReverseOpen,
-    TcpStreamAck,
+    TcpStreamAck, decode_msgpack_bounded, read_exact_bounded_sync,
 };

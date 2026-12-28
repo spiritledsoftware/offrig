@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use offrig_protocol::{
-    BlobFileHeader, ENV_MAX_WRITEBACK_ENTRIES, ErrorCode, ErrorFrame, GlobRuleSet, ProtocolLimits,
-    RemoteOnlyMatch, RemoteOnlyRules, SnapshotPrepSummary, SyncBlobAck, SyncBlobDirection,
-    SyncBlobReader, SyncBlobResponder, SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind,
-    SyncPlanRequest, SyncPlanResponse, SyncScope, WritebackChange, WritebackChangeKind,
-    WritebackCommitRequest, WritebackCommitResponse, WritebackHashEntry, WritebackPlanRequest,
-    WritebackPlanResponse, compute_manifest_digest, normalize_file_mode,
+    BlobFileHeader, ENV_MAX_FRAME_BYTES, ENV_MAX_WRITEBACK_ENTRIES, ErrorCode, ErrorFrame,
+    GlobRuleSet, ProtocolError, ProtocolLimits, RemoteOnlyMatch, RemoteOnlyRules,
+    SnapshotPrepSummary, SyncBlobAck, SyncBlobDirection, SyncBlobReader, SyncBlobResponder,
+    SyncBlobStart, SyncCompression, SyncEntry, SyncEntryKind, SyncPlanRequest, SyncPlanResponse,
+    SyncScope, WritebackChange, WritebackChangeKind, WritebackCommitRequest,
+    WritebackCommitResponse, WritebackHashEntry, WritebackPlanRequest, WritebackPlanResponse,
+    compute_manifest_digest, decode_msgpack_bounded, normalize_file_mode, read_exact_bounded_sync,
     validate_git_relative_path, validate_relative_path, validate_relative_symlink_target,
     validate_safe_relative_path, validate_safe_symlink_target,
 };
@@ -1320,29 +1321,28 @@ impl SyncManager {
             if header_len == 0 {
                 break;
             }
-            if header_len > limits.max_frame_bytes {
-                return Err(ErrorFrame::new(
-                    ErrorCode::LimitExceeded,
-                    format!(
-                        "max_frame_bytes limit exceeded ({header_len} > {}); raise it via {}",
-                        limits.max_frame_bytes,
-                        offrig_protocol::ENV_MAX_FRAME_BYTES
-                    ),
-                ));
-            }
-            let mut header_bytes = vec![0u8; header_len];
-            decoder.read_exact(&mut header_bytes).map_err(|err| {
-                ErrorFrame::new(
+            let header_bytes = read_exact_bounded_sync(
+                &mut decoder,
+                header_len,
+                limits.max_frame_bytes,
+                "max_frame_bytes",
+                ENV_MAX_FRAME_BYTES,
+            )
+            .map_err(|err| match err {
+                ProtocolError::LimitExceeded { .. } => err.to_error_frame(),
+                other => ErrorFrame::new(
                     ErrorCode::SyncFailed,
-                    format!("failed reading BlobFileHeader: {err}"),
-                )
+                    format!("failed reading BlobFileHeader: {other}"),
+                ),
             })?;
-            let header: BlobFileHeader = rmp_serde::from_slice(&header_bytes).map_err(|err| {
-                ErrorFrame::new(
-                    ErrorCode::InvalidRequest,
-                    format!("malformed BlobFileHeader: {err}"),
-                )
-            })?;
+            let header: BlobFileHeader =
+                decode_msgpack_bounded(&header_bytes, limits).map_err(|err| match err {
+                    ProtocolError::LimitExceeded { .. } => err.to_error_frame(),
+                    other => ErrorFrame::new(
+                        ErrorCode::InvalidRequest,
+                        format!("malformed BlobFileHeader: {other}"),
+                    ),
+                })?;
 
             validate_scoped_path(&header.path, staged.scope)
                 .map_err(|msg| ErrorFrame::new(ErrorCode::InvalidPath, msg))?;

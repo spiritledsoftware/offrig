@@ -1,10 +1,11 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::wire::{MAGIC_BANNER, read_msgpack_frame, write_msgpack_frame};
+use crate::wire::{FrameBudget, MAGIC_BANNER, read_msgpack_frame, write_msgpack_frame};
 use crate::{ClientHello, ProtocolError, ProtocolLimits, ServerHello};
 
 /// Wraps an underlying async stream with any leftover bytes already read past
@@ -70,13 +71,14 @@ pub(crate) async fn client_handshake<T>(
     mut io: T,
     client_hello: &ClientHello,
     limits: &ProtocolLimits,
+    budget: &Arc<FrameBudget>,
 ) -> Result<(PrefixedIo<T>, ServerHello), ProtocolError>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let leftover = scan_for_magic_banner(&mut io, limits).await?;
     let mut prefixed = PrefixedIo::new(leftover, io);
-    let server_hello: ServerHello = read_msgpack_frame(&mut prefixed, limits).await?;
+    let server_hello: ServerHello = read_msgpack_frame(&mut prefixed, limits, budget).await?;
     if server_hello.protocol_version != client_hello.protocol_version {
         let _ = prefixed.shutdown().await;
         return Err(ProtocolError::ProtocolMismatch {
@@ -94,13 +96,14 @@ pub(crate) async fn server_handshake<T>(
     mut io: T,
     server_hello: &ServerHello,
     limits: &ProtocolLimits,
+    budget: &Arc<FrameBudget>,
 ) -> Result<(PrefixedIo<T>, ClientHello), ProtocolError>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     io.write_all(&MAGIC_BANNER).await?;
     write_msgpack_frame(&mut io, server_hello, limits).await?;
-    let client_hello: ClientHello = read_msgpack_frame(&mut io, limits).await?;
+    let client_hello: ClientHello = read_msgpack_frame(&mut io, limits, budget).await?;
     if client_hello.protocol_version != server_hello.protocol_version {
         let _ = io.shutdown().await;
         return Err(ProtocolError::ProtocolMismatch {

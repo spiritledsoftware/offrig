@@ -1640,37 +1640,55 @@ pub fn resolve_snapshot_target(
     ))
 }
 
+const MAX_OLDER_THAN_DAYS: i64 = 365_000;
+const MAX_OLDER_THAN_SECS: i64 = MAX_OLDER_THAN_DAYS * 86_400;
+
 /// Parse `--older-than <pos_int><m|h|d|w>` into a `time::Duration`.
 pub fn parse_older_than(raw: &str) -> Result<time::Duration, OffrigError> {
     let trimmed = raw.trim();
-    if trimmed.len() < 2 {
+    let (num_str, unit_secs): (&str, i64) = if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600)
+    } else if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400)
+    } else if let Some(s) = trimmed.strip_suffix('w') {
+        (s, 604_800)
+    } else {
+        return Err(OffrigError::Cli(format!(
+            "invalid `--older-than` duration `{raw}` (expected `<positive_int><m|h|d|w>`, e.g. `7d`, `24h`)"
+        )));
+    };
+    if num_str.is_empty() {
         return Err(OffrigError::Cli(format!(
             "invalid `--older-than` duration `{raw}` (expected `<positive_int><m|h|d|w>`, e.g. `7d`, `24h`)"
         )));
     }
-    let (num_str, unit) = trimmed.split_at(trimmed.len() - 1);
-    let val: i64 = num_str.parse().map_err(|_| {
-        OffrigError::Cli(format!(
-            "invalid `--older-than` duration `{raw}` (expected `<positive_int><m|h|d|w>`)"
-        ))
+    let val: i64 = num_str.parse().map_err(|err: std::num::ParseIntError| {
+        if *err.kind() == std::num::IntErrorKind::PosOverflow {
+            OffrigError::Cli(format!(
+                "`--older-than` duration `{raw}` exceeds maximum supported duration ({MAX_OLDER_THAN_DAYS}d; fixed internal limit)"
+            ))
+        } else {
+            OffrigError::Cli(format!(
+                "invalid `--older-than` duration `{raw}` (expected `<positive_int><m|h|d|w>`)"
+            ))
+        }
     })?;
     if val <= 0 {
         return Err(OffrigError::Cli(format!(
             "`--older-than` duration `{raw}` must be greater than zero"
         )));
     }
-    let dur = match unit {
-        "m" => time::Duration::minutes(val),
-        "h" => time::Duration::hours(val),
-        "d" => time::Duration::days(val),
-        "w" => time::Duration::weeks(val),
-        _ => {
-            return Err(OffrigError::Cli(format!(
-                "invalid `--older-than` unit `{unit}` in `{raw}` (expected `m`, `h`, `d`, or `w`)"
-            )));
-        }
-    };
-    Ok(dur)
+    let total_secs = val
+        .checked_mul(unit_secs)
+        .filter(|&secs| secs <= MAX_OLDER_THAN_SECS)
+        .ok_or_else(|| {
+            OffrigError::Cli(format!(
+                "`--older-than` duration `{raw}` exceeds maximum supported duration ({MAX_OLDER_THAN_DAYS}d; fixed internal limit)"
+            ))
+        })?;
+    Ok(time::Duration::seconds(total_secs))
 }
 
 /// Result of planning a `offrig snap prune` operation.
@@ -1695,7 +1713,7 @@ pub fn plan_prune(
     current_env_hash: Option<&str>,
     now: OffsetDateTime,
 ) -> PrunePlan {
-    let cutoff = older_than.map(|d| now - d);
+    let cutoff: Option<Option<OffsetDateTime>> = older_than.map(|d| now.checked_sub(d));
 
     let active_refs: BTreeSet<&str> = sandboxes
         .iter()
@@ -1717,10 +1735,11 @@ pub fn plan_prune(
     };
 
     let passes_age_filter = |s: &SnapshotInfo| -> bool {
-        let Some(cut) = cutoff else {
-            return true;
-        };
-        parse_created_at(s.created_at.as_deref()).is_some_and(|ts| ts < cut)
+        match cutoff {
+            None => true,
+            Some(None) => false,
+            Some(Some(cut)) => parse_created_at(s.created_at.as_deref()).is_some_and(|ts| ts < cut),
+        }
     };
 
     let mut protected_ids: BTreeSet<String> = BTreeSet::new();
@@ -2341,5 +2360,50 @@ mod tests {
         let equal_plan = plan_prune(&equal_snaps, &[], 1, None, None, now);
         let equal_kept: Vec<&str> = equal_plan.kept.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(equal_kept, vec!["snap-z"]);
+    }
+
+    #[test]
+    fn parse_older_than_and_plan_prune_reject_utf8_and_overflow_without_panicking() {
+        for bad in [
+            "🔥",
+            "7é",
+            "999999999999999w",
+            "9999999999d",
+            "-5d",
+            "0h",
+            "",
+            "d",
+        ] {
+            let err = parse_older_than(bad).expect_err(&format!("expected Err for `{bad}`"));
+            assert!(
+                matches!(err, OffrigError::Cli(_)),
+                "expected Cli error for `{bad}`, got {err:?}"
+            );
+        }
+        let overflow_msg = parse_older_than("999999999999999w")
+            .unwrap_err()
+            .to_string();
+        assert!(overflow_msg.contains("365000d"), "msg={overflow_msg}");
+        assert_eq!(parse_older_than("7d").unwrap(), time::Duration::days(7));
+
+        let now = OffsetDateTime::parse("2026-06-02T00:00:00Z", &Rfc3339).unwrap();
+        let snap = SnapshotInfo {
+            id: SnapshotId("snap1".to_string()),
+            tag: "offrig/deps:repo-1".to_string(),
+            kind: SnapshotKind::Deps,
+            name: None,
+            env_hash: "env-1".to_string(),
+            parent_env_hash: None,
+            repo: Some("repo".to_string()),
+            lock_hash: Some("lock-1".to_string()),
+            arch: Some(TargetArch::X86_64),
+            created_at: Some("2026-06-01T00:00:00Z".to_string()),
+            size_bytes: Some(100),
+            source_sandbox: None,
+            labels: BTreeMap::new(),
+        };
+        let plan = plan_prune(&[snap], &[], 0, Some(time::Duration::MAX), None, now);
+        assert!(plan.to_delete.is_empty());
+        assert_eq!(plan.kept.len(), 1);
     }
 }

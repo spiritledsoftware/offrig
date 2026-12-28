@@ -11,9 +11,10 @@ use crate::driver::{StreamPermit, Substream, YamuxHandle, YamuxStream, spawn_yam
 use crate::handshake::client_handshake;
 use crate::server::TcpTunnelResponder;
 use crate::wire::{
-    ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_OOM, RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK,
-    SYNC_WORKER_PULL_DATA, TcpStreamAck, read_envelope, read_msgpack_frame, write_chunked_envelope,
+    ControlRequest, ControlResponse, FrameBudget, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF,
+    RUN_WORKER_COMPLETE, RUN_WORKER_OOM, RUN_WORKER_STDERR, RUN_WORKER_STDOUT,
+    SUBSTREAM_ERROR_KIND, SYNC_WORKER_ACK, SYNC_WORKER_PULL_DATA, TcpStreamAck,
+    decode_msgpack_bounded, read_envelope, read_msgpack_frame, write_chunked_envelope,
     write_envelope, write_msgpack_frame, write_substream_error,
 };
 use crate::{
@@ -130,6 +131,7 @@ impl RunIdAllocator {
 pub struct WorkerSession {
     server_hello: ServerHello,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     handle: YamuxHandle,
     run_ids: RunIdAllocator,
     driver: Option<tokio::task::JoinHandle<Result<(), ProtocolError>>>,
@@ -147,11 +149,20 @@ impl WorkerSession {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (prefixed, server_hello) = client_handshake(io, &client_hello, &limits).await?;
-        let (handle, driver) = spawn_yamux_driver(prefixed, Mode::Client, limits.clone(), None);
+        let budget = FrameBudget::new(limits.max_inflight_frame_bytes);
+        let (prefixed, server_hello) =
+            client_handshake(io, &client_hello, &limits, &budget).await?;
+        let (handle, driver) = spawn_yamux_driver(
+            prefixed,
+            Mode::Client,
+            limits.clone(),
+            Arc::clone(&budget),
+            None,
+        );
         Ok(Self {
             server_hello,
             limits,
+            budget,
             handle,
             run_ids: RunIdAllocator::new(),
             driver: Some(driver),
@@ -171,12 +182,20 @@ impl WorkerSession {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: ClientInboundHandler + ?Sized,
     {
-        let (prefixed, server_hello) = client_handshake(io, &client_hello, &limits).await?;
+        let budget = FrameBudget::new(limits.max_inflight_frame_bytes);
+        let (prefixed, server_hello) =
+            client_handshake(io, &client_hello, &limits, &budget).await?;
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
-        let (handle, driver) =
-            spawn_yamux_driver(prefixed, Mode::Client, limits.clone(), Some(inbound_tx));
+        let (handle, driver) = spawn_yamux_driver(
+            prefixed,
+            Mode::Client,
+            limits.clone(),
+            Arc::clone(&budget),
+            Some(inbound_tx),
+        );
         let active_streams = Arc::clone(handle.active_streams());
         let inbound_limits = limits.clone();
+        let inbound_budget = Arc::clone(&budget);
         let inbound_task = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             while let Some(stream) = inbound_rx.recv().await {
@@ -184,10 +203,11 @@ impl WorkerSession {
                 let permit = StreamPermit::try_acquire(&active_streams, &inbound_limits);
                 let handler = Arc::clone(&handler);
                 let limits = inbound_limits.clone();
+                let budget = Arc::clone(&inbound_budget);
                 tasks.spawn(async move {
                     match permit {
                         Ok(permit) => {
-                            dispatch_client_inbound(stream, handler, limits, permit).await
+                            dispatch_client_inbound(stream, handler, limits, budget, permit).await
                         }
                         Err(limit_err) => {
                             reject_client_over_limit(stream, limit_err, &limits).await
@@ -201,6 +221,7 @@ impl WorkerSession {
         Ok(Self {
             server_hello,
             limits,
+            budget,
             handle,
             run_ids: RunIdAllocator::new(),
             driver: Some(driver),
@@ -481,7 +502,8 @@ impl WorkerSession {
     pub async fn await_hold_cap(&self) -> Result<HoldCapOutcome, ProtocolError> {
         let mut stream = self.open_substream(StreamTag::Control).await?;
         write_msgpack_frame(&mut stream, &ControlRequest::AwaitHoldCap, &self.limits).await?;
-        let response: ControlResponse = read_msgpack_frame(&mut stream, &self.limits).await?;
+        let response: ControlResponse =
+            read_msgpack_frame(&mut stream, &self.limits, &self.budget).await?;
         let _ = stream.shutdown().await;
         match response {
             ControlResponse::HoldCap(outcome) => Ok(outcome),
@@ -498,7 +520,8 @@ impl WorkerSession {
         let mut stream = self.open_substream(StreamTag::TcpForward).await?;
         let open = TcpForwardOpen { remote_port };
         write_msgpack_frame(&mut stream, &open, &self.limits).await?;
-        match read_msgpack_frame::<_, TcpStreamAck>(&mut stream, &self.limits).await? {
+        match read_msgpack_frame::<_, TcpStreamAck>(&mut stream, &self.limits, &self.budget).await?
+        {
             TcpStreamAck::Ok => Ok(stream),
             TcpStreamAck::Error(err) => Err(err.into()),
         }
@@ -516,6 +539,7 @@ impl WorkerSession {
             reader,
             writer,
             limits: self.limits.clone(),
+            budget: Arc::clone(&self.budget),
         })
     }
 
@@ -531,6 +555,7 @@ impl WorkerSession {
         Ok(SyncBlobPullReader {
             stream,
             limits: self.limits.clone(),
+            budget: Arc::clone(&self.budget),
             finished: false,
         })
     }
@@ -538,7 +563,8 @@ impl WorkerSession {
     async fn control_rpc(&self, req: &ControlRequest) -> Result<ControlResponse, ProtocolError> {
         let mut stream = self.open_substream(StreamTag::Control).await?;
         write_msgpack_frame(&mut stream, req, &self.limits).await?;
-        let response: ControlResponse = read_msgpack_frame(&mut stream, &self.limits).await?;
+        let response: ControlResponse =
+            read_msgpack_frame(&mut stream, &self.limits, &self.budget).await?;
         let _ = stream.shutdown().await;
         Ok(response)
     }
@@ -563,6 +589,7 @@ impl WorkerSession {
             output: RunOutput {
                 reader: read_half,
                 limits: self.limits.clone(),
+                budget: Arc::clone(&self.budget),
                 finished: false,
             },
         })
@@ -612,6 +639,7 @@ async fn dispatch_client_inbound<H: ClientInboundHandler + ?Sized>(
     mut stream: YamuxStream,
     handler: Arc<H>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     permit: StreamPermit,
 ) {
     let mut tag_buf = [0u8; 1];
@@ -623,7 +651,9 @@ async fn dispatch_client_inbound<H: ClientInboundHandler + ?Sized>(
         Some(StreamTag::GitCredential) => {
             let _permit = permit;
             let resp =
-                match read_msgpack_frame::<_, GitCredentialRequest>(&mut stream, &limits).await {
+                match read_msgpack_frame::<_, GitCredentialRequest>(&mut stream, &limits, &budget)
+                    .await
+                {
                     Ok(req) => match req.validate() {
                         Ok(()) => {
                             let resp = handler.handle_git_credential(req).await;
@@ -646,7 +676,8 @@ async fn dispatch_client_inbound<H: ClientInboundHandler + ?Sized>(
             let _ = stream.shutdown().await;
         }
         Some(StreamTag::TcpReverse) => {
-            let req: TcpReverseOpen = match read_msgpack_frame(&mut stream, &limits).await {
+            let req: TcpReverseOpen = match read_msgpack_frame(&mut stream, &limits, &budget).await
+            {
                 Ok(req) => req,
                 Err(err) => {
                     let _ = write_msgpack_frame(
@@ -659,7 +690,7 @@ async fn dispatch_client_inbound<H: ClientInboundHandler + ?Sized>(
                     return;
                 }
             };
-            let responder = TcpTunnelResponder::new(stream, limits, permit);
+            let responder = TcpTunnelResponder::new(stream, limits, budget, permit);
             handler.handle_tcp_reverse(req, responder).await;
         }
         Some(other_tag) => {
@@ -778,6 +809,7 @@ impl RunStdin {
 pub struct RunOutput {
     reader: tokio::io::ReadHalf<Substream>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     finished: bool,
 }
 
@@ -786,24 +818,29 @@ impl RunOutput {
         if self.finished {
             return Ok(None);
         }
-        let Some((kind, payload)) = read_envelope(&mut self.reader, &self.limits).await? else {
+        let Some((kind, payload, _lease)) =
+            read_envelope(&mut self.reader, &self.limits, &self.budget).await?
+        else {
             return Ok(None);
         };
         match kind {
             RUN_WORKER_STDOUT => Ok(Some(RunEvent::Stdout(payload))),
             RUN_WORKER_STDERR => Ok(Some(RunEvent::Stderr(payload))),
             RUN_WORKER_OOM => {
-                let event: OomEvent = rmp_serde::from_slice(&payload)?;
+                let event: OomEvent = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
                 Ok(Some(RunEvent::OomEvent(event)))
             }
             RUN_WORKER_COMPLETE => {
                 self.finished = true;
-                let complete: RunComplete = rmp_serde::from_slice(&payload)?;
+                let complete: RunComplete = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
                 Ok(Some(RunEvent::Complete(complete)))
             }
             SUBSTREAM_ERROR_KIND => {
                 self.finished = true;
-                let err: ErrorFrame = rmp_serde::from_slice(&payload)?;
+                let err: ErrorFrame = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
                 Err(err.into())
             }
             other => Err(ProtocolError::InvalidFrame(format!(
@@ -819,6 +856,7 @@ pub struct SyncBlobWriter {
     reader: tokio::io::ReadHalf<Substream>,
     writer: tokio::io::WriteHalf<Substream>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
 }
 
 impl SyncBlobWriter {
@@ -833,15 +871,22 @@ impl SyncBlobWriter {
     pub async fn finish(mut self) -> Result<SyncBlobAck, ProtocolError> {
         self.writer.flush().await?;
         self.writer.shutdown().await?;
-        let Some((kind, payload)) = read_envelope(&mut self.reader, &self.limits).await? else {
+        let Some((kind, payload, _lease)) =
+            read_envelope(&mut self.reader, &self.limits, &self.budget).await?
+        else {
             return Err(ProtocolError::InvalidFrame(
                 "SyncBlob substream closed before SyncBlobAck was received".to_string(),
             ));
         };
         match kind {
-            SYNC_WORKER_ACK => Ok(rmp_serde::from_slice(&payload)?),
+            SYNC_WORKER_ACK => {
+                let ack = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
+                Ok(ack)
+            }
             SUBSTREAM_ERROR_KIND => {
-                let err: ErrorFrame = rmp_serde::from_slice(&payload)?;
+                let err: ErrorFrame = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
                 Err(err.into())
             }
             other => Err(ProtocolError::InvalidFrame(format!(
@@ -863,6 +908,7 @@ pub enum SyncBlobPullEvent {
 pub struct SyncBlobPullReader {
     stream: Substream,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     finished: bool,
 }
 
@@ -871,7 +917,9 @@ impl SyncBlobPullReader {
         if self.finished {
             return Ok(None);
         }
-        let Some((kind, payload)) = read_envelope(&mut self.stream, &self.limits).await? else {
+        let Some((kind, payload, _lease)) =
+            read_envelope(&mut self.stream, &self.limits, &self.budget).await?
+        else {
             return Err(ProtocolError::InvalidFrame(
                 "SyncBlob pull substream closed before SyncBlobAck was received".to_string(),
             ));
@@ -880,13 +928,14 @@ impl SyncBlobPullReader {
             SYNC_WORKER_PULL_DATA => Ok(Some(SyncBlobPullEvent::Data(payload))),
             SYNC_WORKER_ACK => {
                 self.finished = true;
-                Ok(Some(SyncBlobPullEvent::Ack(rmp_serde::from_slice(
-                    &payload,
-                )?)))
+                let ack = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
+                Ok(Some(SyncBlobPullEvent::Ack(ack)))
             }
             SUBSTREAM_ERROR_KIND => {
                 self.finished = true;
-                let err: ErrorFrame = rmp_serde::from_slice(&payload)?;
+                let err: ErrorFrame = decode_msgpack_bounded(&payload, &self.limits)?;
+                drop(payload);
                 Err(err.into())
             }
             other => Err(ProtocolError::InvalidFrame(format!(

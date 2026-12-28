@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use offrig_protocol::{
-    BlobFileHeader, GlobRuleSet, SyncBlobDirection, SyncBlobPullEvent, SyncBlobStart,
-    SyncCompression, SyncEntryKind, SyncScope, WorkerSession, WritebackChange, WritebackChangeKind,
-    WritebackCommitEntry, WritebackCommitRequest, WritebackPlanRequest, normalize_file_mode,
+    BlobFileHeader, ENV_MAX_FRAME_BYTES, GlobRuleSet, ProtocolLimits, SyncBlobDirection,
+    SyncBlobPullEvent, SyncBlobStart, SyncCompression, SyncEntryKind, SyncScope, WorkerSession,
+    WritebackChange, WritebackChangeKind, WritebackCommitEntry, WritebackCommitRequest,
+    WritebackPlanRequest, decode_msgpack_bounded, normalize_file_mode, read_exact_bounded_sync,
     validate_relative_path, validate_relative_symlink_target, validate_safe_relative_path,
     validate_safe_symlink_target,
 };
@@ -379,8 +380,9 @@ pub async fn run_writeback(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
         let stage_dir_owned = staging.path().to_path_buf();
         let expected_paths = pull_paths.clone();
+        let pull_limits = session.limits().clone();
         let decode_task = tokio::task::spawn_blocking(move || {
-            decode_and_stage_pull_stream(&stage_dir_owned, &expected_paths, rx)
+            decode_and_stage_pull_stream(&stage_dir_owned, &expected_paths, &pull_limits, rx)
         });
 
         let mut received_ack = false;
@@ -795,6 +797,7 @@ impl Read for PullChannelReader {
 fn decode_and_stage_pull_stream(
     stage_dir: &Path,
     expected_paths: &[String],
+    limits: &ProtocolLimits,
     rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 ) -> Result<HashMap<String, StagedFile>, String> {
     let reader = PullChannelReader {
@@ -819,11 +822,15 @@ fn decode_and_stage_pull_stream(
         if header_len == 0 {
             break;
         }
-        let mut header_bytes = vec![0u8; header_len];
-        decoder
-            .read_exact(&mut header_bytes)
-            .map_err(|err| format!("failed reading pull BlobFileHeader: {err}"))?;
-        let header: BlobFileHeader = rmp_serde::from_slice(&header_bytes)
+        let header_bytes = read_exact_bounded_sync(
+            &mut decoder,
+            header_len,
+            limits.max_frame_bytes,
+            "max_frame_bytes",
+            ENV_MAX_FRAME_BYTES,
+        )
+        .map_err(|err| format!("failed reading pull BlobFileHeader: {err}"))?;
+        let header: BlobFileHeader = decode_msgpack_bounded(&header_bytes, limits)
             .map_err(|err| format!("malformed pull BlobFileHeader: {err}"))?;
 
         let Some(expected_path) = expected_iter.next() else {
@@ -1914,5 +1921,27 @@ mod tests {
             drop(session);
             let _ = server.await;
         }
+    }
+
+    #[test]
+    fn pull_stream_rejects_oversized_blob_header_without_allocating() {
+        let wt = TempWorktree::new("pull-oversized-header");
+        let compressed = zstd::stream::encode_all(&u32::MAX.to_be_bytes()[..], 1)
+            .expect("compress oversized header length");
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.blocking_send(Ok(compressed)).expect("send compressed");
+        drop(tx);
+
+        let err = match decode_and_stage_pull_stream(
+            wt.path(),
+            &["a.txt".to_string()],
+            &ProtocolLimits::default(),
+            rx,
+        ) {
+            Ok(_) => panic!("oversized pull BlobFileHeader must fail immediately"),
+            Err(err) => err,
+        };
+        assert!(err.contains("max_frame_bytes"), "err={err}");
+        assert!(err.contains(ENV_MAX_FRAME_BYTES), "err={err}");
     }
 }

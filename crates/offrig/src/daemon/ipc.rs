@@ -402,9 +402,25 @@ where
             },
         ));
     }
-    let mut payload = vec![0u8; len];
+    let mut payload = Vec::new();
     if len > 0 {
-        reader.read_exact(&mut payload).await?;
+        let mut scratch = [0u8; 16 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                return Err(OffrigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading daemon IPC payload",
+                )));
+            }
+            if payload.is_empty() {
+                payload.reserve(len.min(scratch.len()));
+            }
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
     }
     Ok(Some((kind, payload)))
 }
@@ -427,6 +443,8 @@ where
             "expected daemon IPC control frame (0x01), got 0x{kind:02x}"
         )));
     }
-    rmp_serde::from_slice(&payload)
-        .map_err(|err| OffrigError::Sync(format!("malformed daemon IPC control frame: {err}")))
+    offrig_protocol::decode_msgpack_bounded(&payload, limits).map_err(|err| match err {
+        offrig_protocol::ProtocolError::LimitExceeded { .. } => OffrigError::Protocol(err),
+        other => OffrigError::Sync(format!("malformed daemon IPC control frame: {other}")),
+    })
 }

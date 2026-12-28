@@ -9,10 +9,10 @@ use yamux::Mode;
 use crate::driver::{StreamPermit, Substream, YamuxHandle, YamuxStream, spawn_yamux_driver};
 use crate::handshake::server_handshake;
 use crate::wire::{
-    ControlRequest, ControlResponse, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF, RUN_WORKER_COMPLETE,
-    RUN_WORKER_OOM, RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SYNC_WORKER_ACK, SYNC_WORKER_PULL_DATA,
-    TcpStreamAck, read_envelope, read_msgpack_frame, write_chunked_envelope, write_envelope,
-    write_msgpack_frame, write_substream_error,
+    ControlRequest, ControlResponse, FrameBudget, RUN_CLIENT_STDIN, RUN_CLIENT_STDIN_EOF,
+    RUN_WORKER_COMPLETE, RUN_WORKER_OOM, RUN_WORKER_STDERR, RUN_WORKER_STDOUT, SYNC_WORKER_ACK,
+    SYNC_WORKER_PULL_DATA, TcpStreamAck, read_envelope, read_msgpack_frame, write_chunked_envelope,
+    write_envelope, write_msgpack_frame, write_substream_error,
 };
 use crate::{
     ErrorCode, ErrorFrame, GitCredentialRequest, GitCredentialResponse, HoldCapOutcome, OomEvent,
@@ -51,7 +51,8 @@ impl WorkerOutbound {
             .write_all(&[StreamTag::GitCredential.as_byte()])
             .await?;
         write_msgpack_frame(&mut stream, &req, &self.limits).await?;
-        let resp: GitCredentialResponse = read_msgpack_frame(&mut stream, &self.limits).await?;
+        let resp: GitCredentialResponse =
+            read_msgpack_frame(&mut stream, &self.limits, self.handle.budget()).await?;
         resp.validate()?;
         let _ = stream.shutdown().await;
         Ok(resp)
@@ -70,7 +71,9 @@ impl WorkerOutbound {
             remote_port,
         };
         write_msgpack_frame(&mut stream, &open, &self.limits).await?;
-        match read_msgpack_frame::<_, TcpStreamAck>(&mut stream, &self.limits).await? {
+        match read_msgpack_frame::<_, TcpStreamAck>(&mut stream, &self.limits, self.handle.budget())
+            .await?
+        {
             TcpStreamAck::Ok => Ok(stream),
             TcpStreamAck::Error(err) => Err(err.into()),
         }
@@ -81,14 +84,21 @@ impl WorkerOutbound {
 pub struct TcpTunnelResponder {
     stream: YamuxStream,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     permit: StreamPermit,
 }
 
 impl TcpTunnelResponder {
-    pub(crate) fn new(stream: YamuxStream, limits: ProtocolLimits, permit: StreamPermit) -> Self {
+    pub(crate) fn new(
+        stream: YamuxStream,
+        limits: ProtocolLimits,
+        budget: Arc<FrameBudget>,
+        permit: StreamPermit,
+    ) -> Self {
         Self {
             stream,
             limits,
+            budget,
             permit,
         }
     }
@@ -96,7 +106,12 @@ impl TcpTunnelResponder {
     /// Accept the tunnel, sending `TcpStreamAck::Ok` and upgrading to a raw bidirectional [`Substream`].
     pub async fn accept(mut self) -> Result<Substream, ProtocolError> {
         write_msgpack_frame(&mut self.stream, &TcpStreamAck::Ok, &self.limits).await?;
-        Ok(Substream::new(self.stream, self.limits, self.permit))
+        Ok(Substream::new(
+            self.stream,
+            self.limits,
+            self.budget,
+            self.permit,
+        ))
     }
 
     /// Reject the tunnel with a structured `ErrorFrame` and close the substream.
@@ -376,6 +391,7 @@ impl SyncBlobResponder {
 pub struct RunStdinReader {
     reader: tokio::io::ReadHalf<YamuxStream>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     eof: bool,
 }
 
@@ -385,7 +401,9 @@ impl RunStdinReader {
         if self.eof {
             return Ok(None);
         }
-        let Some((kind, payload)) = read_envelope(&mut self.reader, &self.limits).await? else {
+        let Some((kind, payload, _lease)) =
+            read_envelope(&mut self.reader, &self.limits, &self.budget).await?
+        else {
             self.eof = true;
             return Ok(None);
         };
@@ -456,11 +474,17 @@ impl WorkerServer {
         H: WorkerHandler,
     {
         let hello = handler.server_hello();
-        let (prefixed, _client_hello) = server_handshake(io, &hello, &limits).await?;
+        let budget = FrameBudget::new(limits.max_inflight_frame_bytes);
+        let (prefixed, _client_hello) = server_handshake(io, &hello, &limits, &budget).await?;
 
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
-        let (handle, driver) =
-            spawn_yamux_driver(prefixed, Mode::Server, limits.clone(), Some(inbound_tx));
+        let (handle, driver) = spawn_yamux_driver(
+            prefixed,
+            Mode::Server,
+            limits.clone(),
+            Arc::clone(&budget),
+            Some(inbound_tx),
+        );
 
         handler.on_session_start(WorkerOutbound::new(handle.clone(), limits.clone()));
 
@@ -470,9 +494,10 @@ impl WorkerServer {
             let permit = StreamPermit::try_acquire(handle.active_streams(), &limits);
             let handler = Arc::clone(&handler);
             let limits = limits.clone();
+            let budget = Arc::clone(&budget);
             tasks.spawn(async move {
                 match permit {
-                    Ok(permit) => dispatch_substream(stream, handler, limits, permit).await,
+                    Ok(permit) => dispatch_substream(stream, handler, limits, budget, permit).await,
                     Err(limit_err) => reject_over_limit_substream(stream, limit_err, &limits).await,
                 }
             });
@@ -519,6 +544,7 @@ async fn dispatch_substream<H: WorkerHandler>(
     mut stream: YamuxStream,
     handler: Arc<H>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     permit: StreamPermit,
 ) {
     let mut tag_buf = [0u8; 1];
@@ -529,18 +555,18 @@ async fn dispatch_substream<H: WorkerHandler>(
     match StreamTag::from_byte(tag_buf[0]) {
         Some(StreamTag::Control) => {
             let _permit = permit;
-            handle_control_substream(stream, handler, &limits).await;
+            handle_control_substream(stream, handler, &limits, &budget).await;
         }
         Some(StreamTag::SyncBlob) if handler.supports_sync_blob() => {
             let _permit = permit;
-            handle_sync_blob_substream(stream, handler, &limits).await;
+            handle_sync_blob_substream(stream, handler, &limits, &budget).await;
         }
         Some(StreamTag::RunStdio) => {
             let _permit = permit;
-            handle_run_substream(stream, handler, &limits).await;
+            handle_run_substream(stream, handler, &limits, &budget).await;
         }
         Some(StreamTag::TcpForward) if handler.supports_tcp_forward() => {
-            handle_tcp_forward_substream(stream, handler, limits, permit).await;
+            handle_tcp_forward_substream(stream, handler, limits, budget, permit).await;
         }
         Some(other_tag) => {
             let _permit = permit;
@@ -570,9 +596,10 @@ async fn handle_tcp_forward_substream<H: WorkerHandler>(
     mut stream: YamuxStream,
     handler: Arc<H>,
     limits: ProtocolLimits,
+    budget: Arc<FrameBudget>,
     permit: StreamPermit,
 ) {
-    let req: TcpForwardOpen = match read_msgpack_frame(&mut stream, &limits).await {
+    let req: TcpForwardOpen = match read_msgpack_frame(&mut stream, &limits, &budget).await {
         Ok(req) => req,
         Err(err) => {
             let _ = write_msgpack_frame(
@@ -585,7 +612,7 @@ async fn handle_tcp_forward_substream<H: WorkerHandler>(
             return;
         }
     };
-    let responder = TcpTunnelResponder::new(stream, limits, permit);
+    let responder = TcpTunnelResponder::new(stream, limits, budget, permit);
     handler.handle_tcp_forward(req, responder).await;
 }
 
@@ -593,8 +620,10 @@ async fn handle_control_substream<H: WorkerHandler>(
     mut stream: YamuxStream,
     handler: Arc<H>,
     limits: &ProtocolLimits,
+    budget: &Arc<FrameBudget>,
 ) {
-    let response = match read_msgpack_frame::<_, ControlRequest>(&mut stream, limits).await {
+    let response = match read_msgpack_frame::<_, ControlRequest>(&mut stream, limits, budget).await
+    {
         Ok(ControlRequest::Ping) => match handler.handle_ping().await {
             Ok(()) => ControlResponse::Pong,
             Err(err) => ControlResponse::Error(err),
@@ -706,8 +735,9 @@ async fn handle_sync_blob_substream<H: WorkerHandler>(
     mut stream: YamuxStream,
     handler: Arc<H>,
     limits: &ProtocolLimits,
+    budget: &Arc<FrameBudget>,
 ) {
-    let start: SyncBlobStart = match read_msgpack_frame(&mut stream, limits).await {
+    let start: SyncBlobStart = match read_msgpack_frame(&mut stream, limits, budget).await {
         Ok(start) => start,
         Err(err) => {
             let _ = write_substream_error(&mut stream, &err.to_error_frame(), limits).await;
@@ -729,8 +759,9 @@ async fn handle_run_substream<H: WorkerHandler>(
     mut stream: YamuxStream,
     handler: Arc<H>,
     limits: &ProtocolLimits,
+    budget: &Arc<FrameBudget>,
 ) {
-    let req: RunStart = match read_msgpack_frame(&mut stream, limits).await {
+    let req: RunStart = match read_msgpack_frame(&mut stream, limits, budget).await {
         Ok(req) => req,
         Err(err) => {
             let _ = write_substream_error(&mut stream, &err.to_error_frame(), limits).await;
@@ -743,6 +774,7 @@ async fn handle_run_substream<H: WorkerHandler>(
     let stdin = RunStdinReader {
         reader: read_half,
         limits: limits.clone(),
+        budget: Arc::clone(budget),
         eof: req.stdin_closed,
     };
     let responder = RunResponder {
