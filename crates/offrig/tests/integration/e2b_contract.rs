@@ -150,6 +150,7 @@ fn kill_sandbox_supervisor(remote_root: &Path, sb_id: &str) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    let _ = fs::remove_file(&started);
     let _ = fs::remove_file(run_dir.join("supervisor.sock"));
     let _ = fs::remove_file(run_dir.join(".dind_requested"));
 }
