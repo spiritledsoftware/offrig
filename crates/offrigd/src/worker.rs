@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -20,7 +20,9 @@ use offrig_protocol::{
     WritebackHashEntry, WritebackPlanRequest, WritebackPlanResponse, validate_relative_cwd,
 };
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process_group};
+#[cfg(target_os = "linux")]
+use rustix::process::waitpid;
+use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, waitpgid};
 use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
@@ -57,6 +59,150 @@ impl Drop for ActiveRunRegistration {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
             guard.remove(&self.run_id);
+        }
+    }
+}
+
+/// Tracks a live direct `Run` child PID so Linux `PR_SET_CHILD_SUBREAPER` background
+/// reaping never steals an exit status owned by a concurrent Tokio `Child::wait()`.
+struct DirectChildRegistration {
+    set: Arc<Mutex<HashSet<u32>>>,
+    pid: Option<u32>,
+}
+
+impl DirectChildRegistration {
+    fn register(
+        locked_set: &mut HashSet<u32>,
+        set: &Arc<Mutex<HashSet<u32>>>,
+        pid: Option<u32>,
+    ) -> Self {
+        if let Some(p) = pid {
+            locked_set.insert(p);
+        }
+        Self {
+            set: Arc::clone(set),
+            pid,
+        }
+    }
+
+    fn mark_reaped(&mut self) {
+        if let Some(p) = self.pid.take()
+            && let Ok(mut guard) = self.set.lock()
+        {
+            guard.remove(&p);
+        }
+    }
+}
+
+impl Drop for DirectChildRegistration {
+    fn drop(&mut self) {
+        self.mark_reaped();
+    }
+}
+
+fn reap_exited_pgid_descendants(
+    pgid: Option<Pid>,
+    live_direct_child_pids: &Arc<Mutex<HashSet<u32>>>,
+) {
+    let Some(pgid) = pgid else {
+        return;
+    };
+    let raw_pgid = u32::try_from(pgid.as_raw_nonzero().get()).unwrap_or(0);
+    let Ok(live) = live_direct_child_pids.lock() else {
+        return;
+    };
+    if live.contains(&raw_pgid) {
+        return;
+    }
+    loop {
+        match waitpgid(pgid, WaitOptions::NOHANG) {
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(Errno::CHILD) => break,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat.get(rparen + 1..)?.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_direct_children(my_pid: u32) -> Vec<u32> {
+    let mut found = HashSet::new();
+    let mut read_children_file = false;
+    if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+        for entry in tasks.flatten() {
+            let children_path = entry.path().join("children");
+            if let Ok(content) = std::fs::read_to_string(&children_path) {
+                read_children_file = true;
+                for tok in content.split_whitespace() {
+                    if let Ok(pid) = tok.parse::<u32>() {
+                        found.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    if read_children_file {
+        return found.into_iter().collect();
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
+                && parse_linux_proc_stat_ppid(&stat) == Some(my_pid)
+            {
+                found.insert(pid);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn reap_reparented_linux_children(live_direct_child_pids: &Arc<Mutex<HashSet<u32>>>) {
+    let my_pid = std::process::id();
+    loop {
+        let mut reaped_any = false;
+        let Ok(live) = live_direct_child_pids.lock() else {
+            break;
+        };
+        let children = list_linux_direct_children(my_pid);
+        for child_pid in children {
+            if live.contains(&child_pid) {
+                continue;
+            }
+            let Ok(raw_i32) = i32::try_from(child_pid) else {
+                continue;
+            };
+            let Some(pid) = Pid::from_raw(raw_i32) else {
+                continue;
+            };
+            loop {
+                match waitpid(Some(pid), WaitOptions::NOHANG) {
+                    Ok(Some(_)) => {
+                        reaped_any = true;
+                        break;
+                    }
+                    Ok(None) | Err(Errno::CHILD) => break,
+                    Err(Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(live);
+        if !reaped_any {
+            break;
         }
     }
 }
@@ -116,6 +262,7 @@ struct ProcessWorkerHandler {
     explicit_workspace: bool,
     sync: Arc<SyncManager>,
     active_runs: Arc<Mutex<HashMap<u64, ActiveRun>>>,
+    live_direct_child_pids: Arc<Mutex<HashSet<u32>>>,
     limits: ProtocolLimits,
     supervisor: Option<Arc<SupervisorClient>>,
     local_secrets: Arc<Mutex<SecretRegistry>>,
@@ -131,6 +278,8 @@ struct ProcessWorkerHandler {
     hold_cap_expired_minutes: Arc<Mutex<Option<u64>>>,
     hold_cap_notify: Arc<Notify>,
     push_listener_task: Mutex<Option<tokio::task::AbortHandle>>,
+    #[cfg(target_os = "linux")]
+    sigchld_reaper_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl ProcessWorkerHandler {
@@ -237,11 +386,31 @@ impl ProcessWorkerHandler {
             .abort_handle()
         });
 
+        let live_direct_child_pids: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+        #[cfg(target_os = "linux")]
+        let sigchld_reaper_task = {
+            let live = Arc::clone(&live_direct_child_pids);
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+                .ok()
+                .map(|mut sigchld| {
+                    tokio::spawn(async move {
+                        loop {
+                            if sigchld.recv().await.is_none() {
+                                break;
+                            }
+                            reap_reparented_linux_children(&live);
+                        }
+                    })
+                    .abort_handle()
+                })
+        };
+
         Ok(Self {
             started_marker_ns,
             explicit_workspace,
             sync: Arc::new(SyncManager::new(workspace_root, resolved_state_dir)),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            live_direct_child_pids,
             limits,
             supervisor,
             local_secrets: Arc::new(Mutex::new(SecretRegistry::new())),
@@ -257,6 +426,8 @@ impl ProcessWorkerHandler {
             hold_cap_expired_minutes,
             hold_cap_notify,
             push_listener_task: Mutex::new(push_listener_task),
+            #[cfg(target_os = "linux")]
+            sigchld_reaper_task: Mutex::new(sigchld_reaper_task),
         })
     }
 
@@ -481,6 +652,12 @@ impl WorkerHandler for ProcessWorkerHandler {
                 let _ = std::fs::remove_file(path);
             }
             if let Ok(mut task) = self.push_listener_task.lock()
+                && let Some(abort) = task.take()
+            {
+                abort.abort();
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(mut task) = self.sigchld_reaper_task.lock()
                 && let Some(abort) = task.take()
             {
                 abort.abort();
@@ -908,6 +1085,7 @@ impl WorkerHandler for ProcessWorkerHandler {
         let workspace_root = self.sync.workspace_root().to_path_buf();
         let explicit_workspace = self.explicit_workspace;
         let active_runs = Arc::clone(&self.active_runs);
+        let live_direct_child_pids = Arc::clone(&self.live_direct_child_pids);
         let supervisor = self.supervisor.clone();
         let local_secrets = Arc::clone(&self.local_secrets);
         let active_git_nonces = Arc::clone(&self.active_git_nonces);
@@ -934,6 +1112,7 @@ impl WorkerHandler for ProcessWorkerHandler {
                 &workspace_root,
                 explicit_workspace,
                 active_runs,
+                live_direct_child_pids,
                 supervisor,
                 local_secrets,
                 active_git_nonces,
@@ -1037,6 +1216,7 @@ async fn execute_run(
     workspace_root: &Path,
     explicit_workspace: bool,
     active_runs: Arc<Mutex<HashMap<u64, ActiveRun>>>,
+    live_direct_child_pids: Arc<Mutex<HashSet<u32>>>,
     supervisor: Option<Arc<SupervisorClient>>,
     local_secrets: Arc<Mutex<SecretRegistry>>,
     active_git_nonces: Arc<Mutex<HashMap<u64, String>>>,
@@ -1108,6 +1288,7 @@ async fn execute_run(
             stdin,
             responder,
             active_runs,
+            live_direct_child_pids,
             supervisor,
         )
         .await;
@@ -1119,6 +1300,7 @@ async fn execute_run(
             stdin,
             responder,
             active_runs,
+            live_direct_child_pids,
             supervisor,
         )
         .await;
@@ -1238,6 +1420,7 @@ async fn execute_pipe_run(
     mut stdin: RunStdinReader,
     mut responder: RunResponder,
     active_runs: Arc<Mutex<HashMap<u64, ActiveRun>>>,
+    live_direct_child_pids: Arc<Mutex<HashSet<u32>>>,
     supervisor: Option<Arc<SupervisorClient>>,
 ) {
     let program = &req.argv[0];
@@ -1280,8 +1463,16 @@ async fn execute_pipe_run(
 
     let telemetry = RunTelemetrySampler::start();
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let spawn_res = {
+        let mut live = live_direct_child_pids.lock().unwrap();
+        cmd.spawn().map(|child| {
+            let guard =
+                DirectChildRegistration::register(&mut live, &live_direct_child_pids, child.id());
+            (child, guard)
+        })
+    };
+    let (mut child, mut direct_child_guard) = match spawn_res {
+        Ok(pair) => pair,
         Err(err) => {
             let _ = telemetry.finish().await;
             let _ = responder.fail(spawn_error_frame(program, &err)).await;
@@ -1365,6 +1556,8 @@ async fn execute_pipe_run(
         tokio::select! {
             status = child.wait(), if child_status.is_none() => {
                 pg_guard.mark_exited();
+                direct_child_guard.mark_reaped();
+                reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
                 child_status = Some(status);
             }
             _ = async {
@@ -1473,9 +1666,11 @@ async fn execute_pipe_run(
         None => {
             let res = child.wait().await;
             pg_guard.mark_exited();
+            direct_child_guard.mark_reaped();
             res
         }
     };
+    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
 
     match status_res {
         Ok(status) => {
@@ -1506,6 +1701,7 @@ async fn execute_pty_run(
     mut stdin: RunStdinReader,
     mut responder: RunResponder,
     active_runs: Arc<Mutex<HashMap<u64, ActiveRun>>>,
+    live_direct_child_pids: Arc<Mutex<HashSet<u32>>>,
     supervisor: Option<Arc<SupervisorClient>>,
 ) {
     let program = &req.argv[0];
@@ -1575,8 +1771,16 @@ async fn execute_pty_run(
 
     let telemetry = RunTelemetrySampler::start();
 
-    let mut child = match cmd.spawn(pts) {
-        Ok(child) => child,
+    let spawn_res = {
+        let mut live = live_direct_child_pids.lock().unwrap();
+        cmd.spawn(pts).map(|child| {
+            let guard =
+                DirectChildRegistration::register(&mut live, &live_direct_child_pids, child.id());
+            (child, guard)
+        })
+    };
+    let (mut child, mut direct_child_guard) = match spawn_res {
+        Ok(pair) => pair,
         Err(err) => {
             let _ = telemetry.finish().await;
             let io_err = pty_spawn_to_io_error(err);
@@ -1650,6 +1854,8 @@ async fn execute_pty_run(
             tokio::select! {
                 status = child.wait() => {
                     pg_guard.mark_exited();
+                    direct_child_guard.mark_reaped();
+                    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
                     child_status = Some(status);
                 }
                 maybe_msg = rx.recv() => {
@@ -1680,6 +1886,8 @@ async fn execute_pty_run(
                         None => {
                             let status = child.wait().await;
                             pg_guard.mark_exited();
+                            direct_child_guard.mark_reaped();
+                            reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
                             child_status = Some(status);
                             break;
                         }
@@ -1740,9 +1948,11 @@ async fn execute_pty_run(
         None => {
             let res = child.wait().await;
             pg_guard.mark_exited();
+            direct_child_guard.mark_reaped();
             res
         }
     };
+    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
 
     match status_res {
         Ok(status) => {
