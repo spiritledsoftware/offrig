@@ -926,7 +926,9 @@ fn is_peer_in_active_run_or_worker_descendant(
             return true;
         }
         let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
-            return false;
+            // Fail closed if `/proc/<pid>/stat` cannot be read (e.g. a forked Run child
+            // connected, exited/was reaped, and passed the socket FD back to its parent).
+            return true;
         };
         let Some((_state, ppid, pgid, sid)) = parse_linux_proc_stat_state_and_ids(&stat) else {
             return true;
@@ -1003,13 +1005,19 @@ async fn dispatch_supervisor_request(
                 ));
             }
             #[cfg(target_os = "linux")]
-            if let Some(peer_pid) = auth.peer_pid
-                && is_peer_in_active_run_or_worker_descendant(peer_pid, conn_id, &st)
             {
-                return SupervisorResponse::Error(ErrorFrame::new(
-                    ErrorCode::InvalidRequest,
-                    "unauthorized supervisor IPC request",
-                ));
+                let blocked = match auth.peer_pid {
+                    Some(peer_pid) => {
+                        is_peer_in_active_run_or_worker_descendant(peer_pid, conn_id, &st)
+                    }
+                    None => auth.peer_uid != 0,
+                };
+                if blocked {
+                    return SupervisorResponse::Error(ErrorFrame::new(
+                        ErrorCode::InvalidRequest,
+                        "unauthorized supervisor IPC request",
+                    ));
+                }
             }
             auth.authenticated = true;
             let entry = st.workers.entry(conn_id).or_default();
@@ -1112,7 +1120,7 @@ async fn dispatch_supervisor_request(
                     .is_some_and(|t| constant_time_eq(t.as_bytes(), st.auth_token.as_bytes()));
                 #[cfg(target_os = "linux")]
                 let descendant_blocked = auth.peer_uid != 0
-                    && auth.peer_pid.is_some_and(|p| {
+                    && auth.peer_pid.is_none_or(|p| {
                         is_peer_in_active_run_or_worker_descendant(p, conn_id, &st)
                     });
                 #[cfg(not(target_os = "linux"))]

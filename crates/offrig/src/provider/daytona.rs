@@ -2599,7 +2599,7 @@ fn exec_worker_snippet() -> String {
            fi; \
          elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then \
            if sudo -n -E true >/dev/null 2>&1; then \
-             exec sudo -n -E {WORKER_REMOTE_PATH} worker --drop-user \"$(id -u):$(id -g)\"; \
+             exec sudo -n -E sh -c {sudo_inner_q} _ {WORKER_REMOTE_PATH} \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
            else \
              exec sudo -n sh -c {sudo_inner_q} _ {WORKER_REMOTE_PATH} \"$(id -u):$(id -g)\" \"$PATH\" \"$HOME\"; \
            fi; \
