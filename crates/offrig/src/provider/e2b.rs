@@ -88,6 +88,7 @@ const MIN_ENVD_VERSION: (u64, u64, u64) = (0, 5, 7);
 
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
 const WORKER_ENV_SCRIPT_PATH: &str = "/usr/local/lib/offrig/env.sh";
+const SUPERVISOR_RUNTIME_DIR: &str = "/run/offrig";
 const SUPERVISOR_REMOTE_SOCKET: &str = "/run/offrig/supervisor.sock";
 const SUPERVISOR_LOG_PATH: &str = "/run/offrig/supervisor.log";
 const STREAM_GO_SENTINEL: &str = "OFFRIG_STREAM_GO";
@@ -2659,7 +2660,7 @@ impl E2bProvider {
         let mut exit_code: Option<i32> = None;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        loop {
+        'stream: loop {
             while let Some(frame) = try_pop_connect_frame(&mut frame_buf)
                 .map_err(|err| ProviderError::Transport(format!("E2B envd frame error: {err}")))?
             {
@@ -2695,6 +2696,7 @@ impl E2bProvider {
                                 "E2B envd command failed: {detail}"
                             )));
                         }
+                        break 'stream;
                     }
                 }
             }
@@ -2715,7 +2717,7 @@ impl E2bProvider {
                         "E2B envd stream read failed: {msg}"
                     )));
                 }
-                Ok(None) => break,
+                Ok(None) => break 'stream,
                 Err(_) => {
                     return Err(ProviderError::Timeout {
                         limit: limit_name,
@@ -2726,15 +2728,19 @@ impl E2bProvider {
             }
         }
 
-        let code = exit_code.unwrap_or(0);
-        let so_str = self.redact(
-            &String::from_utf8_lossy(&stdout),
-            &[ep.envd_access_token.expose()],
-        );
         let se_str = truncate_and_redact(
             &String::from_utf8_lossy(&stderr),
             MAX_ERROR_BODY_CHARS,
             |s| self.redact(s, &[ep.envd_access_token.expose()]),
+        );
+        let Some(code) = exit_code else {
+            return Err(ProviderError::Transport(format!(
+                "E2B envd oneshot stream ended without ProcessEvent::End (stderr: {se_str})"
+            )));
+        };
+        let so_str = self.redact(
+            &String::from_utf8_lossy(&stdout),
+            &[ep.envd_access_token.expose()],
         );
         Ok((code, so_str, se_str))
     }
@@ -2810,7 +2816,7 @@ impl E2bProvider {
         };
         let fp_q = shell_single_quote(&sidecar.fingerprint);
         let direct_worker =
-            format!("{WORKER_REMOTE_PATH} worker --socket {SUPERVISOR_REMOTE_SOCKET}");
+            format!("{WORKER_REMOTE_PATH} worker --runtime-dir {SUPERVISOR_RUNTIME_DIR}");
         let su_worker = shell_single_quote(&format!(
             "[ -r {WORKER_ENV_SCRIPT_PATH} ] && . {WORKER_ENV_SCRIPT_PATH}; exec {direct_worker}"
         ));
@@ -3055,18 +3061,43 @@ impl E2bProvider {
                     bridge_closed = true;
                 }
                 loop {
-                    while let Ok(Some(frame)) = try_pop_connect_frame(&mut frame_buf) {
-                        match frame {
-                            ConnectFrame::Proto(payload) => match decode_start_response(&payload) {
-                                Ok(ProcessEvent::Data { stdout, .. }) => {
-                                    if !bridge_closed
-                                        && !stdout.is_empty()
-                                        && bridge_write.write_all(&stdout).await.is_err()
-                                    {
-                                        bridge_closed = true;
+                    loop {
+                        match try_pop_connect_frame(&mut frame_buf) {
+                            Ok(Some(frame)) => match frame {
+                                ConnectFrame::Proto(payload) => {
+                                    match decode_start_response(&payload) {
+                                        Ok(ProcessEvent::Data { stdout, .. }) => {
+                                            if !bridge_closed
+                                                && !stdout.is_empty()
+                                                && bridge_write.write_all(&stdout).await.is_err()
+                                            {
+                                                bridge_closed = true;
+                                            }
+                                        }
+                                        Ok(ProcessEvent::End { .. }) => {
+                                            exited_r.store(true, Ordering::Release);
+                                            exited_notify_r.notify_waiters();
+                                            if !bridge_closed {
+                                                let _ = bridge_write.shutdown().await;
+                                            }
+                                            return;
+                                        }
+                                        Ok(
+                                            ProcessEvent::Start { .. }
+                                            | ProcessEvent::KeepAlive
+                                            | ProcessEvent::Unknown,
+                                        ) => {}
+                                        Err(_) => {
+                                            exited_r.store(true, Ordering::Release);
+                                            exited_notify_r.notify_waiters();
+                                            if !bridge_closed {
+                                                let _ = bridge_write.shutdown().await;
+                                            }
+                                            return;
+                                        }
                                     }
                                 }
-                                Ok(ProcessEvent::End { .. }) => {
+                                ConnectFrame::EndStream(_) => {
                                     exited_r.store(true, Ordering::Release);
                                     exited_notify_r.notify_waiters();
                                     if !bridge_closed {
@@ -3074,19 +3105,9 @@ impl E2bProvider {
                                     }
                                     return;
                                 }
-                                Ok(
-                                    ProcessEvent::Start { .. }
-                                    | ProcessEvent::KeepAlive
-                                    | ProcessEvent::Unknown,
-                                ) => {}
-                                Err(_) => {
-                                    if !bridge_closed {
-                                        let _ = bridge_write.shutdown().await;
-                                    }
-                                    return;
-                                }
                             },
-                            ConnectFrame::EndStream(_) => {
+                            Ok(None) => break,
+                            Err(_) => {
                                 exited_r.store(true, Ordering::Release);
                                 exited_notify_r.notify_waiters();
                                 if !bridge_closed {
@@ -3277,8 +3298,8 @@ impl E2bProvider {
             let wait_secs = wait_timeout.as_secs().max(5);
             let sup_script = format!(
                 "set -eu\n\
-                 mkdir -p /run/offrig\n\
-                 exec 9>/run/offrig/.setup.lock\n\
+                 mkdir -p {SUPERVISOR_RUNTIME_DIR}\n\
+                 exec 9>{SUPERVISOR_RUNTIME_DIR}/.setup.lock\n\
                  if command -v flock >/dev/null 2>&1; then flock 9; fi\n\
                  _uid=0; _gid=0\n\
                  if [ -r {DAYTONA_RUNTIME_USER_FILE} ]; then\n\
@@ -3287,9 +3308,9 @@ impl E2bProvider {
                    [ -n \"${{_rgid:-}}\" ] && _gid=\"$_rgid\"\n\
                  fi\n\
                  if ! {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} >/dev/null 2>&1; then\n\
-                   nohup {WORKER_REMOTE_PATH} supervisor --background --idle-minutes 0 {dind_flag} --runtime-dir /run/offrig --socket-user \"$_uid:$_gid\" </dev/null >{SUPERVISOR_LOG_PATH} 2>&1 9>&- &\n\
+                   nohup {WORKER_REMOTE_PATH} supervisor --background --idle-minutes 0 {dind_flag} --runtime-dir {SUPERVISOR_RUNTIME_DIR} --socket-user \"$_uid:$_gid\" </dev/null >{SUPERVISOR_LOG_PATH} 2>&1 9>&- &\n\
                  fi\n\
-                 {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} --timeout {wait_secs}\n"
+                 {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET} {req_dind_flag} --timeout-secs {wait_secs}\n"
             );
             let (limit_name, env_var) = if is_dind {
                 ("e2b_dind_timeout", ENV_E2B_DIND_TIMEOUT_SECS)

@@ -156,17 +156,34 @@ pub(crate) enum SupervisorFrame {
     Push(SupervisorPush),
 }
 
+/// Compute the directory mode for an explicit `--runtime-dir` path.
+///
+/// When `offrigd supervisor` runs as root (`euid == 0`) with a non-root `--socket-user`,
+/// the runtime directory must be `0755` so the non-root worker can traverse it to reach
+/// `supervisor.sock` (which stays `0600`, owned by `--socket-user`). Otherwise `0700`.
+fn explicit_runtime_dir_mode(euid: u32, socket_user_uid: Option<u32>) -> u32 {
+    if euid == 0 && socket_user_uid.is_some_and(|uid| uid != 0) {
+        0o755
+    } else {
+        0o700
+    }
+}
+
 /// Deterministically resolve the per-Sandbox runtime directory (`supervisor.sock`, `started`, `supervisor.lock`).
-pub(crate) fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_runtime_dir(
+    explicit: Option<PathBuf>,
+    socket_user_uid: Option<u32>,
+) -> Result<PathBuf, String> {
+    let euid = rustix::process::geteuid().as_raw();
     if let Some(dir) = explicit {
-        ensure_dir_mode(&dir, 0o700)?;
+        let mode = explicit_runtime_dir_mode(euid, socket_user_uid);
+        ensure_owned_dir(&dir, euid, mode)?;
         return Ok(dir);
     }
 
-    let euid = rustix::process::geteuid().as_raw();
     if euid == 0 {
         let root_dir = PathBuf::from(DEFAULT_ROOT_RUNTIME_DIR);
-        if ensure_dir_mode(&root_dir, 0o755).is_ok() {
+        if ensure_owned_dir(&root_dir, 0, 0o755).is_ok() {
             return Ok(root_dir);
         }
     }
@@ -181,43 +198,68 @@ pub(crate) fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<PathBuf, 
     Ok(tmp_dir)
 }
 
-fn ensure_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
-    fs::create_dir_all(path)
-        .map_err(|err| format!("failed creating runtime dir `{}`: {err}", path.display()))?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    Ok(())
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()))
 }
 
 fn ensure_owned_dir(path: &Path, expected_uid: u32, mode: u32) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    let clean = strip_trailing_slashes(path);
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+
+    let fd = match rustix::fs::open(&clean, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            fs::create_dir_all(&clean).map_err(|err| {
+                format!("failed creating runtime dir `{}`: {err}", clean.display())
+            })?;
+            rustix::fs::open(&clean, flags, rustix::fs::Mode::empty()).map_err(|err| {
+                format!(
+                    "runtime dir `{}` failed non-symlink directory open: {err}",
+                    clean.display()
+                )
+            })?
+        }
+        Err(err) => {
             return Err(format!(
-                "runtime dir `{}` exists and is not a real directory",
-                path.display()
+                "runtime dir `{}` exists and is not a real directory (or cannot be opened): {err}",
+                clean.display()
             ));
         }
-        if meta.uid() != expected_uid {
-            return Err(format!(
-                "runtime dir `{}` is owned by uid {}, expected {expected_uid}",
-                path.display(),
-                meta.uid()
-            ));
-        }
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        return Ok(());
-    }
-    fs::create_dir_all(path)
-        .map_err(|err| format!("failed creating runtime dir `{}`: {err}", path.display()))?;
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("failed stating runtime dir `{}`: {err}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != expected_uid {
+    };
+
+    let stat = rustix::fs::fstat(&fd)
+        .map_err(|err| format!("failed stating runtime dir `{}`: {err}", clean.display()))?;
+    if stat.st_uid != expected_uid {
         return Err(format!(
-            "runtime dir `{}` failed ownership/non-symlink verification",
-            path.display()
+            "runtime dir `{}` is owned by uid {}, expected {expected_uid}",
+            clean.display(),
+            stat.st_uid
         ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|err| format!("failed chmod on runtime dir `{}`: {err}", path.display()))?;
+
+    let raw_mode = rustix::fs::RawMode::try_from(mode).map_err(|_| {
+        format!(
+            "invalid mode 0o{mode:o} for runtime dir `{}`",
+            clean.display()
+        )
+    })?;
+    let perm_mode = rustix::fs::Mode::from_bits(raw_mode).ok_or_else(|| {
+        format!(
+            "invalid mode 0o{mode:o} for runtime dir `{}`",
+            clean.display()
+        )
+    })?;
+    rustix::fs::fchmod(&fd, perm_mode)
+        .map_err(|err| format!("failed fchmod on runtime dir `{}`: {err}", clean.display()))?;
     Ok(())
 }
 
@@ -597,4 +639,67 @@ pub(crate) fn create_started_marker(runtime_dir: &Path) -> Result<((i64, i64), u
         .saturating_mul(1_000_000_000)
         .saturating_add(u64::try_from(ctime_nsec.max(0)).unwrap_or(0));
     Ok(((ctime_sec, ctime_nsec), ns))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn explicit_runtime_dir_mode_allows_traversal_only_for_root_with_nonroot_socket_user() {
+        assert_eq!(explicit_runtime_dir_mode(0, Some(1000)), 0o755);
+        assert_eq!(explicit_runtime_dir_mode(0, Some(0)), 0o700);
+        assert_eq!(explicit_runtime_dir_mode(0, None), 0o700);
+        assert_eq!(explicit_runtime_dir_mode(1000, Some(1000)), 0o700);
+        assert_eq!(explicit_runtime_dir_mode(1000, Some(2000)), 0o700);
+    }
+
+    #[test]
+    fn ensure_owned_dir_enforces_mode_ownership_and_non_symlink() {
+        static NONCE: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "offrig-rtdir-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let euid = rustix::process::geteuid().as_raw();
+        let target = root.join("run");
+
+        // Creating with 0700 then re-running with 0755 upgrades permissions (repairs root lockout).
+        ensure_owned_dir(&target, euid, 0o700).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        ensure_owned_dir(&target, euid, 0o755).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Wrong expected UID fails ownership check.
+        let wrong_uid = euid.wrapping_add(1);
+        assert!(ensure_owned_dir(&target, wrong_uid, 0o755).is_err());
+
+        // Symlink (with or without trailing slash) fails non-symlink check without modifying target.
+        let link = root.join("link");
+        symlink(&target, &link).unwrap();
+        assert!(ensure_owned_dir(&link, euid, 0o700).is_err());
+        let link_trailing = PathBuf::from(format!("{}/", link.display()));
+        assert!(ensure_owned_dir(&link_trailing, euid, 0o700).is_err());
+        let link_multi_trailing = PathBuf::from(format!("{}///", link.display()));
+        assert!(ensure_owned_dir(&link_multi_trailing, euid, 0o700).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "rejected symlink path must not alter target directory permissions"
+        );
+        assert_eq!(strip_trailing_slashes(Path::new("/")), PathBuf::from("/"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

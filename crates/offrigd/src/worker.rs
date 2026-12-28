@@ -175,7 +175,9 @@ impl ProcessWorkerHandler {
             .as_ref()
             .map(|s| s.runtime_dir().to_path_buf())
             .or(runtime_dir)
-            .unwrap_or_else(|| resolve_runtime_dir(None).unwrap_or_else(|_| std::env::temp_dir()));
+            .unwrap_or_else(|| {
+                resolve_runtime_dir(None, None).unwrap_or_else(|_| std::env::temp_dir())
+            });
 
         let reverse_listeners: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>> =
             Arc::new(Mutex::new(HashMap::new()));

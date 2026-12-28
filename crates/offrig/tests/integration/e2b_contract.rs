@@ -2,13 +2,14 @@
 //! cold/warm `offrigd` bootstrap over raw HTTP/1.1 `POST /files`, pause/resume 409 recovery,
 //! single-flight 401 refresh, and shared conformance (`ADR-0019`, #43, #39).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::common::offrigd_bin;
 
@@ -33,6 +34,7 @@ use offrig::runner::{ExecutionSink, RunIoConfig, build_daemon_run_request, execu
 use offrig::secrets::SecretValue;
 use offrig::sync::{SyncStats, WorktreeLayout};
 use offrig::telemetry::WritebackStats;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,8 +50,8 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         let n = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("offrig-e2b-{tag}-{}-{n}", std::process::id()));
+        // Keep socket paths comfortably below macOS's 104-byte Unix `SUN_LEN`.
+        let path = PathBuf::from(format!("/tmp/ofr-e2b-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -60,6 +62,164 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn pct_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == name
+        {
+            return Some(pct_decode(v));
+        }
+    }
+    None
+}
+
+fn shell_sq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+struct SandboxFsPaths {
+    lib_dir: PathBuf,
+    run_dir: PathBuf,
+    ws_dir: PathBuf,
+    state_dir: PathBuf,
+    bin_dir: PathBuf,
+}
+
+fn ensure_sandbox_fs(remote_root: &Path, sb_id: &str) -> std::io::Result<SandboxFsPaths> {
+    let root = remote_root.join(sb_id);
+    let lib_dir = root.join("l");
+    let run_dir = root.join("r");
+    let ws_dir = root.join("w");
+    let state_dir = root.join("s");
+    let bin_dir = root.join("b");
+    fs::create_dir_all(&lib_dir)?;
+    fs::create_dir_all(&run_dir)?;
+    fs::create_dir_all(&ws_dir)?;
+    fs::create_dir_all(&state_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+    // Non-root test runner cannot `chown 0:0` in the atomic install script; provide a no-op
+    // `chown` on PATH for the guest shell while keeping `chmod`, `mv`, `offrigd`, etc. real.
+    let chown_shim = bin_dir.join("chown");
+    if !chown_shim.exists() {
+        fs::write(&chown_shim, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&chown_shim, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(SandboxFsPaths {
+        lib_dir,
+        run_dir,
+        ws_dir,
+        state_dir,
+        bin_dir,
+    })
+}
+
+fn kill_sandbox_supervisor(remote_root: &Path, sb_id: &str) {
+    let run_dir = remote_root.join(sb_id).join("r");
+    let started = run_dir.join("started");
+    if let Ok(raw) = fs::read_to_string(&started)
+        && let Ok(pid_raw) = raw.trim().parse::<i32>()
+        && let Some(pid) = Pid::from_raw(pid_raw)
+    {
+        let _ = kill_process(pid, Signal::TERM);
+        for _ in 0..20 {
+            if kill_process(pid, Signal::KILL).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = fs::remove_file(&started);
+    let _ = fs::remove_file(run_dir.join("supervisor.sock"));
+    let _ = fs::remove_file(run_dir.join(".dind_requested"));
+}
+
+fn write_offrigd_guest_shim(
+    dest: &Path,
+    host_offrigd: &Path,
+    fs_paths: &SandboxFsPaths,
+    uploaded_fp: &str,
+) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         HOST_BIN={host_bin}\n\
+         WS_DIR={ws_dir}\n\
+         STATE_DIR={state_dir}\n\
+         RUN_DIR={run_dir}\n\
+         UPLOADED_FP={fp}\n\
+         if [ \"${{1:-}}\" = \"--fingerprint\" ]; then\n\
+           printf '%s\\n' \"$UPLOADED_FP\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"${{1:-}}\" = \"worker\" ]; then\n\
+           exec \"$HOST_BIN\" \"$@\" --workspace \"$WS_DIR\" --state-dir \"$STATE_DIR\"\n\
+         fi\n\
+         if [ \"${{1:-}}\" = \"supervisor\" ]; then\n\
+           n=$#\n\
+           i=0\n\
+           while [ \"$i\" -lt \"$n\" ]; do\n\
+             arg=$1\n\
+             shift\n\
+             if [ \"$arg\" = \"--dind\" ]; then\n\
+               mkdir -p \"$RUN_DIR\"\n\
+               : > \"$RUN_DIR/.dind_requested\"\n\
+             else\n\
+               set -- \"$@\" \"$arg\"\n\
+             fi\n\
+             i=$((i + 1))\n\
+           done\n\
+           exec \"$HOST_BIN\" \"$@\"\n\
+         fi\n\
+         if [ \"${{1:-}}\" = \"probe-supervisor\" ] || [ \"${{1:-}}\" = \"wait-ready\" ]; then\n\
+           if [ -f \"$RUN_DIR/.dind_requested\" ]; then\n\
+             n=$#\n\
+             i=0\n\
+             while [ \"$i\" -lt \"$n\" ]; do\n\
+               arg=$1\n\
+               shift\n\
+               if [ \"$arg\" != \"--require-dind\" ]; then\n\
+                 set -- \"$@\" \"$arg\"\n\
+               fi\n\
+               i=$((i + 1))\n\
+             done\n\
+           fi\n\
+           exec \"$HOST_BIN\" \"$@\"\n\
+         fi\n\
+         exec \"$HOST_BIN\" \"$@\"\n",
+        host_bin = shell_sq(&host_offrigd.to_string_lossy()),
+        ws_dir = shell_sq(&fs_paths.ws_dir.to_string_lossy()),
+        state_dir = shell_sq(&fs_paths.state_dir.to_string_lossy()),
+        run_dir = shell_sq(&fs_paths.run_dir.to_string_lossy()),
+        fp = shell_sq(uploaded_fp),
+    );
+    fs::write(dest, script)?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
+    Ok(())
 }
 
 fn write_fake_x86_64_elf(path: &Path) -> String {
@@ -126,6 +286,21 @@ enum ProcControl {
     Signal,
 }
 
+#[derive(Clone, Debug)]
+enum EnvdStartFault {
+    /// Emit `Start` + `EndStream({})` without `ProcessEvent::End` and hold the HTTP stream open
+    /// briefly to prove `run_envd_oneshot_script` breaks on `EndStream` and errors.
+    OneshotEndStreamWithoutExit,
+    /// Emit `Start` + `Data` then close the stream without `ProcessEvent::End` or `EndStream`.
+    OneshotTruncatedEof,
+    /// Emit `Start` + `OFFRIG_STREAM_GO\n`, then a Connect frame with unsupported compressed flag
+    /// `0x01`, followed by extra chunks while holding the stream open briefly.
+    WorkerStreamBadConnectFrame,
+    /// Emit `Start` + `OFFRIG_STREAM_GO\n`, then a Connect Proto frame (`0x00`) with truncated
+    /// protobuf bytes while holding the stream open briefly.
+    WorkerStreamBadProtoPayload,
+}
+
 struct MockE2bState {
     expected_api_key: String,
     host_offrigd: PathBuf,
@@ -155,6 +330,8 @@ struct MockE2bState {
     retry_429_remaining: usize,
     sandbox_detail_calls: usize,
     ignore_close_stdin_on_worker: bool,
+    oneshot_faults: VecDeque<EnvdStartFault>,
+    worker_stream_faults: VecDeque<EnvdStartFault>,
 }
 
 impl MockE2bState {
@@ -187,6 +364,8 @@ impl MockE2bState {
             retry_429_remaining: 0,
             sandbox_detail_calls: 0,
             ignore_close_stdin_on_worker: false,
+            oneshot_faults: VecDeque::new(),
+            worker_stream_faults: VecDeque::new(),
         }
     }
 
@@ -236,9 +415,38 @@ struct MockE2bServer {
     handle: tokio::task::JoinHandle<()>,
 }
 
+impl MockE2bServer {
+    fn kill_supervisor(&self, sb_id: &str) {
+        let remote_root = self.state.lock().unwrap().remote_root.clone();
+        kill_sandbox_supervisor(&remote_root, sb_id);
+        let mut st = self.state.lock().unwrap();
+        if let Some(sb) = st.sandboxes.get_mut(sb_id) {
+            sb.supervisor_ready = false;
+            sb.last_supervisor_had_dind = false;
+        }
+    }
+}
+
 impl Drop for MockE2bServer {
     fn drop(&mut self) {
         self.handle.abort();
+        let (remote_root, sb_ids) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.remote_root.clone(),
+                st.sandboxes.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
+        for sb_id in sb_ids {
+            kill_sandbox_supervisor(&remote_root, &sb_id);
+        }
+        if let Ok(entries) = fs::read_dir(&remote_root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    kill_sandbox_supervisor(&remote_root, name);
+                }
+            }
+        }
     }
 }
 
@@ -575,6 +783,9 @@ async fn handle_conn(
             let sb_id = &p[11..];
             let mut st = state.lock().unwrap();
             if st.sandboxes.remove(sb_id).is_some() {
+                let remote_root = st.remote_root.clone();
+                drop(st);
+                kill_sandbox_supervisor(&remote_root, sb_id);
                 (204, vec![], Vec::new())
             } else {
                 (
@@ -589,6 +800,7 @@ async fn handle_conn(
             let req: Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut st = state.lock().unwrap();
             st.connect_requests_seen.push(req.clone());
+            let remote_root = st.remote_root.clone();
             if let Some(sb) = st.sandboxes.get_mut(sb_id) {
                 if sb.guest_unresponsive_on_next_connect && req["memory"].as_bool() != Some(false) {
                     sb.guest_unresponsive_on_next_connect = false;
@@ -605,6 +817,7 @@ async fn handle_conn(
                     if req["memory"].as_bool() == Some(false) {
                         // Cold boot from disk resets supervisor process but preserves uploaded offrigd binary.
                         sb.supervisor_ready = false;
+                        kill_sandbox_supervisor(&remote_root, sb_id);
                     }
                     let resp = json!({
                         "sandboxID": sb.sandbox_id,
@@ -978,10 +1191,29 @@ async fn handle_envd(
             assert!(query.contains("username=root"), "query={query}");
             assert!(query.contains(".offrigd.tmp."), "query={query}");
             assert!(body.starts_with(&[0x7f, b'E', b'L', b'F']));
-            state.lock().unwrap().upload_calls += 1;
-            let bytes =
-                serde_json::to_vec(&json!([{"path": "/usr/local/lib/offrig/.offrigd.tmp"}]))
-                    .unwrap();
+            let remote_path = query_param(query, "path").unwrap();
+            let uploaded_fp = format!(
+                "{}:{}",
+                offrig_protocol::PROTOCOL_VERSION,
+                blake3::hash(body).to_hex()
+            );
+            let (host_offrigd, remote_root) = {
+                let mut st = state.lock().unwrap();
+                st.upload_calls += 1;
+                (st.host_offrigd.clone(), st.remote_root.clone())
+            };
+            let fs_paths = ensure_sandbox_fs(&remote_root, &sb_id)?;
+            let local_dest = if let Some(rel) = remote_path.strip_prefix("/usr/local/lib/offrig/") {
+                fs_paths.lib_dir.join(rel)
+            } else {
+                fs_paths.lib_dir.join(
+                    Path::new(&remote_path)
+                        .file_name()
+                        .unwrap_or_else(|| std::ffi::OsStr::new(".offrigd.tmp")),
+                )
+            };
+            write_offrigd_guest_shim(&local_dest, &host_offrigd, &fs_paths, &uploaded_fp)?;
+            let bytes = serde_json::to_vec(&json!([{"path": remote_path}])).unwrap();
             write_http_response(&mut stream, 200, "application/json", &[], &bytes).await
         }
         "/process.Process/SendInput" => {
@@ -1086,132 +1318,161 @@ async fn handle_envd(
                 )
                 .await?;
 
-            // Case 1: atomic install oneshot script
-            if script.contains(".install.lock") {
-                let pid = {
-                    let mut st = state.lock().unwrap();
-                    st.install_calls += 1;
-                    if let Some(sb) = st.sandboxes.get_mut(&sb_id) {
-                        sb.worker_uploaded = true;
-                    }
-                    st.alloc_pid()
-                };
+            // Inject optional Connect-RPC stream faults for P1-31 / P1-32 tests.
+            let is_oneshot = !start_req.stdin;
+            let maybe_fault = {
+                let mut st = state.lock().unwrap();
+                if is_oneshot {
+                    st.oneshot_faults.pop_front()
+                } else {
+                    st.worker_stream_faults.pop_front()
+                }
+            };
+            if let Some(fault) = maybe_fault {
+                let pid = state.lock().unwrap().alloc_pid();
                 write_chunk(
                     &mut stream,
                     &wrap_connect_frame(0x00, &encode_start_response_start(pid)).unwrap(),
                 )
                 .await?;
-                write_chunk(
-                    &mut stream,
-                    &wrap_connect_frame(0x00, &encode_start_response_end(0, true, "", None))
-                        .unwrap(),
-                )
-                .await?;
-                write_chunk(&mut stream, &wrap_connect_frame(0x02, b"{}").unwrap()).await?;
-                stream.write_all(b"0\r\n\r\n").await?;
-                return stream.flush().await;
+                match fault {
+                    EnvdStartFault::OneshotEndStreamWithoutExit => {
+                        write_chunk(
+                            &mut stream,
+                            &wrap_connect_frame(
+                                0x00,
+                                &encode_start_response_data(b"", b"no end event\n"),
+                            )
+                            .unwrap(),
+                        )
+                        .await?;
+                        write_chunk(&mut stream, &wrap_connect_frame(0x02, b"{}").unwrap()).await?;
+                        // Hold connection open briefly without chunked terminator to verify
+                        // `run_envd_oneshot_script` breaks immediately on `EndStream`.
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                        let _ = stream.flush().await;
+                        return Ok(());
+                    }
+                    EnvdStartFault::OneshotTruncatedEof => {
+                        write_chunk(
+                            &mut stream,
+                            &wrap_connect_frame(
+                                0x00,
+                                &encode_start_response_data(b"partial stdout\n", b"truncated\n"),
+                            )
+                            .unwrap(),
+                        )
+                        .await?;
+                        stream.write_all(b"0\r\n\r\n").await?;
+                        return stream.flush().await;
+                    }
+                    EnvdStartFault::WorkerStreamBadConnectFrame => {
+                        write_chunk(
+                            &mut stream,
+                            &wrap_connect_frame(
+                                0x00,
+                                &encode_start_response_data(b"OFFRIG_STREAM_GO\n", b""),
+                            )
+                            .unwrap(),
+                        )
+                        .await?;
+                        // Invalid compressed flag `0x01` triggers `ConnectCodecError::UnsupportedFlags`.
+                        let bad_frame = [0x01u8, 0x00, 0x00, 0x00, 0x04, b'x', b'x', b'x', b'x'];
+                        let _ = write_chunk(&mut stream, &bad_frame).await;
+                        // Keep sending chunks so an unfixed `while let Ok(Some(...))` loop would
+                        // spin forever instead of closing `bridge_write`.
+                        for _ in 0..10 {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if write_chunk(&mut stream, b"more").await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                        let _ = stream.flush().await;
+                        return Ok(());
+                    }
+                    EnvdStartFault::WorkerStreamBadProtoPayload => {
+                        write_chunk(
+                            &mut stream,
+                            &wrap_connect_frame(
+                                0x00,
+                                &encode_start_response_data(b"OFFRIG_STREAM_GO\n", b""),
+                            )
+                            .unwrap(),
+                        )
+                        .await?;
+                        // Valid Connect Proto frame with truncated protobuf varint (`0x08, 0x80`).
+                        let _ = write_chunk(
+                            &mut stream,
+                            &wrap_connect_frame(0x00, &[0x08, 0x80]).unwrap(),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                        let _ = stream.flush().await;
+                        return Ok(());
+                    }
+                }
             }
 
-            // Case 2: supervisor bootstrap oneshot script
-            if script.contains("supervisor --background --idle-minutes 0") {
-                assert!(script.contains("/run/offrig/supervisor.log"));
-                assert!(script.contains("9>&-"));
-                let pid = {
-                    let mut st = state.lock().unwrap();
+            // Record passive counters and prepare per-sandbox guest filesystem paths.
+            // Crucially, we execute the ACTUAL generated shell script (with path rewriting only)
+            // so CLI flag or runtime-dir permission regressions fail the real host `offrigd`.
+            let is_install = script.contains(".install.lock");
+            let is_supervisor = script.contains("supervisor --background --idle-minutes 0");
+            let is_warm_script = script.contains("OFFRIG_STREAM_GO");
+            let (pid, remote_root) = {
+                let mut st = state.lock().unwrap();
+                if is_install {
+                    st.install_calls += 1;
+                }
+                if is_supervisor {
+                    assert!(script.contains("/run/offrig/supervisor.log"));
+                    assert!(script.contains("9>&-"));
                     st.supervisor_calls += 1;
                     if let Some(sb) = st.sandboxes.get_mut(&sb_id) {
-                        sb.supervisor_ready = true;
                         sb.last_supervisor_had_dind = script.contains("--dind");
                     }
-                    st.alloc_pid()
-                };
-                write_chunk(
-                    &mut stream,
-                    &wrap_connect_frame(0x00, &encode_start_response_start(pid)).unwrap(),
-                )
-                .await?;
-                write_chunk(
-                    &mut stream,
-                    &wrap_connect_frame(0x00, &encode_start_response_end(0, true, "", None))
-                        .unwrap(),
-                )
-                .await?;
-                write_chunk(&mut stream, &wrap_connect_frame(0x02, b"{}").unwrap()).await?;
-                stream.write_all(b"0\r\n\r\n").await?;
-                return stream.flush().await;
-            }
-
-            // Case 3: 1-RTT warm bootstrap probe -> either OFFRIG_NEED_SETUP or live host `offrigd worker`!
-            assert!(script.contains("/usr/local/lib/offrig/env.sh"));
-            let (pid, need_bin, need_sup, host_offrigd, sb_root) = {
-                let mut st = state.lock().unwrap();
-                let pid = st.alloc_pid();
-                let sb = st.sandboxes.get(&sb_id).unwrap();
-                let nb = !sb.worker_uploaded;
-                let ns = nb || !sb.supervisor_ready;
-                if !nb && !ns {
-                    st.warm_start_calls += 1;
                 }
-                (
-                    pid,
-                    nb,
-                    ns,
-                    st.host_offrigd.clone(),
-                    st.remote_root.join(&sb_id),
-                )
+                if is_warm_script {
+                    assert!(script.contains("/usr/local/lib/offrig/env.sh"));
+                }
+                (st.alloc_pid(), st.remote_root.clone())
             };
 
-            write_chunk(
-                &mut stream,
-                &wrap_connect_frame(0x00, &encode_start_response_start(pid)).unwrap(),
-            )
-            .await?;
-
-            if need_bin || need_sup {
-                let msg = format!(
-                    "OFFRIG_NEED_SETUP:{}:{}\n",
-                    u8::from(need_bin),
-                    u8::from(need_sup)
-                );
-                write_chunk(
-                    &mut stream,
-                    &wrap_connect_frame(0x00, &encode_start_response_data(msg.as_bytes(), b""))
-                        .unwrap(),
-                )
-                .await?;
-                write_chunk(
-                    &mut stream,
-                    &wrap_connect_frame(0x00, &encode_start_response_end(0, true, "", None))
-                        .unwrap(),
-                )
-                .await?;
-                write_chunk(&mut stream, &wrap_connect_frame(0x02, b"{}").unwrap()).await?;
-                stream.write_all(b"0\r\n\r\n").await?;
-                return stream.flush().await;
+            let fs_paths = ensure_sandbox_fs(&remote_root, &sb_id)?;
+            if is_supervisor && script.contains("--dind") {
+                // Pre-create `.dind_requested` before background `nohup supervisor &` races with
+                // `wait-ready --require-dind` on unprivileged hosts without `dockerd`.
+                let _ = fs::write(fs_paths.run_dir.join(".dind_requested"), b"");
             }
 
-            // Spawn real host `offrigd worker` and stream bidirectionally over Connect-RPC!
-            let ws_dir = sb_root.join("workspace");
-            let state_dir = sb_root.join("state");
-            fs::create_dir_all(&ws_dir)?;
-            fs::create_dir_all(&state_dir)?;
+            let rewritten_script = script
+                .replace("/usr/local/lib/offrig", &fs_paths.lib_dir.to_string_lossy())
+                .replace("/run/offrig", &fs_paths.run_dir.to_string_lossy());
 
-            let mut child = TokioCommand::new(&host_offrigd)
-                .args([
-                    "worker",
-                    "--workspace",
-                    ws_dir.to_str().unwrap(),
-                    "--state-dir",
-                    state_dir.to_str().unwrap(),
-                ])
-                .stdin(Stdio::piped())
+            let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            let guest_path = format!("{}:{orig_path}", fs_paths.bin_dir.display());
+
+            let mut cmd = TokioCommand::new(&start_req.cmd);
+            cmd.arg("-c")
+                .arg(&rewritten_script)
+                .current_dir(&fs_paths.ws_dir)
+                .env("PATH", guest_path)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if start_req.stdin {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+            let mut child = cmd.spawn()?;
 
             let mut child_in = child.stdin.take();
             let mut child_out = child.stdout.take().unwrap();
+            let mut child_err = child.stderr.take().unwrap();
             let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ProcControl>(64);
             state
                 .lock()
@@ -1219,34 +1480,64 @@ async fn handle_envd(
                 .processes
                 .insert((sb_id.clone(), pid), ctrl_tx);
 
-            // Emit KeepAlive + OFFRIG_STREAM_GO sentinel.
             write_chunk(
                 &mut stream,
-                &wrap_connect_frame(0x00, &encode_start_response_keepalive()).unwrap(),
+                &wrap_connect_frame(0x00, &encode_start_response_start(pid)).unwrap(),
             )
             .await?;
-            write_chunk(
-                &mut stream,
-                &wrap_connect_frame(
-                    0x00,
-                    &encode_start_response_data(b"OFFRIG_STREAM_GO\n", b""),
+            if is_warm_script {
+                write_chunk(
+                    &mut stream,
+                    &wrap_connect_frame(0x00, &encode_start_response_keepalive()).unwrap(),
                 )
-                .unwrap(),
-            )
-            .await?;
+                .await?;
+            }
 
             let mut out_buf = vec![0u8; 32 * 1024];
-            loop {
+            let mut err_buf = vec![0u8; 16 * 1024];
+            let mut out_eof = false;
+            let mut err_eof = false;
+            let mut first_line_acc = Vec::<u8>::new();
+            let mut counted_warm = false;
+            let mut client_broken = false;
+
+            while !out_eof || !err_eof {
                 tokio::select! {
-                    r = child_out.read(&mut out_buf) => {
+                    r = child_out.read(&mut out_buf), if !out_eof => {
                         match r {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) | Err(_) => out_eof = true,
+                            Ok(n) => {
+                                let chunk = &out_buf[..n];
+                                if is_warm_script && !counted_warm {
+                                    first_line_acc.extend_from_slice(chunk);
+                                    if let Some(nl) = first_line_acc.iter().position(|&b| b == b'\n') {
+                                        if &first_line_acc[..nl] == b"OFFRIG_STREAM_GO" {
+                                            state.lock().unwrap().warm_start_calls += 1;
+                                        }
+                                        counted_warm = true;
+                                    }
+                                }
+                                let frame = wrap_connect_frame(
+                                    0x00,
+                                    &encode_start_response_data(chunk, b""),
+                                ).unwrap();
+                                if write_chunk(&mut stream, &frame).await.is_err() {
+                                    client_broken = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    r = child_err.read(&mut err_buf), if !err_eof => {
+                        match r {
+                            Ok(0) | Err(_) => err_eof = true,
                             Ok(n) => {
                                 let frame = wrap_connect_frame(
                                     0x00,
-                                    &encode_start_response_data(&out_buf[..n], b""),
+                                    &encode_start_response_data(b"", &err_buf[..n]),
                                 ).unwrap();
                                 if write_chunk(&mut stream, &frame).await.is_err() {
+                                    client_broken = true;
                                     break;
                                 }
                             }
@@ -1266,25 +1557,55 @@ async fn handle_envd(
                                     child_in = None;
                                 }
                             }
-                            Some(ProcControl::Signal) | None => {
+                            Some(ProcControl::Signal) => {
                                 let _ = child.kill().await;
                                 break;
                             }
+                            None => {}
                         }
                     }
                 }
             }
 
-            let _ = child.kill().await;
-            state.lock().unwrap().processes.remove(&(sb_id, pid));
-            let _ = write_chunk(
-                &mut stream,
-                &wrap_connect_frame(0x00, &encode_start_response_end(0, true, "", None)).unwrap(),
-            )
-            .await;
-            let _ = write_chunk(&mut stream, &wrap_connect_frame(0x02, b"{}").unwrap()).await;
-            let _ = stream.write_all(b"0\r\n\r\n").await;
-            let _ = stream.flush().await;
+            drop(child_in);
+            let exit_code = if client_broken {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                -1
+            } else {
+                match child.wait().await {
+                    Ok(status) => status.code().unwrap_or(-1),
+                    Err(_) => -1,
+                }
+            };
+            {
+                let mut st = state.lock().unwrap();
+                st.processes.remove(&(sb_id.clone(), pid));
+                if exit_code == 0
+                    && let Some(sb) = st.sandboxes.get_mut(&sb_id)
+                {
+                    if is_install {
+                        sb.worker_uploaded = true;
+                    }
+                    if is_supervisor {
+                        sb.supervisor_ready = true;
+                    }
+                }
+            }
+            if !client_broken {
+                let _ = write_chunk(
+                    &mut stream,
+                    &wrap_connect_frame(
+                        0x00,
+                        &encode_start_response_end(exit_code, true, "", None),
+                    )
+                    .unwrap(),
+                )
+                .await;
+                let _ = write_chunk(&mut stream, &wrap_connect_frame(0x02, b"{}").unwrap()).await;
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.flush().await;
+            }
             Ok(())
         }
         _ => write_http_response(&mut stream, 404, "application/json", &[], b"{}").await,
@@ -1821,12 +2142,7 @@ async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_tea
 
     // Pause + cold-boot recovery on SAME provider preserves `DockerMode::Dind`.
     provider.stop_sandbox(&sb.id).await.unwrap();
-    {
-        let mut st = server.state.lock().unwrap();
-        let mock_sb = st.sandboxes.get_mut(&sb.id.0).unwrap();
-        mock_sb.supervisor_ready = false;
-        mock_sb.last_supervisor_had_dind = false;
-    }
+    server.kill_supervisor(&sb.id.0);
     provider.start_sandbox(&sb.id).await.unwrap();
     let s2 = provider.open_worker_stream(&sb.id).await.unwrap();
     assert!(
@@ -1845,12 +2161,7 @@ async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_tea
 
     // Pause + resume on a BRAND-NEW provider instance (cold cache) hydrates `dev.offrig.docker_mode` via `GET /sandboxes/{id}`.
     provider.stop_sandbox(&sb.id).await.unwrap();
-    {
-        let mut st = server.state.lock().unwrap();
-        let mock_sb = st.sandboxes.get_mut(&sb.id.0).unwrap();
-        mock_sb.supervisor_ready = false;
-        mock_sb.last_supervisor_had_dind = false;
-    }
+    server.kill_supervisor(&sb.id.0);
     let fresh_provider = Arc::new(make_provider(
         &server,
         "e2b_reg_key_4444",
@@ -1989,9 +2300,9 @@ async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_tea
 }
 
 struct E2bConformanceFixture {
-    _tmp: TempDir,
-    server: MockE2bServer,
     provider: E2bProvider,
+    server: MockE2bServer,
+    _tmp: TempDir,
 }
 
 #[async_trait]
@@ -2098,4 +2409,169 @@ async fn e2b_provider_conformance_suite() {
     };
     crate::common::provider_conformance::run_provider_conformance_suite::<E2bProvider, _>(&fixture)
         .await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Connect-RPC Stream Decode Errors & Truncated Oneshot Fail-Closed (P1-31, P1-32)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2b_connect_stream_decode_errors_and_truncated_oneshot_fail_closed() {
+    let tmp = TempDir::new("faults");
+    let host_offrigd = offrigd_bin();
+    let fake_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&fake_elf);
+    let server = start_mock_e2b("e2b_fault_key_9999", host_offrigd, tmp.path.join("remote")).await;
+    let provider = make_provider(&server, "e2b_fault_key_9999", fake_elf, Some(15), None);
+
+    let sb = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: SnapshotRef {
+                id: SnapshotId("tpl-fault".to_string()),
+                tag: "offrig-base-amd64-eeeeeeeeeeee-c2m4096d0".to_string(),
+                env_hash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    .to_string(),
+                arch: TargetArch::X86_64,
+            },
+            worktree_hash: "wt-fault".to_string(),
+            worktree_path: "/tmp/wt-fault".to_string(),
+            repo_id: "github-acme-fault".to_string(),
+            repo_slug: "acme-fault".to_string(),
+            lock_hash: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                .to_string(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // P1-32a: `EndStream({})` without `ProcessEvent::End` breaks immediately (does not wait
+    // for the 3s server hold) and fails closed with `ProviderError::Transport`.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .oneshot_faults
+        .push_back(EnvdStartFault::OneshotEndStreamWithoutExit);
+    let started = Instant::now();
+    let err = match provider.open_worker_stream(&sb.id).await {
+        Ok(_) => panic!("expected Transport error on EndStream without ProcessEvent::End"),
+        Err(err) => err,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "oneshot should break on EndStream immediately, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(err, ProviderError::Transport(_)) && err.to_string().contains("ProcessEvent::End"),
+        "unexpected error: {err}"
+    );
+
+    // P1-32b: Truncated EOF without `ProcessEvent::End` fails closed with `ProviderError::Transport`.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .oneshot_faults
+        .push_back(EnvdStartFault::OneshotTruncatedEof);
+    let err = match provider.open_worker_stream(&sb.id).await {
+        Ok(_) => panic!("expected Transport error on truncated oneshot EOF"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, ProviderError::Transport(_)) && err.to_string().contains("ProcessEvent::End"),
+        "unexpected error: {err}"
+    );
+
+    // P1-31a: Invalid Connect frame flags (`0x01`) in `E2bWorkerStream` `reader_task` must
+    // shut down `bridge_write`, mark `exited`, and return instead of spinning unboundedly.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .worker_stream_faults
+        .push_back(EnvdStartFault::WorkerStreamBadConnectFrame);
+    let close_before = server
+        .state
+        .lock()
+        .unwrap()
+        .close_stdin_calls
+        .load(Ordering::Relaxed);
+    let sig_before = server
+        .state
+        .lock()
+        .unwrap()
+        .send_signal_calls
+        .load(Ordering::Relaxed);
+    let mut bad_frame_stream = provider.open_worker_stream(&sb.id).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(1), bad_frame_stream.read(&mut buf))
+        .await
+        .expect("reader_task must close stream promptly on Connect frame error")
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF after Connect frame error");
+    drop(bad_frame_stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .close_stdin_calls
+            .load(Ordering::Relaxed),
+        close_before,
+        "exited flag should prevent Drop CloseStdin after frame error"
+    );
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .send_signal_calls
+            .load(Ordering::Relaxed),
+        sig_before,
+        "exited flag should prevent Drop SIGTERM after frame error"
+    );
+
+    // P1-31b: Protobuf decode error in `E2bWorkerStream` `reader_task` must also shut down
+    // `bridge_write`, mark `exited`, and avoid Drop grace wait / SIGTERM.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .worker_stream_faults
+        .push_back(EnvdStartFault::WorkerStreamBadProtoPayload);
+    let mut bad_proto_stream = provider.open_worker_stream(&sb.id).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(1), bad_proto_stream.read(&mut buf))
+        .await
+        .expect("reader_task must close stream promptly on protobuf decode error")
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF after protobuf decode error");
+    drop(bad_proto_stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .close_stdin_calls
+            .load(Ordering::Relaxed),
+        close_before,
+        "exited flag should prevent Drop CloseStdin after proto decode error"
+    );
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .send_signal_calls
+            .load(Ordering::Relaxed),
+        sig_before,
+        "exited flag should prevent Drop SIGTERM after proto decode error"
+    );
 }
