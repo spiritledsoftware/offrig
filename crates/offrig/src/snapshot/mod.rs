@@ -19,7 +19,10 @@ use tokio::sync::mpsc;
 
 use crate::config::{BaseImageSource, DockerMode, ResolvedConfig, ResolvedDepsConfig};
 use crate::error::OffrigError;
-use crate::git_cred::{GitCredentialProvider, LocalGitCredentialProvider};
+use crate::git_cred::{
+    DynamicSecretCollector, GitCredentialProvider, LocalGitCredentialProvider,
+    RecordingGitCredentialProvider,
+};
 use crate::progress::{
     NullProgressSink, PhaseSideEvent, ProgressPhase, ProgressSink, ProgressTiming,
     StderrProgressSink, run_phase_with_heartbeat, run_phase_with_heartbeat_and_events,
@@ -1009,10 +1012,13 @@ impl<'a> SnapshotStore<'a> {
                         protocol_version: PROTOCOL_VERSION,
                         client_version: env!("CARGO_PKG_VERSION").to_string(),
                     };
+                    let dyn_secrets = DynamicSecretCollector::new();
                     let session = if let Some(git_prov) = git_provider {
+                        let recording_prov =
+                            RecordingGitCredentialProvider::new(git_prov, Arc::clone(&dyn_secrets));
                         let handler = SessionClientInboundHandler::new(
                             format!("builder:{}", builder_id.0),
-                            git_prov,
+                            recording_prov,
                             TunnelManager::new(),
                         );
                         WorkerSession::connect_with_handler(stream, client_hello, limits, handler)
@@ -1037,7 +1043,7 @@ impl<'a> SnapshotStore<'a> {
                         .map(|(k, v)| (k.clone(), v.expose().to_string()))
                         .collect();
                     let git_enabled = !cfg.git.credential_hosts.is_empty();
-                    run_deps_command_on_session_with_events(
+                    run_deps_command_on_session_with_dynamic_secrets(
                         &session,
                         0,
                         command,
@@ -1046,6 +1052,7 @@ impl<'a> SnapshotStore<'a> {
                         git_enabled,
                         &builder_name,
                         Some(&side_tx),
+                        Some(&dyn_secrets),
                     )
                     .await?;
 
@@ -1396,7 +1403,35 @@ pub async fn run_deps_command_on_session_with_events(
     sandbox_name: &str,
     side_tx: Option<&mpsc::UnboundedSender<PhaseSideEvent>>,
 ) -> Result<(), OffrigError> {
-    let secret_vals: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
+    run_deps_command_on_session_with_dynamic_secrets(
+        session,
+        run_id,
+        command,
+        env,
+        secrets,
+        git_credentials_enabled,
+        sandbox_name,
+        side_tx,
+        None,
+    )
+    .await
+}
+
+/// Same as [`run_deps_command_on_session_with_events`], additionally redacting any dynamically
+/// minted `0x04` git credentials recorded in `dynamic_secrets` from failure output tails.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_deps_command_on_session_with_dynamic_secrets(
+    session: &WorkerSession,
+    run_id: u64,
+    command: &str,
+    env: Vec<(String, String)>,
+    secrets: Vec<(String, String)>,
+    git_credentials_enabled: bool,
+    sandbox_name: &str,
+    side_tx: Option<&mpsc::UnboundedSender<PhaseSideEvent>>,
+    dynamic_secrets: Option<&DynamicSecretCollector>,
+) -> Result<(), OffrigError> {
+    let mut secret_vals: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
     let handle = session
         .start_run(RunStart {
             run_id,
@@ -1462,6 +1497,9 @@ pub async fn run_deps_command_on_session_with_events(
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
+        if let Some(dyn_col) = dynamic_secrets {
+            dyn_col.extend_into(&mut secret_vals);
+        }
         let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
         let clean_snippet = redact_secrets_with_base64(&snippet, &refs);
         return Err(OffrigError::Config(format!(
@@ -1865,6 +1903,7 @@ pub async fn apply_incremental_deps_on_sandbox_with_progress(
     timing: ProgressTiming,
     sink: &mut dyn ProgressSink,
 ) -> Result<(), OffrigError> {
+    let dyn_secrets = DynamicSecretCollector::new();
     let session = run_phase_with_heartbeat(
         sink,
         ProgressPhase::BootstrapWorker,
@@ -1879,9 +1918,11 @@ pub async fn apply_incremental_deps_on_sandbox_with_progress(
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
             };
             let session = if let Some(git_prov) = git_provider {
+                let recording_prov =
+                    RecordingGitCredentialProvider::new(git_prov, Arc::clone(&dyn_secrets));
                 let handler = SessionClientInboundHandler::new(
                     format!("incremental:{}", sandbox_id.0),
-                    git_prov,
+                    recording_prov,
                     TunnelManager::new(),
                 );
                 WorkerSession::connect_with_handler(stream, client_hello, limits, handler).await?
@@ -1924,8 +1965,9 @@ pub async fn apply_incremental_deps_on_sandbox_with_progress(
         timing.heartbeat,
         |side_tx| {
             let session = &session;
+            let dyn_secrets = Arc::clone(&dyn_secrets);
             async move {
-                run_deps_command_on_session_with_events(
+                run_deps_command_on_session_with_dynamic_secrets(
                     session,
                     0,
                     command,
@@ -1934,6 +1976,7 @@ pub async fn apply_incremental_deps_on_sandbox_with_progress(
                     git_enabled,
                     &sb_name_owned,
                     Some(&side_tx),
+                    Some(&dyn_secrets),
                 )
                 .await?;
                 session.record_lock_hash(lock_hash.to_string()).await?;

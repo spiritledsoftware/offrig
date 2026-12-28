@@ -25,10 +25,11 @@ use crate::daemon::ipc::{
 use crate::daemon::pool::{DaemonPool, ProviderFactory};
 use crate::daemon::{DaemonConfig, PidLockGuard, unlink_socket_if_same_inode};
 use crate::error::OffrigError;
-use crate::progress::ProgressEvent;
+use crate::git_cred::DynamicSecretCollector;
+use crate::progress::{ProgressEvent, ProgressTiming};
 use crate::runner::{
     ExecutionSink, ForwardSink, ForwardStopSignal, RunInputControl, execute_forward_core,
-    execute_run_core_with_git_callbacks, execute_sync_pull_core,
+    execute_run_core_with_dynamic_secrets, execute_sync_pull_core,
 };
 use crate::sync::SyncStats;
 use crate::telemetry::{TELEMETRY_SCHEMA_VERSION, WritebackStats};
@@ -483,11 +484,15 @@ async fn handle_connection(
         }
         DaemonRequest::Run(run_req) => {
             pool.touch_activity();
-            let secret_values: Vec<String> = run_req
+            let mut secret_values: Vec<String> = run_req
                 .secrets
                 .iter()
                 .map(|(_, v)| v.expose().to_string())
                 .collect();
+            for s in run_req.provider_env.secret_values() {
+                secret_values.push(s.to_string());
+            }
+            let dyn_secrets = DynamicSecretCollector::new();
             let provider = match resolve_request_provider(
                 run_req.config.validate_run_activation_with_cli(
                     &run_req.rig,
@@ -551,6 +556,7 @@ async fn handle_connection(
 
             let reader_limits = limits.clone();
             let reader_git_pending = Arc::clone(&pending_git_replies);
+            let reader_dyn_secrets = Arc::clone(&dyn_secrets);
             let input_task = tokio::spawn(async move {
                 loop {
                     match read_ipc_envelope(&mut reader, &reader_limits).await {
@@ -596,6 +602,12 @@ async fn handle_connection(
                                         callback_id,
                                         response,
                                     } => {
+                                        if let GitCredentialResponse::Found {
+                                            ref password, ..
+                                        } = response
+                                        {
+                                            reader_dyn_secrets.record(password);
+                                        }
                                         if let Ok(mut map) = reader_git_pending.lock()
                                             && let Some(tx) = map.remove(&callback_id)
                                         {
@@ -624,13 +636,15 @@ async fn handle_connection(
                 writer: Arc::clone(&writer),
                 limits: limits.clone(),
             };
-            let result = execute_run_core_with_git_callbacks(
+            let result = execute_run_core_with_dynamic_secrets(
                 provider.as_ref(),
                 Some(Arc::clone(&pool)),
                 *run_req,
                 input_rx,
                 Some(git_cred_tx),
                 None,
+                Some(Arc::clone(&dyn_secrets)),
+                ProgressTiming::default(),
                 &mut sink,
             )
             .await;
@@ -640,8 +654,12 @@ async fn handle_connection(
                 map.clear();
             }
 
+            dyn_secrets.extend_into(&mut secret_values);
+            let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+
             match result {
-                Ok(exec_res) => {
+                Ok(mut exec_res) => {
+                    exec_res.report.redact_with(&refs);
                     let mut w = writer.lock().await;
                     let _ = write_ipc_control(
                         &mut *w,
@@ -654,7 +672,6 @@ async fn handle_connection(
                     .await;
                 }
                 Err(run_err) => {
-                    let refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
                     let err = run_err.error.redact_with(&refs);
                     send_error_event(
                         &writer,

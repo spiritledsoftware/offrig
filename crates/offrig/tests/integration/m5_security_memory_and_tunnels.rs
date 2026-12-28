@@ -1297,3 +1297,56 @@ async fn m5_sandbox_reset_forwards_deps_secrets_for_build_and_incremental_update
     .expect("sandbox reset incremental deps must forward [run].secrets");
     assert!(out2.contains("Reset Sandbox"));
 }
+
+#[tokio::test]
+async fn m5_http_client_builder_refuses_redirects_without_forwarding_auth_headers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_hit = Arc::new(AtomicBool::new(false));
+    let target_hit_clone = Arc::clone(&target_hit);
+    let target_task = tokio::spawn(async move {
+        if let Ok(Ok((mut sock, _))) =
+            tokio::time::timeout(Duration::from_millis(400), target_listener.accept()).await
+        {
+            target_hit_clone.store(true, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let client = offrig::provider::http_client_builder().build().unwrap();
+    let resp = client
+        .get(format!("http://{origin_addr}/v1/sandboxes"))
+        .header("X-API-Key", "secret-x-api-key")
+        .header("CF-Access-Client-Secret", "secret-cf-access")
+        .header("X-Access-Token", "secret-x-access-token")
+        .send()
+        .await
+        .expect("302 response should be returned directly without following");
+
+    assert_eq!(resp.status().as_u16(), 302);
+    origin_task.await.unwrap();
+    target_task.await.unwrap();
+    assert!(
+        !target_hit.load(Ordering::SeqCst),
+        "http_client_builder() MUST NOT follow redirects or forward custom auth headers to redirect target"
+    );
+}

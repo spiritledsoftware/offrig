@@ -32,7 +32,10 @@ use crate::daemon::client::{DaemonConnectOutcome, connect_or_start};
 use crate::daemon::ipc::DaemonSyncPullRequest;
 use crate::daemon::pool::{DefaultProviderFactory, ProviderFactory};
 use crate::error::OffrigError;
-use crate::git_cred::{GitCredentialProvider, LocalGitCredentialProvider};
+use crate::git_cred::{
+    DynamicSecretCollector, GitCredentialProvider, LocalGitCredentialProvider,
+    RecordingGitCredentialProvider,
+};
 use crate::mcp::output::{McpRunEnvelope, OutputByteLimits, RedactingOutputBuffer};
 use crate::mcp::protocol::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
@@ -47,9 +50,10 @@ use crate::progress::{ProgressEvent, ProgressSink, ProgressTiming, render_progre
 use crate::provider::{Provider, ProviderRuntimeEnv, SandboxId, SandboxInfo, resolve_ssh_bin};
 use crate::runner::{
     CoreRunError, CoreSyncPullError, ExecutionSink, RunExecutionResult, RunInputControl,
-    RunIoConfig, SyncPullEnvelope, build_daemon_run_request_with_env, execute_run_core_with_timing,
-    populate_run_request_secrets, run_via_daemon_stream_with_sink,
-    sync_pull_via_daemon_stream_with_sink, sync_pull_with_provider_and_sink,
+    RunIoConfig, SyncPullEnvelope, build_daemon_run_request_with_env,
+    execute_run_core_with_dynamic_secrets, populate_run_request_secrets,
+    run_via_daemon_stream_with_sink, sync_pull_via_daemon_stream_with_sink,
+    sync_pull_with_provider_and_sink,
 };
 use crate::secrets::{LocalSecretResolver, redact_secrets_with_base64};
 use crate::sync::{SyncStats, WorktreeLayout};
@@ -1093,12 +1097,31 @@ impl McpExecutionSink {
         progress_token: Option<Value>,
         max_output_bytes: usize,
         redaction_secrets: &[&str],
+        dynamic_secrets: Option<Arc<DynamicSecretCollector>>,
         run_started_tx: Option<oneshot::Sender<()>>,
     ) -> Self {
+        let (stdout_buf, stderr_buf) = match dynamic_secrets {
+            Some(dyn_col) => (
+                RedactingOutputBuffer::with_dynamic_secrets(
+                    max_output_bytes,
+                    redaction_secrets,
+                    Arc::clone(&dyn_col),
+                ),
+                RedactingOutputBuffer::with_dynamic_secrets(
+                    max_output_bytes,
+                    redaction_secrets,
+                    dyn_col,
+                ),
+            ),
+            None => (
+                RedactingOutputBuffer::new(max_output_bytes, redaction_secrets),
+                RedactingOutputBuffer::new(max_output_bytes, redaction_secrets),
+            ),
+        };
         Self {
             progress: McpProgressSink::new(shared, progress_token),
-            stdout_buf: RedactingOutputBuffer::new(max_output_bytes, redaction_secrets),
-            stderr_buf: RedactingOutputBuffer::new(max_output_bytes, redaction_secrets),
+            stdout_buf,
+            stderr_buf,
             warnings: Vec::new(),
             oom_events: Vec::new(),
             sandbox_seen: None,
@@ -1924,6 +1947,7 @@ async fn dispatch_sync_pull(
         shared.config.output_limits.default_bytes,
         &secret_refs,
         None,
+        None,
     );
 
     let daemon_attempt = if !shared.config.no_daemon {
@@ -2017,6 +2041,7 @@ struct PreparedRun {
     report_file_path: Option<PathBuf>,
     daemon_req: crate::daemon::ipc::DaemonRunRequest,
     redaction_owned: Vec<String>,
+    dynamic_secrets: Arc<DynamicSecretCollector>,
     git_provider: Arc<dyn GitCredentialProvider>,
     pre_warnings: Vec<String>,
     daemon_stream: Option<tokio::net::UnixStream>,
@@ -2249,10 +2274,13 @@ async fn prepare_run(
     }
     let redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
 
-    let git_provider: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
-        &cfg.git.credential_hosts,
-        true,
-    ));
+    let dynamic_secrets = DynamicSecretCollector::new();
+    let mut local_git = LocalGitCredentialProvider::new(&cfg.git.credential_hosts, true);
+    if let Some(ref env_map) = shared.config.env_overrides {
+        local_git = local_git.with_env_overrides(env_map.clone());
+    }
+    let git_provider: Arc<dyn GitCredentialProvider> =
+        RecordingGitCredentialProvider::new(Arc::new(local_git), Arc::clone(&dynamic_secrets));
 
     let mut pre_warnings: Vec<String> = Vec::new();
     let daemon_stream = if !shared.config.no_daemon {
@@ -2315,6 +2343,7 @@ async fn prepare_run(
         report_file_path,
         daemon_req,
         redaction_owned,
+        dynamic_secrets,
         git_provider,
         pre_warnings,
         daemon_stream,
@@ -2389,13 +2418,14 @@ async fn dispatch_run(
         effective_rig,
         report_file_path,
         daemon_req,
-        redaction_owned,
+        mut redaction_owned,
+        dynamic_secrets,
         git_provider,
         pre_warnings,
         daemon_stream,
         direct_provider,
     } = prepared;
-    let redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
+    let initial_redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
     let direct_provider_cleanup = direct_provider.clone();
 
     let (input_tx, input_rx) = mpsc::channel::<RunInputControl>(16);
@@ -2404,7 +2434,8 @@ async fn dispatch_run(
         Arc::clone(&shared),
         progress_token,
         max_output_bytes,
-        &redaction_refs,
+        &initial_redaction_refs,
+        Some(Arc::clone(&dynamic_secrets)),
         Some(run_started_tx),
     );
 
@@ -2417,6 +2448,7 @@ async fn dispatch_run(
     let mut cancelled_by_client = false;
 
     let exec_result: Option<Result<Result<RunExecutionResult, Box<CoreRunError>>, OffrigError>> = {
+        let dyn_for_core = Arc::clone(&dynamic_secrets);
         let run_fut = async {
             if let Some(stream) = daemon_stream {
                 let (res, _) = run_via_daemon_stream_with_sink(
@@ -2431,13 +2463,14 @@ async fn dispatch_run(
             } else {
                 let provider =
                     direct_provider.expect("direct provider built when no daemon stream");
-                Ok(execute_run_core_with_timing(
+                Ok(execute_run_core_with_dynamic_secrets(
                     provider.as_ref(),
                     None,
                     daemon_req,
                     input_rx,
                     None,
                     Some(git_provider),
+                    Some(dyn_for_core),
                     timing,
                     &mut sink,
                 )
@@ -2509,6 +2542,9 @@ async fn dispatch_run(
     let stderr_res = sink.stderr_buf.finish();
     let redacted_stdout = stdout_res.text;
     let redacted_stderr = stderr_res.text;
+
+    dynamic_secrets.extend_into(&mut redaction_owned);
+    let redaction_refs: Vec<&str> = redaction_owned.iter().map(String::as_str).collect();
 
     let mut warnings = pre_warnings;
     warnings.extend(sink.warnings);

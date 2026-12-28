@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use tokio::process::Command;
 
 use crate::config::SecretSource;
 use crate::error::OffrigError;
+use crate::git_cred::DynamicSecretCollector;
 
 /// Default Daytona API key environment variable when `[rigs.<name>].api_key` is omitted.
 pub const DEFAULT_DAYTONA_API_KEY_ENV: &str = "DAYTONA_API_KEY";
@@ -311,6 +313,142 @@ pub fn build_redaction_needles(secrets: &[&str]) -> Vec<String> {
 pub fn redact_secrets_with_base64(text: &str, secrets: &[&str]) -> String {
     let candidates = build_redaction_needles(secrets);
     redact_needles_single_pass(text, &candidates)
+}
+
+/// Streaming byte redactor supporting both static secrets and dynamically minted `0x04`
+/// git credentials via [`DynamicSecretCollector`].
+///
+/// Matches raw and RFC 4648 base64 needles longest-first across arbitrary chunk boundaries
+/// without re-scanning emitted `<redacted>` markers, and performs zero buffering when no
+/// needles are active.
+#[derive(Debug)]
+pub struct StreamingSecretRedactor {
+    static_secrets: Vec<SecretValue>,
+    dynamic: Option<Arc<DynamicSecretCollector>>,
+    seen_gen: u64,
+    needles: Vec<Vec<u8>>,
+    max_needle_len: usize,
+    pending: Vec<u8>,
+}
+
+impl StreamingSecretRedactor {
+    pub fn new(secrets: &[&str], dynamic: Option<Arc<DynamicSecretCollector>>) -> Self {
+        let static_secrets: Vec<SecretValue> = secrets
+            .iter()
+            .filter(|s| s.len() >= MIN_REDACT_LEN)
+            .map(|s| SecretValue::new((*s).to_string()))
+            .collect();
+        let seen_gen = dynamic.as_ref().map_or(0, |d| d.generation());
+        let needles = Self::compile_needles(&static_secrets, dynamic.as_deref());
+        let max_needle_len = needles.iter().map(Vec::len).max().unwrap_or(0);
+        Self {
+            static_secrets,
+            dynamic,
+            seen_gen,
+            needles,
+            max_needle_len,
+            pending: Vec::new(),
+        }
+    }
+
+    fn compile_needles(
+        static_secrets: &[SecretValue],
+        dynamic: Option<&DynamicSecretCollector>,
+    ) -> Vec<Vec<u8>> {
+        let mut owned: Vec<String> = static_secrets
+            .iter()
+            .map(|s| s.expose().to_string())
+            .collect();
+        if let Some(col) = dynamic {
+            col.extend_into(&mut owned);
+        }
+        if owned.is_empty() {
+            return Vec::new();
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        build_redaction_needles(&refs)
+            .into_iter()
+            .map(String::into_bytes)
+            .collect()
+    }
+
+    fn refresh_if_needed(&mut self) {
+        let Some(ref col) = self.dynamic else {
+            return;
+        };
+        let current_gen = col.generation();
+        if current_gen == self.seen_gen {
+            return;
+        }
+        self.seen_gen = current_gen;
+        self.needles = Self::compile_needles(&self.static_secrets, Some(col.as_ref()));
+        self.max_needle_len = self.needles.iter().map(Vec::len).max().unwrap_or(0);
+    }
+
+    pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.refresh_if_needed();
+        if self.needles.is_empty() {
+            if !self.pending.is_empty() {
+                let leftover = std::mem::take(&mut self.pending);
+                emit(&leftover);
+            }
+            emit(bytes);
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        self.drain_safe(false, &mut emit);
+    }
+
+    pub fn finish(&mut self, mut emit: impl FnMut(&[u8])) {
+        self.refresh_if_needed();
+        if !self.pending.is_empty() {
+            if self.needles.is_empty() {
+                let leftover = std::mem::take(&mut self.pending);
+                emit(&leftover);
+            } else {
+                self.drain_safe(true, &mut emit);
+                debug_assert!(self.pending.is_empty());
+            }
+        }
+    }
+
+    fn drain_safe(&mut self, flush_all: bool, emit: &mut impl FnMut(&[u8])) {
+        const REPLACEMENT: &[u8] = b"<redacted>";
+        let min_remaining = if flush_all { 1 } else { self.max_needle_len };
+        let mut pos = 0usize;
+        let mut plain_start = 0usize;
+
+        while self.pending.len().saturating_sub(pos) >= min_remaining {
+            let tail = &self.pending[pos..];
+            // `self.needles` is sorted longest-first, and while `!flush_all` at least
+            // `max_needle_len` bytes remain in `pending`, so the first matching needle is
+            // guaranteed to be the longest match across chunk boundaries. Replacements are
+            // emitted directly so `<redacted>` is never re-scanned.
+            if let Some(needle) = self
+                .needles
+                .iter()
+                .find(|n| !n.is_empty() && tail.starts_with(n.as_slice()))
+            {
+                if pos > plain_start {
+                    emit(&self.pending[plain_start..pos]);
+                }
+                emit(REPLACEMENT);
+                pos += needle.len();
+                plain_start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        if pos > plain_start {
+            emit(&self.pending[plain_start..pos]);
+        }
+        if pos > 0 {
+            self.pending.drain(..pos);
+        }
+    }
 }
 
 /// Seam for resolving user-local [`SecretSource`] descriptors into memory-only

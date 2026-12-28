@@ -1,11 +1,13 @@
 //! Bounded `O(cap)` UTF-8-safe 25% head / 75% tail output capture and `McpRunEnvelope` (`ADR-0021`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::OffrigError;
-use crate::secrets::build_redaction_needles;
+use crate::git_cred::DynamicSecretCollector;
+use crate::secrets::StreamingSecretRedactor;
 use crate::telemetry::RunReport;
 
 /// Default maximum per-stream captured output size (`256 KiB`).
@@ -208,84 +210,43 @@ fn decode_tail_utf8_safe(bytes: &[u8]) -> String {
 }
 
 /// Streaming redacting wrapper around [`BoundedOutputBuffer`] that redacts secrets (raw
-/// and RFC 4648 base64) BEFORE bytes enter head/tail truncation, preventing partial secret
-/// leakage across either chunk boundaries or the 25%/75% truncation cut.
+/// and RFC 4648 base64, plus dynamically minted `0x04` git credentials) BEFORE bytes enter
+/// head/tail truncation, preventing partial secret leakage across either chunk boundaries
+/// or the 25%/75% truncation cut.
 #[derive(Debug)]
 pub struct RedactingOutputBuffer {
     inner: BoundedOutputBuffer,
-    needles: Vec<Vec<u8>>,
-    max_needle_len: usize,
-    pending: Vec<u8>,
+    redactor: StreamingSecretRedactor,
 }
 
 impl RedactingOutputBuffer {
     pub fn new(cap: usize, secrets: &[&str]) -> Self {
-        let needles: Vec<Vec<u8>> = build_redaction_needles(secrets)
-            .into_iter()
-            .map(String::into_bytes)
-            .collect();
-        let max_needle_len = needles.iter().map(Vec::len).max().unwrap_or(0);
         Self {
             inner: BoundedOutputBuffer::new(cap),
-            needles,
-            max_needle_len,
-            pending: Vec::new(),
+            redactor: StreamingSecretRedactor::new(secrets, None),
+        }
+    }
+
+    pub fn with_dynamic_secrets(
+        cap: usize,
+        secrets: &[&str],
+        dynamic: Arc<DynamicSecretCollector>,
+    ) -> Self {
+        Self {
+            inner: BoundedOutputBuffer::new(cap),
+            redactor: StreamingSecretRedactor::new(secrets, Some(dynamic)),
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if self.needles.is_empty() {
-            self.inner.push(bytes);
-            return;
-        }
-        self.pending.extend_from_slice(bytes);
-        self.drain_safe(false);
+        let inner = &mut self.inner;
+        self.redactor.push(bytes, |chunk| inner.push(chunk));
     }
 
     pub fn finish(mut self) -> BoundedOutputResult {
-        if !self.pending.is_empty() {
-            self.drain_safe(true);
-            debug_assert!(self.pending.is_empty());
-        }
+        let inner = &mut self.inner;
+        self.redactor.finish(|chunk| inner.push(chunk));
         self.inner.finish()
-    }
-
-    fn drain_safe(&mut self, flush_all: bool) {
-        const REPLACEMENT: &[u8] = b"<redacted>";
-        let min_remaining = if flush_all { 1 } else { self.max_needle_len };
-        let mut pos = 0usize;
-        let mut plain_start = 0usize;
-
-        while self.pending.len().saturating_sub(pos) >= min_remaining {
-            let tail = &self.pending[pos..];
-            // `self.needles` is sorted longest-first, and while `!flush_all` at least
-            // `max_needle_len` bytes remain in `pending`, so the first matching needle is
-            // guaranteed to be the longest match across chunk boundaries. Replacements are
-            // emitted directly into `self.inner` so `<redacted>` is never re-scanned.
-            if let Some(needle) = self
-                .needles
-                .iter()
-                .find(|n| !n.is_empty() && tail.starts_with(n.as_slice()))
-            {
-                if pos > plain_start {
-                    self.inner.push(&self.pending[plain_start..pos]);
-                }
-                self.inner.push(REPLACEMENT);
-                pos += needle.len();
-                plain_start = pos;
-            } else {
-                pos += 1;
-            }
-        }
-        if pos > plain_start {
-            self.inner.push(&self.pending[plain_start..pos]);
-        }
-        if pos > 0 {
-            self.pending.drain(..pos);
-        }
     }
 }
 

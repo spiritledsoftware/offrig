@@ -148,24 +148,18 @@ impl OffrigError {
         )
     }
 
-    /// Redact any resolved secret values from this error's message while preserving its
-    /// exit code and classification (`ADR-0005`, `ADR-0014`).
+    /// Redact any resolved secret values (raw + RFC 4648 base64) from this error's message
+    /// while preserving its exact variant, exit code, and classification (`ADR-0005`, `ADR-0014`).
     pub fn redact_with(self, secret_values: &[&str]) -> Self {
         if secret_values.is_empty() {
             return self;
         }
-        let redact = |s: String| crate::secrets::redact_secrets(&s, secret_values);
+        let redact = |s: String| crate::secrets::redact_secrets_with_base64(&s, secret_values);
         match self {
             Self::Cli(msg) => Self::Cli(redact(msg)),
             Self::Config(msg) => Self::Config(redact(msg)),
             Self::Sync(msg) => Self::Sync(redact(msg)),
             Self::ReportFile(msg) => Self::ReportFile(redact(msg)),
-            Self::Protocol(ProtocolError::Remote { code, message }) => {
-                Self::Protocol(ProtocolError::Remote {
-                    code,
-                    message: redact(message),
-                })
-            }
             Self::WritebackConflict {
                 paths,
                 remote_exit_code,
@@ -173,22 +167,239 @@ impl OffrigError {
                 paths: paths.into_iter().map(redact).collect(),
                 remote_exit_code,
             },
+            Self::Interrupted { signal, exit_code } => Self::Interrupted { signal, exit_code },
             Self::Internal { component, message } => Self::Internal {
                 component,
                 message: redact(message),
             },
-            Self::Provider(ProviderError::Other(msg)) => {
-                Self::Provider(ProviderError::Other(redact(msg)))
-            }
-            other => {
-                let raw = other.to_string();
-                let cleaned = redact(raw.clone());
-                if cleaned == raw {
-                    other
+            Self::Io(io_err) => {
+                let raw = io_err.to_string();
+                let cleaned = crate::secrets::redact_secrets_with_base64(&raw, secret_values);
+                if cleaned != raw {
+                    Self::Io(io::Error::new(io_err.kind(), cleaned))
                 } else {
-                    Self::Sync(cleaned)
+                    Self::Io(io_err)
                 }
             }
+            Self::Provider(p) => Self::Provider(p.redact_with(secret_values)),
+            Self::Protocol(proto) => Self::Protocol(match proto {
+                ProtocolError::ProtocolMismatch { client, server } => {
+                    ProtocolError::ProtocolMismatch { client, server }
+                }
+                ProtocolError::LimitExceeded {
+                    limit,
+                    actual,
+                    max,
+                    env_var,
+                } => ProtocolError::LimitExceeded {
+                    limit,
+                    actual,
+                    max,
+                    env_var,
+                },
+                ProtocolError::InvalidLimitEnv {
+                    env_var,
+                    value,
+                    reason,
+                } => ProtocolError::InvalidLimitEnv {
+                    env_var,
+                    value: redact(value),
+                    reason: redact(reason),
+                },
+                ProtocolError::Remote { code, message } => ProtocolError::Remote {
+                    code,
+                    message: redact(message),
+                },
+                ProtocolError::InvalidFrame(msg) => ProtocolError::InvalidFrame(redact(msg)),
+                ProtocolError::UnexpectedHandshakeEof => ProtocolError::UnexpectedHandshakeEof,
+                ProtocolError::SessionClosed => ProtocolError::SessionClosed,
+                ProtocolError::Encode(e) => {
+                    let raw = e.to_string();
+                    let cleaned = crate::secrets::redact_secrets_with_base64(&raw, secret_values);
+                    if cleaned == raw {
+                        ProtocolError::Encode(e)
+                    } else {
+                        ProtocolError::InvalidFrame(cleaned)
+                    }
+                }
+                ProtocolError::Decode(e) => {
+                    let raw = e.to_string();
+                    let cleaned = crate::secrets::redact_secrets_with_base64(&raw, secret_values);
+                    if cleaned == raw {
+                        ProtocolError::Decode(e)
+                    } else {
+                        ProtocolError::InvalidFrame(cleaned)
+                    }
+                }
+                ProtocolError::Transport(msg) => ProtocolError::Transport(redact(msg)),
+                ProtocolError::Io(io_err) => {
+                    let raw = io_err.to_string();
+                    let cleaned = crate::secrets::redact_secrets_with_base64(&raw, secret_values);
+                    if cleaned != raw {
+                        ProtocolError::Io(io::Error::new(io_err.kind(), cleaned))
+                    } else {
+                        ProtocolError::Io(io_err)
+                    }
+                }
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use offrig_protocol::{ErrorCode, ProtocolError};
+
+    use super::OffrigError;
+    use crate::provider::ProviderError;
+    use crate::secrets::encode_base64_standard;
+
+    #[test]
+    fn redact_with_preserves_variants_classifications_and_redacts_raw_and_base64() {
+        let secret = "sk_live_variant_secret_998877";
+        let b64 = encode_base64_standard(secret.as_bytes());
+        let leak = format!("failed with raw={secret} b64={b64}");
+
+        struct Case<'a> {
+            err: OffrigError,
+            expect_unavail: bool,
+            expect_bug: Option<(&'a str, &'a str)>,
+            expect_code: &'a str,
+        }
+
+        let cases = vec![
+            Case {
+                err: OffrigError::Provider(ProviderError::Transport(leak.clone())),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "transport_error",
+            },
+            Case {
+                err: OffrigError::Provider(ProviderError::DaemonUnreachable(leak.clone())),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "daemon_unreachable",
+            },
+            Case {
+                err: OffrigError::Provider(ProviderError::Timeout {
+                    limit: "provider_timeout",
+                    timeout_secs: 30,
+                    env_var: "OFFRIG_TIMEOUT",
+                }),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "timeout",
+            },
+            Case {
+                err: OffrigError::Provider(ProviderError::WorkerSidecar(leak.clone())),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "worker_sidecar_error",
+            },
+            Case {
+                err: OffrigError::Provider(ProviderError::Other(leak.clone())),
+                expect_unavail: false,
+                expect_bug: Some(("provider", "provider_error")),
+                expect_code: "provider_error",
+            },
+            Case {
+                err: OffrigError::Protocol(ProtocolError::Transport(leak.clone())),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "protocol_error",
+            },
+            Case {
+                err: OffrigError::Protocol(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    leak.clone(),
+                ))),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "protocol_error",
+            },
+            Case {
+                err: OffrigError::Protocol(ProtocolError::Remote {
+                    code: ErrorCode::Internal,
+                    message: leak.clone(),
+                }),
+                expect_unavail: false,
+                expect_bug: Some(("worker", "worker_internal_error")),
+                expect_code: "worker_internal_error",
+            },
+            Case {
+                err: OffrigError::Protocol(ProtocolError::InvalidFrame(leak.clone())),
+                expect_unavail: false,
+                expect_bug: Some(("protocol", "protocol_error")),
+                expect_code: "protocol_error",
+            },
+            Case {
+                err: OffrigError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    leak.clone(),
+                )),
+                expect_unavail: true,
+                expect_bug: None,
+                expect_code: "io_error",
+            },
+        ];
+
+        for Case {
+            err,
+            expect_unavail,
+            expect_bug,
+            expect_code,
+        } in cases
+        {
+            let had_secret = err.to_string().contains(secret);
+            let redacted = err.redact_with(&[secret]);
+            let rendered = redacted.to_string();
+            assert!(!rendered.contains(secret), "raw secret leaked: {rendered}");
+            assert!(!rendered.contains(&b64), "base64 secret leaked: {rendered}");
+            if had_secret {
+                assert!(
+                    rendered.contains("<redacted>"),
+                    "expected redaction marker: {rendered}"
+                );
+            }
+            assert_eq!(
+                redacted.is_provider_unavailable(),
+                expect_unavail,
+                "is_provider_unavailable drifted for {expect_code}: {redacted:?}"
+            );
+            assert_eq!(
+                redacted.reportable_bug_kind(),
+                expect_bug,
+                "reportable_bug_kind drifted for {expect_code}: {redacted:?}"
+            );
+            assert_eq!(
+                redacted.error_code(),
+                expect_code,
+                "error_code drifted: {redacted:?}"
+            );
+        }
+
+        // Verify exact inner `io::ErrorKind` is preserved on `OffrigError::Io` and `ProtocolError::Io`.
+        let io_redacted = OffrigError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            leak.clone(),
+        ))
+        .redact_with(&[secret]);
+        match io_redacted {
+            OffrigError::Io(inner) => assert_eq!(inner.kind(), io::ErrorKind::PermissionDenied),
+            other => panic!("expected OffrigError::Io, got {other:?}"),
+        }
+        let proto_io_redacted = OffrigError::Protocol(ProtocolError::Io(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            leak,
+        )))
+        .redact_with(&[secret]);
+        match proto_io_redacted {
+            OffrigError::Protocol(ProtocolError::Io(inner)) => {
+                assert_eq!(inner.kind(), io::ErrorKind::BrokenPipe)
+            }
+            other => panic!("expected OffrigError::Protocol(Io), got {other:?}"),
         }
     }
 }

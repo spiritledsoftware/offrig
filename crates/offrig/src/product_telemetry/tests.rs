@@ -534,3 +534,138 @@ fn scrub_ips_redacts_ipv4_after_hex_separators_and_preserves_boundaries() {
         );
     }
 }
+
+#[test]
+fn scrub_message_redacts_http_headers_and_prefixed_or_json_kv_secrets() {
+    let cases = [
+        ("Authorization: Token s3cr3t", &["s3cr3t"][..]),
+        ("Proxy-Authorization: Custom abc", &["abc"][..]),
+        ("Cookie: sid=123; csrf=456", &["sid=123", "csrf=456"][..]),
+        (
+            "Set-Cookie: sid=123; HttpOnly",
+            &["sid=123", "HttpOnly"][..],
+        ),
+        (
+            "CF-Access-Client-Secret: cf_super_secret",
+            &["cf_super_secret"][..],
+        ),
+        ("\"Authorization\": \"Token s3cr3t\"", &["s3cr3t"][..]),
+        ("auth_token=xyz", &["xyz"][..]),
+        ("client_secret=xyz", &["xyz"][..]),
+        ("db_password=xyz", &["xyz"][..]),
+        ("{\"api_key\": \"xyz\"}", &["xyz"][..]),
+    ];
+
+    for (raw, forbidden_list) in cases {
+        let scrubbed = scrub_message(raw, &[], None);
+        assert!(
+            scrubbed.contains("<redacted>"),
+            "expected <redacted> in `{scrubbed}` for `{raw}`"
+        );
+        assert!(
+            !scrubbed.contains("<redacted>>"),
+            "malformed double-angle redaction in `{scrubbed}` for `{raw}`"
+        );
+        for forbidden in forbidden_list {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "scrubbed `{raw}` still leaked `{forbidden}`: `{scrubbed}`"
+            );
+        }
+    }
+
+    // Mid-word false positive guard and Rust `::` path guard stay intact.
+    assert_eq!(
+        scrub_message("notatoken=keepme", &[], None),
+        "notatoken=keepme"
+    );
+    assert_eq!(
+        scrub_message("foo::secret::bar", &[], None),
+        "foo::secret::bar"
+    );
+
+    // Leading `<redacted>` from step 1 (`redact_secrets_with_base64`) must not bail out
+    // early and leak trailing header/token suffixes.
+    let continuation_cases = [
+        (
+            "Cookie: KNOWN_SECRET; csrf=SECRET_CSRF",
+            &["KNOWN_SECRET"][..],
+            &["KNOWN_SECRET", "SECRET_CSRF"][..],
+            "Cookie: <redacted>",
+        ),
+        (
+            "Cookie: sid=KNOWN_SECRET; csrf=SECRET_CSRF",
+            &["KNOWN_SECRET"][..],
+            &["KNOWN_SECRET", "SECRET_CSRF"][..],
+            "Cookie: <redacted>",
+        ),
+        (
+            "Authorization: KNOWN_SECRET extra_secret",
+            &["KNOWN_SECRET"][..],
+            &["KNOWN_SECRET", "extra_secret"][..],
+            "Authorization: <redacted>",
+        ),
+        (
+            "Bearer KNOWN_SECRET.jwt_sig",
+            &["KNOWN_SECRET"][..],
+            &["KNOWN_SECRET", "jwt_sig"][..],
+            "Bearer <redacted>",
+        ),
+        (
+            "token=KNOWN_SECRET_tail",
+            &["KNOWN_SECRET"][..],
+            &["KNOWN_SECRET", "_tail"][..],
+            "token=<redacted>",
+        ),
+    ];
+    for (raw, secrets, forbidden_list, expected) in continuation_cases {
+        let scrubbed = scrub_message(raw, secrets, None);
+        assert_eq!(
+            scrubbed, expected,
+            "unexpected continuation scrub for `{raw}`"
+        );
+        for forbidden in forbidden_list {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "scrubbed `{raw}` leaked `{forbidden}`: `{scrubbed}`"
+            );
+        }
+    }
+
+    // Quoted-parameter headers (`Digest`, `OAuth`, `Set-Cookie`) and quoted-message embedding.
+    let digest = scrub_message(
+        "Authorization: Digest username=\"alice\", nonce=\"dcd98b\", response=\"6629fae\"",
+        &[],
+        None,
+    );
+    assert_eq!(digest, "Authorization: <redacted>");
+
+    let oauth = scrub_message("Authorization: OAuth oauth_signature=\"s3cr3t\"", &[], None);
+    assert_eq!(oauth, "Authorization: <redacted>");
+
+    let quoted_cookie = scrub_message("Set-Cookie: sid=\"s3cr3t\"; HttpOnly", &[], None);
+    assert_eq!(quoted_cookie, "Set-Cookie: <redacted>");
+
+    let embedded = scrub_message("msg=\"Authorization: Token s3cr3t\" ok", &[], None);
+    assert_eq!(embedded, "msg=\"Authorization: <redacted>\" ok");
+
+    // Multi-byte UTF-8 characters inside bearer/kv/header values must never panic on char boundaries.
+    let utf8_cases = [
+        ("Bearer héllo", "Bearer <redacted>"),
+        ("password=pässwörd", "password=<redacted>"),
+        ("Authorization: Token sêcrét", "Authorization: <redacted>"),
+        ("Cookie: sid=\"sêcrét\"", "Cookie: <redacted>"),
+        (
+            "\"Authorization\": \"sê\\écrét\"",
+            "\"Authorization\": \"<redacted>\"",
+        ),
+        ("password=\"päs\\éwörd\"", "password=\"<redacted>\""),
+    ];
+    for (raw, expected) in utf8_cases {
+        assert_eq!(
+            scrub_message(raw, &[], None),
+            expected,
+            "unexpected UTF-8 scrub output for `{raw}`"
+        );
+    }
+}
