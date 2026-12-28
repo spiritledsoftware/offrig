@@ -3095,14 +3095,14 @@ fn parse_curated_dockerfile_arg(key: &str, fallback: &str) -> String {
 /// Render the curated Ubuntu 24.04 VM setup script run via detached `POST /commands`
 /// (`stdin`, up to 5 MiB) for Layer-0 `CuratedDefault` **Base Snapshots**.
 pub fn render_boat_curated_base_script() -> String {
-    let mise_version = parse_curated_dockerfile_arg("MISE_VERSION", "v2026.11.15");
+    let mise_version = parse_curated_dockerfile_arg("MISE_VERSION", "v2026.12.21");
     let mise_sha_x64 = parse_curated_dockerfile_arg(
         "MISE_SHA256_X64",
-        "9501e2f4379c876c11040f56d7d0d954230ae950795e6454d943b3748b063276",
+        "e8c01e000951df171ffa0b5fcdcaf730ac2975d72d1340931b9dddbf2c44319e",
     );
     let mise_sha_arm64 = parse_curated_dockerfile_arg(
         "MISE_SHA256_ARM64",
-        "756df5651b8211eeb2038d15b5d1d320ac970e4bbb7f5e116cc27e55d6ed5440",
+        "b235f46599d79305e058d844a2fc4e5c08a4c2123521c88f3b81f015fad3e343",
     );
 
     format!(

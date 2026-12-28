@@ -3312,14 +3312,14 @@ pub fn render_instavm_base_post_build_script(
     mise_files: &[(String, Vec<u8>)],
     setup: Option<&str>,
 ) -> String {
-    let mise_version = parse_curated_dockerfile_arg("MISE_VERSION", "v2026.11.15");
+    let mise_version = parse_curated_dockerfile_arg("MISE_VERSION", "v2026.12.21");
     let mise_sha_x64 = parse_curated_dockerfile_arg(
         "MISE_SHA256_X64",
-        "9501e2f4379c876c11040f56d7d0d954230ae950795e6454d943b3748b063276",
+        "e8c01e000951df171ffa0b5fcdcaf730ac2975d72d1340931b9dddbf2c44319e",
     );
     let mise_sha_arm64 = parse_curated_dockerfile_arg(
         "MISE_SHA256_ARM64",
-        "756df5651b8211eeb2038d15b5d1d320ac970e4bbb7f5e116cc27e55d6ed5440",
+        "b235f46599d79305e058d844a2fc4e5c08a4c2123521c88f3b81f015fad3e343",
     );
 
     let mut script = String::new();
@@ -4267,7 +4267,7 @@ mod tests {
         assert!(validate_instavm_oci_image("registry.example.com:5000/org/app:1.2.3").is_ok());
         assert!(
             validate_instavm_oci_image(
-                "ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
+                "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
             )
             .is_ok()
         );

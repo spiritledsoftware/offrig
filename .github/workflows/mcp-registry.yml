@@ -35,8 +35,8 @@ jobs:
       id-token: write
     env:
       TAG: ${{ inputs.tag }}
-      MCP_PUBLISHER_VERSION: v1.8.39
-      MCP_PUBLISHER_SHA256: df2520b60945e54538e966cd5f62c35e0cfea254a6b460043adf6cda3582bd29
+      MCP_PUBLISHER_VERSION: v1.8.46
+      MCP_PUBLISHER_SHA256: 545bee2f878d50c13eab426768d32d19c758e16be71a66a16ff26f5cc04c7508
     steps:
       - uses: actions/checkout@v7
         with:
