@@ -1,11 +1,11 @@
 # Curated digest-pinned Ubuntu 24.04 glibc base image for offrig Cloudflare Gateway (ADR-0017).
 # Mirrors crates/offrig/assets/base.ubuntu2404.Dockerfile plus GPG-verified Docker Engine (DinD)
 # configured for Cloudflare Containers' read-only /proc/sys. Never bakes `offrigd`.
-FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG MISE_VERSION=v2026.11.15
-ARG MISE_SHA256_X64=9501e2f4379c876c11040f56d7d0d954230ae950795e6454d943b3748b063276
+ARG MISE_VERSION=v2026.12.21
+ARG MISE_SHA256_X64=e8c01e000951df171ffa0b5fcdcaf730ac2975d72d1340931b9dddbf2c44319e
 ARG DOCKER_APT_GPG_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 
 RUN apt-get update \
