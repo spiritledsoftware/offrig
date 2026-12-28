@@ -1713,6 +1713,33 @@ impl ModalProvider {
         }
     }
 
+    async fn publish_image_or_cleanup(
+        &self,
+        image_id: &str,
+        tag: &str,
+    ) -> Result<(), ProviderError> {
+        let res: Result<ImagePublishResponse, tonic::Status> = self
+            .control
+            .unary(
+                "/modal.client.ModalClient/ImagePublish",
+                ImagePublishRequest {
+                    image_id: image_id.to_string(),
+                    tag: tag.to_string(),
+                    environment_name: self.env_name().to_string(),
+                    allow_public: false,
+                },
+                None,
+            )
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(st) => {
+                self.best_effort_delete_unreferenced_image(image_id).await;
+                Err(self.map_grpc_err("ImagePublish", st))
+            }
+        }
+    }
+
     async fn stop_sandbox_inner(
         &self,
         id: &SandboxId,
@@ -2227,20 +2254,8 @@ impl Provider for ModalProvider {
                                 build_timeout_env: ENV_MODAL_BUILD_TIMEOUT_SECS,
                             })
                             .await?;
-                        let _: ImagePublishResponse = self
-                            .control
-                            .unary(
-                                "/modal.client.ModalClient/ImagePublish",
-                                ImagePublishRequest {
-                                    image_id: built_parent.clone(),
-                                    tag: parent_tag,
-                                    environment_name: self.env_name().to_string(),
-                                    allow_public: false,
-                                },
-                                None,
-                            )
-                            .await
-                            .map_err(|st| self.map_grpc_err("ImagePublish", st))?;
+                        self.publish_image_or_cleanup(&built_parent, &parent_tag)
+                            .await?;
                         built_parent
                     }
                 };
@@ -2260,20 +2275,7 @@ impl Provider for ModalProvider {
             }
         };
 
-        let _: ImagePublishResponse = self
-            .control
-            .unary(
-                "/modal.client.ModalClient/ImagePublish",
-                ImagePublishRequest {
-                    image_id: image_id.clone(),
-                    tag: tag.clone(),
-                    environment_name: self.env_name().to_string(),
-                    allow_public: false,
-                },
-                None,
-            )
-            .await
-            .map_err(|st| self.map_grpc_err("ImagePublish", st))?;
+        self.publish_image_or_cleanup(&image_id, &tag).await?;
 
         Ok(SnapshotRef {
             id: SnapshotId(image_id),
@@ -2360,20 +2362,7 @@ impl Provider for ModalProvider {
             Err(err) => return Err(err),
         };
 
-        let _: ImagePublishResponse = self
-            .control
-            .unary(
-                "/modal.client.ModalClient/ImagePublish",
-                ImagePublishRequest {
-                    image_id: new_image_id.clone(),
-                    tag: tag.clone(),
-                    environment_name: self.env_name().to_string(),
-                    allow_public: false,
-                },
-                None,
-            )
-            .await
-            .map_err(|st| self.map_grpc_err("ImagePublish", st))?;
+        self.publish_image_or_cleanup(&new_image_id, &tag).await?;
 
         // Clean up any stale Saved Snapshot tags/images replaced by this capture.
         for prev in prev_saved_tags {

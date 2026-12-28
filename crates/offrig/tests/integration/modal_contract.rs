@@ -24,7 +24,9 @@ use offrig::config::{
     RigProviderConfig,
 };
 use offrig::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
-use offrig::provider::modal::client::TcrStdinMode;
+use offrig::provider::modal::client::{
+    ModalControlClient, TcrClient, TcrStdinMode, WorkerDuplexOutcome,
+};
 use offrig::provider::modal::proto::{
     self, AppGetOrCreateRequest, AppGetOrCreateResponse, AuthTokenGetRequest, AuthTokenGetResponse,
     ClientHelloResponse, CommandRouterAccess, Empty, EnvironmentGetOrCreateRequest,
@@ -315,6 +317,10 @@ struct MockExecSession {
     stdin_end_frames: usize,
     idle_close_pending: bool,
     stdin_idle_notify: Arc<tokio::sync::Notify>,
+    hang_stdio_until_reset: bool,
+    stdio_opened_tx: Option<mpsc::UnboundedSender<i32>>,
+    stdio_reset_tx: Option<mpsc::UnboundedSender<i32>>,
+    trailing_stdout_on_eof: Option<Vec<Vec<u8>>>,
 }
 
 struct MockModalState {
@@ -335,6 +341,7 @@ struct MockModalState {
     v1_creates: Vec<SandboxCreateRequest>,
     snapshot_requests: Vec<TaskSnapshotFilesystemRequest>,
     image_name_deletes: Vec<String>,
+    image_deletes: Vec<String>,
     stdin_status_calls: usize,
     secret_scan_calls: usize,
 
@@ -355,6 +362,8 @@ struct MockModalState {
     arm_volume_put_failure_on_next_v2_create: bool,
     fail_wait_until_ready_once: bool,
     fail_snapshot_filesystem_once: bool,
+    fail_image_publish_once: bool,
+    fail_unary_stdin_write_error: Option<(i32, String)>,
     fail_v2_create_on_milli_cpu: Option<u32>,
     fail_sandbox_terminate_once: bool,
     fail_get_command_router_access: bool,
@@ -370,6 +379,9 @@ struct MockModalState {
     inject_stdin_idle_deadline_after: Option<usize>,
     inject_stdin_partial_ack_drop: Option<(usize, usize)>,
     inject_stdin_stall_drop_after_bytes: Option<usize>,
+    inject_stdio_opened_tx: Option<mpsc::UnboundedSender<i32>>,
+    inject_stdio_reset_tx: Option<mpsc::UnboundedSender<i32>>,
+    inject_trailing_stdout_on_eof: Option<Vec<Vec<u8>>>,
     cold_bootstrap_enabled: bool,
 }
 
@@ -432,6 +444,7 @@ impl MockModalServer {
             v1_creates: Vec::new(),
             snapshot_requests: Vec::new(),
             image_name_deletes: Vec::new(),
+            image_deletes: Vec::new(),
             stdin_status_calls: 0,
             secret_scan_calls: 0,
             apps: HashMap::new(),
@@ -451,6 +464,8 @@ impl MockModalServer {
             arm_volume_put_failure_on_next_v2_create: false,
             fail_wait_until_ready_once: false,
             fail_snapshot_filesystem_once: false,
+            fail_image_publish_once: false,
+            fail_unary_stdin_write_error: None,
             fail_v2_create_on_milli_cpu: None,
             fail_sandbox_terminate_once: false,
             fail_get_command_router_access: false,
@@ -466,6 +481,9 @@ impl MockModalServer {
             inject_stdin_idle_deadline_after: None,
             inject_stdin_partial_ack_drop: None,
             inject_stdin_stall_drop_after_bytes: None,
+            inject_stdio_opened_tx: None,
+            inject_stdio_reset_tx: None,
+            inject_trailing_stdout_on_eof: None,
             cold_bootstrap_enabled: true,
         }));
 
@@ -912,18 +930,28 @@ async fn handle_grpc_request(
         }
         "/modal.client.ModalClient/ImagePublish" => {
             let req: ImagePublishRequest = decode_first_grpc_frame(&raw_body).unwrap();
-            {
+            let fail_once = {
                 let mut g = state.lock().unwrap();
-                g.named_images.insert(req.tag.clone(), req.image_id.clone());
-                g.images.insert(req.image_id.clone(), "published".into());
+                if g.fail_image_publish_once {
+                    g.fail_image_publish_once = false;
+                    true
+                } else {
+                    g.named_images.insert(req.tag.clone(), req.image_id.clone());
+                    g.images.insert(req.image_id.clone(), "published".into());
+                    false
+                }
+            };
+            if fail_once {
+                let _ = send_grpc_err(&mut respond, 13, "injected ImagePublish failure");
+            } else {
+                let _ = send_grpc_ok(
+                    &mut respond,
+                    &ImagePublishResponse {
+                        image_id: req.image_id,
+                        revision_id: "rev-1".into(),
+                    },
+                );
             }
-            let _ = send_grpc_ok(
-                &mut respond,
-                &ImagePublishResponse {
-                    image_id: req.image_id,
-                    revision_id: "rev-1".into(),
-                },
-            );
         }
         "/modal.client.ModalClient/ImageGetByTag" => {
             let req: ImageGetByTagRequest = decode_first_grpc_frame(&raw_body).unwrap();
@@ -980,6 +1008,7 @@ async fn handle_grpc_request(
             let req: ImageDeleteRequest = decode_first_grpc_frame(&raw_body).unwrap();
             {
                 let mut g = state.lock().unwrap();
+                g.image_deletes.push(req.image_id.clone());
                 g.images.remove(&req.image_id);
                 g.named_images.retain(|_, v| v != &req.image_id);
             }
@@ -1353,22 +1382,48 @@ async fn handle_grpc_request(
         }
         "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite" => {
             let req: TaskExecStdinWriteRequest = decode_first_grpc_frame(&raw_body).unwrap();
-            {
+            let (err_override, trailing_task) = {
                 let mut g = state.lock().unwrap();
-                if let Some(exec) = g.execs.get_mut(&req.exec_id) {
-                    if let Some(ref tx) = exec.stdin_tx
-                        && !req.data.is_empty()
-                    {
-                        let _ = tx.send(req.data.clone());
+                if let Some((code, msg)) = g.fail_unary_stdin_write_error.clone() {
+                    (Some((code, msg)), None)
+                } else {
+                    let mut trailing = None;
+                    if let Some(exec) = g.execs.get_mut(&req.exec_id) {
+                        if let Some(ref tx) = exec.stdin_tx
+                            && !req.data.is_empty()
+                        {
+                            let _ = tx.send(req.data.clone());
+                        }
+                        exec.stdin_received.extend_from_slice(&req.data);
+                        exec.stdin_bytes_written = req.offset + req.data.len() as u64;
+                        if req.eof {
+                            exec.stdin_closed = true;
+                            exec.stdin_tx = None;
+                            if let (Some(chunks), Some(out_tx)) = (
+                                exec.trailing_stdout_on_eof.take(),
+                                exec._stdout_keepalive.take(),
+                            ) {
+                                trailing = Some((chunks, out_tx));
+                            }
+                        }
                     }
-                    exec.stdin_bytes_written = req.offset + req.data.len() as u64;
-                    if req.eof {
-                        exec.stdin_closed = true;
-                        exec.stdin_tx = None;
-                    }
+                    (None, trailing)
                 }
+            };
+            if let Some((chunks, out_tx)) = trailing_task {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    for chunk in chunks {
+                        let _ = out_tx.send(chunk);
+                    }
+                    drop(out_tx);
+                });
             }
-            let _ = send_grpc_ok(&mut respond, &TaskExecStdinWriteResponse {});
+            if let Some((code, msg)) = err_override {
+                let _ = send_grpc_err(&mut respond, code, &msg);
+            } else {
+                let _ = send_grpc_ok(&mut respond, &TaskExecStdinWriteResponse {});
+            }
         }
         "/modal.task_command_router.TaskCommandRouter/TaskExecStdinStatus" => {
             let req: TaskExecStdinStatusRequest = decode_first_grpc_frame(&raw_body).unwrap();
@@ -1432,6 +1487,43 @@ async fn handle_tcr_exec_start(
 ) {
     let cmd_str = req.command_args.join(" ");
 
+    if req.command_args.first().map(String::as_str) == Some("__mock_tcr_hang_before_ready__") {
+        let mut g = state.lock().unwrap();
+        let opened_tx = g.inject_stdio_opened_tx.take();
+        let reset_tx = g.inject_stdio_reset_tx.take();
+        g.execs.insert(
+            req.exec_id.clone(),
+            MockExecSession {
+                stdout_chunks: Vec::new(),
+                exit_code: 0,
+                is_worker_stream: true,
+                stdin_tx: None,
+                stdin_bytes_written: 0,
+                stdin_closed: false,
+                stdout_rx: None,
+                _stdout_keepalive: None,
+                wait_rx: None,
+                drop_stdin_after_writes: None,
+                partial_ack_drop: None,
+                stall_ack_and_drop_after_bytes: None,
+                stdin_stalled_wire_bytes: 0,
+                stdin_writes_seen: 0,
+                stdin_received: Vec::new(),
+                stdin_stream_opens: Vec::new(),
+                stdin_end_frames: 0,
+                idle_close_pending: false,
+                stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
+                hang_stdio_until_reset: true,
+                stdio_opened_tx: opened_tx,
+                stdio_reset_tx: reset_tx,
+                trailing_stdout_on_eof: None,
+            },
+        );
+        drop(g);
+        let _ = send_grpc_ok(respond, &TaskExecStartResponse {});
+        return;
+    }
+
     if req.command_args.first().map(String::as_str) == Some("__mock_tcr_stdin_sink__") {
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let _ = stdout_tx.send(b"OFFRIG_STREAM_GO\n".to_vec());
@@ -1439,6 +1531,7 @@ async fn handle_tcr_exec_start(
         let drop_after = g.inject_stdin_idle_deadline_after.take();
         let partial_ack_drop = g.inject_stdin_partial_ack_drop.take();
         let stall_drop = g.inject_stdin_stall_drop_after_bytes.take();
+        let trailing_stdout_on_eof = g.inject_trailing_stdout_on_eof.take();
         g.execs.insert(
             req.exec_id.clone(),
             MockExecSession {
@@ -1461,6 +1554,10 @@ async fn handle_tcr_exec_start(
                 stdin_end_frames: 0,
                 idle_close_pending: false,
                 stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
+                hang_stdio_until_reset: false,
+                stdio_opened_tx: None,
+                stdio_reset_tx: None,
+                trailing_stdout_on_eof,
             },
         );
         drop(g);
@@ -1502,6 +1599,10 @@ async fn handle_tcr_exec_start(
                             stdin_end_frames: 0,
                             idle_close_pending: false,
                             stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
+                            hang_stdio_until_reset: false,
+                            stdio_opened_tx: None,
+                            stdio_reset_tx: None,
+                            trailing_stdout_on_eof: None,
                         },
                     );
                     Ok(None)
@@ -1600,6 +1701,10 @@ async fn handle_tcr_exec_start(
                         stdin_end_frames: 0,
                         idle_close_pending: false,
                         stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
+                        hang_stdio_until_reset: false,
+                        stdio_opened_tx: None,
+                        stdio_reset_tx: None,
+                        trailing_stdout_on_eof: None,
                     },
                 );
                 let _ = send_grpc_ok(respond, &TaskExecStartResponse {});
@@ -1727,6 +1832,10 @@ async fn handle_tcr_exec_start(
                 stdin_end_frames: 0,
                 idle_close_pending: false,
                 stdin_idle_notify: Arc::new(tokio::sync::Notify::new()),
+                hang_stdio_until_reset: false,
+                stdio_opened_tx: None,
+                stdio_reset_tx: None,
+                trailing_stdout_on_eof: None,
             },
         );
     }
@@ -1738,18 +1847,26 @@ async fn handle_tcr_stdio_read(
     req: TaskExecStdioReadRequest,
     mut respond: h2::server::SendResponse<Bytes>,
 ) {
-    let (is_worker, static_chunks, stdout_rx) = {
+    let (is_worker, static_chunks, stdout_rx, hang_until_reset, opened_tx, reset_tx) = {
         let mut g = state.lock().unwrap();
-        if req.file_descriptor == proto::TASK_EXEC_FD_STDOUT
-            && let Some(e) = g.execs.get_mut(&req.exec_id)
-        {
-            (
-                e.is_worker_stream,
-                e.stdout_chunks.clone(),
-                e.stdout_rx.take(),
-            )
+        if let Some(e) = g.execs.get_mut(&req.exec_id) {
+            let hang = e.hang_stdio_until_reset;
+            let opened = e.stdio_opened_tx.clone();
+            let reset = e.stdio_reset_tx.clone();
+            if req.file_descriptor == proto::TASK_EXEC_FD_STDOUT {
+                (
+                    e.is_worker_stream,
+                    e.stdout_chunks.clone(),
+                    e.stdout_rx.take(),
+                    hang,
+                    opened,
+                    reset,
+                )
+            } else {
+                (false, Vec::new(), None, hang, opened, reset)
+            }
         } else {
-            (false, Vec::new(), None)
+            (false, Vec::new(), None, false, None, None)
         }
     };
 
@@ -1761,6 +1878,17 @@ async fn handle_tcr_stdio_read(
     let Ok(mut send) = respond.send_response(resp, false) else {
         return;
     };
+
+    if hang_until_reset {
+        if let Some(tx) = opened_tx {
+            let _ = tx.send(req.file_descriptor);
+        }
+        let _ = std::future::poll_fn(|cx| send.poll_reset(cx)).await;
+        if let Some(tx) = reset_tx {
+            let _ = tx.send(req.file_descriptor);
+        }
+        return;
+    }
 
     if req.file_descriptor == proto::TASK_EXEC_FD_STDOUT {
         if is_worker {
@@ -1886,13 +2014,29 @@ async fn handle_tcr_stdin_stream(
                     }
                 }
                 Some(proto::StdinStreamPayload::End(_)) => {
+                    let mut trailing = None;
                     if let Some(ref eid) = exec_id {
                         let mut g = state.lock().unwrap();
                         if let Some(exec) = g.execs.get_mut(eid) {
                             exec.stdin_end_frames += 1;
                             exec.stdin_closed = true;
                             exec.stdin_tx = None;
+                            if let (Some(chunks), Some(out_tx)) = (
+                                exec.trailing_stdout_on_eof.take(),
+                                exec._stdout_keepalive.take(),
+                            ) {
+                                trailing = Some((chunks, out_tx));
+                            }
                         }
+                    }
+                    if let Some((chunks, out_tx)) = trailing {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            for chunk in chunks {
+                                let _ = out_tx.send(chunk);
+                            }
+                            drop(out_tx);
+                        });
                     }
                 }
                 None => {}
@@ -2911,4 +3055,351 @@ async fn modal_mid_flight_failures_and_live_resize_execute_deterministic_rollbac
         "expected sticky supervisor-unreachable warning: {:?}",
         after_sup_unreach[0].labels
     );
+}
+
+#[tokio::test]
+async fn modal_open_worker_duplex_drop_before_ready_aborts_stdio_reader_tasks() {
+    let tmp = TempDir::new("duplex-cancel-before-ready");
+    let server = MockModalServer::start(&tmp.path, "ak-cancel", "as-cancel").await;
+
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<i32>();
+    let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<i32>();
+    {
+        let mut g = server.state.lock().unwrap();
+        g.inject_stdio_opened_tx = Some(opened_tx);
+        g.inject_stdio_reset_tx = Some(reset_tx);
+    }
+
+    let control = Arc::new(
+        ModalControlClient::new(
+            server.base_url.clone(),
+            SecretValue::new("ak-cancel".to_string()),
+            SecretValue::new("as-cancel".to_string()),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+    let jwt = server.state.lock().unwrap().active_jwt.clone();
+    let tcr = TcrClient::connect(
+        &server.base_url,
+        jwt,
+        "sb-019acancel0000000000000000".to_string(),
+        "ta-cancel-1".to_string(),
+        control,
+    )
+    .await
+    .unwrap();
+
+    let mut open_task = tokio::spawn(async move {
+        tcr.open_worker_duplex(
+            vec!["__mock_tcr_hang_before_ready__".to_string()],
+            b"OFFRIG_STREAM_GO\n",
+            TcrStdinMode::Stream,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    });
+
+    // Wait until BOTH stdout and stderr TaskExecStdioRead streams are open on the server.
+    let mut opened_fds = Vec::new();
+    for _ in 0..2 {
+        let fd = tokio::time::timeout(std::time::Duration::from_secs(5), opened_rx.recv())
+            .await
+            .expect("timed out waiting for TaskExecStdioRead stream to open")
+            .expect("opened_rx closed unexpectedly");
+        opened_fds.push(fd);
+    }
+    opened_fds.sort_unstable();
+    assert_eq!(
+        opened_fds,
+        vec![proto::TASK_EXEC_FD_STDOUT, proto::TASK_EXEC_FD_STDERR],
+        "expected both stdout and stderr TaskExecStdioRead streams to be open"
+    );
+
+    // Cancel open_worker_duplex before OFFRIG_STREAM_GO is emitted.
+    open_task.abort();
+    let _ = (&mut open_task).await;
+
+    // Both server-side TaskExecStdioRead streams must observe HTTP/2 reset promptly.
+    let mut reset_fds = Vec::new();
+    for _ in 0..2 {
+        let fd = tokio::time::timeout(std::time::Duration::from_secs(5), reset_rx.recv())
+            .await
+            .expect("timed out waiting for server-side TaskExecStdioRead cancellation")
+            .expect("reset_rx closed unexpectedly");
+        reset_fds.push(fd);
+    }
+    reset_fds.sort_unstable();
+    assert_eq!(
+        reset_fds,
+        vec![proto::TASK_EXEC_FD_STDOUT, proto::TASK_EXEC_FD_STDERR],
+        "dropping open_worker_duplex before Ready must abort both stdout and stderr reader tasks"
+    );
+}
+
+#[tokio::test]
+async fn modal_tcr_worker_stream_half_close_drains_trailing_stdout_after_eof() {
+    let tmp = TempDir::new("half-close-drain");
+    let server = MockModalServer::start(&tmp.path, "ak-drain", "as-drain").await;
+
+    let control = Arc::new(
+        ModalControlClient::new(
+            server.base_url.clone(),
+            SecretValue::new("ak-drain".to_string()),
+            SecretValue::new("as-drain".to_string()),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+    let jwt = server.state.lock().unwrap().active_jwt.clone();
+    let tcr = TcrClient::connect(
+        &server.base_url,
+        jwt,
+        "sb-019adrain00000000000000000".to_string(),
+        "ta-drain-1".to_string(),
+        control,
+    )
+    .await
+    .unwrap();
+
+    for mode in [TcrStdinMode::Stream, TcrStdinMode::Unary] {
+        server.state.lock().unwrap().inject_trailing_stdout_on_eof = Some(vec![
+            b"trailing-chunk-1:".to_vec(),
+            b"trailing-chunk-2-after-eof".to_vec(),
+        ]);
+
+        let outcome = tcr
+            .open_worker_duplex(
+                vec!["__mock_tcr_stdin_sink__".to_string()],
+                b"OFFRIG_STREAM_GO\n",
+                mode,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        let WorkerDuplexOutcome::Ready(stream) = outcome else {
+            panic!("expected Ready worker stream for mode {mode:?}");
+        };
+
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        wr.write_all(b"request-payload").await.unwrap();
+        wr.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rd.read_to_end(&mut received),
+        )
+        .await
+        .expect("timed out draining trailing stdout after stdin EOF")
+        .unwrap();
+        assert_eq!(
+            received, b"trailing-chunk-1:trailing-chunk-2-after-eof",
+            "half-closing stdin in {mode:?} mode must drain 100% of trailing stdout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn modal_tcr_worker_stream_unary_stdin_rpc_failure_surfaces_redacted_io_error() {
+    let tmp = TempDir::new("unary-stdin-err");
+    let secret = "as-unary-err-secret-token";
+    let server = MockModalServer::start(&tmp.path, "ak-unary-err", secret).await;
+    server.state.lock().unwrap().fail_unary_stdin_write_error = Some((
+        14,
+        format!("injected unary stdin unavailable secret={secret}"),
+    ));
+
+    let control = Arc::new(
+        ModalControlClient::new(
+            server.base_url.clone(),
+            SecretValue::new("ak-unary-err".to_string()),
+            SecretValue::new(secret.to_string()),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+    let jwt = server.state.lock().unwrap().active_jwt.clone();
+    let tcr = TcrClient::connect(
+        &server.base_url,
+        jwt,
+        "sb-019aunary00000000000000000".to_string(),
+        "ta-unary-1".to_string(),
+        control,
+    )
+    .await
+    .unwrap();
+
+    let outcome = tcr
+        .open_worker_duplex(
+            vec!["__mock_tcr_stdin_sink__".to_string()],
+            b"OFFRIG_STREAM_GO\n",
+            TcrStdinMode::Unary,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let WorkerDuplexOutcome::Ready(mut stream) = outcome else {
+        panic!("expected Ready worker stream");
+    };
+
+    stream.write_all(b"hello-unary").await.unwrap();
+    let mut buf = [0u8; 64];
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("timed out waiting for unary stdin error propagation")
+        .expect_err("unary TaskExecStdinWrite RPC failure must surface as io::Error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Modal TCR unary stdin write failed")
+            && msg.contains("injected unary stdin unavailable"),
+        "unexpected unary stdin error message: {msg}"
+    );
+    assert!(
+        !msg.contains(secret),
+        "unary stdin error message leaked secret: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn modal_image_publish_failure_deletes_unreferenced_image() {
+    let tmp = TempDir::new("image-publish-cleanup");
+    let worker_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&worker_elf);
+    let server = MockModalServer::start(&tmp.path, "ak-pubfail", "as-pubfail").await;
+    server.state.lock().unwrap().cold_bootstrap_enabled = false;
+    let prov = server.provider(ModalRuntime::Gvisor, Vec::new(), worker_elf);
+
+    // 1. ensure_base_snapshot (CuratedDefault): ImagePublish failure deletes the built base image.
+    server.state.lock().unwrap().fail_image_publish_once = true;
+    let err = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "p111222233334444".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ImagePublish"),
+        "expected ImagePublish error: {err}"
+    );
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.image_deletes.len(),
+            1,
+            "ImagePublish failure in ensure_base_snapshot must delete unreferenced base image"
+        );
+        assert!(
+            !g.images.contains_key(&g.image_deletes[0]),
+            "deleted base image should no longer exist in mock store"
+        );
+    }
+
+    // 2. ensure_base_snapshot (CuratedDerived): ImagePublish failure on parent image deletes it.
+    server.state.lock().unwrap().fail_image_publish_once = true;
+    let derived_err = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "p222333344445555".into(),
+            build: BaseSnapshotBuild::CuratedDerived {
+                base_dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+                base_env_hash: "p000111122223333".into(),
+                docker_mode: DockerMode::Off,
+                packages: vec!["jq".into()],
+                mise_files: Vec::new(),
+                setup: None,
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        derived_err.to_string().contains("ImagePublish"),
+        "expected ImagePublish error on CuratedDerived parent: {derived_err}"
+    );
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.image_deletes.len(),
+            2,
+            "ImagePublish failure on CuratedDerived parent must delete unreferenced parent image"
+        );
+        assert!(!g.images.contains_key(&g.image_deletes[1]));
+    }
+
+    // 3. capture_snapshot: ImagePublish failure deletes the newly captured snapshot image.
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "p333444455556666".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.into(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base,
+            worktree_hash: "pub1111222233334".into(),
+            worktree_path: "/repo/pub-wt".into(),
+            repo_id: "github-acme-pub".into(),
+            repo_slug: "acme-pub".into(),
+            lock_hash: "lockpub111122223".into(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: false,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    server.state.lock().unwrap().fail_image_publish_once = true;
+    let cap_err = prov
+        .capture_snapshot(
+            &sb.id,
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                name: Some("publish-fail-snap".into()),
+                env_hash: sb.env_hash.clone(),
+                repo: sb.repo_id.clone(),
+                lock_hash: Some(sb.lock_hash.clone()),
+                arch: TargetArch::X86_64,
+                source_sandbox: Some(sb.name.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        cap_err.to_string().contains("ImagePublish"),
+        "expected ImagePublish error in capture_snapshot: {cap_err}"
+    );
+    {
+        let g = server.state.lock().unwrap();
+        assert_eq!(
+            g.image_deletes.len(),
+            3,
+            "ImagePublish failure in capture_snapshot must delete unreferenced snapshot image"
+        );
+        assert!(
+            g.image_deletes[2].starts_with("im-snap-"),
+            "expected captured snapshot image to be deleted, got: {}",
+            g.image_deletes[2]
+        );
+        assert!(!g.images.contains_key(&g.image_deletes[2]));
+    }
 }

@@ -147,6 +147,10 @@ impl<T> AbortOnDrop<T> {
         Self(Some(handle))
     }
 
+    fn as_mut(&mut self) -> Option<&mut tokio::task::JoinHandle<T>> {
+        self.0.as_mut()
+    }
+
     fn disarm(mut self) -> tokio::task::JoinHandle<T> {
         self.0.take().expect("AbortOnDrop handle already taken")
     }
@@ -1138,13 +1142,19 @@ pub struct TcrClient {
 pub struct TcrWorkerStream {
     inner: DuplexStream,
     terminal_stdin_error: Arc<StdMutex<Option<String>>>,
+    _drop_guard: oneshot::Sender<()>,
 }
 
 impl TcrWorkerStream {
-    fn new(inner: DuplexStream, terminal_stdin_error: Arc<StdMutex<Option<String>>>) -> Self {
+    fn new(
+        inner: DuplexStream,
+        terminal_stdin_error: Arc<StdMutex<Option<String>>>,
+        drop_guard: oneshot::Sender<()>,
+    ) -> Self {
         Self {
             inner,
             terminal_stdin_error,
+            _drop_guard: drop_guard,
         }
     }
 
@@ -1676,7 +1686,7 @@ impl TcrClient {
         let tcr_err = self.clone();
         let eid_err = exec_id.clone();
         let err_ring_clone = Arc::clone(&stderr_ring);
-        let mut err_handle = tokio::spawn(async move {
+        let mut err_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut offset = 0u64;
             let mut errs = 0u32;
             loop {
@@ -1730,13 +1740,13 @@ impl TcrClient {
                     break;
                 }
             }
-        });
+        }));
 
         // Stdout bridge task: strips `ready_marker` cleanly and resumes on offset across
         // transient disconnects or TCR JWT refreshes.
         let tcr_out = self.clone();
         let eid_out = exec_id.clone();
-        let out_handle = tokio::spawn(async move {
+        let out_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut offset = 0u64;
             let mut errs = 0u32;
             let mut ready_tx = Some(ready_tx);
@@ -1839,12 +1849,15 @@ impl TcrClient {
                     break;
                 }
             }
-        });
+        }));
 
         // Wait for `OFFRIG_STREAM_GO\n` (or early exit such as exit 42 on cold/mismatch).
         match tokio::time::timeout(startup_timeout, ready_rx).await {
             Ok(Ok(Ok(()))) => {
                 // Spawn stdin writer task now that worker is live!
+                let (stream_drop_tx, mut stream_drop_rx) = oneshot::channel::<()>();
+                let mut out_handle = out_guard.disarm();
+                let err_handle = err_guard.disarm();
                 let tcr_in = self.clone();
                 let eid_in = exec_id.clone();
                 let terminal_stdin_error = Arc::new(StdMutex::new(None::<String>));
@@ -1854,19 +1867,36 @@ impl TcrClient {
                     let result =
                         drive_tcr_stdin(tcr_in.clone(), eid_in, &mut bridge_reader, stdin_mode)
                             .await;
-                    if let Err(err) = result {
-                        let redacted = tcr_in.control.redact(&err.to_string());
-                        if let Ok(mut slot) = terminal_stdin_error_writer.lock() {
-                            *slot = Some(redacted);
+                    match result {
+                        Ok(()) => {
+                            drop(bridge_reader);
+                            // Clean local stdin EOF (half-close or stream drop):
+                            // Drain remaining remote stdout until remote EOF OR full
+                            // TcrWorkerStream drop.
+                            tokio::select! {
+                                biased;
+                                _ = &mut stream_drop_rx => {
+                                    out_handle.abort();
+                                }
+                                _ = &mut out_handle => {}
+                            }
+                            err_handle.abort();
+                        }
+                        Err(err) => {
+                            let redacted = tcr_in.control.redact(&err.to_string());
+                            if let Ok(mut slot) = terminal_stdin_error_writer.lock() {
+                                *slot = Some(redacted);
+                            }
+                            drop(bridge_reader);
+                            out_handle.abort();
+                            err_handle.abort();
                         }
                     }
-                    out_handle.abort();
-                    err_handle.abort();
-                    drop(bridge_reader);
                 });
                 Ok(WorkerDuplexOutcome::Ready(TcrWorkerStream::new(
                     client_end,
                     terminal_stdin_error,
+                    stream_drop_tx,
                 )))
             }
             Ok(Ok(Err(reason))) => {
@@ -1881,9 +1911,11 @@ impl TcrClient {
                         Duration::from_secs(10),
                     )
                     .await;
-                let _ = tokio::time::timeout(Duration::from_millis(500), &mut err_handle).await;
-                err_handle.abort();
-                out_handle.abort();
+                if let Some(err_handle) = err_guard.as_mut() {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), err_handle).await;
+                }
+                drop(err_guard);
+                drop(out_guard);
                 let stderr_text = stderr_ring
                     .lock()
                     .map(|g| {
@@ -1912,22 +1944,14 @@ impl TcrClient {
                     }
                 )))
             }
-            Ok(Err(_)) => {
-                out_handle.abort();
-                err_handle.abort();
-                Err(ProviderError::WorkerSidecar(
-                    "Modal worker stdout bridge ended unexpectedly".to_string(),
-                ))
-            }
-            Err(_) => {
-                out_handle.abort();
-                err_handle.abort();
-                Err(ProviderError::Timeout {
-                    limit: "modal_sandbox",
-                    timeout_secs: startup_timeout.as_secs().max(1),
-                    env_var: crate::provider::modal::ENV_MODAL_SANDBOX_TIMEOUT_SECS,
-                })
-            }
+            Ok(Err(_)) => Err(ProviderError::WorkerSidecar(
+                "Modal worker stdout bridge ended unexpectedly".to_string(),
+            )),
+            Err(_) => Err(ProviderError::Timeout {
+                limit: "modal_sandbox",
+                timeout_secs: startup_timeout.as_secs().max(1),
+                env_var: crate::provider::modal::ENV_MODAL_SANDBOX_TIMEOUT_SECS,
+            }),
         }
     }
 }
@@ -2034,6 +2058,13 @@ pub(crate) enum TcrStdinError {
 
     #[error("Modal TCR stdin stream open failed at offset {offset}: {message}")]
     StreamOpenFailed { offset: u64, message: String },
+
+    #[error("Modal TCR unary stdin write failed at offset {offset} (eof={eof}): {message}")]
+    UnaryWriteFailed {
+        offset: u64,
+        eof: bool,
+        message: String,
+    },
 
     #[error("Modal TCR stdin local bridge read failed: {message}")]
     LocalReadFailed { message: String },
@@ -2817,10 +2848,7 @@ async fn drive_tcr_stdin(
 ) -> Result<(), TcrStdinError> {
     match stdin_mode {
         TcrStdinMode::Stream => drive_tcr_stdin_stream(tcr, exec_id, bridge_reader).await,
-        TcrStdinMode::Unary => {
-            drive_tcr_stdin_unary(tcr, exec_id, bridge_reader).await;
-            Ok(())
-        }
+        TcrStdinMode::Unary => drive_tcr_stdin_unary(tcr, exec_id, bridge_reader).await,
     }
 }
 
@@ -2966,13 +2994,13 @@ async fn drive_tcr_stdin_unary(
     tcr: TcrClient,
     exec_id: String,
     bridge_reader: &mut tokio::io::ReadHalf<DuplexStream>,
-) {
+) -> Result<(), TcrStdinError> {
     let mut buf = vec![0u8; STDIN_READ_CHUNK_BYTES];
     let mut offset = 0u64;
     loop {
         match bridge_reader.read(&mut buf).await {
             Ok(0) => {
-                let _: Result<TaskExecStdinWriteResponse, _> = tcr
+                let res: Result<TaskExecStdinWriteResponse, Status> = tcr
                     .unary(
                         "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
                         TaskExecStdinWriteRequest {
@@ -2985,10 +3013,17 @@ async fn drive_tcr_stdin_unary(
                         Duration::from_secs(10),
                     )
                     .await;
-                break;
+                return match res {
+                    Ok(_) => Ok(()),
+                    Err(st) => Err(TcrStdinError::UnaryWriteFailed {
+                        offset,
+                        eof: true,
+                        message: tcr.control.redact(&st.to_string()),
+                    }),
+                };
             }
             Ok(n) => {
-                let res: Result<TaskExecStdinWriteResponse, _> = tcr
+                let res: Result<TaskExecStdinWriteResponse, Status> = tcr
                     .unary(
                         "/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite",
                         TaskExecStdinWriteRequest {
@@ -3001,12 +3036,20 @@ async fn drive_tcr_stdin_unary(
                         Duration::from_secs(30),
                     )
                     .await;
-                if res.is_err() {
-                    break;
+                if let Err(st) = res {
+                    return Err(TcrStdinError::UnaryWriteFailed {
+                        offset,
+                        eof: false,
+                        message: tcr.control.redact(&st.to_string()),
+                    });
                 }
                 offset += n as u64;
             }
-            Err(_) => break,
+            Err(e) => {
+                return Err(TcrStdinError::LocalReadFailed {
+                    message: e.to_string(),
+                });
+            }
         }
     }
 }
@@ -3791,7 +3834,8 @@ mod tests {
     async fn tcr_worker_stream_surfaces_terminal_stdin_error_on_read_eof_and_write_broken_pipe() {
         let (client_end, bridge_end) = tokio::io::duplex(1024);
         let err_slot = Arc::new(StdMutex::new(None::<String>));
-        let mut stream = TcrWorkerStream::new(client_end, Arc::clone(&err_slot));
+        let (drop_tx, _drop_rx) = oneshot::channel();
+        let mut stream = TcrWorkerStream::new(client_end, Arc::clone(&err_slot), drop_tx);
 
         let expected = TcrStdinError::ReplayBufferExhausted {
             server_offset: 0,
@@ -3818,7 +3862,9 @@ mod tests {
 
         // Without a recorded terminal error, closing the bridge still produces clean EOF (Ok(0)).
         let (clean_client, clean_bridge) = tokio::io::duplex(1024);
-        let mut clean_stream = TcrWorkerStream::new(clean_client, Arc::new(StdMutex::new(None)));
+        let (clean_drop_tx, _clean_drop_rx) = oneshot::channel();
+        let mut clean_stream =
+            TcrWorkerStream::new(clean_client, Arc::new(StdMutex::new(None)), clean_drop_tx);
         drop(clean_bridge);
         assert_eq!(clean_stream.read(&mut buf).await.unwrap(), 0);
     }
