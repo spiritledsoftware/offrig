@@ -19,6 +19,7 @@ use crate::secrets::{
     effective_boat_api_key_source, effective_cloudflare_token_source,
     effective_daytona_api_key_source, effective_e2b_api_key_source,
     effective_instavm_api_key_source, effective_sprites_token_source,
+    effective_vercel_token_source,
 };
 
 pub const ENV_OFFRIG_CONFIG: &str = "OFFRIG_CONFIG";
@@ -48,6 +49,18 @@ pub const DEFAULT_INSTAVM_API_URL: &str = "https://api.instavm.io";
 pub const DEFAULT_INSTAVM_SSH_HOST: &str = "instavm.dev";
 pub const ENV_INSTAVM_API_URL: &str = "INSTAVM_API_URL";
 pub const ENV_INSTAVM_SSH_HOST: &str = "INSTAVM_SSH_HOST";
+pub const DEFAULT_VERCEL_API_URL: &str = "https://api.vercel.com";
+pub const DEFAULT_VERCEL_REGION: &str = "iad1";
+pub const DEFAULT_VERCEL_BASE_IMAGE: &str = "vcr.vercel.com/vercel/sandbox/ubuntu:latest";
+pub const DEFAULT_VERCEL_IDLE_MINUTES: u64 = 5;
+pub const MAX_VERCEL_IDLE_MINUTES: u64 = 1_440;
+pub const DEFAULT_VERCEL_SNAPSHOT_EXPIRATION_DAYS: u64 = 30;
+pub const MAX_VERCEL_SNAPSHOT_EXPIRATION_DAYS: u64 = 3_650;
+pub const ENV_VERCEL_API_URL: &str = "OFFRIG_VERCEL_API_URL";
+pub const ENV_VERCEL_PROJECT_ID: &str = "OFFRIG_VERCEL_PROJECT_ID";
+pub const ENV_VERCEL_PROJECT_ID_FALLBACK: &str = "VERCEL_PROJECT_ID";
+pub const ENV_VERCEL_TEAM_ID: &str = "OFFRIG_VERCEL_TEAM_ID";
+pub const ENV_VERCEL_TEAM_ID_FALLBACK: &str = "VERCEL_TEAM_ID";
 /// Maximum `idle_minutes` accepted by `boat.dev` (`ttlSeconds <= 2_592_000`, 30 days).
 pub const MAX_BOAT_IDLE_MINUTES: u64 = 43_200;
 /// Default Modal App name when `[rigs.<name>].app` is omitted (`ADR-0018`).
@@ -449,6 +462,115 @@ pub fn validate_instavm_idle_minutes(idle_minutes: u64, rig_name: &str) -> Resul
              immutable wall-clock `vm_lifetime_seconds` ceiling (1 h on Free tier) with client-side \
              idle auto-suspend; set `idle_minutes >= 1` under `[resources].idle_minutes` or \
              `[rigs.{rig_name}].idle_minutes`"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and normalize a Vercel Sandbox REST API base URL (`https://` required for
+/// non-loopback hosts; `http://` allowed only for loopback `localhost`, `127.0.0.1`, `[::1]`).
+pub fn normalize_vercel_api_url(raw: &str) -> Result<String, String> {
+    normalize_http_url(raw, "api_url", "token", true)
+}
+
+/// Validate a Vercel Sandbox project ID (`prj_...`) or project name.
+pub fn validate_vercel_project(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`project` must not be empty".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("`project` must be at most 128 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`project` must not contain whitespace or control characters".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#') {
+        return Err(format!(
+            "invalid Vercel `project` `{trimmed}`: must be a Vercel project ID (`prj_...`) or project name"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a Vercel Sandbox team ID (`team_...`) or team slug.
+pub fn validate_vercel_team(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`team` must not be empty".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("`team` must be at most 128 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`team` must not contain whitespace or control characters".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#') {
+        return Err(format!(
+            "invalid Vercel `team` `{trimmed}`: must be a Vercel team ID (`team_...`) or team slug"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a Vercel Sandbox region identifier (e.g. `iad1`, `sfo1`, `fra1`).
+pub fn validate_vercel_region(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() < 2 || trimmed.len() > 32 {
+        return Err(format!(
+            "invalid Vercel `region` `{raw}`: must be 2..=32 lowercase alphanumeric/`-` characters (e.g. `iad1`)"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!(
+            "invalid Vercel `region` `{raw}`: only lowercase letters, digits, and `-` are allowed (e.g. `iad1`)"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate a Vercel Container Registry base image (`vcr.vercel.com/...`).
+pub fn validate_vercel_base_image(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`base_image` must not be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`base_image` must not contain whitespace or control characters".to_string());
+    }
+    if !trimmed.starts_with("vcr.vercel.com/") || trimmed.len() <= "vcr.vercel.com/".len() {
+        return Err(format!(
+            "invalid Vercel `base_image` `{trimmed}`: must reference Vercel Container Registry \
+             (`vcr.vercel.com/<namespace>/<repo>[:tag|@sha256:...]`, default `{DEFAULT_VERCEL_BASE_IMAGE}`)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate `idle_minutes` for a Vercel Sandbox **Rig** (`1..=1440`; `0` is unsupported because
+/// Vercel Sandbox enforces finite session timeouts — 45 min on Hobby, 24 h on Pro/Enterprise).
+pub fn validate_vercel_idle_minutes(idle_minutes: u64, rig_name: &str) -> Result<(), String> {
+    if idle_minutes == 0 || idle_minutes > MAX_VERCEL_IDLE_MINUTES {
+        return Err(format!(
+            "`idle_minutes = {idle_minutes}` is invalid for Vercel Rig `{rig_name}`: must be in \
+             1..={MAX_VERCEL_IDLE_MINUTES} minutes (`0` is not supported; Hobby caps sessions at \
+             45 min and Pro/Enterprise at 24 h; adjust `[resources].idle_minutes` or \
+             `[rigs.{rig_name}].idle_minutes`)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `snapshot_expiration_days` for a Vercel Sandbox **Rig** (`0` = no expiry, or `1..=3650`).
+pub fn validate_vercel_snapshot_expiration_days(days: u64) -> Result<(), String> {
+    if days > MAX_VERCEL_SNAPSHOT_EXPIRATION_DAYS {
+        return Err(format!(
+            "`snapshot_expiration_days = {days}` exceeds Vercel maximum of \
+             {MAX_VERCEL_SNAPSHOT_EXPIRATION_DAYS} days (10 years; set `0` for no expiry or \
+             `1..={MAX_VERCEL_SNAPSHOT_EXPIRATION_DAYS}`)"
         ));
     }
     Ok(())
@@ -874,11 +996,28 @@ pub enum RigProviderConfig {
         #[serde(default)]
         ssh_host: Option<String>,
     },
+    Vercel {
+        project: String,
+        #[serde(default)]
+        team: Option<String>,
+        #[serde(default)]
+        token: Option<SecretSource>,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        arch: Option<TargetArch>,
+        #[serde(default)]
+        base_image: Option<String>,
+        #[serde(default)]
+        snapshot_expiration_days: Option<u64>,
+        #[serde(default)]
+        api_url: Option<String>,
+    },
 }
 
 impl RigProviderConfig {
     /// Canonical lowercase **Provider** slug (`local`, `ssh`, `daytona`, `boat`,
-    /// `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`).
+    /// `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`, `vercel`).
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Local { .. } => "local",
@@ -890,6 +1029,7 @@ impl RigProviderConfig {
             Self::E2b { .. } => "e2b",
             Self::Sprites { .. } => "sprites",
             Self::InstaVm { .. } => "instavm",
+            Self::Vercel { .. } => "vercel",
         }
     }
 }
@@ -937,6 +1077,7 @@ impl RigConfig {
                 | RigProviderConfig::E2b { .. }
                 | RigProviderConfig::Sprites { .. }
                 | RigProviderConfig::InstaVm { .. }
+                | RigProviderConfig::Vercel { .. }
         )
     }
 
@@ -1088,6 +1229,32 @@ impl RigConfig {
                 match ssh_host {
                     Some(host) => format!("{url} (ssh={host}, {key_desc})"),
                     None => format!("{url} ({key_desc})"),
+                }
+            }
+            RigProviderConfig::Vercel {
+                project,
+                team,
+                token,
+                region,
+                arch,
+                api_url,
+                ..
+            } => {
+                let url = api_url.as_deref().unwrap_or(DEFAULT_VERCEL_API_URL);
+                let reg = region.as_deref().unwrap_or(DEFAULT_VERCEL_REGION);
+                let tok_desc = effective_vercel_token_source(token.as_ref()).descriptor();
+                let arch_suffix = arch
+                    .map(|a| format!(", arch={}", a.as_str()))
+                    .unwrap_or_default();
+                match team {
+                    Some(t) => {
+                        format!(
+                            "{url} (project={project}, team={t}, region={reg}{arch_suffix}, {tok_desc})"
+                        )
+                    }
+                    None => {
+                        format!("{url} (project={project}, region={reg}{arch_suffix}, {tok_desc})")
+                    }
                 }
             }
         }
@@ -1346,8 +1513,115 @@ impl RigConfig {
                 let key_desc = effective_instavm_api_key_source(api_key.as_ref()).descriptor();
                 format!("instavm:{eff_url}:{eff_ssh}:idle={idle}:{key_desc}")
             }
+            RigProviderConfig::Vercel {
+                project,
+                team,
+                token,
+                region,
+                arch,
+                base_image,
+                snapshot_expiration_days,
+                api_url,
+            } => {
+                let (eff_url, eff_team, eff_region, eff_img) = resolve_vercel_endpoint(
+                    api_url.as_deref(),
+                    team.as_deref(),
+                    region.as_deref(),
+                    base_image.as_deref(),
+                    runtime_env,
+                )
+                .unwrap_or_else(|_| {
+                    (
+                        api_url
+                            .as_deref()
+                            .or(runtime_env.vercel_api_url_env.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(DEFAULT_VERCEL_API_URL)
+                            .to_string(),
+                        team.as_deref()
+                            .or(runtime_env.vercel_team_env.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        region
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(DEFAULT_VERCEL_REGION)
+                            .to_string(),
+                        base_image
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(DEFAULT_VERCEL_BASE_IMAGE)
+                            .to_string(),
+                    )
+                });
+                let idle = self
+                    .idle_minutes
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let exp =
+                    snapshot_expiration_days.unwrap_or(DEFAULT_VERCEL_SNAPSHOT_EXPIRATION_DAYS);
+                let team_str = eff_team.as_deref().unwrap_or("-");
+                let arch_str = arch.map(|a| a.as_str()).unwrap_or("x86_64");
+                let tok_desc = effective_vercel_token_source(token.as_ref()).descriptor();
+                format!(
+                    "vercel:{eff_url}:{project}:{team_str}:{eff_region}:arch={arch_str}:{eff_img}:exp={exp}:idle={idle}:{tok_desc}"
+                )
+            }
         }
     }
+}
+
+/// Resolve and validate effective Vercel `(api_url, team, region, base_image)` applying explicit
+/// Rig fields, caller environment fallbacks (`OFFRIG_VERCEL_API_URL`, `OFFRIG_VERCEL_TEAM_ID` /
+/// `VERCEL_TEAM_ID`), and defaults.
+pub fn resolve_vercel_endpoint(
+    api_url: Option<&str>,
+    team: Option<&str>,
+    region: Option<&str>,
+    base_image: Option<&str>,
+    runtime_env: &ProviderRuntimeEnv,
+) -> Result<(String, Option<String>, String, String), OffrigError> {
+    let eff_url = match api_url {
+        Some(u) => normalize_vercel_api_url(u).map_err(OffrigError::Config)?,
+        None => match runtime_env
+            .vercel_api_url_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_vercel_api_url(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_VERCEL_API_URL}: {msg}"))
+            })?,
+            None => DEFAULT_VERCEL_API_URL.to_string(),
+        },
+    };
+    let eff_team = match team {
+        Some(t) => Some(validate_vercel_team(t).map_err(OffrigError::Config)?),
+        None => match runtime_env
+            .vercel_team_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_vercel_team(raw).map_err(|msg| {
+                OffrigError::Config(format!("invalid {ENV_VERCEL_TEAM_ID}: {msg}"))
+            })?),
+            None => None,
+        },
+    };
+    let eff_region = match region {
+        Some(r) => validate_vercel_region(r).map_err(OffrigError::Config)?,
+        None => DEFAULT_VERCEL_REGION.to_string(),
+    };
+    let eff_base_image = match base_image {
+        Some(img) => validate_vercel_base_image(img).map_err(OffrigError::Config)?,
+        None => DEFAULT_VERCEL_BASE_IMAGE.to_string(),
+    };
+    Ok((eff_url, eff_team, eff_region, eff_base_image))
 }
 
 /// Resolve and validate effective E2B `(domain, api_url, sandbox_url)` applying explicit Rig
@@ -2009,6 +2283,7 @@ impl ResolvedConfig {
                     RigProviderConfig::E2b { .. } => "E2B",
                     RigProviderConfig::Sprites { .. } => "Sprites",
                     RigProviderConfig::InstaVm { .. } => "InstaVM",
+                    RigProviderConfig::Vercel { .. } => "Vercel",
                     _ => rig.provider_kind(),
                 };
                 return Err(OffrigError::Config(format!(
@@ -2069,11 +2344,15 @@ impl ResolvedConfig {
             let eff_idle = self.effective_idle_minutes(&rig);
             validate_instavm_idle_minutes(eff_idle, &rig.name).map_err(OffrigError::Config)?;
         }
+        if matches!(rig.provider, RigProviderConfig::Vercel { .. }) {
+            let eff_idle = self.effective_idle_minutes(&rig);
+            validate_vercel_idle_minutes(eff_idle, &rig.name).map_err(OffrigError::Config)?;
+        }
         Ok(rig)
     }
 
-    /// Compute effective `idle_minutes` following ADR-0014 / ADR-0017 / ADR-0018 precedence:
-    /// `[resources].idle_minutes` → `[rigs.<name>].idle_minutes` → Rig default (`30` local / `15` remote / `5` modal / `2` cloudflare).
+    /// Compute effective `idle_minutes` following ADR-0014 / ADR-0017 / ADR-0018 / ADR-0026 precedence:
+    /// `[resources].idle_minutes` → `[rigs.<name>].idle_minutes` → Rig default (`30` local / `15` remote / `5` modal & vercel / `2` cloudflare).
     pub fn effective_idle_minutes(&self, rig: &RigConfig) -> u64 {
         let default = match rig.provider {
             RigProviderConfig::Local { .. } => DEFAULT_LOCAL_IDLE_MINUTES,
@@ -2085,6 +2364,7 @@ impl ResolvedConfig {
             | RigProviderConfig::InstaVm { .. } => DEFAULT_REMOTE_IDLE_MINUTES,
             RigProviderConfig::Cloudflare { .. } => DEFAULT_CLOUDFLARE_IDLE_MINUTES,
             RigProviderConfig::Modal { .. } => DEFAULT_MODAL_IDLE_MINUTES,
+            RigProviderConfig::Vercel { .. } => DEFAULT_VERCEL_IDLE_MINUTES,
         };
         self.resources
             .idle_minutes
@@ -2315,6 +2595,11 @@ struct RigConfigFile {
     sandbox_url: Option<Spanned<String>>,
     paused_retention_days: Option<Spanned<u64>>,
     ssh_host: Option<Spanned<String>>,
+    project: Option<Spanned<String>>,
+    team: Option<Spanned<String>>,
+    region: Option<Spanned<String>>,
+    base_image: Option<Spanned<String>>,
+    snapshot_expiration_days: Option<Spanned<u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2738,7 +3023,7 @@ fn reject_hosted_only_fields(
             src,
             api_url.span().start,
             format!(
-                "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, `sprites`, and `instavm`"
+                "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, `sprites`, `instavm`, and `vercel`"
             ),
         ));
     }
@@ -2746,6 +3031,42 @@ fn reject_hosted_only_fields(
     reject_boat_only_fields(path, src, name, inner)?;
     reject_e2b_only_fields(path, src, name, inner)?;
     reject_instavm_only_fields(path, src, name, inner)?;
+    reject_vercel_only_fields(path, src, name, inner)?;
+    Ok(())
+}
+
+fn reject_vercel_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    let checks: [(&str, Option<usize>); 5] = [
+        ("project", inner.project.as_ref().map(|v| v.span().start)),
+        ("team", inner.team.as_ref().map(|v| v.span().start)),
+        ("region", inner.region.as_ref().map(|v| v.span().start)),
+        (
+            "base_image",
+            inner.base_image.as_ref().map(|v| v.span().start),
+        ),
+        (
+            "snapshot_expiration_days",
+            inner
+                .snapshot_expiration_days
+                .as_ref()
+                .map(|v| v.span().start),
+        ),
+    ];
+    for (field, pos) in checks {
+        if let Some(start) = pos {
+            return Err(spanned_error(
+                path,
+                src,
+                start,
+                format!("`rigs.{name}.{field}` is only valid for provider `vercel`"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2902,19 +3223,21 @@ fn reject_cloudflare_only_fields(
             path,
             src,
             tok.span().start,
-            format!("`rigs.{name}.token` is only valid for providers `cloudflare` and `sprites`"),
+            format!(
+                "`rigs.{name}.token` is only valid for providers `cloudflare`, `sprites`, and `vercel`"
+            ),
         ));
     }
     Ok(())
 }
 
-fn reject_modal_only_fields(
+fn reject_modal_exclusive_fields(
     path: &Path,
     src: &str,
     name: &str,
     inner: &RigConfigFile,
 ) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 11] = [
+    let checks: [(&str, Option<usize>); 10] = [
         ("app", inner.app.as_ref().map(|v| v.span().start)),
         (
             "modal_environment",
@@ -2933,7 +3256,6 @@ fn reject_modal_only_fields(
         ("runtime", inner.runtime.as_ref().map(|v| v.span().start)),
         ("gpu", inner.gpu.as_ref().map(|v| v.span().start)),
         ("regions", inner.regions.as_ref().map(|v| v.span().start)),
-        ("arch", inner.arch.as_ref().map(|v| v.span().start)),
         (
             "snapshot_ttl_days",
             inner.snapshot_ttl_days.as_ref().map(|v| v.span().start),
@@ -2948,6 +3270,24 @@ fn reject_modal_only_fields(
                 format!("`rigs.{name}.{field}` is only valid for provider `modal`"),
             ));
         }
+    }
+    Ok(())
+}
+
+fn reject_modal_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    reject_modal_exclusive_fields(path, src, name, inner)?;
+    if let Some(arch) = &inner.arch {
+        return Err(spanned_error(
+            path,
+            src,
+            arch.span().start,
+            format!("`rigs.{name}.arch` is only valid for providers `modal` and `vercel`"),
+        ));
     }
     Ok(())
 }
@@ -3062,6 +3402,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_boat_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
                 reject_instavm_only_fields(path, src, name, inner)?;
+                reject_vercel_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -3118,6 +3459,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_modal_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
                 reject_instavm_only_fields(path, src, name, inner)?;
+                reject_vercel_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -3481,6 +3823,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_cloudflare_only_fields(path, src, name, inner)?;
                 reject_modal_only_fields(path, src, name, inner)?;
                 reject_instavm_only_fields(path, src, name, inner)?;
+                reject_vercel_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -3580,6 +3923,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_modal_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
                 reject_instavm_only_fields(path, src, name, inner)?;
+                reject_vercel_only_fields(path, src, name, inner)?;
                 if let Some(tok) = &inner.token {
                     validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
                 }
@@ -3628,6 +3972,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_cloudflare_only_fields(path, src, name, inner)?;
                 reject_modal_only_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
+                reject_vercel_only_fields(path, src, name, inner)?;
                 if let Some(api_key) = &inner.api_key {
                     validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
                 }
@@ -3662,13 +4007,154 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                     ));
                 }
             }
+            "vercel" => {
+                if let Some(host) = &inner.host {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        host.span().start,
+                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+                    ));
+                }
+                if let Some(socket) = &inner.socket {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        socket.span().start,
+                        format!(
+                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
+                        ),
+                    ));
+                }
+                if let Some(allow_hd) = &inner.allow_host_docker {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        allow_hd.span().start,
+                        format!(
+                            "`rigs.{name}.allow_host_docker` is not valid for provider `vercel`"
+                        ),
+                    ));
+                }
+                if let Some(api_key) = &inner.api_key {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_key.span().start,
+                        format!(
+                            "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm` (use `token` for `vercel`)"
+                        ),
+                    ));
+                }
+                reject_daytona_only_fields(path, src, name, inner)?;
+                reject_boat_only_fields(path, src, name, inner)?;
+                reject_cloudflare_exclusive_fields(path, src, name, inner)?;
+                reject_modal_exclusive_fields(path, src, name, inner)?;
+                reject_e2b_only_fields(path, src, name, inner)?;
+                reject_instavm_only_fields(path, src, name, inner)?;
+                let Some(project) = &inner.project else {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        inner.provider.span().start,
+                        format!(
+                            "`rigs.{name}.project` is required for provider `vercel` \
+                             (set a Vercel project ID `prj_...` or project name)"
+                        ),
+                    ));
+                };
+                if let Err(msg) = validate_vercel_project(project.get_ref()) {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        project.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(team) = &inner.team
+                    && let Err(msg) = validate_vercel_team(team.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        team.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(tok) = &inner.token {
+                    validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
+                }
+                if let Some(region) = &inner.region
+                    && let Err(msg) = validate_vercel_region(region.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        region.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(arch) = &inner.arch
+                    && TargetArch::parse(arch.get_ref()).is_none()
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        arch.span().start,
+                        format!(
+                            "`rigs.{name}.arch`: invalid target architecture `{}` (expected \"x86_64\" or \"aarch64\")",
+                            arch.get_ref()
+                        ),
+                    ));
+                }
+                if let Some(base_image) = &inner.base_image
+                    && let Err(msg) = validate_vercel_base_image(base_image.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        base_image.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(days) = &inner.snapshot_expiration_days
+                    && let Err(msg) = validate_vercel_snapshot_expiration_days(*days.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        days.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(api_url) = &inner.api_url
+                    && let Err(msg) = normalize_vercel_api_url(api_url.get_ref())
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        api_url.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(idle) = &inner.idle_minutes
+                    && let Err(msg) = validate_vercel_idle_minutes(*idle.get_ref(), name)
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        idle.span().start,
+                        format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+            }
             other => {
                 return Err(spanned_error(
                     path,
                     src,
                     inner.provider.span().start,
                     format!(
-                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", \"e2b\", \"sprites\", or \"instavm\")"
+                        "unknown provider `{other}` for Rig `{name}` (expected \"local\", \"ssh\", \"daytona\", \"boat\", \"cloudflare\", \"modal\", \"e2b\", \"sprites\", \"instavm\", or \"vercel\")"
                     ),
                 ));
             }
@@ -4192,6 +4678,29 @@ impl ConfigLayerMerger {
                     }),
                     ssh_host: rig.ssh_host.map(|s| {
                         validate_instavm_ssh_host(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                },
+                "vercel" => RigProviderConfig::Vercel {
+                    project: rig
+                        .project
+                        .map(|s| {
+                            validate_vercel_project(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                        })
+                        .unwrap_or_default(),
+                    team: rig.team.map(|s| {
+                        validate_vercel_team(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    token: rig.token.map(|s| secret_def_to_source(s.into_inner())),
+                    region: rig.region.map(|s| {
+                        validate_vercel_region(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    arch: rig.arch.and_then(|s| TargetArch::parse(s.get_ref())),
+                    base_image: rig.base_image.map(|s| {
+                        validate_vercel_base_image(s.get_ref()).unwrap_or_else(|_| s.into_inner())
+                    }),
+                    snapshot_expiration_days: rig.snapshot_expiration_days.map(Spanned::into_inner),
+                    api_url: rig.api_url.map(|s| {
+                        normalize_vercel_api_url(s.get_ref()).unwrap_or_else(|_| s.into_inner())
                     }),
                 },
                 other => {

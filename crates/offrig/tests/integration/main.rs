@@ -14,3 +14,4 @@ mod m5_security_memory_and_tunnels;
 mod m6_shims_doctor_and_sidecars;
 mod modal_contract;
 mod sync_m3;
+mod vercel_contract;

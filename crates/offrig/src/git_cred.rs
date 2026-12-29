@@ -14,6 +14,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::normalize_credential_host;
+use crate::provider::{Provider, SandboxId, SecretSessionTainter};
 use crate::secrets::SecretValue;
 
 pub const ENV_GIT_CRED_TIMEOUT_SECS: &str = "OFFRIG_GIT_CRED_TIMEOUT_SECS";
@@ -85,6 +86,65 @@ impl GitCredentialProvider for RecordingGitCredentialProvider {
             self.collector.record(password);
         }
         resp
+    }
+}
+
+/// Fail-closed wrapper around any [`GitCredentialProvider`] that synchronously invokes
+/// [`SecretSessionTainter::taint_session`] before returning a `0x04`
+/// [`GitCredentialResponse::Found`] credential to the **Sandbox** Worker (`ADR-0026`).
+///
+/// If tainting fails, credential delivery is blocked (`GitCredentialResponse::Error`) so
+/// unattended timeouts/stops can never auto-snapshot an un-scanned credential.
+pub struct SecretTaintingGitCredentialProvider {
+    inner: Arc<dyn GitCredentialProvider>,
+    tainter: Arc<dyn SecretSessionTainter>,
+    sandbox_id: SandboxId,
+}
+
+impl SecretTaintingGitCredentialProvider {
+    pub fn new(
+        inner: Arc<dyn GitCredentialProvider>,
+        tainter: Arc<dyn SecretSessionTainter>,
+        sandbox_id: SandboxId,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            tainter,
+            sandbox_id,
+        })
+    }
+}
+
+#[async_trait]
+impl GitCredentialProvider for SecretTaintingGitCredentialProvider {
+    async fn fill(&self, req: GitCredentialRequest) -> GitCredentialResponse {
+        let resp = self.inner.fill(req).await;
+        if matches!(resp, GitCredentialResponse::Found { .. })
+            && let Err(err) = self.tainter.taint_session(&self.sandbox_id).await
+        {
+            return GitCredentialResponse::Error {
+                message: format!(
+                    "failed tainting Sandbox `{}` session before delivering git credential: {err}",
+                    self.sandbox_id.0
+                ),
+            };
+        }
+        resp
+    }
+}
+
+/// Wrap `inner` in [`SecretTaintingGitCredentialProvider`] when `provider` supplies a
+/// [`SecretSessionTainter`]; otherwise return `inner` unchanged.
+pub fn wrap_git_credential_provider_with_tainter(
+    inner: Arc<dyn GitCredentialProvider>,
+    provider: &dyn Provider,
+    sandbox_id: &SandboxId,
+) -> Arc<dyn GitCredentialProvider> {
+    match provider.secret_session_tainter() {
+        Some(tainter) => {
+            SecretTaintingGitCredentialProvider::new(inner, tainter, sandbox_id.clone())
+        }
+        None => inner,
     }
 }
 

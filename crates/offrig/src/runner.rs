@@ -35,6 +35,7 @@ use crate::error::OffrigError;
 use crate::git_cred::{
     ChannelGitCredentialProvider, DynamicSecretCollector, GitCredCallbackSender,
     GitCredentialProvider, LocalGitCredentialProvider, RecordingGitCredentialProvider,
+    wrap_git_credential_provider_with_tainter,
 };
 use crate::progress::{
     ProgressEvent, ProgressPhase, ProgressSink, ProgressTiming, render_progress_event,
@@ -3177,6 +3178,20 @@ async fn execute_on_acquired_sandbox_core(
             .collect();
         let git_credentials_enabled = !req.config.git.credential_hosts.is_empty();
 
+        if !secrets_wire.is_empty()
+            && let Some(tainter) = provider.secret_session_tainter()
+        {
+            tokio::select! {
+                biased;
+                cancel_err = wait_for_pre_run_cancel(input_rx, &mut pending_inputs) => {
+                    return Err(fail_with(cancel_err, &[], &[], None, None));
+                }
+                res = tainter.taint_session(acquired.sandbox_id()) => {
+                    res.map_err(|err| fail_with(err.into(), &[], &[], None, None))?;
+                }
+            }
+        }
+
         let run = tokio::select! {
             biased;
             cancel_err = wait_for_pre_run_cancel(input_rx, &mut pending_inputs) => {
@@ -3442,8 +3457,11 @@ async fn perform_pre_run_setup(
                 non_interactive,
             ))
         };
-        let git_prov: Arc<dyn GitCredentialProvider> =
-            RecordingGitCredentialProvider::new(base_git_prov, Arc::clone(&dyn_secrets));
+        let git_prov: Arc<dyn GitCredentialProvider> = wrap_git_credential_provider_with_tainter(
+            RecordingGitCredentialProvider::new(base_git_prov, Arc::clone(&dyn_secrets)),
+            provider,
+            acquired.sandbox_id(),
+        );
         let handler =
             SessionClientInboundHandler::new(sb_key.clone(), git_prov, Arc::clone(&local_tunnels));
         let sess = run_phase_with_heartbeat(
@@ -3466,6 +3484,7 @@ async fn perform_pre_run_setup(
     );
 
     let first_attempt = run_pre_command_sync_and_deps(
+        provider,
         &session,
         pool,
         slot.as_deref(),
@@ -3499,6 +3518,7 @@ async fn perform_pre_run_setup(
                 )
                 .await?;
                 run_pre_command_sync_and_deps(
+                    provider,
                     &session,
                     pool,
                     Some(s.as_ref()),
@@ -3537,6 +3557,7 @@ async fn perform_pre_run_setup(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_pre_command_sync_and_deps(
+    provider: &dyn Provider,
     session: &WorkerSession,
     pool: Option<&Arc<DaemonPool>>,
     slot: Option<&PooledSlot>,
@@ -3654,6 +3675,11 @@ async fn run_pre_command_sync_and_deps(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.expose().to_string()))
                 .collect();
+            if !deps_secrets_wire.is_empty()
+                && let Some(tainter) = provider.secret_session_tainter()
+            {
+                tainter.taint_session(acquired.sandbox_id()).await?;
+            }
             let git_enabled = !req.config.git.credential_hosts.is_empty();
             let deps_run_id = pool.map(|p| p.allocate_run_id()).unwrap_or(0);
             let _route_guard = match (pool, slot, git_cred_tx) {
@@ -4799,10 +4825,14 @@ async fn execute_forward_core_inner(
     } else {
         let local_tunnels = TunnelManager::new();
         let key = format!("{}:{}:{}", req.rig, endpoint_fp, sandbox.id.0);
-        let git_prov: Arc<dyn GitCredentialProvider> = Arc::new(LocalGitCredentialProvider::new(
-            &req.config.git.credential_hosts,
-            req.json,
-        ));
+        let git_prov: Arc<dyn GitCredentialProvider> = wrap_git_credential_provider_with_tainter(
+            Arc::new(LocalGitCredentialProvider::new(
+                &req.config.git.credential_hosts,
+                req.json,
+            )),
+            provider,
+            &sandbox.id,
+        );
         let handler =
             SessionClientInboundHandler::new(key.clone(), git_prov, Arc::clone(&local_tunnels));
         let sess = run_phase_with_heartbeat(

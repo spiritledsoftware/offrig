@@ -541,7 +541,7 @@ pub enum SyncCommand {
     },
 }
 
-/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal|e2b|sprites|instavm>`.
+/// Provider kind accepted by `offrig rig add --provider <local|ssh|daytona|boat|cloudflare|modal|e2b|sprites|instavm|vercel>`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RigProviderArg {
     #[default]
@@ -555,6 +555,7 @@ pub enum RigProviderArg {
     Sprites,
     #[value(name = "instavm")]
     InstaVm,
+    Vercel,
 }
 
 impl RigProviderArg {
@@ -569,6 +570,7 @@ impl RigProviderArg {
             Self::E2b => "e2b",
             Self::Sprites => "sprites",
             Self::InstaVm => "instavm",
+            Self::Vercel => "vercel",
         }
     }
 }
@@ -577,7 +579,7 @@ impl RigProviderArg {
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "offrig rig",
-    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, Modal, E2B, Fly Sprites, and InstaVM Rigs in ~/.config/offrig/config.toml"
+    about = "Manage configured local, SSH, Daytona, Boat, Cloudflare, Modal, E2B, Fly Sprites, InstaVM, and Vercel Rigs in ~/.config/offrig/config.toml"
 )]
 pub struct RigCli {
     #[command(subcommand)]
@@ -589,7 +591,7 @@ pub struct RigCli {
 pub struct RigAddArgs {
     /// Rig name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
     pub name: String,
-    /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, or `instavm`).
+    /// Provider kind (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`, or `vercel`).
     #[arg(long, value_enum)]
     pub provider: RigProviderArg,
     /// SSH destination (`[user@]host` or `~/.ssh/config` alias; required for `--provider ssh`).
@@ -601,7 +603,7 @@ pub struct RigAddArgs {
     /// Allow `run.docker = "host"` socket mounting on this Rig (ADR-0005).
     #[arg(long = "allow-host-docker")]
     pub allow_host_docker: bool,
-    /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat/Modal; max `43200` on Boat, `1440` on Modal, `1..=1440` on E2B, `>= 1` on InstaVM).
+    /// Optional Rig-level idle timeout in minutes (`0` disables auto-stop on Boat/Modal; max `43200` on Boat, `1440` on Modal, `1..=1440` on E2B/Vercel, `>= 1` on InstaVM).
     #[arg(long = "idle-minutes")]
     pub idle_minutes: Option<u64>,
     /// Environment variable holding API key (`--provider daytona`, `boat`, `e2b`, or `instavm`).
@@ -610,12 +612,24 @@ pub struct RigAddArgs {
     /// File path holding API key (`--provider daytona`, `boat`, `e2b`, or `instavm`).
     #[arg(long = "api-key-file", conflicts_with = "api_key_env")]
     pub api_key_file: Option<String>,
-    /// REST API base URL (`--provider daytona`, `boat`, `e2b`, `sprites`, or `instavm`).
+    /// REST API base URL (`--provider daytona`, `boat`, `e2b`, `sprites`, `instavm`, or `vercel`).
     #[arg(long = "api-url")]
     pub api_url: Option<String>,
     /// InstaVM SSH gateway host override (`--provider instavm`, default `instavm.dev`).
     #[arg(long = "ssh-host")]
     pub ssh_host: Option<String>,
+    /// Vercel project ID (`prj_...`) or project name (`--provider vercel`; falls back to `OFFRIG_VERCEL_PROJECT_ID` / `VERCEL_PROJECT_ID`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Vercel team ID (`team_...`) or team slug (`--provider vercel`; falls back to `OFFRIG_VERCEL_TEAM_ID` / `VERCEL_TEAM_ID`).
+    #[arg(long)]
+    pub team: Option<String>,
+    /// Vercel Container Registry base image (`--provider vercel`, default `vcr.vercel.com/vercel/sandbox/ubuntu:latest`).
+    #[arg(long = "base-image")]
+    pub base_image: Option<String>,
+    /// Vercel Snapshot retention window in days (`0` = no expiry, `1..=3650`, default `30`, `--provider vercel`).
+    #[arg(long = "snapshot-expiration-days")]
+    pub snapshot_expiration_days: Option<u64>,
     /// E2B deployment domain (`--provider e2b`, default `e2b.app`).
     #[arg(long)]
     pub domain: Option<String>,
@@ -646,10 +660,10 @@ pub struct RigAddArgs {
     /// Cloudflare Gateway base URL (`--provider cloudflare`, e.g. `https://offrig-gw.workers.dev`).
     #[arg(long)]
     pub url: Option<String>,
-    /// Environment variable holding bearer token (`--provider cloudflare` or `--provider sprites`).
+    /// Environment variable holding bearer token (`--provider cloudflare`, `sprites`, or `vercel`).
     #[arg(long = "token-env", conflicts_with = "token_file")]
     pub token_env: Option<String>,
-    /// File path holding bearer token (`--provider cloudflare` or `--provider sprites`).
+    /// File path holding bearer token (`--provider cloudflare`, `sprites`, or `vercel`).
     #[arg(long = "token-file", conflicts_with = "token_env")]
     pub token_file: Option<String>,
     /// Environment variable holding Cloudflare Access client ID (`--provider cloudflare`).
@@ -709,10 +723,10 @@ pub struct RigAddArgs {
     /// Modal GPU spec (repeatable for ordered fallback, e.g. `--gpu L4` or `--gpu H100 --gpu A100-80GB`, `--provider modal`).
     #[arg(long = "gpu", value_name = "SPEC")]
     pub gpu: Vec<String>,
-    /// Modal cloud region preference (repeatable, e.g. `--region us-east`, `--provider modal`).
+    /// Cloud region preference (repeatable for `--provider modal`, single value like `iad1` for `--provider vercel`).
     #[arg(long = "region", value_name = "REGION")]
     pub region: Vec<String>,
-    /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal`).
+    /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal` or `--provider vercel`).
     #[arg(long)]
     pub arch: Option<String>,
     /// Named Image / Snapshot retention TTL in days (`0` = no expiry, `--provider modal`).

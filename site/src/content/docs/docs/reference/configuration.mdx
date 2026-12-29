@@ -88,6 +88,19 @@ idle_minutes = 15 # >= 1 (0 unsupported)
 [rigs.instavm.api_key]
 env = "INSTAVM_API_KEY"
 
+[rigs.vercel]
+provider = "vercel"
+project = "prj_..."
+# team = "team_..."
+region = "iad1"
+# arch = "x86_64" # x86_64 | aarch64
+# base_image = "vcr.vercel.com/vercel/sandbox/ubuntu:latest"
+# snapshot_expiration_days = 30 # 0 (no expiry) or 1..=3650
+# api_url = "https://api.vercel.com"
+idle_minutes = 5 # 1..=1440 (0 unsupported; 45m Hobby / 24h Pro cap)
+[rigs.vercel.token]
+env = "OFFRIG_VERCEL_TOKEN" # falls back to VERCEL_TOKEN, then VERCEL_OIDC_TOKEN
+
 [secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
 

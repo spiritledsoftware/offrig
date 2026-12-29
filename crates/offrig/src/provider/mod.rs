@@ -11,6 +11,7 @@ pub mod modal;
 pub mod sidecar;
 pub mod sprites;
 pub mod ssh;
+pub mod vercel;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -25,10 +26,13 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{
-    DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_MODAL_APP, DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG,
-    ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET, ENV_E2B_API_URL, ENV_E2B_DOMAIN, ENV_E2B_SANDBOX_URL,
-    ENV_INSTAVM_API_URL, ENV_INSTAVM_SSH_HOST, ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT,
-    ENV_MODAL_PROFILE, ENV_MODAL_SERVER_URL, ENV_SPRITES_API_URL, RigConfig, RigProviderConfig,
+    DEFAULT_CLOUDFLARE_DISK_MIB, DEFAULT_MODAL_APP, DEFAULT_VERCEL_SNAPSHOT_EXPIRATION_DAYS,
+    DockerMode, ENV_BOAT_API_URL, ENV_BOAT_ORG, ENV_DAYTONA_API_URL, ENV_DAYTONA_TARGET,
+    ENV_E2B_API_URL, ENV_E2B_DOMAIN, ENV_E2B_SANDBOX_URL, ENV_INSTAVM_API_URL,
+    ENV_INSTAVM_SSH_HOST, ENV_MODAL_CONFIG_PATH, ENV_MODAL_ENVIRONMENT, ENV_MODAL_PROFILE,
+    ENV_MODAL_SERVER_URL, ENV_SPRITES_API_URL, ENV_VERCEL_API_URL, ENV_VERCEL_PROJECT_ID,
+    ENV_VERCEL_PROJECT_ID_FALLBACK, ENV_VERCEL_TEAM_ID, ENV_VERCEL_TEAM_ID_FALLBACK, RigConfig,
+    RigProviderConfig,
 };
 use crate::error::OffrigError;
 use crate::provider::boat::{BoatProvider, BoatProviderConfig};
@@ -48,10 +52,12 @@ pub use crate::provider::ssh::{
     probe_remote_ssh_socket_candidates, probe_ssh_socket_tunnel, resolve_ssh_bin,
     resolve_ssh_keygen_bin, ssh_probe_timeout,
 };
+use crate::provider::vercel::{VercelProvider, VercelProviderConfig};
 use crate::secrets::{
     LocalSecretResolver, SecretResolver, SecretValue, effective_boat_api_key_source,
     effective_cloudflare_token_source, effective_daytona_api_key_source,
     effective_e2b_api_key_source, effective_instavm_api_key_source, effective_sprites_token_source,
+    resolve_effective_vercel_token_source,
 };
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
@@ -81,6 +87,24 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
 /// Sticky Sandbox label populated when an auto-snapshot on idle stop was skipped
 /// (for example due to a pre-snapshot secret leak or scan timeout; `ADR-0017`).
 pub const LBL_LAST_STOP_WARNING: &str = "dev.offrig.last_stop_warning";
+
+/// Optional fail-closed hook invoked before secret values or `0x04` git credentials
+/// enter a live **Sandbox** session (`ADR-0026`).
+///
+/// Providers whose persistent **Sandboxes** auto-snapshot on stop/timeout (`VercelProvider`)
+/// implement this to disable live-session auto-snapshotting (`PATCH { persistent: false }`)
+/// before any secret reaches guest RAM or disk.
+#[async_trait]
+pub trait SecretSessionTainter: Send + Sync {
+    async fn taint_session(&self, id: &SandboxId) -> Result<(), ProviderError>;
+
+    /// Stop a live **Sandbox** session without capturing a snapshot, preserving
+    /// its prior clean snapshot (used when a pre-save `SecretScan` aborts or
+    /// detects leaked secrets on a sandbox woken solely for scanning).
+    async fn discard_stop_session(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -257,6 +281,7 @@ pub enum ContainerRuntimeKind {
     Sprites,
     #[serde(rename = "instavm")]
     InstaVm,
+    Vercel,
     #[default]
     Unknown,
 }
@@ -273,6 +298,7 @@ impl ContainerRuntimeKind {
             Self::E2b => "e2b",
             Self::Sprites => "sprites",
             Self::InstaVm => "instavm",
+            Self::Vercel => "vercel",
             Self::Unknown => "unknown",
         }
     }
@@ -755,6 +781,12 @@ pub trait Provider: Send + Sync {
     async fn stop_sandbox_on_idle(&self, id: &SandboxId) -> Result<(), ProviderError> {
         self.stop_sandbox(id).await
     }
+
+    /// Optional fail-closed session tainter invoked before any secret value or `0x04` git
+    /// credential enters a live **Sandbox** session (`ADR-0026`).
+    fn secret_session_tainter(&self) -> Option<Arc<dyn SecretSessionTainter>> {
+        None
+    }
 }
 
 /// Optional provider-specific diagnostic findings returned by [`Provider::diagnose_runtime`].
@@ -1040,6 +1072,16 @@ pub struct ProviderRuntimeEnv {
     pub instavm_ssh_host_env: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub instavm_api_key: Option<SecretValue>,
+    #[serde(default)]
+    pub vercel_api_url_env: Option<String>,
+    #[serde(default)]
+    pub vercel_project_env: Option<String>,
+    #[serde(default)]
+    pub vercel_team_env: Option<String>,
+    #[serde(default)]
+    pub vercel_token_descriptor: Option<String>,
+    #[serde(default, with = "crate::secrets::ipc_option_serde")]
+    pub vercel_token: Option<SecretValue>,
 }
 
 impl ProviderRuntimeEnv {
@@ -1053,6 +1095,12 @@ impl ProviderRuntimeEnv {
     where
         F: FnMut(&str) -> Option<String>,
     {
+        let vercel_project_env = lookup(ENV_VERCEL_PROJECT_ID)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| lookup(ENV_VERCEL_PROJECT_ID_FALLBACK));
+        let vercel_team_env = lookup(ENV_VERCEL_TEAM_ID)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| lookup(ENV_VERCEL_TEAM_ID_FALLBACK));
         Self {
             docker_host_env: lookup("DOCKER_HOST"),
             daytona_api_url_env: lookup(ENV_DAYTONA_API_URL),
@@ -1079,6 +1127,11 @@ impl ProviderRuntimeEnv {
             instavm_api_url_env: lookup(ENV_INSTAVM_API_URL),
             instavm_ssh_host_env: lookup(ENV_INSTAVM_SSH_HOST),
             instavm_api_key: None,
+            vercel_api_url_env: lookup(ENV_VERCEL_API_URL),
+            vercel_project_env,
+            vercel_team_env,
+            vercel_token_descriptor: None,
+            vercel_token: None,
         }
     }
 
@@ -1103,6 +1156,7 @@ impl ProviderRuntimeEnv {
             self.e2b_api_key.as_ref(),
             self.sprites_token.as_ref(),
             self.instavm_api_key.as_ref(),
+            self.vercel_token.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1136,6 +1190,9 @@ impl ProviderRuntimeEnv {
             crate::secrets::DEFAULT_E2B_API_KEY_ENV,
             crate::secrets::DEFAULT_SPRITES_TOKEN_ENV,
             crate::secrets::DEFAULT_INSTAVM_API_KEY_ENV,
+            crate::secrets::DEFAULT_VERCEL_TOKEN_ENV,
+            crate::secrets::FALLBACK_VERCEL_TOKEN_ENV,
+            crate::secrets::FALLBACK_VERCEL_OIDC_TOKEN_ENV,
         ] {
             if let Some(v) = lookup(env_key).filter(|s| !s.trim().is_empty()) {
                 vals.push(v);
@@ -1217,7 +1274,8 @@ impl ProviderRuntimeEnv {
                             collect_source(src);
                         }
                     }
-                    RigProviderConfig::Sprites { token, .. } => {
+                    RigProviderConfig::Sprites { token, .. }
+                    | RigProviderConfig::Vercel { token, .. } => {
                         if let Some(src) = token {
                             collect_source(src);
                         }
@@ -1338,6 +1396,15 @@ impl ProviderRuntimeEnv {
                     .resolve(&format!("rigs.{}.api_key", rig.name), &source)
                     .await?;
                 env.instavm_api_key = Some(resolved);
+            }
+            RigProviderConfig::Vercel { token, .. } => {
+                let tok_source =
+                    resolve_effective_vercel_token_source(token.as_ref(), &mut env_lookup);
+                let resolved_tok = resolver
+                    .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                    .await?;
+                env.vercel_token_descriptor = Some(tok_source.descriptor());
+                env.vercel_token = Some(resolved_tok);
             }
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
@@ -1760,6 +1827,65 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 ssh_keygen_bin: ssh_keygen_bin.map(str::to_string),
                 worker_bin: worker_bin.map(PathBuf::from),
                 cache_dir: cache_dir.map(PathBuf::from),
+            })?;
+            Ok(Arc::new(provider))
+        }
+        RigProviderConfig::Vercel {
+            project,
+            team,
+            token,
+            region,
+            arch,
+            base_image,
+            snapshot_expiration_days,
+            api_url,
+        } => {
+            let (eff_url, eff_team, eff_region, eff_base_image) =
+                crate::config::resolve_vercel_endpoint(
+                    api_url.as_deref(),
+                    team.as_deref(),
+                    region.as_deref(),
+                    base_image.as_deref(),
+                    runtime_env,
+                )?;
+            let (resolved_tok, tok_desc) = match &runtime_env.vercel_token {
+                Some(t) => {
+                    let desc = runtime_env
+                        .vercel_token_descriptor
+                        .clone()
+                        .unwrap_or_else(|| {
+                            crate::secrets::effective_vercel_token_source(token.as_ref())
+                                .descriptor()
+                        });
+                    (t.clone(), desc)
+                }
+                None => {
+                    let tok_source = resolve_effective_vercel_token_source(token.as_ref(), |k| {
+                        std::env::var(k).ok()
+                    });
+                    let resolver = LocalSecretResolver::new();
+                    let resolved = resolver
+                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
+                        .await?;
+                    (resolved, tok_source.descriptor())
+                }
+            };
+            let provider = VercelProvider::new(VercelProviderConfig {
+                rig_name: rig.name.clone(),
+                project: project.clone(),
+                team: eff_team,
+                token: resolved_tok,
+                token_descriptor: tok_desc,
+                region: eff_region,
+                arch: *arch,
+                base_image: eff_base_image,
+                snapshot_expiration_days: snapshot_expiration_days
+                    .unwrap_or(DEFAULT_VERCEL_SNAPSHOT_EXPIRATION_DAYS),
+                api_url: eff_url,
+                idle_minutes: rig.idle_minutes,
+                worker_bin: worker_bin.map(PathBuf::from),
+                lease_refresh_override: None,
+                ws_ping_interval_override: None,
             })?;
             Ok(Arc::new(provider))
         }
