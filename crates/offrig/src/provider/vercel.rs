@@ -105,6 +105,7 @@ const WORKER_ERR_PATH: &str = "/var/lib/offrig/worker.err";
 const WORKER_ENV_SH_PATH: &str = "/usr/local/lib/offrig/env.sh";
 const WORKER_ENV_SH_MARKER: &str = "# offrig-vercel-env-v1";
 const SUPERVISOR_REMOTE_SOCKET: &str = "/run/offrig/supervisor.sock";
+const SUPERVISOR_STARTED_MARKER: &str = "/run/offrig/supervisor.started";
 const SUPERVISOR_LOG_PATH: &str = "/run/offrig/supervisor.log";
 const WORKER_UID_GID: &str = "1000:1000";
 const WS_HANDSHAKE_MAX_BYTES: usize = 64 * 1024;
@@ -2492,22 +2493,7 @@ impl VercelProviderInner {
         require_supervisor: bool,
     ) -> Result<(), ProviderError> {
         let timeout_secs = self.limits.secret_scan.as_secs().max(5);
-        let missing_action = if require_supervisor {
-            "echo 'offrigd or supervisor socket missing on tainted/active sandbox' >&2; exit 12"
-        } else {
-            "if [ -x /usr/local/lib/offrig/offrigd ] || [ -S /run/offrig/supervisor.sock ]; then \
-               echo 'offrigd supervisor socket missing while offrigd is installed' >&2; exit 12; \
-             fi; \
-             printf '{\"clean\":true,\"matches\":[],\"skipped_unstarted\":true}\\n'"
-        };
-        let script = format!(
-            "if [ -S {SUPERVISOR_REMOTE_SOCKET} ] && [ -x {WORKER_REMOTE_PATH} ]; then \
-               exec {WORKER_REMOTE_PATH} secret-scan --socket {SUPERVISOR_REMOTE_SOCKET} \
-                 --timeout-secs {timeout_secs} --json; \
-             else \
-               {missing_action}; \
-             fi"
-        );
+        let script = render_pre_snapshot_secret_scan_script(timeout_secs, require_supervisor);
         let (code, stdout, stderr) = self
             .run_cmd(
                 session_id,
@@ -2599,7 +2585,8 @@ impl VercelProviderInner {
             "if [ -S {SUPERVISOR_REMOTE_SOCKET} ] && [ -x {WORKER_REMOTE_PATH} ]; then \
                {WORKER_REMOTE_PATH} stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} \
                  --timeout-secs 10 || true; \
-             fi"
+             fi; \
+             rm -f {SUPERVISOR_STARTED_MARKER} 2>/dev/null || true"
         );
         let _ = self
             .run_cmd(
@@ -2690,6 +2677,7 @@ impl VercelProviderInner {
              rm -f \"$UPLOAD_TMP\"\n\
              if [ \"$UPGRADED\" = \"1\" ] || ! {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET}{require_dind} --match-self >/dev/null 2>&1; then\n\
                {WORKER_REMOTE_PATH} stop-supervisor --socket {SUPERVISOR_REMOTE_SOCKET} --if-stale --timeout-secs 10 || true\n\
+               : > {SUPERVISOR_STARTED_MARKER}\n\
                setsid {WORKER_REMOTE_PATH} supervisor --background --idle-minutes 0{dind_flag} --socket-user {WORKER_UID_GID} </dev/null >{SUPERVISOR_LOG_PATH} 2>&1 9>&- &\n\
                {WORKER_REMOTE_PATH} wait-ready --socket {SUPERVISOR_REMOTE_SOCKET}{require_dind} --match-self --timeout-secs {dind_timeout}\n\
              fi",
@@ -5048,6 +5036,28 @@ fn parse_sandbox_envelope(bytes: &[u8], name: &str) -> Result<GetSandboxResponse
     })
 }
 
+fn render_pre_snapshot_secret_scan_script(timeout_secs: u64, require_supervisor: bool) -> String {
+    let missing_action = if require_supervisor {
+        "echo 'offrigd or supervisor socket missing on tainted/active sandbox' >&2; exit 12"
+            .to_string()
+    } else {
+        format!(
+            "if [ -e {SUPERVISOR_STARTED_MARKER} ] || [ -S {SUPERVISOR_REMOTE_SOCKET} ]; then \
+               echo 'offrigd supervisor socket missing after supervisor started in this boot' >&2; exit 12; \
+             fi; \
+             printf '{{\"clean\":true,\"matches\":[],\"skipped_unstarted\":true}}\\n'"
+        )
+    };
+    format!(
+        "if [ -S {SUPERVISOR_REMOTE_SOCKET} ] && [ -x {WORKER_REMOTE_PATH} ]; then \
+           exec {WORKER_REMOTE_PATH} secret-scan --socket {SUPERVISOR_REMOTE_SOCKET} \
+             --timeout-secs {timeout_secs} --json; \
+         else \
+           {missing_action}; \
+         fi"
+    )
+}
+
 fn vercel_env_bootstrap_script() -> String {
     format!(
         "set -eu\n\
@@ -5774,6 +5784,35 @@ mod tests {
         assert_eq!(
             split_snapshot_id("snap_1@offrig-snap-saved-iad1-foo-abcdef"),
             ("snap_1", Some("offrig-snap-saved-iad1-foo-abcdef"))
+        );
+    }
+
+    #[test]
+    fn pre_snapshot_secret_scan_script_uses_boot_sentinel_when_optional_and_fails_closed_when_required()
+     {
+        let optional = render_pre_snapshot_secret_scan_script(60, false);
+        let else_optional = optional
+            .split_once("else ")
+            .expect("script must have else branch")
+            .1;
+        assert!(
+            else_optional.contains(&format!("[ -e {SUPERVISOR_STARTED_MARKER} ]")),
+            "optional scan must gate on ephemeral per-boot sentinel: {else_optional}"
+        );
+        assert!(
+            !else_optional.contains(WORKER_REMOTE_PATH),
+            "optional scan must NOT fail closed merely because persistent offrigd exists in snapshot: {else_optional}"
+        );
+        assert!(else_optional.contains("skipped_unstarted"));
+
+        let required = render_pre_snapshot_secret_scan_script(60, true);
+        let else_required = required
+            .split_once("else ")
+            .expect("script must have else branch")
+            .1;
+        assert!(
+            else_required.contains("exit 12") && !else_required.contains("skipped_unstarted"),
+            "required scan must unconditionally fail closed with exit 12: {else_required}"
         );
     }
 }
