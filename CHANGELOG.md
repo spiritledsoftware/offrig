@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.11.4](https://github.com/spiritledsoftware/offrig/compare/v0.11.3...v0.11.4) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cloudflare:** harden Deploy WAL recovery and Cloudflare Gateway DO integrity ([#232](https://github.com/spiritledsoftware/offrig/issues/232)) ([fd5adbd](https://github.com/spiritledsoftware/offrig/commit/fd5adbd5823fbc3a29374953b9f93b461f1f24c4))
+* **daemon,runner,shim,update:** harden lifecycle cleanup, admission draining, flock races, and post-swap rollback ([#231](https://github.com/spiritledsoftware/offrig/issues/231)) ([8e55736](https://github.com/spiritledsoftware/offrig/commit/8e557360817fc693c2bbe658415286f90ea2b688))
+* **e2b,offrigd:** restore E2B cold bootstrap, warm streaming, and real contract tests ([#224](https://github.com/spiritledsoftware/offrig/issues/224)) ([280bbb2](https://github.com/spiritledsoftware/offrig/commit/280bbb262ce9981ec71eb16f2d8ff62e13066c51))
+* **modal:** guard duplex stdio tasks, drain EOF stdout, and clean up failed ImagePublish ([#220](https://github.com/spiritledsoftware/offrig/issues/220)) ([#229](https://github.com/spiritledsoftware/offrig/issues/229)) ([0d0536b](https://github.com/spiritledsoftware/offrig/commit/0d0536ba16c138e08a289c1ff39618148a1eec89))
+* **offrigd:** harden secret scanning, supervisor.sock auth, fail-closed registration, and versioned supervisor upgrades ([#227](https://github.com/spiritledsoftware/offrig/issues/227)) ([5b29e83](https://github.com/spiritledsoftware/offrig/commit/5b29e83914574bb9a50659c562a4c07d11e81f25))
+* **protocol,sync,snapshot:** enforce wire frame budgets, MessagePack caps, and safe --older-than parsing ([#228](https://github.com/spiritledsoftware/offrig/issues/228)) ([6b3f291](https://github.com/spiritledsoftware/offrig/commit/6b3f2915554f60fde5db6a6c0bab0e9822251e78))
+* **providers:** fix Daytona, Boat, Sprites, and InstaVM leaks and provisioning races ([#219](https://github.com/spiritledsoftware/offrig/issues/219)) ([#230](https://github.com/spiritledsoftware/offrig/issues/230)) ([c8b661c](https://github.com/spiritledsoftware/offrig/commit/c8b661cef9751ae84177c3768bea356d6f0d06a3))
+* **security:** close host-wide git-credential redaction, error-variant preservation, telemetry scrubbing, and redirect auth leaks ([#226](https://github.com/spiritledsoftware/offrig/issues/226)) ([118d6ca](https://github.com/spiritledsoftware/offrig/commit/118d6cab117fca4dd57d77a18a9a21136508c7f6))
+* **security:** enforce checked-in offrig.toml trust boundaries and safe sidecar lookup ([#223](https://github.com/spiritledsoftware/offrig/issues/223)) ([a202705](https://github.com/spiritledsoftware/offrig/commit/a202705c6d808738d495fa373eba090a17716297))
+* **sync:** harden APFS case/NFC-NFD renames, --pull collisions, rollback journal, inotify watches, and nested .gitignore ([#233](https://github.com/spiritledsoftware/offrig/issues/233)) ([c26b19b](https://github.com/spiritledsoftware/offrig/commit/c26b19b596130bc3c63d9147e2d6776903b3448d))
+
 ## [0.11.3](https://github.com/spiritledsoftware/offrig/compare/v0.11.2...v0.11.3) (2026-12-26)
 
 
