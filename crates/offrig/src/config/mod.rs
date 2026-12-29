@@ -2351,7 +2351,7 @@ impl ResolvedConfig {
         Ok(rig)
     }
 
-    /// Compute effective `idle_minutes` following ADR-0014 / ADR-0017 / ADR-0018 / ADR-0025 precedence:
+    /// Compute effective `idle_minutes` following ADR-0014 / ADR-0017 / ADR-0018 / ADR-0026 precedence:
     /// `[resources].idle_minutes` → `[rigs.<name>].idle_minutes` → Rig default (`30` local / `15` remote / `5` modal & vercel / `2` cloudflare).
     pub fn effective_idle_minutes(&self, rig: &RigConfig) -> u64 {
         let default = match rig.provider {

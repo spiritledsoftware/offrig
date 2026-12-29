@@ -89,7 +89,7 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
 pub const LBL_LAST_STOP_WARNING: &str = "dev.offrig.last_stop_warning";
 
 /// Optional fail-closed hook invoked before secret values or `0x04` git credentials
-/// enter a live **Sandbox** session (`ADR-0025`).
+/// enter a live **Sandbox** session (`ADR-0026`).
 ///
 /// Providers whose persistent **Sandboxes** auto-snapshot on stop/timeout (`VercelProvider`)
 /// implement this to disable live-session auto-snapshotting (`PATCH { persistent: false }`)
@@ -783,7 +783,7 @@ pub trait Provider: Send + Sync {
     }
 
     /// Optional fail-closed session tainter invoked before any secret value or `0x04` git
-    /// credential enters a live **Sandbox** session (`ADR-0025`).
+    /// credential enters a live **Sandbox** session (`ADR-0026`).
     fn secret_session_tainter(&self) -> Option<Arc<dyn SecretSessionTainter>> {
         None
     }

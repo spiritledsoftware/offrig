@@ -1,6 +1,6 @@
 ---
 title: Architecture & ADRs
-description: Workspace seams and Architecture Decision Records (ADR-0001 through ADR-0025) in the offrig repository.
+description: Workspace seams and Architecture Decision Records (ADR-0001 through ADR-0026) in the offrig repository.
 ---
 
 `offrig` is structured as a three-crate Rust workspace (`crates/offrig`, `crates/offrigd`, and `crates/offrig-protocol`) plus the self-hosted Cloudflare Containers Gateway (`providers/cloudflare-gateway/`).
@@ -9,6 +9,6 @@ All variation lives behind narrow deep-module seams (`Provider`, `DockerTranspor
 
 ## Primary engineering references on GitHub
 
-- **[Architecture Decision Records (`0001`–`0025`)](https://github.com/spiritledsoftware/offrig/tree/main/docs/adr)** — permanent records of design decisions covering the static Rust Worker, yamux protocol, three-layer CoW Snapshots, local trust boundaries, cgroup v2 memory guard, load-aware Shims, Daytona, Boat, Cloudflare Containers Gateway, Modal, E2B, Fly Sprites, MCP, self-update, telemetry, InstaVM, and Vercel Sandbox.
+- **[Architecture Decision Records (`0001`–`0026`)](https://github.com/spiritledsoftware/offrig/tree/main/docs/adr)** — permanent records of design decisions covering the static Rust Worker, yamux protocol, three-layer CoW Snapshots, local trust boundaries, cgroup v2 memory guard, load-aware Shims, Daytona, Boat, Cloudflare Containers Gateway, Modal, E2B, Fly Sprites (and Sprites 2), MCP, self-update, telemetry, InstaVM, and Vercel Sandbox.
 - **[Contributing Guide](https://github.com/spiritledsoftware/offrig/blob/main/CONTRIBUTING.md)** — local development setup, targeted checks, PR conventions, and automated release flow.
 - **[Security Policy](https://github.com/spiritledsoftware/offrig/blob/main/SECURITY.md)** — vulnerability disclosure process and trust-boundary scope.

@@ -1,6 +1,6 @@
 # Research: Vercel Sandbox Platform Capabilities for `offrig`
 
-Primary-source platform notes gathered from Vercel's live OpenAPI 3.0.3 specification (`https://vercel.com/openapi.json`), `@vercel/sandbox@5.1.0` and `sandbox` CLI source (`github.com/vercel/sandbox`), official Vercel Sandbox / Vercel Container Registry (VCR) docs (`vercel.com/docs/sandbox/*.md`), the **Phase 1 live verification spike** (executed 2026-12-29 on Hobby plan `iad1`), and the **Phase 2A live end-to-end smoke test** (`VercelProvider`, GitHub issue `#45`, [ADR-0025](../adr/0025-vercel-provider-ws-interactive-secret-taint-and-stopped-anchors.md)).
+Primary-source platform notes gathered from Vercel's live OpenAPI 3.0.3 specification (`https://vercel.com/openapi.json`), `@vercel/sandbox@5.1.0` and `sandbox` CLI source (`github.com/vercel/sandbox`), official Vercel Sandbox / Vercel Container Registry (VCR) docs (`vercel.com/docs/sandbox/*.md`), the **Phase 1 live verification spike** (executed 2026-12-29 on Hobby plan `iad1`), and the **Phase 2A live end-to-end smoke test** (`VercelProvider`, GitHub issue `#45`, [ADR-0026](../adr/0026-vercel-provider-ws-interactive-secret-taint-and-stopped-anchors.md)).
 
 ## Primary Sources & Verification Status
 
@@ -140,4 +140,4 @@ Primary-source platform notes gathered from Vercel's live OpenAPI 3.0.3 specific
 - `@vercel/sandbox@5.1.0` & `sandbox` CLI source (`https://github.com/vercel/sandbox`)
 - Vercel Sandbox Documentation (`https://vercel.com/docs/sandbox.md`, `pricing.md`, `concepts.md`, `concepts/security.md`, `concepts/images.md`, `concepts/snapshots.md`, `concepts/persistent-sandboxes.md`, `concepts/tags.md`, `concepts/regions.md`, `concepts/authentication.md`, `examples/expose-a-port.md`)
 - Vercel Container Registry Documentation (`https://vercel.com/docs/container-registry.md`)
-- `offrig` `Provider` seam ([`crates/offrig/src/provider/mod.rs`](../../crates/offrig/src/provider/mod.rs)), [`GLOSSARY.md`](../../GLOSSARY.md), and ADRs [`ADR-0001`](../adr/0001-rust-workspace-for-cli-and-static-worker.md)–[`ADR-0025`](../adr/0025-vercel-provider-ws-interactive-secret-taint-and-stopped-anchors.md)
+- `offrig` `Provider` seam ([`crates/offrig/src/provider/mod.rs`](../../crates/offrig/src/provider/mod.rs)), [`GLOSSARY.md`](../../GLOSSARY.md), and ADRs [`ADR-0001`](../adr/0001-rust-workspace-for-cli-and-static-worker.md)–[`ADR-0026`](../adr/0026-vercel-provider-ws-interactive-secret-taint-and-stopped-anchors.md)

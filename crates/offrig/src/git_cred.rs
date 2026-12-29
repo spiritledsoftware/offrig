@@ -91,7 +91,7 @@ impl GitCredentialProvider for RecordingGitCredentialProvider {
 
 /// Fail-closed wrapper around any [`GitCredentialProvider`] that synchronously invokes
 /// [`SecretSessionTainter::taint_session`] before returning a `0x04`
-/// [`GitCredentialResponse::Found`] credential to the **Sandbox** Worker (`ADR-0025`).
+/// [`GitCredentialResponse::Found`] credential to the **Sandbox** Worker (`ADR-0026`).
 ///
 /// If tainting fails, credential delivery is blocked (`GitCredentialResponse::Error`) so
 /// unattended timeouts/stops can never auto-snapshot an un-scanned credential.

@@ -1,6 +1,6 @@
 //! Hosted Firecracker microVM `VercelProvider` implementing [`Provider`] over Vercel
 //! Sandbox's REST API (`https://api.vercel.com`) and `openInteractive` WebSocket
-//! controller (`docs/research/vercel-sandbox.md`, `ADR-0025`).
+//! controller (`docs/research/vercel-sandbox.md`, `ADR-0026`).
 //!
 //! Key platform invariants verified in Phase 1:
 //! - `openInteractive` (`POST /v2/sandboxes/sessions/{sid}/interactive` with JSON `{}`)
@@ -1038,7 +1038,7 @@ struct VercelProviderInner {
     min_active_timeout_secs: AtomicU64,
 }
 
-/// Hosted Firecracker microVM **Provider** for Vercel Sandbox (`ADR-0025`).
+/// Hosted Firecracker microVM **Provider** for Vercel Sandbox (`ADR-0026`).
 pub struct VercelProvider {
     inner: Arc<VercelProviderInner>,
 }
