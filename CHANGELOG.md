@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/spiritledsoftware/offrig/compare/v0.11.4...v0.12.0) (2026-12-29)
+
+
+### Features
+
+* **sprites:** upgrade Fly Sprites provider to Sprites 2 with shared /fork snapshots ([#234](https://github.com/spiritledsoftware/offrig/issues/234)) ([1ad4fdd](https://github.com/spiritledsoftware/offrig/commit/1ad4fdd9bb22ae105d56a39f0fc5cc5d7898bf72))
+
 ## [0.11.4](https://github.com/spiritledsoftware/offrig/compare/v0.11.3...v0.11.4) (2026-12-29)
 
 
