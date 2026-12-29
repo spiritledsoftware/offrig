@@ -32,7 +32,7 @@ use crate::provider::sidecar::{ENV_CACHE_DIR, resolve_cache_root};
 use crate::provider::{ProviderRuntimeEnv, build_provider_for_rig};
 use crate::runner::{
     RunIoConfig, TrackedRunFailure, build_daemon_run_request, populate_run_request_secrets,
-    run_prepared_with_provider_tracked, run_via_daemon_stream_tracked,
+    run_prepared_with_owned_provider_tracked, run_via_daemon_stream_tracked,
 };
 use crate::secrets::LocalSecretResolver;
 use crate::sync::WorktreeLayout;
@@ -206,11 +206,9 @@ pub fn resolve_local_command_binary(
         if !meta.is_file() {
             continue;
         }
-        // Skip any secondary managed offrig shim directory if present elsewhere on PATH.
-        if matches!(
-            inspect_shim_entry(&candidate),
-            Ok(ShimEntryKind::Managed { .. })
-        ) {
+        // Skip any secondary managed offrig shim (including symlinks pointing to one)
+        // to eliminate infinite exec loops.
+        if is_managed_shim_following_symlinks(&candidate) {
             continue;
         }
         if meta.permissions().mode() & 0o111 != 0 {
@@ -242,6 +240,31 @@ pub enum ShimEntryKind {
     Other,
 }
 
+fn has_managed_shim_header(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf)?;
+    let header = &buf[..n];
+    // Split on raw `\n` bytes so binary (non-UTF-8) foreign files cleanly return `false`.
+    let line2 = header
+        .split(|&b| b == b'\n')
+        .nth(1)
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    Ok(line2.is_some_and(|line| line.starts_with(SHIM_MARKER_PREFIX.as_bytes())))
+}
+
+/// Check whether `path` resolves (following symlinks) to a managed `# offrig-shim` file.
+/// Returns `false` on I/O errors such as dangling symlinks or `ELOOP`.
+fn is_managed_shim_following_symlinks(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    has_managed_shim_header(path).unwrap_or(false)
+}
+
 /// Inspect `path` without following symlinks (`symlink_metadata`).
 pub fn inspect_shim_entry(path: &Path) -> Result<ShimEntryKind, OffrigError> {
     let meta = match fs::symlink_metadata(path) {
@@ -260,16 +283,7 @@ pub fn inspect_shim_entry(path: &Path) -> Result<ShimEntryKind, OffrigError> {
         return Ok(ShimEntryKind::Other);
     }
 
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 256];
-    let n = file.read(&mut buf)?;
-    let header = &buf[..n];
-    // Split on raw `\n` bytes so binary (non-UTF-8) foreign files cleanly classify as ForeignFile.
-    let line2 = header
-        .split(|&b| b == b'\n')
-        .nth(1)
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-    if line2.is_some_and(|line| line.starts_with(SHIM_MARKER_PREFIX.as_bytes())) {
+    if has_managed_shim_header(path)? {
         let executable = meta.permissions().mode() & 0o111 != 0;
         Ok(ShimEntryKind::Managed { executable })
     } else {
@@ -1690,7 +1704,7 @@ async fn execute_shim_remote(
             });
         }
     };
-    run_prepared_with_provider_tracked(provider.as_ref(), run_args, daemon_req, io_cfg, None).await
+    run_prepared_with_owned_provider_tracked(provider, run_args, daemon_req, io_cfg, None).await
 }
 
 #[cfg(test)]
@@ -1955,5 +1969,40 @@ mod tests {
             other => panic!("expected slot 0 reuse after Drop with duplicated fd, got {other:?}"),
         }
         drop(inherited_dup);
+    }
+
+    #[test]
+    fn resolve_local_command_binary_skips_symlinks_to_managed_shims() {
+        let tmp = TempDir::new("symlink-loop");
+        let shim_dir = tmp.0.join("shims");
+        let link_dir1 = tmp.0.join("dir1");
+        let link_dir2 = tmp.0.join("dir1b");
+        let real_dir = tmp.0.join("dir2");
+        fs::create_dir_all(&link_dir1).unwrap();
+        fs::create_dir_all(&link_dir2).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        run_shim_install(&shim_dir, &["cargo".to_string()], false, None, None).unwrap();
+        let shim_cargo = shim_dir.join("cargo");
+        let link1 = link_dir1.join("cargo");
+        let link2 = link_dir2.join("cargo");
+        symlink(&shim_cargo, &link1).unwrap();
+        symlink(&link1, &link2).unwrap();
+
+        let real_cargo = real_dir.join("cargo");
+        fs::write(&real_cargo, "#!/bin/sh\necho real-cargo\n").unwrap();
+        fs::set_permissions(&real_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `inspect_shim_entry` remains non-following and classifies symlinks as `Symlink`.
+        assert_eq!(inspect_shim_entry(&link1).unwrap(), ShimEntryKind::Symlink);
+
+        let path_val = env::join_paths([&shim_dir, &link_dir2, &link_dir1, &real_dir])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolve_local_command_binary("cargo", &shim_dir, Some(&path_val)),
+            LocalBinaryLookup::Found(real_cargo)
+        );
     }
 }

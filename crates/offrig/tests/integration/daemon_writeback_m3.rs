@@ -1265,3 +1265,196 @@ async fn daemon_client_idle_stop_serializes_concurrent_run_and_reconcile_retains
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn daemon_version_mismatch_waits_for_admitted_booting_op_before_begin_run() {
+    use async_trait::async_trait;
+    use offrig::provider::{
+        BaseSnapshotSpec, BoxedStream, CreateSandboxReq, ProviderError, ResourceSpec,
+        RigCapabilities, SandboxId, SandboxInfo, SnapshotFilter, SnapshotId, SnapshotInfo,
+        SnapshotMeta, SnapshotRef,
+    };
+    use tokio::sync::Notify;
+
+    struct ProbeGatedProvider {
+        inner: Arc<FakeProvider>,
+        probe_entered: Arc<Notify>,
+        probe_gate: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Provider for ProbeGatedProvider {
+        async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
+            let wait = self.probe_gate.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            self.probe_entered.notify_waiters();
+            wait.await;
+            self.inner.probe().await
+        }
+
+        async fn lookup_base_snapshot(
+            &self,
+            spec: &BaseSnapshotSpec,
+        ) -> Result<Option<SnapshotRef>, ProviderError> {
+            self.inner.lookup_base_snapshot(spec).await
+        }
+
+        async fn ensure_base_snapshot(
+            &self,
+            spec: &BaseSnapshotSpec,
+        ) -> Result<SnapshotRef, ProviderError> {
+            self.inner.ensure_base_snapshot(spec).await
+        }
+
+        async fn capture_snapshot(
+            &self,
+            sandbox_id: &SandboxId,
+            meta: &SnapshotMeta,
+        ) -> Result<SnapshotRef, ProviderError> {
+            self.inner.capture_snapshot(sandbox_id, meta).await
+        }
+
+        async fn list_snapshots(
+            &self,
+            filter: &SnapshotFilter,
+        ) -> Result<Vec<SnapshotInfo>, ProviderError> {
+            self.inner.list_snapshots(filter).await
+        }
+
+        async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
+            self.inner.delete_snapshot(id).await
+        }
+
+        async fn create_sandbox(
+            &self,
+            req: &CreateSandboxReq,
+        ) -> Result<SandboxInfo, ProviderError> {
+            self.inner.create_sandbox(req).await
+        }
+
+        async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+            self.inner.start_sandbox(id).await
+        }
+
+        async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+            self.inner.stop_sandbox(id).await
+        }
+
+        async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+            self.inner.delete_sandbox(id).await
+        }
+
+        async fn resize_sandbox(
+            &self,
+            id: &SandboxId,
+            resources: &ResourceSpec,
+        ) -> Result<SandboxInfo, ProviderError> {
+            self.inner.resize_sandbox(id, resources).await
+        }
+
+        async fn list_sandboxes(
+            &self,
+            filter: &SandboxFilter,
+        ) -> Result<Vec<SandboxInfo>, ProviderError> {
+            self.inner.list_sandboxes(filter).await
+        }
+
+        async fn open_worker_stream(&self, id: &SandboxId) -> Result<BoxedStream, ProviderError> {
+            self.inner.open_worker_stream(id).await
+        }
+    }
+
+    let tmp = SocketTempDir::new();
+    let sock_dir = tmp.path().join("run");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("hello.txt"), b"hi").unwrap();
+
+    let probe_entered = Arc::new(Notify::new());
+    let probe_gate = Arc::new(Notify::new());
+    let provider: Arc<dyn Provider> = Arc::new(ProbeGatedProvider {
+        inner: Arc::new(FakeProvider::new(offrigd_bin(), tmp.path().join("sb"))),
+        probe_entered: Arc::clone(&probe_entered),
+        probe_gate: Arc::clone(&probe_gate),
+    });
+    let factory: Arc<dyn ProviderFactory> = Arc::new(StaticProviderFactory::new(provider));
+
+    let cfg_v1 = make_daemon_config(&sock_dir, "digest-boot-v1", 30);
+    let server = BoundDaemonServer::bind(cfg_v1.clone(), factory)
+        .unwrap()
+        .unwrap();
+    let pool = server.pool();
+    let serve_task = tokio::spawn(async move { server.serve().await });
+
+    let DaemonConnectOutcome::Connected { stream, .. } =
+        connect_or_start_with_spawner(&cfg_v1, false, |_| Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected connected");
+    };
+
+    let layout = WorktreeLayout::discover(&repo).unwrap();
+    let rcfg = load_isolated_config(&repo);
+    let args = base_run_args();
+    let req = build_daemon_run_request(
+        &rcfg,
+        &layout,
+        &args,
+        &["echo".to_string(), "boot-ok".to_string()],
+        non_interactive_io(),
+        false,
+    )
+    .unwrap();
+
+    let entered_fut = probe_entered.notified();
+    tokio::pin!(entered_fut);
+    entered_fut.as_mut().enable();
+
+    let run_args_clone = args.clone();
+    let run_task = tokio::spawn(async move {
+        run_via_daemon_stream(stream, &run_args_clone, req, non_interactive_io()).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_fut)
+        .await
+        .expect("Run should reach probe() before begin_run");
+    assert_eq!(pool.active_runs(), 0, "begin_run has not been called yet");
+    assert_eq!(
+        pool.admitted_ops(),
+        1,
+        "admitted_ops must track booting Run"
+    );
+
+    // Version-mismatched client must see VersionMismatchBusy { active_runs: 1 } and NOT drain!
+    let cfg_v2 = make_daemon_config(&sock_dir, "digest-boot-v2", 30);
+    let busy = connect_or_start_with_spawner(&cfg_v2, false, |_| {
+        panic!("must NOT spawn while booting op is admitted");
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        busy,
+        DaemonConnectOutcome::FallbackBusy { active_runs: 1 }
+    ));
+
+    // Unblock probe() and verify the booting Run completes cleanly without being aborted.
+    probe_gate.notify_waiters();
+    let res = tokio::time::timeout(Duration::from_secs(15), run_task)
+        .await
+        .expect("booting Run should complete after probe unblocks")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert!(res.report.stdout.as_deref().unwrap().contains("boot-ok"));
+    assert_eq!(pool.admitted_ops(), 0);
+
+    assert!(stop_daemon(&cfg_v1).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("daemon stop")
+        .unwrap()
+        .unwrap();
+}

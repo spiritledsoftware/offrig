@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -28,14 +28,110 @@ use crate::error::OffrigError;
 use crate::git_cred::DynamicSecretCollector;
 use crate::progress::{ProgressEvent, ProgressTiming};
 use crate::runner::{
-    ExecutionSink, ForwardSink, ForwardStopSignal, RunInputControl, execute_forward_core,
-    execute_run_core_with_dynamic_secrets, execute_sync_pull_core,
+    ExecutionSink, ForwardSink, ForwardStopSignal, RunInputControl,
+    execute_forward_core_with_owned_provider, execute_run_core_with_owned_provider,
+    execute_sync_pull_core_with_owned_provider,
 };
 use crate::sync::SyncStats;
 use crate::telemetry::{TELEMETRY_SCHEMA_VERSION, WritebackStats};
 use crate::tunnels::{ForwardPortSpec, ReversePortSpec};
 
 const IDLE_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
+
+struct AdmissionState {
+    draining: bool,
+    admitted_ops: usize,
+}
+
+/// Atomic admission/drain gate ensuring version-mismatch drains and idle self-exit never
+/// race with a newly admitted `Run`, `SyncPull`, or `Forward` still booting before `begin_run`.
+struct AdmissionController {
+    state: StdMutex<AdmissionState>,
+    pool: Arc<DaemonPool>,
+}
+
+impl AdmissionController {
+    fn new(pool: Arc<DaemonPool>) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(AdmissionState {
+                draining: false,
+                admitted_ops: 0,
+            }),
+            pool,
+        })
+    }
+
+    fn begin_drain(&self) {
+        let mut state = self.state.lock().expect("daemon admission mutex");
+        state.draining = true;
+    }
+
+    fn try_begin_version_mismatch_drain(&self) -> Result<(), usize> {
+        let mut state = self.state.lock().expect("daemon admission mutex");
+        let busy = state
+            .admitted_ops
+            .max(self.pool.active_runs() + self.pool.active_tunnels());
+        if busy == 0 {
+            state.draining = true;
+            Ok(())
+        } else {
+            Err(busy)
+        }
+    }
+
+    fn try_admit(self: &Arc<Self>) -> Option<AdmittedOpGuard> {
+        let mut state = self.state.lock().expect("daemon admission mutex");
+        if state.draining {
+            return None;
+        }
+        state.admitted_ops += 1;
+        self.pool.set_admitted_ops(state.admitted_ops);
+        Some(AdmittedOpGuard {
+            controller: Arc::clone(self),
+            touch_activity_on_drop: false,
+        })
+    }
+
+    fn try_begin_idle_exit(&self, idle_timeout: Duration) -> bool {
+        let mut state = self.state.lock().expect("daemon admission mutex");
+        if state.admitted_ops == 0
+            && self.pool.active_runs() == 0
+            && self.pool.active_tunnels() == 0
+            && self.pool.idle_elapsed() >= idle_timeout
+        {
+            state.draining = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct AdmittedOpGuard {
+    controller: Arc<AdmissionController>,
+    touch_activity_on_drop: bool,
+}
+
+impl AdmittedOpGuard {
+    fn mark_active_op(&mut self) {
+        self.touch_activity_on_drop = true;
+    }
+}
+
+impl Drop for AdmittedOpGuard {
+    fn drop(&mut self) {
+        if self.touch_activity_on_drop {
+            self.controller.pool.touch_activity();
+        }
+        let mut state = self
+            .controller
+            .state
+            .lock()
+            .expect("daemon admission mutex");
+        state.admitted_ops = state.admitted_ops.saturating_sub(1);
+        self.controller.pool.set_admitted_ops(state.admitted_ops);
+    }
+}
 
 /// Handle returned by [`DaemonServer::bind`] allowing tests or `daemon run` to await
 /// server completion or request graceful shutdown.
@@ -46,7 +142,7 @@ pub struct BoundDaemonServer {
     _pid_lock: PidLockGuard,
     factory: Arc<dyn ProviderFactory>,
     pool: Arc<DaemonPool>,
-    draining: Arc<AtomicBool>,
+    admission: Arc<AdmissionController>,
     shutdown_notify: Arc<Notify>,
 }
 
@@ -75,6 +171,7 @@ impl BoundDaemonServer {
         let sock_meta = fs::symlink_metadata(&config.paths.socket_path)?;
         let socket_dev_ino = (sock_meta.dev(), sock_meta.ino());
         let pool = Arc::new(DaemonPool::new(config.max_watches));
+        let admission = AdmissionController::new(Arc::clone(&pool));
 
         Ok(Some(Self {
             config,
@@ -83,7 +180,7 @@ impl BoundDaemonServer {
             _pid_lock: pid_lock,
             factory,
             pool,
-            draining: Arc::new(AtomicBool::new(false)),
+            admission,
             shutdown_notify: Arc::new(Notify::new()),
         }))
     }
@@ -106,7 +203,7 @@ impl BoundDaemonServer {
             _pid_lock,
             factory,
             pool,
-            draining,
+            admission,
             shutdown_notify,
         } = self;
 
@@ -137,7 +234,7 @@ impl BoundDaemonServer {
                             let cfg = config.clone();
                             let factory = Arc::clone(&factory);
                             let pool = Arc::clone(&pool);
-                            let draining = Arc::clone(&draining);
+                            let admission = Arc::clone(&admission);
                             let shutdown = Arc::clone(&shutdown_notify);
                             conn_tasks.spawn(async move {
                                 handle_connection(
@@ -145,7 +242,7 @@ impl BoundDaemonServer {
                                     cfg,
                                     factory,
                                     pool,
-                                    draining,
+                                    admission,
                                     shutdown,
                                 )
                                 .await;
@@ -159,12 +256,9 @@ impl BoundDaemonServer {
                     pool.refresh_active_leases().await;
                     pool.drive_client_idle_stops().await;
                     pool.evict_idle(watch_ttl).await;
-                    if pool.active_runs() == 0
-                        && pool.active_tunnels() == 0
-                        && !pool.has_armed_client_idle_stops().await
-                        && pool.idle_elapsed() >= config.idle_timeout
+                    if !pool.has_armed_client_idle_stops().await
+                        && admission.try_begin_idle_exit(config.idle_timeout)
                     {
-                        draining.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -177,18 +271,18 @@ impl BoundDaemonServer {
                     });
                 }
                 _ = shutdown_notify.notified() => {
-                    draining.store(true, Ordering::Release);
+                    admission.begin_drain();
                     break;
                 }
                 _ = sighup.recv() => {
                     // Intentionally ignored so detached daemon survives parent terminal close.
                 }
                 _ = sigint.recv() => {
-                    draining.store(true, Ordering::Release);
+                    admission.begin_drain();
                     break;
                 }
                 _ = sigterm.recv() => {
-                    draining.store(true, Ordering::Release);
+                    admission.begin_drain();
                     break;
                 }
             }
@@ -244,7 +338,7 @@ async fn handle_connection(
     config: DaemonConfig,
     factory: Arc<dyn ProviderFactory>,
     pool: Arc<DaemonPool>,
-    draining: Arc<AtomicBool>,
+    admission: Arc<AdmissionController>,
     shutdown_notify: Arc<Notify>,
 ) {
     let limits = ProtocolLimits::from_env().unwrap_or_default();
@@ -274,35 +368,41 @@ async fn handle_connection(
     }
 
     if !hello.allow_version_mismatch && hello.build_digest != config.build_digest {
-        let active_runs = pool.active_runs();
-        let active_tunnels = pool.active_tunnels();
-        if active_runs == 0 && active_tunnels == 0 {
-            draining.store(true, Ordering::Release);
-            {
-                let mut w = writer.lock().await;
-                let _ = write_ipc_control(&mut *w, &DaemonWelcome::VersionMismatchExiting, &limits)
-                    .await;
+        match admission.try_begin_version_mismatch_drain() {
+            Ok(()) => {
+                {
+                    let mut w = writer.lock().await;
+                    let _ =
+                        write_ipc_control(&mut *w, &DaemonWelcome::VersionMismatchExiting, &limits)
+                            .await;
+                }
+                shutdown_notify.notify_one();
+                return;
             }
-            shutdown_notify.notify_one();
-            return;
+            Err(active_runs) => {
+                let mut w = writer.lock().await;
+                let _ = write_ipc_control(
+                    &mut *w,
+                    &DaemonWelcome::VersionMismatchBusy { active_runs },
+                    &limits,
+                )
+                .await;
+                return;
+            }
         }
-        let mut w = writer.lock().await;
-        let _ = write_ipc_control(
-            &mut *w,
-            &DaemonWelcome::VersionMismatchBusy {
-                active_runs: active_runs + active_tunnels,
-            },
-            &limits,
-        )
-        .await;
-        return;
     }
 
-    if draining.load(Ordering::Acquire) && !hello.allow_version_mismatch {
-        let mut w = writer.lock().await;
-        let _ = write_ipc_control(&mut *w, &DaemonWelcome::VersionMismatchExiting, &limits).await;
-        return;
-    }
+    let mut op_guard = if !hello.allow_version_mismatch {
+        let Some(guard) = admission.try_admit() else {
+            let mut w = writer.lock().await;
+            let _ =
+                write_ipc_control(&mut *w, &DaemonWelcome::VersionMismatchExiting, &limits).await;
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
 
     {
         let mut w = writer.lock().await;
@@ -329,6 +429,7 @@ async fn handle_connection(
 
     match req {
         DaemonRequest::Status => {
+            drop(op_guard);
             // `daemon status` intentionally does NOT touch `pool.touch_activity()`!
             let (pooled_sessions, watched_worktrees) = pool.snapshot_status().await;
             let report = DaemonStatusReport {
@@ -350,7 +451,8 @@ async fn handle_connection(
                 write_ipc_control(&mut *w, &DaemonEvent::Status(Box::new(report)), &limits).await;
         }
         DaemonRequest::Stop => {
-            draining.store(true, Ordering::Release);
+            drop(op_guard);
+            admission.begin_drain();
             {
                 let mut w = writer.lock().await;
                 let _ = write_ipc_control(&mut *w, &DaemonEvent::Ack, &limits).await;
@@ -363,6 +465,7 @@ async fn handle_connection(
             sandbox_id,
             worktree_hash,
         } => {
+            drop(op_guard);
             pool.invalidate_sandbox(&rig, sandbox_id.as_deref(), worktree_hash.as_deref())
                 .await;
             if sandbox_id.is_none() && worktree_hash.is_none() {
@@ -372,6 +475,10 @@ async fn handle_connection(
             let _ = write_ipc_control(&mut *w, &DaemonEvent::Ack, &limits).await;
         }
         DaemonRequest::SyncPull(pull_req) => {
+            if let Some(ref mut g) = op_guard {
+                g.mark_active_op();
+            }
+            let _op_guard = op_guard;
             pool.touch_activity();
             let provider = match resolve_request_provider(
                 pull_req.config.resolve_active_rig(&pull_req.rig),
@@ -391,8 +498,8 @@ async fn handle_connection(
                 writer: Arc::clone(&writer),
                 limits: limits.clone(),
             };
-            match execute_sync_pull_core(
-                provider.as_ref(),
+            match execute_sync_pull_core_with_owned_provider(
+                provider,
                 Some(Arc::clone(&pool)),
                 *pull_req,
                 &mut sink,
@@ -423,6 +530,10 @@ async fn handle_connection(
             }
         }
         DaemonRequest::Forward(fwd_req) => {
+            if let Some(ref mut g) = op_guard {
+                g.mark_active_op();
+            }
+            let _op_guard = op_guard;
             pool.touch_activity();
             let provider = match resolve_request_provider(
                 fwd_req.config.validate_run_activation_with_cli(
@@ -468,8 +579,8 @@ async fn handle_connection(
                 writer: Arc::clone(&writer),
                 limits: limits.clone(),
             };
-            let result = execute_forward_core(
-                provider.as_ref(),
+            let result = execute_forward_core_with_owned_provider(
+                provider,
                 Some(Arc::clone(&pool)),
                 *fwd_req,
                 stop_rx,
@@ -483,6 +594,10 @@ async fn handle_connection(
             }
         }
         DaemonRequest::Run(run_req) => {
+            if let Some(ref mut g) = op_guard {
+                g.mark_active_op();
+            }
+            let _op_guard = op_guard;
             pool.touch_activity();
             let mut secret_values: Vec<String> = run_req
                 .secrets
@@ -636,8 +751,8 @@ async fn handle_connection(
                 writer: Arc::clone(&writer),
                 limits: limits.clone(),
             };
-            let result = execute_run_core_with_dynamic_secrets(
-                provider.as_ref(),
+            let result = execute_run_core_with_owned_provider(
+                provider,
                 Some(Arc::clone(&pool)),
                 *run_req,
                 input_rx,

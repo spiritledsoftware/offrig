@@ -47,23 +47,74 @@ pub trait ProviderFactory: Send + Sync + 'static {
     async fn shutdown_all(&self) {}
 }
 
-struct CachedProvider {
-    endpoint_fingerprint: String,
-    credential_tag: Option<[u8; 32]>,
-    provider: Arc<dyn Provider>,
+fn generate_credential_salt() -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"offrig-daemon-salt-v1\0");
+    hasher.update(&std::process::id().to_le_bytes());
+    let s1 = RandomState::new();
+    let s2 = RandomState::new();
+    hasher.update(&s1.build_hasher().finish().to_le_bytes());
+    hasher.update(&s2.build_hasher().finish().to_le_bytes());
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(&d.as_nanos().to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
-/// Default production `ProviderFactory` caching one `Provider` per **Rig** name keyed
-/// by `(endpoint_fingerprint, credential_tag)`, keeping `SshDockerTransport` bridges and
-/// `DaytonaProvider` HTTP pools warm across **Runs** while swapping/dropping stale
-/// instances immediately on endpoint or API-key rotation (`ADR-0013`).
+fn compute_credential_tag(salt: &[u8; 32], runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
+    let slots: [Option<&crate::secrets::SecretValue>; 10] = [
+        runtime_env.daytona_api_key.as_ref(),
+        runtime_env.boat_api_key.as_ref(),
+        runtime_env.cloudflare_token.as_ref(),
+        runtime_env.cloudflare_cf_access_client_id.as_ref(),
+        runtime_env.cloudflare_cf_access_client_secret.as_ref(),
+        runtime_env.modal_token_id.as_ref(),
+        runtime_env.modal_token_secret.as_ref(),
+        runtime_env.e2b_api_key.as_ref(),
+        runtime_env.sprites_token.as_ref(),
+        runtime_env.instavm_api_key.as_ref(),
+    ];
+    if slots.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"offrig-daemon-cred-v2\0");
+    hasher.update(salt);
+    for slot in slots {
+        match slot {
+            Some(secret) => {
+                let bytes = secret.expose().as_bytes();
+                hasher.update(&[1u8]);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+type ProviderCacheKey = (String, String, Option<[u8; 32]>);
+const MAX_CACHED_PROVIDERS: usize = 64;
+
+struct CachedProvider {
+    provider: Arc<dyn Provider>,
+    last_used: Instant,
+}
+
+/// Default production `ProviderFactory` caching `Provider` instances keyed by
+/// `(rig.name, endpoint_fingerprint, credential_tag)`, keeping `SshDockerTransport`
+/// bridges and cloud HTTP pools warm across **Runs** without thrashing across concurrent
+/// accounts sharing a **Rig** name (`ADR-0013`).
 pub struct DefaultProviderFactory {
     cred_salt: [u8; 32],
     ssh_bin: Option<String>,
     ssh_keygen_bin: Option<String>,
     worker_bin: Option<std::path::PathBuf>,
     cache_dir: Option<std::path::PathBuf>,
-    cache: Mutex<HashMap<String, CachedProvider>>,
+    cache: Mutex<HashMap<ProviderCacheKey, CachedProvider>>,
 }
 
 impl Default for DefaultProviderFactory {
@@ -91,18 +142,8 @@ impl DefaultProviderFactory {
         worker_bin: Option<std::path::PathBuf>,
         cache_dir: Option<std::path::PathBuf>,
     ) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"offrig-daemon-salt-v1\0");
-        hasher.update(&std::process::id().to_le_bytes());
-        let s1 = RandomState::new();
-        let s2 = RandomState::new();
-        hasher.update(&s1.build_hasher().finish().to_le_bytes());
-        hasher.update(&s2.build_hasher().finish().to_le_bytes());
-        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            hasher.update(&d.as_nanos().to_le_bytes());
-        }
         Self {
-            cred_salt: *hasher.finalize().as_bytes(),
+            cred_salt: generate_credential_salt(),
             ssh_bin,
             ssh_keygen_bin,
             worker_bin,
@@ -112,38 +153,7 @@ impl DefaultProviderFactory {
     }
 
     fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-        let slots: [Option<&crate::secrets::SecretValue>; 10] = [
-            runtime_env.daytona_api_key.as_ref(),
-            runtime_env.boat_api_key.as_ref(),
-            runtime_env.cloudflare_token.as_ref(),
-            runtime_env.cloudflare_cf_access_client_id.as_ref(),
-            runtime_env.cloudflare_cf_access_client_secret.as_ref(),
-            runtime_env.modal_token_id.as_ref(),
-            runtime_env.modal_token_secret.as_ref(),
-            runtime_env.e2b_api_key.as_ref(),
-            runtime_env.sprites_token.as_ref(),
-            runtime_env.instavm_api_key.as_ref(),
-        ];
-        if slots.iter().all(Option::is_none) {
-            return None;
-        }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"offrig-daemon-cred-v2\0");
-        hasher.update(&self.cred_salt);
-        for slot in slots {
-            match slot {
-                Some(secret) => {
-                    let bytes = secret.expose().as_bytes();
-                    hasher.update(&[1u8]);
-                    hasher.update(&(bytes.len() as u64).to_le_bytes());
-                    hasher.update(bytes);
-                }
-                None => {
-                    hasher.update(&[0u8]);
-                }
-            }
-        }
-        Some(*hasher.finalize().as_bytes())
+        compute_credential_tag(&self.cred_salt, runtime_env)
     }
 }
 
@@ -156,12 +166,11 @@ impl ProviderFactory for DefaultProviderFactory {
     ) -> Result<Arc<dyn Provider>, OffrigError> {
         let fp = rig.endpoint_fingerprint(runtime_env);
         let cred_tag = self.credential_tag(runtime_env);
+        let key: ProviderCacheKey = (rig.name.clone(), fp, cred_tag);
         {
-            let guard = self.cache.lock().await;
-            if let Some(entry) = guard.get(&rig.name)
-                && entry.endpoint_fingerprint == fp
-                && entry.credential_tag == cred_tag
-            {
+            let mut guard = self.cache.lock().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.last_used = Instant::now();
                 return Ok(Arc::clone(&entry.provider));
             }
         }
@@ -176,18 +185,23 @@ impl ProviderFactory for DefaultProviderFactory {
         )
         .await?;
         let mut guard = self.cache.lock().await;
-        if let Some(entry) = guard.get(&rig.name)
-            && entry.endpoint_fingerprint == fp
-            && entry.credential_tag == cred_tag
-        {
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.last_used = Instant::now();
             return Ok(Arc::clone(&entry.provider));
         }
+        if guard.len() >= MAX_CACHED_PROVIDERS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
         guard.insert(
-            rig.name.clone(),
+            key,
             CachedProvider {
-                endpoint_fingerprint: fp,
-                credential_tag: cred_tag,
                 provider: Arc::clone(&built),
+                last_used: Instant::now(),
             },
         );
         Ok(built)
@@ -195,7 +209,7 @@ impl ProviderFactory for DefaultProviderFactory {
 
     async fn invalidate_rig(&self, rig_name: &str) {
         let mut guard = self.cache.lock().await;
-        guard.remove(rig_name);
+        guard.retain(|(cached_rig, _, _), _| cached_rig != rig_name);
     }
 
     async fn shutdown_all(&self) {
@@ -264,10 +278,12 @@ struct SlotInner {
     idle_stop: IdleStopState,
 }
 
-/// One warm pooled `WorkerSession` slot keyed by `(rig, endpoint_fingerprint, sandbox_id)`.
+/// One warm pooled `WorkerSession` slot keyed by
+/// `(rig, endpoint_fingerprint, credential_tag, sandbox_id)`.
 pub struct PooledSlot {
     pub rig: String,
     pub endpoint_fingerprint: String,
+    pub credential_tag: Option<[u8; 32]>,
     pub sandbox_id: String,
     pub worktree_hash: String,
     tunnels: Arc<TunnelManager>,
@@ -286,13 +302,18 @@ pub struct PooledSlot {
     /// Set when a fresh slot replaced one evicted by a concurrent client idle stop, so the
     /// first `get_or_connect` transparently restarts the stopped Sandbox before connecting.
     needs_start_on_connect: AtomicBool,
+    /// Owning `Provider` bound to this slot so background lease refreshes, idle stops,
+    /// and shutdown always use the exact credentials that opened the Sandbox.
+    provider: StdMutex<Option<Arc<dyn Provider>>>,
     inner: Mutex<SlotInner>,
 }
 
 impl PooledSlot {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rig: String,
         endpoint_fingerprint: String,
+        credential_tag: Option<[u8; 32]>,
         sandbox_id: String,
         worktree_hash: String,
         tunnels: Arc<TunnelManager>,
@@ -303,6 +324,7 @@ impl PooledSlot {
         Self {
             rig,
             endpoint_fingerprint,
+            credential_tag,
             sandbox_id,
             worktree_hash,
             tunnels,
@@ -317,12 +339,23 @@ impl PooledSlot {
             idle_stop_done: Notify::new(),
             lease_idle_done: Notify::new(),
             needs_start_on_connect: AtomicBool::new(needs_start_on_connect),
+            provider: StdMutex::new(None),
             inner: Mutex::new(SlotInner {
                 session: SessionState::Disconnected,
                 lease: LeaseState::new(now),
                 idle_stop: IdleStopState::Disarmed,
             }),
         }
+    }
+
+    /// Bind the owning [`Provider`] instance for this slot so background maintenance
+    /// never uses another account's credentials registered under the same Rig name.
+    pub fn set_provider(&self, provider: Arc<dyn Provider>) {
+        *self.provider.lock().expect("slot provider mutex") = Some(provider);
+    }
+
+    pub(crate) fn bound_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.provider.lock().expect("slot provider mutex").clone()
     }
 
     pub fn touch_activity_now(&self) {
@@ -513,10 +546,23 @@ impl PooledSlot {
     }
 
     pub fn sandbox_key(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.rig, self.endpoint_fingerprint, self.sandbox_id
-        )
+        match self.credential_tag {
+            Some(tag) => {
+                let mut hex = String::with_capacity(64);
+                for b in tag {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                format!(
+                    "{}:{}:{}:{}",
+                    self.rig, self.endpoint_fingerprint, hex, self.sandbox_id
+                )
+            }
+            None => format!(
+                "{}:{}:{}",
+                self.rig, self.endpoint_fingerprint, self.sandbox_id
+            ),
+        }
     }
 
     pub fn active_runs(&self) -> usize {
@@ -732,6 +778,7 @@ impl PooledSlot {
             }
             LeaseShutdownAction::Idle => {}
         }
+        *self.provider.lock().expect("slot provider mutex") = None;
     }
 
     async fn status(&self) -> PooledSessionStatus {
@@ -786,16 +833,18 @@ impl Drop for ActiveRunGuard {
     }
 }
 
-type SlotMap = HashMap<(String, String, String), Arc<PooledSlot>>;
+type SlotKey = (String, String, Option<[u8; 32]>, String);
+type SlotMap = HashMap<SlotKey, Arc<PooledSlot>>;
 
 /// Shared daemon state holding warm `WorkerSession` slots, watched `WorktreeIndex` LRU,
 /// git object hash caches, shared tunnel manager, git credential bridge, and activity counters.
 pub struct DaemonPool {
     max_watches: usize,
+    cred_salt: [u8; 32],
     slots: Arc<Mutex<SlotMap>>,
     /// Keys whose Sandbox was recently stopped by client idle-stop; consumed by the next
     /// fresh slot created for that key so `get_or_connect` transparently restarts it.
-    idle_stopped_keys: Arc<StdMutex<std::collections::HashSet<(String, String, String)>>>,
+    idle_stopped_keys: Arc<StdMutex<std::collections::HashSet<SlotKey>>>,
     rig_providers: Mutex<HashMap<(String, String), Arc<dyn Provider>>>,
     watches: Mutex<HashMap<String, Arc<WatchedWorktreeIndex>>>,
     git_caches: Mutex<HashMap<String, Arc<StdMutex<GitObjectHashCache>>>>,
@@ -803,6 +852,7 @@ pub struct DaemonPool {
     git_bridge: Arc<DaemonGitCredentialBridge>,
     next_run_id: AtomicU64,
     active_runs: Arc<AtomicUsize>,
+    admitted_ops: Arc<AtomicUsize>,
     last_activity_at: StdMutex<Instant>,
     started_at: Instant,
     client_idle_unit: StdMutex<Duration>,
@@ -814,6 +864,7 @@ impl DaemonPool {
         let now = Instant::now();
         Self {
             max_watches: max_watches.max(1),
+            cred_salt: generate_credential_salt(),
             slots: Arc::new(Mutex::new(HashMap::new())),
             idle_stopped_keys: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             rig_providers: Mutex::new(HashMap::new()),
@@ -823,11 +874,18 @@ impl DaemonPool {
             git_bridge: DaemonGitCredentialBridge::new(),
             next_run_id: AtomicU64::new(1),
             active_runs: Arc::new(AtomicUsize::new(0)),
+            admitted_ops: Arc::new(AtomicUsize::new(0)),
             last_activity_at: StdMutex::new(now),
             started_at: now,
             client_idle_unit: StdMutex::new(DEFAULT_CLIENT_IDLE_UNIT),
             client_idle_backoff_base: StdMutex::new(DEFAULT_CLIENT_IDLE_BACKOFF_BASE),
         }
+    }
+
+    /// Compute the per-daemon salted BLAKE3 credential tag isolating accounts that share
+    /// the same `(rig, endpoint_fingerprint)` and deterministic `SandboxId`.
+    pub fn credential_tag(&self, runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
+        compute_credential_tag(&self.cred_salt, runtime_env)
     }
 
     /// Override the unit duration per `idle_minutes` and base retry backoff for deterministic
@@ -891,6 +949,36 @@ impl DaemonPool {
         }
     }
 
+    /// Account-scoped variant of [`Self::wait_idle_stops_for_worktree`] matching
+    /// `(rig, endpoint_fingerprint, credential_tag, worktree_hash)` so one account's
+    /// Run never resets another account's idle-stop timer on the same Worktree.
+    pub async fn wait_idle_stops_for_worktree_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        worktree_hash: &str,
+    ) {
+        let matching: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard
+                .values()
+                .filter(|s| {
+                    s.rig == rig
+                        && s.endpoint_fingerprint == endpoint_fingerprint
+                        && s.credential_tag == credential_tag
+                        && s.worktree_hash == worktree_hash
+                })
+                .cloned()
+                .collect()
+        };
+        for slot in matching {
+            slot.wait_idle_stop_if_in_flight().await;
+            slot.touch_activity_now();
+            slot.touch_last_used();
+        }
+    }
+
     /// Drive client-orchestrated idle stops for any pooled slots whose Provider advertises
     /// [`Provider::uses_client_idle_stop`] and whose idle timer has elapsed (`ADR-0018`).
     pub async fn drive_client_idle_stops(&self) {
@@ -919,10 +1007,11 @@ impl DaemonPool {
                 guard.idle_stop.reset_backoff_on_activity();
                 continue;
             }
-            let Some(provider) = providers
-                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
-                .cloned()
-            else {
+            let Some(provider) = slot.bound_provider().or_else(|| {
+                providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .cloned()
+            }) else {
                 // Defensive cleanup: if the provider entry was somehow cleared while a slot
                 // still had an armed idle timer, disarm it so it cannot pin DaemonServer alive.
                 let mut guard = slot.inner.lock().await;
@@ -956,9 +1045,10 @@ impl DaemonPool {
             let idle_stopped_keys = Arc::clone(&self.idle_stopped_keys);
             tokio::spawn(async move {
                 let sandbox_id = SandboxId(slot_clone.sandbox_id.clone());
-                let slot_key = (
+                let slot_key: SlotKey = (
                     slot_clone.rig.clone(),
                     slot_clone.endpoint_fingerprint.clone(),
+                    slot_clone.credential_tag,
                     slot_clone.sandbox_id.clone(),
                 );
 
@@ -1107,10 +1197,11 @@ impl DaemonPool {
             guard.clone()
         };
         for slot in all_slots {
-            let Some(provider) = providers
-                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
-                .cloned()
-            else {
+            let Some(provider) = slot.bound_provider().or_else(|| {
+                providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .cloned()
+            }) else {
                 continue;
             };
             let Some(interval) = provider.lease_refresh_interval() else {
@@ -1189,6 +1280,14 @@ impl DaemonPool {
         self.active_runs.load(Ordering::Acquire)
     }
 
+    pub fn admitted_ops(&self) -> usize {
+        self.admitted_ops.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_admitted_ops(&self, count: usize) {
+        self.admitted_ops.store(count, Ordering::Release);
+    }
+
     pub fn active_tunnels(&self) -> usize {
         self.tunnels.active_tunnels_total()
     }
@@ -1213,7 +1312,7 @@ impl DaemonPool {
     }
 
     /// Count active **Runs** currently in flight on a specific **Sandbox**
-    /// (`rig`, `endpoint_fingerprint`, `sandbox_id`).
+    /// (`rig`, `endpoint_fingerprint`, `sandbox_id`) across all accounts.
     pub async fn active_runs_for_sandbox(
         &self,
         rig: &str,
@@ -1222,9 +1321,29 @@ impl DaemonPool {
     ) -> usize {
         let guard = self.slots.lock().await;
         guard
+            .iter()
+            .filter(|((r, fp, _, id), _)| {
+                r == rig && fp == endpoint_fingerprint && id == sandbox_id
+            })
+            .map(|(_, s)| s.active_runs())
+            .sum()
+    }
+
+    /// Count active **Runs** currently in flight on a specific account-scoped **Sandbox**
+    /// (`rig`, `endpoint_fingerprint`, `credential_tag`, `sandbox_id`).
+    pub async fn active_runs_for_sandbox_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        sandbox_id: &str,
+    ) -> usize {
+        let guard = self.slots.lock().await;
+        guard
             .get(&(
                 rig.to_string(),
                 endpoint_fingerprint.to_string(),
+                credential_tag,
                 sandbox_id.to_string(),
             ))
             .map(|s| s.active_runs())
@@ -1235,13 +1354,15 @@ impl DaemonPool {
         &self,
         rig: &str,
         endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
         sandbox_id: &str,
         worktree_hash: &str,
         register_run: bool,
     ) -> (Arc<PooledSlot>, Option<ActiveRunGuard>) {
-        let key = (
+        let key: SlotKey = (
             rig.to_string(),
             endpoint_fingerprint.to_string(),
+            credential_tag,
             sandbox_id.to_string(),
         );
         let mut waited_for_idle_stop = false;
@@ -1278,6 +1399,7 @@ impl DaemonPool {
                 let slot = Arc::new(PooledSlot::new(
                     rig.to_string(),
                     endpoint_fingerprint.to_string(),
+                    credential_tag,
                     sandbox_id.to_string(),
                     worktree_hash.to_string(),
                     Arc::clone(&self.tunnels),
@@ -1300,9 +1422,34 @@ impl DaemonPool {
         sandbox_id: &str,
         worktree_hash: &str,
     ) -> Arc<PooledSlot> {
-        self.get_or_create_slot_inner(rig, endpoint_fingerprint, sandbox_id, worktree_hash, false)
-            .await
-            .0
+        self.get_or_create_slot_with_credential(
+            rig,
+            endpoint_fingerprint,
+            None,
+            sandbox_id,
+            worktree_hash,
+        )
+        .await
+    }
+
+    pub async fn get_or_create_slot_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        sandbox_id: &str,
+        worktree_hash: &str,
+    ) -> Arc<PooledSlot> {
+        self.get_or_create_slot_inner(
+            rig,
+            endpoint_fingerprint,
+            credential_tag,
+            sandbox_id,
+            worktree_hash,
+            false,
+        )
+        .await
+        .0
     }
 
     /// Atomically obtain a live pooled slot and register an active **Run** on it while
@@ -1316,8 +1463,35 @@ impl DaemonPool {
         sandbox_id: &str,
         worktree_hash: &str,
     ) -> (Arc<PooledSlot>, ActiveRunGuard) {
+        self.get_or_create_slot_for_run_with_credential(
+            rig,
+            endpoint_fingerprint,
+            None,
+            sandbox_id,
+            worktree_hash,
+        )
+        .await
+    }
+
+    /// Account-scoped variant of [`Self::get_or_create_slot_for_run`] isolating slots with
+    /// distinct `credential_tag`s even when their Provider uses deterministic `SandboxId`s.
+    pub async fn get_or_create_slot_for_run_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        sandbox_id: &str,
+        worktree_hash: &str,
+    ) -> (Arc<PooledSlot>, ActiveRunGuard) {
         let (slot, run_guard) = self
-            .get_or_create_slot_inner(rig, endpoint_fingerprint, sandbox_id, worktree_hash, true)
+            .get_or_create_slot_inner(
+                rig,
+                endpoint_fingerprint,
+                credential_tag,
+                sandbox_id,
+                worktree_hash,
+                true,
+            )
             .await;
         (slot, run_guard.expect("register_run=true returns guard"))
     }
@@ -1327,10 +1501,12 @@ impl DaemonPool {
         slots: Vec<Arc<PooledSlot>>,
     ) {
         for slot in slots {
-            let prov = providers
-                .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
-                .map(|p| p.as_ref());
-            slot.shutdown_with_provider(prov).await;
+            let prov = slot.bound_provider().or_else(|| {
+                providers
+                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                    .cloned()
+            });
+            slot.shutdown_with_provider(prov.as_deref()).await;
             slot.wait_idle_stop_if_in_flight().await;
         }
     }
@@ -1354,9 +1530,9 @@ impl DaemonPool {
             std::collections::HashSet<(String, String)>,
         ) = {
             let mut guard = self.slots.lock().await;
-            let stale_keys: Vec<(String, String, String)> = guard
+            let stale_keys: Vec<SlotKey> = guard
                 .iter()
-                .filter(|((slot_rig, slot_fp, _), slot)| {
+                .filter(|((slot_rig, slot_fp, _, _), slot)| {
                     slot_rig == rig
                         && slot_fp != active_fingerprint
                         && slot.active_runs() == 0
@@ -1370,7 +1546,7 @@ impl DaemonPool {
                 .collect();
             let remaining = guard
                 .keys()
-                .map(|(slot_rig, slot_fp, _)| (slot_rig.clone(), slot_fp.clone()))
+                .map(|(slot_rig, slot_fp, _, _)| (slot_rig.clone(), slot_fp.clone()))
                 .collect();
             (removed, remaining)
         };
@@ -1451,9 +1627,9 @@ impl DaemonPool {
     ) {
         let removed: Vec<Arc<PooledSlot>> = {
             let mut guard = self.slots.lock().await;
-            let keys: Vec<(String, String, String)> = guard
+            let keys: Vec<SlotKey> = guard
                 .iter()
-                .filter(|((slot_rig, _slot_fp, slot_id), slot)| {
+                .filter(|((slot_rig, _slot_fp, _cred_tag, slot_id), slot)| {
                     if slot_rig != rig {
                         return false;
                     }
@@ -1474,6 +1650,36 @@ impl DaemonPool {
         if sandbox_id.is_none() && worktree_hash.is_none() {
             let mut provs = self.rig_providers.lock().await;
             provs.retain(|(r, _), _| r != rig);
+        }
+    }
+
+    /// Account-scoped invalidation removing and shutting down ONLY the slot matching
+    /// `(rig, endpoint_fingerprint, credential_tag, sandbox_id)` and pruning that exact
+    /// key from `idle_stopped_keys` (used by `--recreate` so one account never disrupts
+    /// another account sharing a deterministic `SandboxId`).
+    pub async fn invalidate_sandbox_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        sandbox_id: &str,
+    ) {
+        let key: SlotKey = (
+            rig.to_string(),
+            endpoint_fingerprint.to_string(),
+            credential_tag,
+            sandbox_id.to_string(),
+        );
+        let removed = {
+            let mut guard = self.slots.lock().await;
+            self.idle_stopped_keys
+                .lock()
+                .expect("idle stopped keys mutex")
+                .remove(&key);
+            guard.remove(&key)
+        };
+        if let Some(slot) = removed {
+            self.shutdown_slots(vec![slot]).await;
         }
     }
 
@@ -1503,8 +1709,13 @@ impl DaemonPool {
                 let Some(slot) = guard.get(&k) else {
                     continue;
                 };
-                let slot_ttl = providers
-                    .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                let slot_ttl = slot
+                    .bound_provider()
+                    .or_else(|| {
+                        providers
+                            .get(&(slot.rig.clone(), slot.endpoint_fingerprint.clone()))
+                            .cloned()
+                    })
                     .and_then(|p| p.idle_session_ttl())
                     .map(|t| t.min(watch_ttl))
                     .unwrap_or(watch_ttl);
@@ -2702,5 +2913,224 @@ mod tests {
         .expect("shutdown_with_provider must not hang");
         assert_eq!(provider.release_lease_count(), 2);
         assert!(provider.release_lease_count() <= provider.refresh_lease_count());
+    }
+
+    #[tokio::test]
+    async fn pooled_slot_bound_provider_isolates_multi_account_leases_and_idle_stops() {
+        let pool = Arc::new(DaemonPool::new(4));
+        pool.set_client_idle_test_timings(Duration::from_millis(10), Duration::from_millis(20));
+
+        let prov_a = Arc::new(
+            MockPoolProvider::new()
+                .with_lease_timings(
+                    Some(Duration::from_secs(60)),
+                    Some(Duration::from_millis(1)),
+                )
+                .with_client_idle_stop(true),
+        );
+        let prov_b = Arc::new(
+            MockPoolProvider::new()
+                .with_lease_timings(
+                    Some(Duration::from_secs(60)),
+                    Some(Duration::from_millis(1)),
+                )
+                .with_client_idle_stop(true),
+        );
+
+        let env_a = ProviderRuntimeEnv {
+            modal_token_id: Some(crate::secrets::SecretValue::new("ak-acct-a".to_string())),
+            modal_token_secret: Some(crate::secrets::SecretValue::new("as-acct-a".to_string())),
+            ..ProviderRuntimeEnv::default()
+        };
+        let env_b = ProviderRuntimeEnv {
+            modal_token_id: Some(crate::secrets::SecretValue::new("ak-acct-b".to_string())),
+            modal_token_secret: Some(crate::secrets::SecretValue::new("as-acct-b".to_string())),
+            ..ProviderRuntimeEnv::default()
+        };
+        let cred_a = pool.credential_tag(&env_a);
+        let cred_b = pool.credential_tag(&env_b);
+        assert!(cred_a.is_some() && cred_b.is_some() && cred_a != cred_b);
+
+        // Register prov_a then overwrite rig_providers with prov_b for the exact same
+        // (rig, endpoint_fingerprint) key, simulating two accounts sharing one Rig name
+        // AND a deterministic SandboxId (e.g. Modal/InstaVM `offrig-sb-<wt12>`).
+        pool.register_rig_provider(
+            "shared",
+            "fp-same",
+            Arc::clone(&prov_a) as Arc<dyn Provider>,
+        )
+        .await;
+        pool.register_rig_provider(
+            "shared",
+            "fp-same",
+            Arc::clone(&prov_b) as Arc<dyn Provider>,
+        )
+        .await;
+
+        let slot_a = pool
+            .get_or_create_slot_with_credential(
+                "shared",
+                "fp-same",
+                cred_a,
+                "offrig-sb-samewt",
+                "wt-same",
+            )
+            .await;
+        slot_a.set_provider(Arc::clone(&prov_a) as Arc<dyn Provider>);
+
+        let slot_b = pool
+            .get_or_create_slot_with_credential(
+                "shared",
+                "fp-same",
+                cred_b,
+                "offrig-sb-samewt",
+                "wt-same",
+            )
+            .await;
+        slot_b.set_provider(Arc::clone(&prov_b) as Arc<dyn Provider>);
+
+        assert!(
+            !Arc::ptr_eq(&slot_a, &slot_b),
+            "distinct accounts sharing deterministic SandboxId must get distinct PooledSlots"
+        );
+        assert_ne!(slot_a.sandbox_key(), slot_b.sandbox_key());
+
+        let run_a = pool.begin_run(Some(Arc::clone(&slot_a)));
+        assert_eq!(
+            pool.active_runs_for_sandbox_with_credential(
+                "shared",
+                "fp-same",
+                cred_a,
+                "offrig-sb-samewt"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            pool.active_runs_for_sandbox_with_credential(
+                "shared",
+                "fp-same",
+                cred_b,
+                "offrig-sb-samewt"
+            )
+            .await,
+            0
+        );
+        let run_b = pool.begin_run(Some(Arc::clone(&slot_b)));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        pool.refresh_active_leases().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (prov_a.refresh_lease_count() < 1 || prov_b.refresh_lease_count() < 1)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        slot_a.wait_lease_quiescent().await;
+        slot_b.wait_lease_quiescent().await;
+        assert_eq!(prov_a.refresh_lease_count(), 1);
+        assert_eq!(prov_b.refresh_lease_count(), 1);
+
+        drop(run_a);
+        drop(run_b);
+
+        slot_a
+            .configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        slot_b
+            .configure_client_idle_stop(Some(Duration::from_millis(10)))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        pool.drive_client_idle_stops().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (prov_a.release_lease_count() < 1 || prov_b.release_lease_count() < 1)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        slot_a.wait_idle_stop_if_in_flight().await;
+        slot_b.wait_idle_stop_if_in_flight().await;
+        assert_eq!(prov_a.release_lease_count(), 1);
+        assert_eq!(prov_b.release_lease_count(), 1);
+        assert!(slot_a.bound_provider().is_none());
+        assert!(slot_b.bound_provider().is_none());
+
+        // Scoped `--recreate` invalidation for Account B must not shut down Account A's slot
+        // sharing the same deterministic SandboxId.
+        let rec_a = pool
+            .get_or_create_slot_with_credential(
+                "shared",
+                "fp-same",
+                cred_a,
+                "offrig-sb-recreate",
+                "wt-same",
+            )
+            .await;
+        let rec_b = pool
+            .get_or_create_slot_with_credential(
+                "shared",
+                "fp-same",
+                cred_b,
+                "offrig-sb-recreate",
+                "wt-same",
+            )
+            .await;
+        pool.invalidate_sandbox_with_credential("shared", "fp-same", cred_b, "offrig-sb-recreate")
+            .await;
+        assert!(rec_b.inner.lock().await.session.is_shutting_down());
+        assert!(!rec_a.inner.lock().await.session.is_shutting_down());
+    }
+
+    #[test]
+    fn pid_lock_try_acquire_succeeds_under_concurrent_is_pid_lock_held_polling() {
+        use crate::daemon::{DaemonPaths, PidLockGuard, is_pid_lock_held};
+
+        let tmp =
+            std::env::temp_dir().join(format!("offrig-pid-flock-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = DaemonPaths::from_socket_path(tmp.join("daemon.sock"));
+
+        // Seed the pid file so `is_pid_lock_held` exercises `flock(LOCK_SH)` immediately.
+        let initial = PidLockGuard::try_acquire(&paths)
+            .unwrap()
+            .expect("initial acquire");
+        drop(initial);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut probers = Vec::new();
+        for _ in 0..4 {
+            let p = paths.clone();
+            let s = Arc::clone(&stop);
+            probers.push(std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let _ = is_pid_lock_held(&p);
+                }
+            }));
+        }
+
+        // Repeatedly acquire & release while 4 threads tight-loop `is_pid_lock_held`.
+        for iter in 0..20 {
+            let guard = PidLockGuard::try_acquire(&paths)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "iteration {iter}: PidLockGuard::try_acquire must not fail spuriously under shared lock probes"
+                    )
+                });
+            assert!(is_pid_lock_held(&paths).unwrap());
+            assert!(
+                PidLockGuard::try_acquire(&paths).unwrap().is_none(),
+                "second exclusive acquire while held must return Ok(None)"
+            );
+            drop(guard);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in probers {
+            handle.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

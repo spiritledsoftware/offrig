@@ -273,22 +273,38 @@ pub(crate) struct PidLockGuard {
     file: FlockGuard,
 }
 
+const PID_LOCK_RETRY_BACKOFF_MS: &[u64] = &[1, 2, 5, 10, 15, 20, 25];
+
 impl PidLockGuard {
-    /// Attempt to acquire the daemon liveness lock without blocking.
+    /// Attempt to acquire the daemon liveness lock with short bounded retry across
+    /// transient shared-lock probes from [`is_pid_lock_held`].
     /// Returns `Ok(None)` when another live daemon already holds `daemon.pid`.
     pub(crate) fn try_acquire(paths: &DaemonPaths) -> Result<Option<Self>, OffrigError> {
         paths.ensure_parent_dir()?;
         let file = open_private_lock_file(&paths.pid_path)?;
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self {
-                file: FlockGuard::from_locked_file(file),
-            })),
-            Err(err) if is_would_block(err) => Ok(None),
-            Err(err) => Err(OffrigError::Sync(format!(
-                "failed acquiring daemon pid lock `{}`: {err}",
-                paths.pid_path.display()
-            ))),
+        for attempt in 0..=PID_LOCK_RETRY_BACKOFF_MS.len() {
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    return Ok(Some(Self {
+                        file: FlockGuard::from_locked_file(file),
+                    }));
+                }
+                Err(err) if is_would_block(err) => {
+                    if let Some(&delay_ms) = PID_LOCK_RETRY_BACKOFF_MS.get(attempt) {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(OffrigError::Sync(format!(
+                        "failed acquiring daemon pid lock `{}`: {err}",
+                        paths.pid_path.display()
+                    )));
+                }
+            }
         }
+        Ok(None)
     }
 
     pub(crate) fn write_pid(&mut self, pid: u32) -> Result<(), OffrigError> {
@@ -303,8 +319,9 @@ impl PidLockGuard {
 
 /// Check without blocking whether a live daemon currently holds `daemon.pid`.
 ///
-/// Propagates unexpected filesystem/lock errors instead of treating them as "not held",
-/// preventing a transient error from unlinking a live daemon's socket.
+/// Uses a non-blocking **shared** lock so concurrent probes (`stop_daemon`,
+/// `stop_idle_daemon_for_update`, `doctor`) never mutually exclude each other, and
+/// propagates unexpected filesystem/lock errors instead of treating them as "not held".
 pub(crate) fn is_pid_lock_held(paths: &DaemonPaths) -> Result<bool, OffrigError> {
     let file = match OpenOptions::new()
         .read(true)
@@ -320,7 +337,7 @@ pub(crate) fn is_pid_lock_held(paths: &DaemonPaths) -> Result<bool, OffrigError>
             )));
         }
     };
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
         Ok(()) => {
             let _ = flock(&file, FlockOperation::Unlock);
             Ok(false)
