@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -25,7 +26,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      check_os_matrix: ${{ steps.filter.outputs.check_os_matrix }}
+      run_linux_check: ${{ steps.filter.outputs.run_linux_check }}
+      run_macos: ${{ steps.filter.outputs.run_macos }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_gateway: ${{ steps.filter.outputs.run_gateway }}
       run_site: ${{ steps.filter.outputs.run_site }}
@@ -36,44 +38,46 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 2
+          persist-credentials: false
       - name: Determine changed surfaces
         id: filter
         run: |
           set -euo pipefail
 
           emit() {
-            printf 'check_os_matrix=%s\nrun_rust=%s\nrun_gateway=%s\nrun_site=%s\nrun_musl=%s\nrun_docker_e2e=%s\n' \
-              "$1" "$2" "$3" "$4" "$5" "$6" >> "${GITHUB_OUTPUT}"
+            printf 'run_linux_check=%s\nrun_macos=%s\nrun_rust=%s\nrun_gateway=%s\nrun_site=%s\nrun_musl=%s\nrun_docker_e2e=%s\n' \
+              "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "${GITHUB_OUTPUT}"
           }
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            emit '["ubuntu-24.04","macos-latest"]' true true true true true
+            emit true true true true true true true
             exit 0
           fi
 
           if [ "${EVENT_NAME}" != "pull_request" ] && [ "${EVENT_NAME}" != "push" ]; then
             # Unknown event: fail open and run everything that can run.
-            emit '["ubuntu-24.04"]' true true true true true
+            emit true false true true true true true
             exit 0
           fi
 
           if [ "${EVENT_NAME}" = "push" ]; then
             if ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
               # Fail open: no previous commit to diff against.
-              emit '["ubuntu-24.04"]' true true true true true
+              emit true false true true true true true
               exit 0
             fi
             base="HEAD^"
-            # PRs already ran macOS CI before merge; keep Ubuntu verification on push to main.
-            os_matrix='["ubuntu-24.04"]'
           else
             if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
               # Fail open: merge ref unavailable, so the changed-file list cannot be trusted.
-              emit '["ubuntu-24.04","macos-latest"]' true true true true true
+              if [ "${IS_DRAFT}" = "true" ] || [ "${IS_BOT_BUMP}" = "true" ]; then
+                emit true false true true true true true
+              else
+                emit true true true true true true true
+              fi
               exit 0
             fi
             base="HEAD^1"
-            os_matrix=""
           fi
 
           changed="$(git -c core.quotepath=false diff --no-renames --name-only "${base}" HEAD)"
@@ -96,49 +100,45 @@ jobs:
           if grep -Eq "${gateway_re}" <<< "${changed}"; then run_gateway=true; else run_gateway=false; fi
           if grep -Eq "${site_re}" <<< "${changed}"; then run_site=true; else run_site=false; fi
 
-          if [ -n "${os_matrix}" ]; then
-            emit "${os_matrix}" "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
-            exit 0
-          fi
-
-          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
-            emit '["ubuntu-24.04"]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
-            exit 0
-          fi
-
-          if [ "${run_rust}" = "true" ]; then
-            emit '["ubuntu-24.04","macos-latest"]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
-          elif grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/)' <<< "${changed}"; then
-            # Run Ubuntu check so cargo test's embedded gateway and skill mirror-parity tests
-            # catch drift without allocating a macOS runner.
-            emit '["ubuntu-24.04"]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+          # Run Ubuntu check for Rust changes and for embedded gateway / skill mirror-parity tests.
+          if [ "${run_rust}" = "true" ] || grep -Eq '^(providers/cloudflare-gateway/|skills/offrig/)' <<< "${changed}"; then
+            run_linux_check=true
           else
-            emit '[]' "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
+            run_linux_check=false
           fi
+
+          # PRs already ran macOS CI before merge; skip macOS on push to main, draft PRs, and bot bump PRs.
+          if [ "${EVENT_NAME}" = "push" ] || [ "${IS_DRAFT}" = "true" ] || [ "${IS_BOT_BUMP}" = "true" ]; then
+            run_macos=false
+          elif [ "${run_rust}" = "true" ]; then
+            run_macos=true
+          else
+            run_macos=false
+          fi
+
+          emit "${run_linux_check}" "${run_macos}" "${run_rust}" "${run_gateway}" "${run_site}" "${run_musl}" "${run_docker_e2e}"
         env:
           EVENT_NAME: ${{ github.event_name }}
-          IS_RELEASE_PLEASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.type == 'Bot' }}
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+          IS_BOT_BUMP: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/')) && github.event.pull_request.user.type == 'Bot' }}
 
-  check:
-    name: fmt, clippy, test (${{ matrix.os }})
+  check-linux:
+    name: fmt, clippy, test (ubuntu-24.04)
     needs: changes
-    if: needs.changes.outputs.check_os_matrix != '[]'
+    if: needs.changes.outputs.run_linux_check == 'true'
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.check_os_matrix) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Assert forbidden crates are absent from offrigd and offrig-protocol
         # Folded in from the former dependency-firewall job: cargo tree resolves in
         # seconds here, so no separate 1-minute runner allocation is worth it.
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           for pkg in offrigd offrig-protocol; do
@@ -150,7 +150,6 @@ jobs:
             fi
           done
       - name: Format
-        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -166,6 +165,29 @@ jobs:
           cargo nextest run --profile ci --locked --workspace
           # nextest does not run doctests; keep them for full parity with cargo test.
           cargo test --doc --locked --workspace
+
+  check-macos:
+    name: test (blacksmith-6vcpu-macos-latest)
+    needs: [changes, check-linux]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_macos == 'true' && (needs.check-linux.result == 'success' || needs.check-linux.result == 'skipped') }}
+    timeout-minutes: 15
+    runs-on: blacksmith-6vcpu-macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: blacksmith-macos-ci
+      - name: Build Worker binary for integration tests
+        run: cargo build --locked -p offrigd
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Test
+        run: cargo nextest run --profile ci --locked --workspace
 
   cloudflare-gateway:
     name: Cloudflare Gateway typecheck & unit tests
@@ -278,11 +300,11 @@ jobs:
           bin="target/${TARGET}/release/offrigd"
           file_desc="$(file "${bin}")"
           echo "${file_desc}"
-          if ! echo "${file_desc}" | grep -Eq 'statically linked|static-pie linked'; then
+          if ! grep -Eq 'statically linked|static-pie linked' <<< "${file_desc}"; then
             echo "::error::${bin} is not statically linked"
             exit 1
           fi
-          if readelf -l "${bin}" | grep -q 'INTERP'; then
+          if grep -q 'INTERP' < <(readelf -l "${bin}"); then
             echo "::error::${bin} has a dynamic PT_INTERP header"
             exit 1
           fi
@@ -333,7 +355,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p offrigd --target x86_64-unknown-linux-musl
-          file -b target/x86_64-unknown-linux-musl/debug/offrigd | grep -Eq 'statically linked|static-pie linked'
+          grep -Eq 'statically linked|static-pie linked' < <(file -b target/x86_64-unknown-linux-musl/debug/offrigd)
       - name: Run real-Docker E2E suite (M2 prune first, remaining tests in parallel)
         run: |
           set -euo pipefail
@@ -371,7 +393,7 @@ jobs:
           while read -r ref; do
             [ -n "${ref}" ] && [ "${ref}" != "<none>:<none>" ] || continue
             parent="$(docker image inspect -f '{{index .Config.Labels "dev.offrig.parent_env_hash"}}' "${ref}")"
-            if [ -n "${parent}" ] && printf '%s' "${default_hashes}" | grep -Fqx "${parent}"; then
+            if [ -n "${parent}" ] && grep -Fqx "${parent}" <<< "${default_hashes}"; then
               derived_imgs+=("${ref}")
             fi
           done < <(docker images --filter 'label=dev.offrig.kind=base' --format '{{.Repository}}:{{.Tag}}')
