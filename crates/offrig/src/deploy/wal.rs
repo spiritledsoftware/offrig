@@ -148,8 +148,8 @@ impl ManagedGatewayRecoveryState {
             Self::PartialDeploy {
                 reason: PartialDeployReason::OrphanedPendingToken,
             } => Some(format!(
-                "Re-run `offrig rig deploy {rig_name} --provider {provider}` to clean up the \
-                 orphaned pending token and finish deploying."
+                "Run `offrig rig deploy {rig_name} --provider {provider} --force` to adopt/reconcile \
+                 reusing the pending token, or `offrig rig destroy {rig_name} --yes --force` to tear it down."
             )),
             Self::PartialDeploy {
                 reason: PartialDeployReason::MissingRigConfig,
@@ -263,9 +263,11 @@ impl ManagedGatewayWalSnapshot {
         ) && self.rig_config.is_present()
         {
             return Some(format!(
-                "Remove orphaned `{}` if `{}` is an unmanaged Rig, or run \
-                 `offrig rig deploy {} --provider {provider} --force` to replace it with a managed Gateway.",
+                "Remove orphaned `{}` if `{}` is an unmanaged Rig, run \
+                 `offrig rig deploy {} --provider {provider} --force` to adopt/reconcile reusing \
+                 the pending token, or run `offrig rig destroy {} --yes --force` to tear it down.",
                 self.pending_token_path.display(),
+                self.rig_name,
                 self.rig_name,
                 self.rig_name
             ));

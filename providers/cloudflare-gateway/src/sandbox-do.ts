@@ -1093,6 +1093,7 @@ export class SandboxDO {
     this.bootInProgress = true;
 
     let bootingState: Extract<SandboxHostDoState, { phase: "booting" }> | null = null;
+    let activeState: SandboxHostDoState | null = null;
     let monitorPromise: Promise<void> | undefined;
     try {
       if (existing && existing.role === "sandbox" && existing.phase !== "stopped") {
@@ -1111,7 +1112,28 @@ export class SandboxDO {
         snapshotToRestore = { cfId: sb.latest_cf_snapshot_id, isLayer2: true };
       } else {
         const sourceSnap = await this.getSnapshotRecord(sb.source_snapshot_id);
-        if (sourceSnap && sourceSnap.cf_snapshot_id) {
+        if (!sourceSnap) {
+          throw new GatewayHttpError(
+            410,
+            "snapshot_not_found",
+            `Source Snapshot \`${sb.source_snapshot_id}\` for Sandbox \`${sb.name}\` no longer exists; run \`offrig sandbox reset\` to recreate it cleanly`,
+          );
+        }
+        if (sourceSnap.status !== "ready") {
+          throw new GatewayHttpError(
+            409,
+            "snapshot_not_ready",
+            `Source Snapshot \`${sb.source_snapshot_id}\` for Sandbox \`${sb.name}\` is in state \`${sourceSnap.status}\``,
+          );
+        }
+        if (sourceSnap.image_digest !== this.getBaseImageDigest()) {
+          throw new GatewayHttpError(
+            410,
+            "snapshot_stale",
+            `Source Snapshot \`${sb.source_snapshot_id}\` for Sandbox \`${sb.name}\` belongs to an older base image digest; run \`offrig sandbox reset\` to recreate it cleanly`,
+          );
+        }
+        if (sourceSnap.cf_snapshot_id) {
           snapshotToRestore = {
             cfId: sourceSnap.cf_snapshot_id,
             catalogId: sourceSnap.id,
@@ -1214,7 +1236,7 @@ export class SandboxDO {
 
       // Transition out of `booting` as soon as readiness succeeds while keeping
       // `bootInProgress = true` until post-boot bookkeeping completes.
-      await this.transitionDoState(bootingState, {
+      activeState = await this.transitionDoState(bootingState, {
         role: "sandbox",
         sandbox_id: sb.id,
         idle_minutes: sb.idle_minutes,
@@ -1234,16 +1256,18 @@ export class SandboxDO {
       // Schedule idle / Hold-cap monitoring alarm.
       await this.ctx.storage.setAlarm(this.now() + ALARM_REARM_MS);
     } catch (err) {
-      if (bootingState) {
+      const rollbackState = bootingState ?? activeState;
+      if (rollbackState) {
+        monitorPromise?.catch(() => undefined);
         try {
           if (this.container.running) {
             await this.container.destroy();
           }
         } catch {
-          // Best-effort cleanup on unexpected boot error.
+          // Best-effort cleanup on unexpected boot or post-boot registry error.
         }
         try {
-          await this.transitionDoState(bootingState, {
+          await this.transitionDoState(rollbackState, {
             role: "sandbox",
             sandbox_id: sb.id,
             idle_minutes: sb.idle_minutes,
@@ -1253,7 +1277,7 @@ export class SandboxDO {
           });
           await this.ctx.storage.deleteAlarm();
         } catch {
-          // Best-effort rollback so DO state is not stranded in `booting`.
+          // Best-effort rollback so DO state is not stranded in `booting` / `startup_grace`.
         }
       }
       throw err;
@@ -2962,6 +2986,15 @@ export class SandboxDO {
    * is not yet ready (`ADR-0017`).
    */
   private async handleStream(sandboxId: string, request: Request): Promise<Response> {
+    if (request.headers.get("upgrade")?.trim().toLowerCase() !== "websocket") {
+      const res = errorResponse(
+        426,
+        "upgrade_required",
+        "GET /v1/sandboxes/:id/stream requires a WebSocket upgrade (`Upgrade: websocket`)",
+      );
+      res.headers.set("upgrade", "websocket");
+      return res;
+    }
     await this.guardAndReconcileSandboxState(sandboxId);
 
     const sb = await this.getSandboxRecord(sandboxId);
@@ -3836,6 +3869,9 @@ export class SandboxDO {
         error_message: null,
       }),
     });
+    if (!regRes.ok) {
+      return regRes;
+    }
     const saved = (await regRes.json()) as SnapshotRecord;
     return jsonResponse(saved, 200);
   }
@@ -3915,6 +3951,20 @@ export class SandboxDO {
       }
 
       if (method === "POST" && path === "/internal/destroy") {
+        if (this.bootInProgress) {
+          return errorResponse(
+            409,
+            "sandbox_booting",
+            `Sandbox \`${sandboxId}\` is currently booting; retry shortly`,
+          );
+        }
+        if (this.stopInProgress) {
+          return errorResponse(
+            409,
+            "sandbox_stopping",
+            `Sandbox \`${sandboxId}\` is currently stopping; retry shortly`,
+          );
+        }
         const existing = await this.getDoState(sandboxId);
         this.assertRole(existing, "sandbox", sandboxId);
         if (this.container.running) {
@@ -3924,26 +3974,28 @@ export class SandboxDO {
         await this.clearLegacyStorageKeys();
         const latest = await this.getDoState(sandboxId);
         this.assertRole(latest, "sandbox", sandboxId);
-        const idleMinutes =
-          latest && latest.role === "sandbox"
-            ? latest.idle_minutes
-            : existing && existing.role === "sandbox"
-              ? existing.idle_minutes
-              : DEFAULT_IDLE_MINUTES;
-        const holdCapMinutes =
-          latest && latest.role === "sandbox"
-            ? latest.hold_cap_minutes
-            : existing && existing.role === "sandbox"
-              ? existing.hold_cap_minutes
-              : DEFAULT_HOLD_CAP_MINUTES;
-        await this.transitionDoState(latest, {
-          role: "sandbox",
-          sandbox_id: sandboxId,
-          idle_minutes: idleMinutes,
-          hold_cap_minutes: holdCapMinutes,
-          phase: "stopped",
-          stopped_at_ms: this.now(),
-        });
+        if (latest || existing) {
+          const idleMinutes =
+            latest && latest.role === "sandbox"
+              ? latest.idle_minutes
+              : existing && existing.role === "sandbox"
+                ? existing.idle_minutes
+                : DEFAULT_IDLE_MINUTES;
+          const holdCapMinutes =
+            latest && latest.role === "sandbox"
+              ? latest.hold_cap_minutes
+              : existing && existing.role === "sandbox"
+                ? existing.hold_cap_minutes
+                : DEFAULT_HOLD_CAP_MINUTES;
+          await this.transitionDoState(latest, {
+            role: "sandbox",
+            sandbox_id: sandboxId,
+            idle_minutes: idleMinutes,
+            hold_cap_minutes: holdCapMinutes,
+            phase: "stopped",
+            stopped_at_ms: this.now(),
+          });
+        }
         return jsonResponse({ destroyed: true }, 200);
       }
 

@@ -391,6 +391,32 @@ function createHarness(
   };
 }
 
+function seedBaseSnapshot(
+  h: TestHarness,
+  id = "snap-base",
+  overrides: Partial<{
+    image_digest: string;
+    cf_snapshot_id: string | null;
+    status: "building" | "ready" | "failed";
+    created_at: string;
+  }> = {},
+): SnapshotRecord {
+  const imageDigest =
+    overrides.image_digest ?? h.getOrCreateSandbox("__image_probe__").container.images.base!;
+  return h.registry.upsertSnapshot({
+    id,
+    tag: `offrig/base:x86_64-${id}`,
+    kind: "base",
+    name: null,
+    env_hash: "env1",
+    arch: "x86_64",
+    created_at: overrides.created_at ?? new Date().toISOString(),
+    cf_snapshot_id: overrides.cf_snapshot_id !== undefined ? overrides.cf_snapshot_id : null,
+    image_digest: imageDigest,
+    status: overrides.status ?? "ready",
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 1. Auth fail-closed 503 + SHA-256 constant-time + ?token= rejection
 // ---------------------------------------------------------------------------
@@ -755,6 +781,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
 
   it("handles unchanged wake, clean auto-snapshot, leak exit 10 sticky warning, and mid-snapshot activity re-check", async () => {
     const h = createHarness();
+    seedBaseSnapshot(h);
     const seedSandbox = (id: string) => {
       h.registry.createSandbox({
         id,
@@ -902,6 +929,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
 
   it("rejects shell-injection fields on POST /supervisor before exec", async () => {
     const h = createHarness();
+    seedBaseSnapshot(h);
     h.registry.createSandbox({
       id: "sb-sup-inj",
       name: "offrig-sup-inj",
@@ -942,6 +970,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
 describe("SandboxDO WebSocket-to-exec Worker stream", () => {
   it("returns 428 on cold/mismatch, upgrades to 101 with arraybuffer binaryType, rejects text 1003, and runs marker kill", async () => {
     const h = createHarness();
+    seedBaseSnapshot(h);
     h.registry.createSandbox({
       id: "sb-ws",
       name: "offrig-ws",
@@ -965,6 +994,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
       new Request("https://gw.example/v1/sandboxes/sb-ws/stream", {
         headers: {
           authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          upgrade: "websocket",
           "x-offrig-worker-fingerprint": "1:deadbeef",
           "x-offrig-docker-mode": "off",
         },
@@ -1025,6 +1055,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
       new Request("https://gw.example/v1/sandboxes/sb-ws/stream", {
         headers: {
           authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          upgrade: "websocket",
           "x-offrig-worker-fingerprint": "1:deadbeef",
           "x-offrig-docker-mode": "off",
         },
@@ -1193,6 +1224,7 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     expect(() => validateAndNormalizeResources({ disk_mib: 25_000 })).toThrow(/out of Cloudflare/);
 
     const h = createHarness();
+    seedBaseSnapshot(h);
     h.registry.createSandbox({
       id: "sb-rsz",
       name: "offrig-rsz",
@@ -1372,6 +1404,7 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
 
   it("fails loud with HTTP 410 and `offrig sandbox reset` hint when Layer-2 snapshot expired", async () => {
     const h = createHarness();
+    seedBaseSnapshot(h);
     h.registry.createSandbox({
       id: "sb-exp",
       name: "offrig-exp",
@@ -1443,6 +1476,9 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       state: "created" | "running" | "stopped";
     }> = {},
   ) => {
+    if (!h.registry.getSnapshot("snap-base")) {
+      seedBaseSnapshot(h);
+    }
     h.registry.createSandbox({
       id,
       name: `offrig-${id}`,
@@ -3170,6 +3206,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       new Request("https://gw.example/v1/sandboxes/sb-ver-hardening/stream", {
         headers: {
           authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          upgrade: "websocket",
           "x-offrig-worker-fingerprint": "1:deadbeef",
           "x-offrig-docker-mode": "off",
         },
@@ -3219,5 +3256,379 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(stopRes.status).toBe(200);
     const scanCall = stopCalls.find((c) => c.cmd[1] === "secret-scan");
     expect(scanCall?.user).toBe("root");
+  });
+
+  // ---------------------------------------------------------------------------
+  // 7. Gateway DO integrity hardening (#221: P1-40..P1-43)
+  // ---------------------------------------------------------------------------
+
+  it("P1-40: preserves RegistryDO row when SandboxDO /internal/destroy fails", async () => {
+    const h = createHarness();
+    seedBaseSnapshot(h);
+    const entry = seedRunningSandbox(h, "sb-del-fail", { state: "running" });
+    entry.container.running = true;
+
+    const origSandboxGet = h.env.SANDBOX.get.bind(h.env.SANDBOX);
+    h.env.SANDBOX.get = (id: unknown) => {
+      const stub = origSandboxGet(id);
+      if (String(id) === "sb-del-fail") {
+        return {
+          fetch: async (input: Request | string | URL, init?: RequestInit) => {
+            const req = input instanceof Request ? input : new Request(input, init);
+            if (new URL(req.url).pathname === "/internal/destroy") {
+              return new Response(
+                JSON.stringify({ error: "destroy_failed", message: "container destroy failed" }),
+                { status: 500, headers: { "content-type": "application/json" } },
+              );
+            }
+            return stub.fetch(req);
+          },
+        };
+      }
+      return stub;
+    };
+
+    const delRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-del-fail", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    h.env.SANDBOX.get = origSandboxGet;
+    expect(delRes.status).toBe(500);
+    // RegistryDO row MUST remain intact when destroy failed!
+    expect(h.registry.getSandbox("sb-del-fail")).not.toBeNull();
+  });
+
+  it("P1-41: validates source_snapshot_id atomically on createSandbox and fails closed on startContainerForSandbox", async () => {
+    const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+    const h = createHarness({ initialNowMs: t0, imageDigest: "sha256:digest-cur" });
+    const postCreate = (snapshotId: string) =>
+      handleGatewayRequest(
+        new Request("https://gw.example/v1/sandboxes", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            kind: "sandbox",
+            snapshot_id: snapshotId,
+            snapshot_tag: `offrig/base:${snapshotId}`,
+            env_hash: "env-p41",
+            worktree_hash: "wt-p41",
+            worktree_path: "/repo",
+            repo_id: "repo-1",
+            repo_slug: "repo",
+            lock_hash: "",
+            docker_mode: "off",
+          }),
+        }),
+        h.env,
+      );
+
+    // 1. Missing snapshot -> 404 snapshot_not_found.
+    const missingRes = await postCreate("snap-does-not-exist");
+    expect(missingRes.status).toBe(404);
+    expect(((await missingRes.json()) as { error: string }).error).toBe("snapshot_not_found");
+
+    // 2. Building (unready) snapshot -> 409 snapshot_not_ready.
+    seedBaseSnapshot(h, "snap-building", { status: "building", image_digest: "sha256:digest-cur" });
+    const buildingRes = await postCreate("snap-building");
+    expect(buildingRes.status).toBe(409);
+    expect(((await buildingRes.json()) as { error: string }).error).toBe("snapshot_not_ready");
+
+    // 3. Stale image_digest snapshot -> 410 snapshot_stale.
+    seedBaseSnapshot(h, "snap-stale", { status: "ready", image_digest: "sha256:digest-old" });
+    const staleRes = await postCreate("snap-stale");
+    expect(staleRes.status).toBe(410);
+    expect(((await staleRes.json()) as { error: string }).error).toBe("snapshot_stale");
+
+    // 4. Expired (>29d) CF snapshot -> 410 snapshot_expired.
+    seedBaseSnapshot(h, "snap-expired", {
+      status: "ready",
+      image_digest: "sha256:digest-cur",
+      cf_snapshot_id: "cf-old-1",
+      created_at: new Date(t0 - SNAPSHOT_MAX_AGE_MS - 60_000).toISOString(),
+    });
+    const expiredRes = await postCreate("snap-expired");
+    expect(expiredRes.status).toBe(410);
+    expect(((await expiredRes.json()) as { error: string }).error).toBe("snapshot_expired");
+
+    // 5. Valid ready snapshot succeeds; if snapshot later vanishes or becomes digest-mismatched
+    //    before start, startContainerForSandbox fails closed (410) and NEVER boots bare base image!
+    seedBaseSnapshot(h, "snap-valid", {
+      status: "ready",
+      image_digest: "sha256:digest-cur",
+      cf_snapshot_id: "cf-valid-1",
+      created_at: new Date(t0).toISOString(),
+    });
+    const okCreate = await postCreate("snap-valid");
+    expect(okCreate.status).toBe(201);
+    const createdSb = (await okCreate.json()) as SandboxRecord;
+
+    // Simulate base image upgrade mismatching snapshot digest on start.
+    const sbEntry = h.getOrCreateSandbox(createdSb.id);
+    sbEntry.container.images.base = "sha256:digest-upgraded";
+    const staleStart = await handleGatewayRequest(
+      new Request(`https://gw.example/v1/sandboxes/${createdSb.id}/start`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(staleStart.status).toBe(410);
+    expect(((await staleStart.json()) as { error: string }).error).toBe("snapshot_stale");
+    expect(sbEntry.container.starts).toHaveLength(0);
+
+    // Simulate missing source snapshot on start (e.g. deleted externally) -> 410 snapshot_not_found.
+    sbEntry.container.images.base = "sha256:digest-cur";
+    const origRegGet = h.env.REGISTRY.get.bind(h.env.REGISTRY);
+    h.env.REGISTRY.get = (id: unknown) => {
+      const stub = origRegGet(id);
+      return {
+        fetch: async (input: Request | string | URL, init?: RequestInit) => {
+          const req = input instanceof Request ? input : new Request(input, init);
+          if (new URL(req.url).pathname === "/internal/snapshots/snap-valid") {
+            return new Response(
+              JSON.stringify({ error: "snapshot_not_found", message: "missing" }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          return stub.fetch(req);
+        },
+      };
+    };
+    const missingStart = await handleGatewayRequest(
+      new Request(`https://gw.example/v1/sandboxes/${createdSb.id}/start`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    h.env.REGISTRY.get = origRegGet;
+    expect(missingStart.status).toBe(410);
+    expect(((await missingStart.json()) as { error: string }).error).toBe("snapshot_not_found");
+    expect(sbEntry.container.starts).toHaveLength(0);
+  });
+
+  it("P1-42: rejects non-WebSocket GET /stream with 426 Upgrade Required before booting container", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-non-ws", { state: "stopped" });
+    entry.container.running = false;
+
+    const res = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-non-ws/stream", {
+        method: "GET",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(res.status).toBe(426);
+    expect(res.headers.get("upgrade")).toBe("websocket");
+    expect(((await res.json()) as { error: string }).error).toBe("upgrade_required");
+    expect(entry.container.running).toBe(false);
+    expect(entry.container.starts).toHaveLength(0);
+    expect(entry.container.execCalls).toHaveLength(0);
+  });
+
+  it("P1-43: propagates RegistryDO errors and cleans up building snapshot row when /internal/build-base fails or throws", async () => {
+    const h = createHarness({ imageDigest: "sha256:digest-p43" });
+
+    // 1. RegistryDO 503 on base-lookup propagates directly.
+    const origRegGet = h.env.REGISTRY.get.bind(h.env.REGISTRY);
+    h.env.REGISTRY.get = () => ({
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ error: "registry_down", message: "simulated registry outage" }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const lookupErrRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "env-p43-err",
+          mode: "curated_default",
+        }),
+      }),
+      h.env,
+    );
+    expect(lookupErrRes.status).toBe(503);
+    h.env.REGISTRY.get = origRegGet;
+
+    // 2. /internal/build-base returns 500 -> building row is deleted from RegistryDO.
+    const origSbGet = h.env.SANDBOX.get.bind(h.env.SANDBOX);
+    h.env.SANDBOX.get = (id: unknown) => {
+      const stub = origSbGet(id);
+      if (String(id).startsWith("builder-")) {
+        return {
+          fetch: async () =>
+            new Response(
+              JSON.stringify({ error: "builder_error", message: "builder rejected job" }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            ),
+        };
+      }
+      return stub;
+    };
+    const build500Res = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "env-p43-500",
+          mode: "curated_derived",
+          packages: ["jq"],
+        }),
+      }),
+      h.env,
+    );
+    expect(build500Res.status).toBe(500);
+    expect(
+      h.registry.listSnapshots({
+        current_image_digest: "sha256:digest-p43",
+        include_building: true,
+      }),
+    ).toHaveLength(0);
+
+    // 3. /internal/build-base throws -> building row is deleted from RegistryDO.
+    h.env.SANDBOX.get = (id: unknown) => {
+      const stub = origSbGet(id);
+      if (String(id).startsWith("builder-")) {
+        return {
+          fetch: async () => {
+            throw new Error("builder DO transport crash");
+          },
+        };
+      }
+      return stub;
+    };
+    const buildThrowRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "env-p43-throw",
+          mode: "curated_derived",
+          packages: ["jq"],
+        }),
+      }),
+      h.env,
+    );
+    h.env.SANDBOX.get = origSbGet;
+    expect(buildThrowRes.status).toBe(500);
+    expect(
+      h.registry.listSnapshots({
+        current_image_digest: "sha256:digest-p43",
+        include_building: true,
+      }),
+    ).toHaveLength(0);
+  });
+
+  it("rejects /internal/destroy with 409 during in-flight boot, avoids phantom DO state, and rolls back container on post-boot registry failure", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-destroy-boot-race", { state: "stopped" });
+
+    // 1. Destroying a non-existent Sandbox must NOT create phantom DO state.
+    const ghostEntry = h.getOrCreateSandbox("sb-ghost-destroy");
+    const ghostRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ghost-destroy", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(ghostRes.status).toBe(200);
+    expect(await ghostEntry.doObj.getDoState()).toBeNull();
+
+    // 2. Concurrent DELETE during in-flight boot returns 409 sandbox_booting and preserves RegistryDO row.
+    let bootExecStarted!: () => void;
+    const bootStartedP = new Promise<void>((r) => {
+      bootExecStarted = r;
+    });
+    let releaseBootExec!: (val: { exitCode: number }) => void;
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        bootExecStarted();
+        return await new Promise<{ exitCode: number }>((resolve) => {
+          releaseBootExec = resolve;
+        });
+      }
+      return { exitCode: 0 };
+    });
+
+    const startPromise = handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-destroy-boot-race/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await bootStartedP;
+
+    const delDuringBoot = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-destroy-boot-race", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(delDuringBoot.status).toBe(409);
+    expect(((await delDuringBoot.json()) as { error: string }).error).toBe("sandbox_booting");
+    expect(h.registry.getSandbox("sb-destroy-boot-race")).not.toBeNull();
+
+    releaseBootExec({ exitCode: 0 });
+    const startRes = await startPromise;
+    expect(startRes.status).toBe(200);
+
+    // 3. Post-boot `patchSandboxRecord` failure (e.g. 404/503) destroys the running container
+    //    and rolls DO state back to `stopped` instead of orphaning a live container.
+    const rollbackEntry = seedRunningSandbox(h, "sb-post-boot-err", { state: "stopped" });
+    const origRegGet = h.env.REGISTRY.get.bind(h.env.REGISTRY);
+    h.env.REGISTRY.get = (id: unknown) => {
+      const stub = origRegGet(id);
+      return {
+        fetch: async (input: Request | string | URL, init?: RequestInit) => {
+          const req = input instanceof Request ? input : new Request(input, init);
+          if (
+            req.method === "PATCH" &&
+            new URL(req.url).pathname === "/internal/sandboxes/sb-post-boot-err"
+          ) {
+            return new Response(
+              JSON.stringify({ error: "sandbox_not_found", message: "deleted concurrently" }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          return stub.fetch(req);
+        },
+      };
+    };
+    const failedStart = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-post-boot-err/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    h.env.REGISTRY.get = origRegGet;
+    expect(failedStart.status).toBe(404);
+    expect(rollbackEntry.container.running).toBe(false);
+    expect(rollbackEntry.container.destroyCount).toBe(1);
+    expect((await rollbackEntry.doObj.getDoState())?.phase).toBe("stopped");
   });
 });
