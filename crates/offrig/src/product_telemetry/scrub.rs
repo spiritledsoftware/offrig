@@ -56,6 +56,9 @@ const TOKEN_PREFIXES: &[&str] = &[
     "github_pat_",
     "dtn_",
     "e2b_",
+    "vcp_",
+    "vca_",
+    "vck_",
     "eyJ",
 ];
 

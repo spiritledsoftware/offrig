@@ -40,6 +40,11 @@ pub const DEFAULT_E2B_API_KEY_ENV: &str = "E2B_API_KEY";
 /// Default InstaVM API key environment variable when `[rigs.<name>].api_key` is omitted.
 pub const DEFAULT_INSTAVM_API_KEY_ENV: &str = "INSTAVM_API_KEY";
 
+/// Default Vercel Sandbox bearer token environment variables when `[rigs.<name>].token` is omitted.
+pub const DEFAULT_VERCEL_TOKEN_ENV: &str = "OFFRIG_VERCEL_TOKEN";
+pub const FALLBACK_VERCEL_TOKEN_ENV: &str = "VERCEL_TOKEN";
+pub const FALLBACK_VERCEL_OIDC_TOKEN_ENV: &str = "VERCEL_OIDC_TOKEN";
+
 /// Default maximum secret payload size in bytes (`64 KiB`).
 pub const DEFAULT_MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_SECRET_BYTES`].
@@ -583,6 +588,42 @@ pub fn effective_instavm_api_key_source(configured: Option<&SecretSource>) -> Se
     configured.cloned().unwrap_or_else(|| SecretSource::Env {
         var: DEFAULT_INSTAVM_API_KEY_ENV.to_string(),
     })
+}
+
+/// Resolve the default [`SecretSource`] descriptor for a Vercel Sandbox **Rig**'s bearer `token`.
+pub fn effective_vercel_token_source(configured: Option<&SecretSource>) -> SecretSource {
+    configured.cloned().unwrap_or_else(|| SecretSource::Env {
+        var: DEFAULT_VERCEL_TOKEN_ENV.to_string(),
+    })
+}
+
+/// Resolve the active [`SecretSource`] for a Vercel Sandbox **Rig**'s bearer `token` honoring
+/// the fallback order `OFFRIG_VERCEL_TOKEN` → `VERCEL_TOKEN` → `VERCEL_OIDC_TOKEN` when
+/// `[rigs.<name>].token` is omitted.
+pub fn resolve_effective_vercel_token_source<F>(
+    configured: Option<&SecretSource>,
+    mut env_lookup: F,
+) -> SecretSource
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(src) = configured {
+        return src.clone();
+    }
+    for var in [
+        DEFAULT_VERCEL_TOKEN_ENV,
+        FALLBACK_VERCEL_TOKEN_ENV,
+        FALLBACK_VERCEL_OIDC_TOKEN_ENV,
+    ] {
+        if env_lookup(var).is_some_and(|v| !v.trim().is_empty()) {
+            return SecretSource::Env {
+                var: var.to_string(),
+            };
+        }
+    }
+    SecretSource::Env {
+        var: DEFAULT_VERCEL_TOKEN_ENV.to_string(),
+    }
 }
 
 fn expand_tilde(path: &str, home: Option<&Path>) -> Result<PathBuf, OffrigError> {

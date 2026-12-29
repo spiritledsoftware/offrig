@@ -21,7 +21,7 @@ use crate::config::{BaseImageSource, DockerMode, ResolvedConfig, ResolvedDepsCon
 use crate::error::OffrigError;
 use crate::git_cred::{
     DynamicSecretCollector, GitCredentialProvider, LocalGitCredentialProvider,
-    RecordingGitCredentialProvider,
+    RecordingGitCredentialProvider, wrap_git_credential_provider_with_tainter,
 };
 use crate::progress::{
     NullProgressSink, PhaseSideEvent, ProgressPhase, ProgressSink, ProgressTiming,
@@ -1014,8 +1014,11 @@ impl<'a> SnapshotStore<'a> {
                     };
                     let dyn_secrets = DynamicSecretCollector::new();
                     let session = if let Some(git_prov) = git_provider {
-                        let recording_prov =
-                            RecordingGitCredentialProvider::new(git_prov, Arc::clone(&dyn_secrets));
+                        let recording_prov = wrap_git_credential_provider_with_tainter(
+                            RecordingGitCredentialProvider::new(git_prov, Arc::clone(&dyn_secrets)),
+                            self.provider,
+                            &builder_id,
+                        );
                         let handler = SessionClientInboundHandler::new(
                             format!("builder:{}", builder_id.0),
                             recording_prov,
@@ -1042,6 +1045,11 @@ impl<'a> SnapshotStore<'a> {
                         .iter()
                         .map(|(k, v)| (k.clone(), v.expose().to_string()))
                         .collect();
+                    if !secrets_wire.is_empty()
+                        && let Some(tainter) = self.provider.secret_session_tainter()
+                    {
+                        tainter.taint_session(&builder_id).await?;
+                    }
                     let git_enabled = !cfg.git.credential_hosts.is_empty();
                     run_deps_command_on_session_with_dynamic_secrets(
                         &session,
@@ -1295,6 +1303,11 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
     };
 
     let scan_res = async {
+        if !extra_secrets.is_empty()
+            && let Some(tainter) = provider.secret_session_tainter()
+        {
+            tainter.taint_session(&sb.id).await?;
+        }
         let resp = session
             .secret_scan(SecretScanRequest {
                 force_full_scan: !initially_running,
@@ -1937,8 +1950,11 @@ pub async fn apply_incremental_deps_on_sandbox_with_progress(
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
             };
             let session = if let Some(git_prov) = git_provider {
-                let recording_prov =
-                    RecordingGitCredentialProvider::new(git_prov, Arc::clone(&dyn_secrets));
+                let recording_prov = wrap_git_credential_provider_with_tainter(
+                    RecordingGitCredentialProvider::new(git_prov, Arc::clone(&dyn_secrets)),
+                    provider,
+                    sandbox_id,
+                );
                 let handler = SessionClientInboundHandler::new(
                     format!("incremental:{}", sandbox_id.0),
                     recording_prov,
@@ -1974,6 +1990,11 @@ pub async fn apply_incremental_deps_on_sandbox_with_progress(
         .iter()
         .map(|(k, v)| (k.clone(), v.expose().to_string()))
         .collect();
+    if !secrets_wire.is_empty()
+        && let Some(tainter) = provider.secret_session_tainter()
+    {
+        tainter.taint_session(sandbox_id).await?;
+    }
     let git_enabled = !cfg.git.credential_hosts.is_empty();
     let sb_name_owned = sandbox_name.to_string();
     let deps_res = run_phase_with_heartbeat_and_events(

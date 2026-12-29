@@ -509,6 +509,39 @@ fn build_rig_table(rig: &RigConfig) -> Table {
                 table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
             }
         }
+        RigProviderConfig::Vercel {
+            project,
+            team,
+            token,
+            region,
+            base_image,
+            snapshot_expiration_days,
+            api_url,
+        } => {
+            table["provider"] = value("vercel");
+            table["project"] = value(project.as_str());
+            if let Some(t) = team {
+                table["team"] = value(t.as_str());
+            }
+            if let Some(tok) = token {
+                table["token"] = Item::Value(Value::InlineTable(secret_source_inline_table(tok)));
+            }
+            if let Some(r) = region {
+                table["region"] = value(r.as_str());
+            }
+            if let Some(img) = base_image {
+                table["base_image"] = value(img.as_str());
+            }
+            if let Some(days) = snapshot_expiration_days {
+                table["snapshot_expiration_days"] = value(i64::try_from(*days).unwrap_or(i64::MAX));
+            }
+            if let Some(url) = api_url {
+                table["api_url"] = value(url.as_str());
+            }
+            if let Some(idle) = rig.idle_minutes {
+                table["idle_minutes"] = value(i64::try_from(idle).unwrap_or(i64::MAX));
+            }
+        }
     }
     if let Some(hold_cap) = rig.hold_cap_minutes {
         table["hold_cap_minutes"] = value(i64::try_from(hold_cap).unwrap_or(i64::MAX));

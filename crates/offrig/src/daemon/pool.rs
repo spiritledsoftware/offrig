@@ -21,7 +21,7 @@ use crate::daemon::slot_state::{
     LeaseShutdownAction, LeaseState, SessionState,
 };
 use crate::error::OffrigError;
-use crate::git_cred::DaemonGitCredentialBridge;
+use crate::git_cred::{DaemonGitCredentialBridge, wrap_git_credential_provider_with_tainter};
 use crate::provider::{
     Provider, ProviderRuntimeEnv, SandboxId, build_provider_for_rig_with_test_overrides,
 };
@@ -62,7 +62,7 @@ fn generate_credential_salt() -> [u8; 32] {
 }
 
 fn compute_credential_tag(salt: &[u8; 32], runtime_env: &ProviderRuntimeEnv) -> Option<[u8; 32]> {
-    let slots: [Option<&crate::secrets::SecretValue>; 10] = [
+    let slots: [Option<&crate::secrets::SecretValue>; 11] = [
         runtime_env.daytona_api_key.as_ref(),
         runtime_env.boat_api_key.as_ref(),
         runtime_env.cloudflare_token.as_ref(),
@@ -73,6 +73,7 @@ fn compute_credential_tag(salt: &[u8; 32], runtime_env: &ProviderRuntimeEnv) -> 
         runtime_env.e2b_api_key.as_ref(),
         runtime_env.sprites_token.as_ref(),
         runtime_env.instavm_api_key.as_ref(),
+        runtime_env.vercel_token.as_ref(),
     ];
     if slots.iter().all(Option::is_none) {
         return None;
@@ -573,12 +574,17 @@ impl PooledSlot {
         self.tunnels.active_tunnels_for_sandbox(&self.sandbox_key())
     }
 
-    fn inbound_handler(&self) -> Arc<dyn ClientInboundHandler> {
-        SessionClientInboundHandler::new(
-            self.sandbox_key(),
+    fn inbound_handler(
+        &self,
+        provider: &dyn Provider,
+        sandbox_id: &SandboxId,
+    ) -> Arc<dyn ClientInboundHandler> {
+        let git_prov = wrap_git_credential_provider_with_tainter(
             Arc::clone(&self.git_bridge) as Arc<dyn crate::git_cred::GitCredentialProvider>,
-            Arc::clone(&self.tunnels),
-        )
+            provider,
+            sandbox_id,
+        );
+        SessionClientInboundHandler::new(self.sandbox_key(), git_prov, Arc::clone(&self.tunnels))
     }
 
     /// Acquire the per-Sandbox `sync_gate` guard (held only across push and Write-back).
@@ -643,9 +649,12 @@ impl PooledSlot {
             self.needs_start_on_connect.store(false, Ordering::Release);
         }
 
-        let session =
-            connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
-                .await?;
+        let session = connect_worker_session_with_handler(
+            provider,
+            sandbox_id,
+            self.inbound_handler(provider, sandbox_id),
+        )
+        .await?;
         let install_res = {
             let mut guard = self.inner.lock().await;
             let res = guard.session.install_connected(Arc::clone(&session));
@@ -705,9 +714,12 @@ impl PooledSlot {
         self.tunnels.drop_sandbox_tunnels(&self.sandbox_key()).await;
 
         let _ = provider.start_sandbox(sandbox_id).await;
-        let session =
-            connect_worker_session_with_handler(provider, sandbox_id, self.inbound_handler())
-                .await?;
+        let session = connect_worker_session_with_handler(
+            provider,
+            sandbox_id,
+            self.inbound_handler(provider, sandbox_id),
+        )
+        .await?;
         let install_res = {
             let mut guard = self.inner.lock().await;
             let res = guard.session.install_connected(Arc::clone(&session));
