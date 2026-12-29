@@ -1,6 +1,8 @@
 ---
-status: accepted
+status: amended
 ---
+
+> **Amended by [ADR-0025](0025-fly-sprites-2-fork-shared-snapshots-and-keep-awake.md):** Fly Sprites 2 (`backend: "sprites_2"`, `Sprites-Api-Version: 2026-12-01`) upgrades `SpritesProvider` to full shared snapshots (`supports_shared_snapshots: true`) via `/fork` Template Sprites, `config.{max_cpus,max_ram_gb}` sizing, and direct HTTPS `/keep-awake` leases while keeping legacy `sprites_1` coexistence.
 
 # Fly Sprites Provider, per-Sandbox Snapshots, and WebSocket Worker stream
 

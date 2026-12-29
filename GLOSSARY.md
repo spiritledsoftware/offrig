@@ -13,7 +13,7 @@ The driver kind behind a **Rig** (`local`, `ssh`, `daytona`, `boat`, `cloudflare
 _Avoid_: driver, adapter, platform
 
 **Sandbox**:
-One persistent, isolated copy-on-write container or machine bound to a single local **Worktree** on a **Rig**, forked from a **Deps Snapshot** or **Base Snapshot** (or bootstrapped per-**Sandbox** on **Providers** without shared cross-**Sandbox** snapshots such as `sprites`).
+One persistent, isolated copy-on-write container or machine bound to a single local **Worktree** on a **Rig**, forked from a **Deps Snapshot** or **Base Snapshot**.
 _Avoid_: workspace, container, instance, box
 
 **Worker**:
@@ -43,7 +43,7 @@ A content-addressed Layer-1 **Snapshot** forked from a **Base Snapshot**, holdin
 _Avoid_: workspace snapshot, layer 1, cache snapshot
 
 **Saved Snapshot**:
-A user-named **Snapshot** captured explicitly from an existing **Sandbox** (for example after an interactive `offrig shell` session) via `offrig snap save` (scoped per-**Sandbox** and restored in place on `sprites`).
+A user-named **Snapshot** captured explicitly from an existing **Sandbox** (for example after an interactive `offrig shell` session) via `offrig snap save`.
 _Avoid_: manual snapshot, imperative snapshot, checkpoint
 
 **Hold cap**:

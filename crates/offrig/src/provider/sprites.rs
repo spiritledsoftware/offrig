@@ -1,11 +1,11 @@
-//! Hosted-sandbox `SpritesProvider` implementing [`Provider`] against Fly Sprites
-//! (`https://api.sprites.dev`, Firecracker Ubuntu 26.04 LTS `linux/amd64` microVMs,
-//! `ADR-0020`, `docs/research/fly-sprites.md`).
+//! Hosted-sandbox `SpritesProvider` implementing [`Provider`] against Fly Sprites 2
+//! (`https://api.sprites.dev`, `Sprites-Api-Version: 2026-12-01`, Firecracker Ubuntu 26.04 LTS
+//! `linux/amd64` microVMs, `ADR-0020`, `ADR-0025`).
 //!
-//! Connects exclusively over HTTPS REST (`/v1/sprites/*`), native binary upload
-//! (`PUT /v1/sprites/{name}/fs/write`), and direct non-TTY WebSocket exec
-//! (`WSS /v1/sprites/{name}/exec` via `tokio-tungstenite` + `rustls`), wrapping
-//! Fly's 1-byte stream multiplexer (`0x00`–`0x04`) in a `DuplexStream`-backed
+//! Connects exclusively over HTTPS REST (`/v1/sprites/*`, `/fork`, `/keep-awake`),
+//! native binary upload (`PUT /v1/sprites/{name}/fs/write`), and direct non-TTY
+//! WebSocket exec (`WSS /v1/sprites/{name}/exec` via `tokio-tungstenite` + `rustls`),
+//! wrapping Fly's 1-byte stream multiplexer (`0x00`–`0x04`) in a `DuplexStream`-backed
 //! [`BoxedStream`] so `offrigd` `yamux` + MessagePack (`ADR-0002`), delta sync,
 //! **Write-back**, `-p`/`-R` tunnels, ephemeral git auth, and `SecretScan` work
 //! without changes to `offrigd` or `offrig-protocol` (`ADR-0001`).
@@ -45,6 +45,7 @@ use crate::provider::{
 };
 use crate::secrets::{SecretValue, redact_secrets};
 
+pub const SPRITES_API_VERSION: &str = "2026-12-01";
 pub const SPRITES_MAX_CPU: u32 = 8;
 pub const SPRITES_DEFAULT_MEMORY_MIB: u64 = 8_192;
 pub const SPRITES_MAX_MEMORY_MIB: u64 = 16_384;
@@ -58,10 +59,18 @@ pub const ENV_SPRITES_WS_TIMEOUT_SECS: &str = "OFFRIG_SPRITES_WS_TIMEOUT_SECS";
 pub const ENV_SPRITES_DIND_TIMEOUT_SECS: &str = "OFFRIG_SPRITES_DIND_TIMEOUT_SECS";
 pub const ENV_SPRITES_MAX_PAGES: &str = "OFFRIG_SPRITES_MAX_PAGES";
 
-/// Presence-only Sprite label attached on first **Saved Snapshot** capture so
-/// `list_snapshots` avoids waking sleeping Sprites that have no Saved Snapshots
-/// (`ADR-0020`), and `delete_sandbox_warning` warns before removing owned snapshots.
+/// Presence-only Sprite label attached on legacy `sprites_1` **Saved Snapshot**
+/// captures (`ADR-0020`), retained for read-only backward compatibility and
+/// `delete_sandbox_warning` on un-migrated `sprites_1` Sandboxes (`ADR-0025`).
 pub const LBL_SPRITES_HAS_SAVED: &str = "offrig:has_saved";
+
+const HEADER_SPRITES_API_VERSION: &str = "Sprites-Api-Version";
+const SPRITES_BACKEND_V1: &str = "sprites_1";
+const SPRITES_BACKEND_V2: &str = "sprites_2";
+const SPRITES_KEEP_AWAKE_DURATION_MS: u64 = 300_000;
+
+const SNAP_SPRITE_PREFIX: &str = "offrig-snap-";
+const SNAP_BASE_PREFIX: &str = "offrig-snap-base-";
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
@@ -92,20 +101,21 @@ const SPRITE_WORKER_PATH: &str = "/usr/local/bin/offrigd";
 const SPRITE_WORKER_STAGING_PREFIX: &str = "/usr/local/bin/.offrigd.new.";
 const SPRITE_UPLOAD_TMP_PREFIX: &str = "/tmp/offrigd.upload.";
 const SPRITE_ENV_SH_PATH: &str = "/usr/local/lib/offrig/env.sh";
-const SPRITE_ENV_SH_MARKER: &str = "# offrig-sprite-env-v2";
+const SPRITE_ENV_SH_MARKER: &str = "# offrig-sprite-env-v3";
 const SPRITE_UID_GID: &str = "1001:1001";
 const SPRITE_TASK_NAME: &str = "offrig-active";
 
 /// Persisted Sprite runtime environment sourced by login shells (`/etc/profile.d/offrig.sh`)
 /// and non-interactive worker streams (`try_open_warm_stream`).
 ///
-/// Fly Sprites preinstalls Rust under `/.sprite/languages/rust/{cargo/bin,rustup}` and exposes
-/// wrappers in `/.sprite/bin/{cargo,rustc,rustdoc,rustfmt,rustup}` that execute
-/// `"$CARGO_HOME/bin/$(basename "$0")"`. Setting `CARGO_HOME=/var/cache/offrig/cargo` without
-/// putting `/.sprite/languages/rust/cargo/bin` ahead of `/.sprite/bin` (and defaulting
-/// `RUSTUP_HOME` to `/.sprite/languages/rust/rustup`) breaks those wrappers with exit 127.
+/// On `sprites_2`, `rustc`/`cargo`/`mise` live in `/usr/local/bin` and
+/// `/usr/local/share/mise/shims` (no `/.sprite/languages`). On legacy `sprites_1`,
+/// Rust lives under `/.sprite/languages/rust/{cargo/bin,rustup}` behind wrappers in
+/// `/.sprite/bin` that read `$CARGO_HOME`; placing `/.sprite/languages/rust/cargo/bin`
+/// ahead of `/.sprite/bin` (and defaulting `RUSTUP_HOME`) only when those directories
+/// exist keeps both `sprites_2` and legacy `sprites_1` working cleanly.
 const SPRITE_ENV_SH: &str = "\
-# offrig-sprite-env-v2
+# offrig-sprite-env-v3
 export OFFRIG_IN_SANDBOX=1
 export CARGO_HOME=/var/cache/offrig/cargo
 export NPM_CONFIG_CACHE=/var/cache/offrig/npm
@@ -124,6 +134,12 @@ if [ -d /.sprite/languages/rust/cargo/bin ]; then
     *\":/.sprite/bin:\"*) PATH=\"/.sprite/languages/rust/cargo/bin${PATH:+:$PATH}\" ;;
     *\":/.sprite/languages/rust/cargo/bin:\"*) ;;
     *) PATH=\"/.sprite/languages/rust/cargo/bin${PATH:+:$PATH}\" ;;
+  esac
+fi
+if [ -d /usr/local/share/mise/shims ]; then
+  case \":${PATH:-}:\" in
+    *\":/usr/local/share/mise/shims:\"*) ;;
+    *) PATH=\"${PATH:+$PATH:}/usr/local/share/mise/shims\" ;;
   esac
 fi
 case \":${PATH:-}:\" in
@@ -148,11 +164,20 @@ fn sprite_base_bootstrap_preamble() -> String {
 
 const LBL_MANAGED: &str = "offrig:managed";
 const LBL_KIND: &str = "offrig:kind";
+const LBL_KIND_SNAPSHOT: &str = "snapshot";
+const LBL_SNAP_KIND: &str = "offrig:snap_kind";
+const LBL_SNAP_NAME: &str = "offrig:snap_name";
+const LBL_SNAP_CP: &str = "offrig:snap_cp";
+const LBL_SNAP_READY: &str = "offrig:snap_ready";
 const LBL_WT: &str = "offrig:wt";
 const LBL_ENV: &str = "offrig:env";
+const LBL_LOCK: &str = "offrig:lock";
 const LBL_REPO: &str = "offrig:repo";
+const LBL_SRC: &str = "offrig:src";
+const LBL_ARCH: &str = "offrig:arch";
 const LBL_DOCKER: &str = "offrig:docker";
 const LBL_MEM: &str = "offrig:mem";
+const LBL_CPU: &str = "offrig:cpu";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -296,7 +321,7 @@ impl SpriteCheckpointRef {
 }
 
 #[derive(Debug, Clone)]
-struct DerivedRecipe {
+struct BaseBuildPlan {
     docker_mode: DockerMode,
     packages: Vec<String>,
     mise_files: Vec<(String, Vec<u8>)>,
@@ -390,6 +415,18 @@ struct SpriteOrgSummary {
     warm_limit: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct SpriteConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_ram_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_disk_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ephemeral_disk: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct SpriteResponse {
     #[serde(default)]
@@ -400,6 +437,10 @@ struct SpriteResponse {
     status: String,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    config: Option<SpriteConfig>,
     #[serde(default)]
     labels: Option<Vec<String>>,
     #[serde(default)]
@@ -412,6 +453,8 @@ struct CreateSpriteRequest {
     url_settings: SpriteUrlSettings,
     wait_for_capacity: bool,
     labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<SpriteConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -420,8 +463,25 @@ struct SpriteUrlSettings {
 }
 
 #[derive(Debug, Serialize)]
-struct UpdateSpriteLabelsRequest {
+struct UpdateSpriteRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<SpriteConfig>,
+}
+
+#[derive(Debug, Serialize)]
+struct ForkSpriteRequest {
+    id: String,
+    new_sprite_name: String,
     labels: Vec<String>,
+    url_settings: SpriteUrlSettings,
+    ephemeral_disk: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct KeepAwakeRequest {
+    duration_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -437,7 +497,8 @@ struct MemoryPolicyRequest {
 
 #[derive(Debug, Serialize)]
 struct CreateCheckpointRequest {
-    comment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -497,7 +558,6 @@ pub struct SpritesProvider {
     config: SpritesProviderConfig,
     http: Client,
     limits: SpritesRuntimeLimits,
-    derived_recipes: Mutex<HashMap<String, DerivedRecipe>>,
     docker_mode_cache: Mutex<HashMap<String, DockerMode>>,
 }
 
@@ -517,7 +577,6 @@ impl SpritesProvider {
             config,
             http,
             limits,
-            derived_recipes: Mutex::new(HashMap::new()),
             docker_mode_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -536,7 +595,7 @@ impl SpritesProvider {
             supports_host_docker: false,
             supports_resize: true,
             supports_live_snapshot: true,
-            supports_shared_snapshots: false,
+            supports_shared_snapshots: true,
             max_cpu: Some(SPRITES_MAX_CPU),
             max_memory_mib: Some(SPRITES_MAX_MEMORY_MIB),
             max_disk_mib: Some(SPRITES_MAX_DISK_MIB),
@@ -620,6 +679,34 @@ impl SpritesProvider {
         budget: TimeoutBudget,
         op: &str,
     ) -> Result<(StatusCode, Option<String>, Option<String>, String), ProviderError> {
+        self.send_json_request_with_version(method, path, query, body, budget, op, true)
+            .await
+    }
+
+    async fn send_legacy_v1_json_request<B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+        budget: TimeoutBudget,
+        op: &str,
+    ) -> Result<(StatusCode, Option<String>, Option<String>, String), ProviderError> {
+        self.send_json_request_with_version(method, path, query, body, budget, op, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_json_request_with_version<B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+        budget: TimeoutBudget,
+        op: &str,
+        include_api_version: bool,
+    ) -> Result<(StatusCode, Option<String>, Option<String>, String), ProviderError> {
         let mut url = self.api_url(path);
         if !query.is_empty() {
             url.push('?');
@@ -637,6 +724,9 @@ impl SpritesProvider {
             .request(method, &url)
             .header("Authorization", self.auth_header_value())
             .timeout(budget.duration);
+        if include_api_version {
+            req = req.header(HEADER_SPRITES_API_VERSION, SPRITES_API_VERSION);
+        }
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -717,12 +807,15 @@ impl SpritesProvider {
         })
     }
 
-    async fn list_all_managed_sprites(&self) -> Result<Vec<SpriteResponse>, ProviderError> {
+    async fn list_sprites_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<SpriteResponse>, ProviderError> {
         let mut all = Vec::new();
         let mut continuation: Option<String> = None;
         for page in 0..self.limits.max_pages {
             let mut query = vec![
-                ("prefix", "offrig-".to_string()),
+                ("prefix", prefix.to_string()),
                 ("max_results", "500".to_string()),
             ];
             if let Some(ref tok) = continuation {
@@ -759,7 +852,7 @@ impl SpritesProvider {
             };
             if page + 1 >= self.limits.max_pages {
                 return Err(ProviderError::Other(format!(
-                    "Fly Sprites pagination limit ({} pages) exceeded while listing Sandboxes; \
+                    "Fly Sprites pagination limit ({} pages) exceeded while listing Sprites; \
                      raise it via {ENV_SPRITES_MAX_PAGES}",
                     self.limits.max_pages
                 )));
@@ -769,33 +862,18 @@ impl SpritesProvider {
         Ok(all)
     }
 
-    /// Read-modify-write Sprite labels (`PUT /v1/sprites/{name}` replaces the entire
-    /// `labels` array rather than appending; live-verified in Phase 1 Exp 1).
-    async fn upsert_sprite_label(
+    async fn list_all_managed_sprites(&self) -> Result<Vec<SpriteResponse>, ProviderError> {
+        self.list_sprites_with_prefix("offrig-").await
+    }
+
+    async fn update_sprite(
         &self,
         sprite_name: &str,
-        key: &str,
-        val: &str,
+        labels: Option<Vec<String>>,
+        config: Option<SpriteConfig>,
     ) -> Result<SpriteResponse, ProviderError> {
-        let entry = format!("{key}={val}");
-        if entry.len() > MAX_SPRITE_LABEL_BYTES {
-            return Err(ProviderError::Other(format!(
-                "Fly Sprites label `{key}` exceeds {MAX_SPRITE_LABEL_BYTES}-byte platform limit"
-            )));
-        }
-        let current = self.get_sprite(sprite_name).await?;
-        let mut labels = current.labels.unwrap_or_default();
-        let prefix = format!("{key}=");
-        let mut updated = false;
-        for item in &mut labels {
-            if item.starts_with(&prefix) {
-                *item = entry.clone();
-                updated = true;
-                break;
-            }
-        }
-        if !updated {
-            labels.push(entry);
+        if let Some(ref lbls) = labels {
+            validate_sprite_labels(lbls)?;
         }
         let path = format!("/v1/sprites/{}", percent_encode(sprite_name));
         let (status, req_id, retry_after, text) = self
@@ -803,7 +881,7 @@ impl SpritesProvider {
                 Method::PUT,
                 &path,
                 &[],
-                Some(&UpdateSpriteLabelsRequest { labels }),
+                Some(&UpdateSpriteRequest { labels, config }),
                 self.limits.http_budget(),
                 "PUT /v1/sprites/{name}",
             )
@@ -825,6 +903,26 @@ impl SpritesProvider {
                 "invalid Fly Sprites update response JSON for `{sprite_name}`: {err}"
             ))
         })
+    }
+
+    /// Read-modify-write Sprite labels (`PUT /v1/sprites/{name}` replaces the entire
+    /// `labels` array rather than appending; live-verified in Phase 1 Exp 1).
+    async fn upsert_sprite_label(
+        &self,
+        sprite_name: &str,
+        key: &str,
+        val: &str,
+    ) -> Result<SpriteResponse, ProviderError> {
+        let entry = format!("{key}={val}");
+        if entry.len() > MAX_SPRITE_LABEL_BYTES {
+            return Err(ProviderError::Other(format!(
+                "Fly Sprites label `{key}` exceeds {MAX_SPRITE_LABEL_BYTES}-byte platform limit"
+            )));
+        }
+        let current = self.get_sprite(sprite_name).await?;
+        let mut labels = current.labels.unwrap_or_default();
+        upsert_label_entry(&mut labels, key, val);
+        self.update_sprite(sprite_name, Some(labels), None).await
     }
 
     fn parse_ndjson_event(
@@ -863,6 +961,7 @@ impl SpritesProvider {
             .http
             .post(&url)
             .header("Authorization", self.auth_header_value())
+            .header(HEADER_SPRITES_API_VERSION, SPRITES_API_VERSION)
             .timeout(budget.duration);
         if let Some(b) = body {
             req = req.json(b);
@@ -962,6 +1061,7 @@ impl SpritesProvider {
             .http
             .put(&url)
             .header("Authorization", self.auth_header_value())
+            .header(HEADER_SPRITES_API_VERSION, SPRITES_API_VERSION)
             .header("Content-Type", "application/octet-stream")
             .body(bytes.to_vec())
             .timeout(budget.duration)
@@ -1040,6 +1140,10 @@ impl SpritesProvider {
             ProviderError::Transport(format!("invalid Fly Sprites Authorization header: {err}"))
         })?;
         req.headers_mut().insert("Authorization", auth_val);
+        req.headers_mut().insert(
+            HEADER_SPRITES_API_VERSION,
+            HeaderValue::from_static(SPRITES_API_VERSION),
+        );
 
         let ws_budget = self.limits.ws_budget();
         let (ws, _) =
@@ -1203,7 +1307,137 @@ impl SpritesProvider {
         Ok(())
     }
 
-    async fn set_memory_policy(
+    async fn create_checkpoint(
+        &self,
+        sprite_name: &str,
+        comment: Option<String>,
+    ) -> Result<String, ProviderError> {
+        let path = format!("/v1/sprites/{}/checkpoint", percent_encode(sprite_name));
+        let events = self
+            .stream_ndjson_action(
+                &path,
+                Some(&CreateCheckpointRequest { comment }),
+                self.limits.snapshot_budget(),
+                ProviderError::SandboxNotFound(sprite_name.to_string()),
+                "POST /checkpoint",
+            )
+            .await?;
+
+        let mut cp_id = extract_checkpoint_id_from_events(&events);
+        if cp_id.is_none() {
+            let cps = self.list_sprite_checkpoints(sprite_name).await?;
+            cp_id = cps
+                .into_iter()
+                .filter(|c| c.id != "Current" && !c.is_auto.unwrap_or(false))
+                .max_by(|a, b| {
+                    a.create_time
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.create_time.as_deref().unwrap_or(""))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|c| c.id);
+        }
+        cp_id.ok_or_else(|| {
+            ProviderError::Transport(format!(
+                "Fly Sprites checkpoint on `{sprite_name}` completed without reporting an ID"
+            ))
+        })
+    }
+
+    async fn fork_sprite(
+        &self,
+        source_sprite: &str,
+        req: &ForkSpriteRequest,
+        missing_is_snapshot: bool,
+    ) -> Result<SpriteResponse, ProviderError> {
+        validate_sprite_labels(&req.labels)?;
+        let path = format!("/v1/sprites/{}/fork", percent_encode(source_sprite));
+        let budget = self.limits.snapshot_budget();
+        let (status, req_id, retry_after, text) = self
+            .send_json_request(
+                Method::POST,
+                &path,
+                &[],
+                Some(req),
+                budget,
+                "POST /v1/sprites/{name}/fork",
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            if let Ok(src) = self.get_sprite(source_sprite).await
+                && is_sprites_1(&src)
+            {
+                return Err(sprites_2_opt_in_error(Some(&src.name)));
+            }
+            if missing_is_snapshot {
+                return Err(ProviderError::SnapshotNotFound(format!(
+                    "{source_sprite}/{}",
+                    req.id
+                )));
+            }
+            return Err(ProviderError::SandboxNotFound(source_sprite.to_string()));
+        }
+        if !status.is_success() {
+            return Err(self.format_http_error(
+                "POST /v1/sprites/{name}/fork",
+                status,
+                req_id.as_deref(),
+                retry_after.as_deref(),
+                &text,
+            ));
+        }
+
+        let mut forked: Option<SpriteResponse> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+                ProviderError::Transport(format!(
+                    "malformed Fly Sprites POST /fork response JSON: {err}"
+                ))
+            })?;
+            if val.get("type").and_then(|v| v.as_str()) == Some("error") {
+                let msg = val
+                    .get("error")
+                    .or_else(|| val.get("message"))
+                    .or_else(|| val.get("data"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown fork error");
+                return Err(ProviderError::Other(
+                    self.redact(&format!("Fly Sprites POST /fork reported error: {msg}")),
+                ));
+            }
+            if let Some(sp_val) = val.get("sprite") {
+                let sp: SpriteResponse = serde_json::from_value(sp_val.clone()).map_err(|err| {
+                    ProviderError::Transport(format!(
+                        "invalid sprite object in Fly Sprites POST /fork response: {err}"
+                    ))
+                })?;
+                forked = Some(sp);
+            } else if val.get("name").is_some()
+                && let Ok(sp) = serde_json::from_value::<SpriteResponse>(val)
+            {
+                forked = Some(sp);
+            }
+        }
+
+        forked.ok_or_else(|| {
+            ProviderError::Transport(format!(
+                "Fly Sprites POST /fork from `{source_sprite}/{}` returned no forked sprite payload",
+                req.id
+            ))
+        })
+    }
+
+    async fn best_effort_delete_checkpoint(&self, sprite_name: &str, cp_id: &str) {
+        let cp_ref = SpriteCheckpointRef::new(sprite_name, cp_id);
+        let _ = self.delete_sprite_checkpoint(&cp_ref).await;
+    }
+
+    async fn set_memory_policy_v1(
         &self,
         sprite_name: &str,
         memory_mib: u64,
@@ -1219,7 +1453,7 @@ impl SpritesProvider {
             },
         };
         let (status, req_id, retry_after, text) = self
-            .send_json_request(
+            .send_legacy_v1_json_request(
                 Method::POST,
                 &path,
                 &[],
@@ -1313,10 +1547,7 @@ impl SpritesProvider {
             .await;
     }
 
-    fn validate_base_spec(
-        &self,
-        spec: &BaseSnapshotSpec,
-    ) -> Result<Option<DerivedRecipe>, ProviderError> {
+    fn validate_base_spec(&self, spec: &BaseSnapshotSpec) -> Result<BaseBuildPlan, ProviderError> {
         if spec.arch != TargetArch::X86_64 {
             return Err(ProviderError::Unsupported {
                 provider: "sprites",
@@ -1328,7 +1559,12 @@ impl SpritesProvider {
         validate_resource_spec("SpritesProvider", &caps, &spec.resources, false)?;
 
         match &spec.build {
-            BaseSnapshotBuild::CuratedDefault { .. } => Ok(None),
+            BaseSnapshotBuild::CuratedDefault { .. } => Ok(BaseBuildPlan {
+                docker_mode: DockerMode::Off,
+                packages: Vec::new(),
+                mise_files: Vec::new(),
+                setup: None,
+            }),
             BaseSnapshotBuild::CuratedDerived {
                 docker_mode,
                 packages,
@@ -1342,12 +1578,12 @@ impl SpritesProvider {
                         operation: "`run.docker = \"host\"` (hosted Fly Sprites microVMs have no host Docker socket; use `docker = \"dind\"`)".into(),
                     });
                 }
-                Ok(Some(DerivedRecipe {
+                Ok(BaseBuildPlan {
                     docker_mode: *docker_mode,
                     packages: packages.clone(),
                     mise_files: mise_files.clone(),
                     setup: setup.clone(),
-                }))
+                })
             }
             BaseSnapshotBuild::CustomImage { .. } => Err(ProviderError::Unsupported {
                 provider: "sprites",
@@ -1357,18 +1593,6 @@ impl SpritesProvider {
                 provider: "sprites",
                 operation: "custom `[env].dockerfile` (Fly Sprites does not expose a Dockerfile build API; use `[env].packages` and `[env].setup` instead)".into(),
             }),
-        }
-    }
-
-    fn make_virtual_base_ref(spec: &BaseSnapshotSpec, is_derived: bool) -> SnapshotRef {
-        let env12 = short_prefix(&spec.env_hash, 12);
-        let suffix = if is_derived { "derived" } else { "default" };
-        let tag = format!("sprites:base:amd64:{env12}:{suffix}");
-        SnapshotRef {
-            id: SnapshotId(tag.clone()),
-            tag,
-            env_hash: spec.env_hash.clone(),
-            arch: TargetArch::X86_64,
         }
     }
 
@@ -1687,37 +1911,27 @@ impl SpritesProvider {
         Ok(())
     }
 
-    async fn provision_new_sprite(
+    async fn provision_base_template(
         &self,
         sprite_name: &str,
-        req: &CreateSandboxReq,
-        recipe: Option<&DerivedRecipe>,
+        plan: &BaseBuildPlan,
     ) -> Result<(), ProviderError> {
-        if let Some(mem) = req.resources.memory_mib
-            && mem != SPRITES_DEFAULT_MEMORY_MIB
-        {
-            self.set_memory_policy(sprite_name, mem).await?;
-        }
-
         // Stage any mise config files under `/tmp/offrig-mise-stage` rather than `/workspace`
         // so we never write into `/workspace` before it exists / is owned by `1001:1001`.
         let mut staged_mise_paths = Vec::new();
-        if let Some(r) = recipe {
-            for (rel_path, content) in &r.mise_files {
-                let remote = format!(
-                    "/tmp/offrig-mise-stage/{}",
-                    rel_path.trim_start_matches('/')
-                );
-                self.upload_bytes_fs_write(sprite_name, &remote, "0644", content)
-                    .await?;
-                staged_mise_paths.push(remote);
-            }
+        for (rel_path, content) in &plan.mise_files {
+            let remote = format!(
+                "/tmp/offrig-mise-stage/{}",
+                rel_path.trim_start_matches('/')
+            );
+            self.upload_bytes_fs_write(sprite_name, &remote, "0644", content)
+                .await?;
+            staged_mise_paths.push(remote);
         }
 
         let mut script = sprite_base_bootstrap_preamble();
 
-        let effective_docker = recipe.map(|r| r.docker_mode).unwrap_or(req.docker_mode);
-        if effective_docker == DockerMode::Dind {
+        if plan.docker_mode == DockerMode::Dind {
             script.push_str(&format!(
                 "export DEBIAN_FRONTEND=noninteractive\n\
                  sudo apt-get update -qq\n\
@@ -1733,43 +1947,41 @@ impl SpritesProvider {
             ));
         }
 
-        if let Some(r) = recipe {
-            if !r.packages.is_empty() {
-                let quoted_pkgs = r
-                    .packages
-                    .iter()
-                    .map(|p| shell_quote(p))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                script.push_str(&format!(
-                    "export DEBIAN_FRONTEND=noninteractive\n\
-                     sudo apt-get update -qq\n\
-                     sudo apt-get install -y -qq {quoted_pkgs}\n"
-                ));
+        if !plan.packages.is_empty() {
+            let quoted_pkgs = plan
+                .packages
+                .iter()
+                .map(|p| shell_quote(p))
+                .collect::<Vec<_>>()
+                .join(" ");
+            script.push_str(&format!(
+                "export DEBIAN_FRONTEND=noninteractive\n\
+                 sudo apt-get update -qq\n\
+                 sudo apt-get install -y -qq {quoted_pkgs}\n"
+            ));
+        }
+        if !staged_mise_paths.is_empty() {
+            script.push_str(&format!(
+                "if ! command -v mise >/dev/null 2>&1; then \
+                   curl -fsSL https://mise.run | sh; \
+                 fi\n\
+                 . {SPRITE_ENV_SH_PATH}\n"
+            ));
+            // Trust each staged config file explicitly (including hidden directories like
+            // `.config/mise.toml` that `mise trust --all` skips), install + reshim, then
+            // remove the staging tree so `/workspace` starts clean and `1001:1001`-owned.
+            for staged in &staged_mise_paths {
+                script.push_str(&format!("mise trust {}\n", shell_quote(staged)));
             }
-            if !staged_mise_paths.is_empty() {
-                script.push_str(&format!(
-                    "if ! command -v mise >/dev/null 2>&1; then \
-                       curl -fsSL https://mise.run | sh; \
-                     fi\n\
-                     . {SPRITE_ENV_SH_PATH}\n"
-                ));
-                // Trust each staged config file explicitly (including hidden directories like
-                // `.config/mise.toml` that `mise trust --all` skips), install + reshim, then
-                // remove the staging tree so `/workspace` starts clean and `1001:1001`-owned.
-                for staged in &staged_mise_paths {
-                    script.push_str(&format!("mise trust {}\n", shell_quote(staged)));
-                }
-                script.push_str(
-                    "(cd /tmp/offrig-mise-stage && mise install --yes && mise reshim)\n\
-                     rm -rf /tmp/offrig-mise-stage\n",
-                );
-            }
-            if let Some(ref setup) = r.setup {
-                script.push_str(&format!(". {SPRITE_ENV_SH_PATH}\ncd /workspace\n"));
-                script.push_str(setup);
-                script.push('\n');
-            }
+            script.push_str(
+                "(cd /tmp/offrig-mise-stage && mise install --yes && mise reshim)\n\
+                 rm -rf /tmp/offrig-mise-stage\n",
+            );
+        }
+        if let Some(ref setup) = plan.setup {
+            script.push_str(&format!(". {SPRITE_ENV_SH_PATH}\ncd /workspace\n"));
+            script.push_str(setup);
+            script.push('\n');
         }
 
         let (code, _out, err) = self
@@ -1782,7 +1994,7 @@ impl SpritesProvider {
             .await?;
         if code != 0 {
             return Err(ProviderError::ImageBuild(format!(
-                "Fly Sprites Sandbox `{sprite_name}` provisioning failed (exit={code}): {}",
+                "Fly Sprites Base Snapshot `{sprite_name}` provisioning failed (exit={code}): {}",
                 self.redact(String::from_utf8_lossy(&err).trim())
             )));
         }
@@ -1817,18 +2029,19 @@ impl SpritesProvider {
 #[async_trait]
 impl Provider for SpritesProvider {
     fn supports_shared_snapshots(&self) -> bool {
-        false
+        true
     }
 
     fn delete_sandbox_warning(&self, sandbox: &SandboxInfo) -> Option<String> {
-        if sandbox
-            .labels
-            .get(LBL_SPRITES_HAS_SAVED)
-            .map(String::as_str)
-            == Some("1")
+        if sandbox.labels.get("sprites.backend").map(String::as_str) == Some(SPRITES_BACKEND_V1)
+            && sandbox
+                .labels
+                .get(LBL_SPRITES_HAS_SAVED)
+                .map(String::as_str)
+                == Some("1")
         {
             Some(format!(
-                "removing Sandbox `{}` will also delete its owned Saved Snapshot(s)",
+                "removing legacy sprites_1 Sandbox `{}` will also delete its owned Saved Snapshot(s)",
                 sandbox.name
             ))
         } else {
@@ -1862,7 +2075,7 @@ impl Provider for SpritesProvider {
 
     fn normalize_resource_spec(&self, spec: &ResourceSpec) -> ResourceSpec {
         ResourceSpec {
-            cpu: Some(SPRITES_MAX_CPU),
+            cpu: Some(spec.cpu.unwrap_or(SPRITES_MAX_CPU)),
             memory_mib: Some(spec.memory_mib.unwrap_or(SPRITES_DEFAULT_MEMORY_MIB)),
             disk_mib: Some(SPRITES_MAX_DISK_MIB),
         }
@@ -1874,7 +2087,7 @@ impl Provider for SpritesProvider {
 
     async fn probe(&self) -> Result<RigCapabilities, ProviderError> {
         let _resp = self.probe_list_page().await?;
-        Ok(self.base_capabilities(Some("v1".to_string())))
+        Ok(self.base_capabilities(Some("v2".to_string())))
     }
 
     async fn diagnose_runtime(&self) -> Result<ProviderDiagnostics, ProviderError> {
@@ -1919,14 +2132,42 @@ impl Provider for SpritesProvider {
             (Some(rl), None) => format!("running_limit={rl}"),
             _ => "limits: unlimited".to_string(),
         };
-        let detail = format!(
-            "Fly Sprites org `{org_name}` (running={running}, warm={warm}, cold={cold}; {limits_desc}); \
-             Saved Snapshots are scoped per-Sandbox (ADR-0020)"
-        );
+
+        // Surface any legacy `backend: "sprites_1"` managed Sandboxes so users know to migrate.
+        let legacy_sandboxes: Vec<String> = self
+            .list_all_managed_sprites()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|sp| {
+                let labels = parse_sprite_labels(sp.labels.as_deref().unwrap_or(&[]));
+                labels.get(LBL_MANAGED).map(String::as_str) == Some("true")
+                    && !is_snapshot_sprite(sp, &labels)
+                    && is_sprites_1(sp)
+            })
+            .map(|sp| sp.name)
+            .collect();
+
+        let compatibility_note = if legacy_sandboxes.is_empty() {
+            let detail = format!(
+                "Fly Sprites 2 org `{org_name}` (running={running}, warm={warm}, cold={cold}; \
+                 {limits_desc}); shared snapshots enabled via /fork (ADR-0025)"
+            );
+            Some((false, detail, None))
+        } else {
+            let detail = format!(
+                "Fly Sprites 2 org `{org_name}` (running={running}, warm={warm}, cold={cold}; \
+                 {limits_desc}); found {} legacy `sprites_1` Sandbox(es): {}",
+                legacy_sandboxes.len(),
+                legacy_sandboxes.join(", ")
+            );
+            let hint = "Run `offrig sandbox reset` in each affected Worktree to migrate legacy `sprites_1` Sandboxes to Sprites 2".to_string();
+            Some((true, detail, Some(hint)))
+        };
 
         Ok(ProviderDiagnostics {
             start_blocked,
-            compatibility_note: Some((false, detail, None)),
+            compatibility_note,
             gateway_image_digest: None,
         })
     }
@@ -1935,384 +2176,92 @@ impl Provider for SpritesProvider {
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<Option<SnapshotRef>, ProviderError> {
-        let recipe = self.validate_base_spec(spec)?;
-        if let Some(r) = recipe
-            && let Ok(mut guard) = self.derived_recipes.lock()
-        {
-            guard.insert(spec.env_hash.clone(), r);
-        }
+        let plan = self.validate_base_spec(spec)?;
         if spec.force_rebuild {
             return Ok(None);
         }
-        let is_derived = matches!(spec.build, BaseSnapshotBuild::CuratedDerived { .. });
-        Ok(Some(Self::make_virtual_base_ref(spec, is_derived)))
+
+        let target_docker = docker_mode_label(plan.docker_mode);
+        let sprites = self.list_sprites_with_prefix(SNAP_BASE_PREFIX).await?;
+        let mut best: Option<(String, String, SnapshotRef)> = None;
+        for sprite in sprites {
+            let labels = parse_sprite_labels(sprite.labels.as_deref().unwrap_or(&[]));
+            if labels.get(LBL_MANAGED).map(String::as_str) != Some("true")
+                || labels.get(LBL_KIND).map(String::as_str) != Some(LBL_KIND_SNAPSHOT)
+                || labels.get(LBL_SNAP_KIND).map(String::as_str) != Some("base")
+                || labels.get(LBL_SNAP_READY).map(String::as_str) != Some("1")
+            {
+                continue;
+            }
+            let Some(cp_id) = labels.get(LBL_SNAP_CP).filter(|s| !s.is_empty()).cloned() else {
+                continue;
+            };
+            let Some(env_lbl) = labels.get(LBL_ENV) else {
+                continue;
+            };
+            if !hash_prefix_matches(env_lbl, &spec.env_hash) {
+                continue;
+            }
+            let sprite_docker = labels.get(LBL_DOCKER).map(String::as_str).unwrap_or("off");
+            if sprite_docker != target_docker {
+                continue;
+            }
+            let sprite_arch = labels
+                .get(LBL_ARCH)
+                .and_then(|s| TargetArch::parse(s))
+                .unwrap_or(TargetArch::X86_64);
+            if sprite_arch != TargetArch::X86_64 {
+                continue;
+            }
+            let sort_time = sprite.created_at.clone().unwrap_or_default();
+            let snap_ref = SnapshotRef {
+                id: SpriteCheckpointRef::new(&sprite.name, cp_id).to_snapshot_id(),
+                tag: format!("sprites:base:amd64:{}", short_prefix(&spec.env_hash, 12)),
+                env_hash: spec.env_hash.clone(),
+                arch: TargetArch::X86_64,
+            };
+            let replace = match &best {
+                None => true,
+                Some((prev_t, prev_name, _)) => (&sort_time, &sprite.name) > (prev_t, prev_name),
+            };
+            if replace {
+                best = Some((sort_time, sprite.name, snap_ref));
+            }
+        }
+
+        Ok(best.map(|(_, _, r)| r))
     }
 
     async fn ensure_base_snapshot(
         &self,
         spec: &BaseSnapshotSpec,
     ) -> Result<SnapshotRef, ProviderError> {
-        let recipe = self.validate_base_spec(spec)?;
-        let is_derived = recipe.is_some();
-        if let Some(r) = recipe
-            && let Ok(mut guard) = self.derived_recipes.lock()
+        let plan = self.validate_base_spec(spec)?;
+        if !spec.force_rebuild
+            && let Some(existing) = self.lookup_base_snapshot(spec).await?
         {
-            guard.insert(spec.env_hash.clone(), r);
-        }
-        Ok(Self::make_virtual_base_ref(spec, is_derived))
-    }
-
-    async fn capture_snapshot(
-        &self,
-        sandbox_id: &SandboxId,
-        meta: &SnapshotMeta,
-    ) -> Result<SnapshotRef, ProviderError> {
-        if meta.kind != SnapshotKind::Saved {
-            return Err(ProviderError::Unsupported {
-                provider: "sprites",
-                operation: "shared Base/Deps Snapshots (Fly Sprites Saved Snapshots are scoped per-Sandbox; ADR-0020)".into(),
-            });
-        }
-        let snap_name = meta.name.as_deref().ok_or_else(|| {
-            ProviderError::Other("Saved Snapshot capture requires a snapshot name".to_string())
-        })?;
-        validate_sprites_snapshot_name(snap_name)?;
-
-        // Enforce Rig-wide Saved Snapshot name uniqueness; reject cross-Sandbox collisions even on --force.
-        let existing_saved = self
-            .list_snapshots(&SnapshotFilter {
-                kind: Some(SnapshotKind::Saved),
-                ..Default::default()
-            })
-            .await?;
-        let mut superseded_on_same_sandbox = Vec::new();
-        for existing in existing_saved {
-            if existing.name.as_deref() == Some(snap_name) {
-                if existing.source_sandbox.as_deref() != Some(sandbox_id.0.as_str()) {
-                    let owner = existing.source_sandbox.as_deref().unwrap_or("unknown");
-                    return Err(ProviderError::Other(format!(
-                        "Saved Snapshot `{snap_name}` already exists on Sandbox `{owner}`; \
-                         Fly Sprites Saved Snapshots are scoped per-Sandbox and cannot be overwritten across Sandboxes"
-                    )));
-                }
-                superseded_on_same_sandbox.push(existing.id);
-            }
+            return Ok(existing);
         }
 
-        let comment_obj = SavedCheckpointComment {
-            offrig: 1,
-            kind: "saved".to_string(),
-            name: snap_name.to_string(),
-            env: short_prefix(&meta.env_hash, 12).to_string(),
-            lock: meta
-                .lock_hash
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| short_prefix(s, 12).to_string()),
-            repo: meta.repo.as_deref().filter(|s| !s.is_empty()).map(|r| {
-                if let Some(h) = r.strip_prefix("hash:") {
-                    h.to_string()
-                } else {
-                    repo_id_hash8(r)
-                }
-            }),
-            arch: "amd64".to_string(),
-        };
-        let comment = serde_json::to_string(&comment_obj).map_err(|err| {
-            ProviderError::Other(format!("failed serializing Saved Snapshot metadata: {err}"))
-        })?;
-
-        // Attach presence-only `offrig:has_saved=1` BEFORE `POST /checkpoint` so a label
-        // write failure never orphans an invisible billable checkpoint (`ADR-0020`).
-        self.upsert_sprite_label(&sandbox_id.0, LBL_SPRITES_HAS_SAVED, "1")
-            .await?;
-
-        let path = format!("/v1/sprites/{}/checkpoint", percent_encode(&sandbox_id.0));
-        let events = self
-            .stream_ndjson_action(
-                &path,
-                Some(&CreateCheckpointRequest { comment }),
-                self.limits.snapshot_budget(),
-                ProviderError::SandboxNotFound(sandbox_id.0.clone()),
-                "POST /checkpoint",
-            )
-            .await?;
-
-        let mut cp_id = extract_checkpoint_id_from_events(&events);
-        if cp_id.is_none() {
-            let cps = self.list_sprite_checkpoints(&sandbox_id.0).await?;
-            cp_id = cps
-                .into_iter()
-                .filter(|c| c.id != "Current" && !c.is_auto.unwrap_or(false))
-                .filter(|c| {
-                    c.comment
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<SavedCheckpointComment>(raw).ok())
-                        .is_some_and(|p| p.offrig == 1 && p.name == snap_name)
-                })
-                .max_by(|a, b| {
-                    a.create_time
-                        .as_deref()
-                        .unwrap_or("")
-                        .cmp(b.create_time.as_deref().unwrap_or(""))
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|c| c.id);
-        }
-        let cp_id = cp_id.ok_or_else(|| {
-            ProviderError::Transport(format!(
-                "Fly Sprites checkpoint on `{}` completed without reporting an ID",
-                sandbox_id.0
-            ))
-        })?;
-
-        // Best-effort cleanup of superseded checkpoint(s) on same-Sandbox `--force` overwrite.
-        let new_id = SpriteCheckpointRef::new(&sandbox_id.0, &cp_id).to_snapshot_id();
-        for old_id in superseded_on_same_sandbox {
-            if old_id != new_id {
-                let _ = self.delete_snapshot(&old_id).await;
-            }
-        }
-
-        Ok(SnapshotRef {
-            id: new_id,
-            tag: format!("sprites:saved:{snap_name}"),
-            env_hash: meta.env_hash.clone(),
-            arch: TargetArch::X86_64,
-        })
-    }
-
-    async fn list_snapshots(
-        &self,
-        filter: &SnapshotFilter,
-    ) -> Result<Vec<SnapshotInfo>, ProviderError> {
-        if matches!(
-            filter.kind,
-            Some(SnapshotKind::Base | SnapshotKind::BaseIntermediate | SnapshotKind::Deps)
-        ) {
-            return Ok(Vec::new());
-        }
-        if let Some(arch) = filter.arch
-            && arch != TargetArch::X86_64
-        {
-            return Ok(Vec::new());
-        }
-
-        let sprites = self.list_all_managed_sprites().await?;
-        let mut results = Vec::new();
-
-        for sprite in sprites {
-            let labels = parse_sprite_labels(sprite.labels.as_deref().unwrap_or(&[]));
-            if labels.get(LBL_MANAGED).map(String::as_str) != Some("true") {
-                continue;
-            }
-            if labels.get(LBL_SPRITES_HAS_SAVED).map(String::as_str) != Some("1") {
-                continue;
-            }
-            let checkpoints = self.list_sprite_checkpoints(&sprite.name).await?;
-
-            // Deduplicate ALL valid `offrig` Saved Snapshots per Sprite FIRST keeping newest
-            // `(create_time, id)`, and apply metadata filters AFTER deduplication so superseded
-            // older checkpoints with different `env_hash`/`lock_hash` can never resurrect.
-            let mut newest_by_name: BTreeMap<String, (String, String, SnapshotInfo)> =
-                BTreeMap::new();
-            for cp in checkpoints {
-                if cp.id == "Current" || cp.is_auto.unwrap_or(false) {
-                    continue;
-                }
-                if cp.health.as_deref().is_some_and(|h| !h.is_empty()) {
-                    continue;
-                }
-                let Some(raw_comment) = cp.comment.as_deref() else {
-                    continue;
-                };
-                let Ok(meta) = serde_json::from_str::<SavedCheckpointComment>(raw_comment) else {
-                    continue;
-                };
-                if meta.offrig != 1 || meta.kind != "saved" {
-                    continue;
-                }
-                let repo_token = meta.repo.map(|h| format!("hash:{h}"));
-                let mut snap_labels = BTreeMap::new();
-                snap_labels.insert("sprites.checkpoint_id".to_string(), cp.id.clone());
-                snap_labels.insert("sprites.sprite_name".to_string(), sprite.name.clone());
-
-                let cp_ref = SpriteCheckpointRef::new(&sprite.name, &cp.id);
-                let info = SnapshotInfo {
-                    id: cp_ref.to_snapshot_id(),
-                    tag: format!("sprites:saved:{}", meta.name),
-                    kind: SnapshotKind::Saved,
-                    name: Some(meta.name.clone()),
-                    env_hash: meta.env,
-                    parent_env_hash: None,
-                    repo: repo_token,
-                    lock_hash: meta.lock,
-                    arch: TargetArch::parse(&meta.arch).or(Some(TargetArch::X86_64)),
-                    created_at: cp.create_time.clone(),
-                    size_bytes: None,
-                    source_sandbox: Some(sprite.name.clone()),
-                    labels: snap_labels,
-                };
-                let sort_time = cp.create_time.unwrap_or_default();
-                let replace = match newest_by_name.get(&meta.name) {
-                    None => true,
-                    Some((prev_t, prev_id, _)) => (&sort_time, &cp.id) > (prev_t, prev_id),
-                };
-                if replace {
-                    newest_by_name.insert(meta.name, (sort_time, cp.id, info));
-                }
-            }
-
-            for (_, _, info) in newest_by_name.into_values() {
-                if let Some(ref f_env) = filter.env_hash
-                    && !hash_prefix_matches(&info.env_hash, f_env)
-                {
-                    continue;
-                }
-                if let Some(ref f_lock) = filter.lock_hash
-                    && !info
-                        .lock_hash
-                        .as_deref()
-                        .is_some_and(|l| hash_prefix_matches(l, f_lock))
-                {
-                    continue;
-                }
-                if let Some(ref f_repo) = filter.repo
-                    && !info
-                        .repo
-                        .as_deref()
-                        .is_some_and(|r| repo_id_matches(r, f_repo))
-                {
-                    continue;
-                }
-                results.push(info);
-            }
-        }
-
-        Ok(results)
-    }
-
-    async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
-        let cp_ref = SpriteCheckpointRef::parse(&id.0)
-            .ok_or_else(|| ProviderError::SnapshotNotFound(id.0.clone()))?;
-        self.delete_sprite_checkpoint(&cp_ref).await
-    }
-
-    async fn rollback_sandbox(
-        &self,
-        existing_sandbox: Option<&SandboxId>,
-        snapshot: &SnapshotInfo,
-        _req: &CreateSandboxReq,
-    ) -> Result<SandboxInfo, ProviderError> {
-        let cp_ref = SpriteCheckpointRef::parse(&snapshot.id.0)
-            .ok_or_else(|| ProviderError::SnapshotNotFound(snapshot.id.0.clone()))?;
-        let owner = snapshot
-            .source_sandbox
-            .as_deref()
-            .unwrap_or(&cp_ref.sprite_name);
-        let snap_label = snapshot.name.as_deref().unwrap_or(&snapshot.tag);
-
-        let Some(target_id) = existing_sandbox else {
-            return Err(ProviderError::Unsupported {
-                provider: "sprites",
-                operation: Cow::Owned(format!(
-                    "cross-Sandbox rollback (Saved Snapshot `{snap_label}` belongs to Sandbox `{owner}` and can only be restored in place onto `{owner}`)"
-                )),
-            });
-        };
-        if owner != target_id.0 || cp_ref.sprite_name != target_id.0 {
-            return Err(ProviderError::Unsupported {
-                provider: "sprites",
-                operation: Cow::Owned(format!(
-                    "cross-Sandbox rollback (Saved Snapshot `{snap_label}` belongs to Sandbox `{owner}`, not `{}`)",
-                    target_id.0
-                )),
-            });
-        }
-
-        let path = format!(
-            "/v1/sprites/{}/checkpoints/{}/restore",
-            percent_encode(&cp_ref.sprite_name),
-            percent_encode(&cp_ref.checkpoint_id)
-        );
-        self.stream_ndjson_action::<()>(
-            &path,
-            None,
-            self.limits.snapshot_budget(),
-            ProviderError::SnapshotNotFound(snapshot.id.0.clone()),
-            "POST /checkpoints/{id}/restore",
-        )
-        .await?;
-
-        let refreshed = self.get_sprite(&target_id.0).await?;
-        Ok(sprite_to_sandbox_info(&refreshed))
-    }
-
-    async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
-        if req.kind == SandboxKind::Builder {
-            return Err(ProviderError::Unsupported {
-                provider: "sprites",
-                operation: "shared Builder Sandboxes (ADR-0020)".into(),
-            });
-        }
-        if req.snapshot.arch != TargetArch::X86_64 {
-            return Err(ProviderError::Unsupported {
-                provider: "sprites",
-                operation: "non-x86_64 Sandboxes (Fly Sprites runs strictly linux/amd64)".into(),
-            });
-        }
-        if req.docker_mode == DockerMode::Host {
-            return Err(ProviderError::Unsupported {
-                provider: "sprites",
-                operation: "`run.docker = \"host\"` (hosted Fly Sprites microVMs have no host Docker socket; use `docker = \"dind\"`)".into(),
-            });
-        }
-        let caps = self.base_capabilities(None);
-        validate_resource_spec("SpritesProvider", &caps, &req.resources, false)?;
-
-        let recipe: Option<DerivedRecipe> = if req.snapshot.tag.ends_with(":derived") {
-            let cached = self
-                .derived_recipes
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&req.snapshot.env_hash).cloned());
-            match cached {
-                Some(r) => Some(r),
-                None => {
-                    return Err(ProviderError::SnapshotNotFound(format!(
-                        "uncached derived Base Snapshot `{}` (re-run `ensure_base_snapshot` before `create_sandbox`)",
-                        req.snapshot.tag
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
-        let sprite_name = make_sprite_name(req.kind, &req.worktree_hash, &req.repo_slug);
-        let eff_mem = req
-            .resources
-            .memory_mib
-            .unwrap_or(SPRITES_DEFAULT_MEMORY_MIB);
-        let docker_label = match req.docker_mode {
-            DockerMode::Dind => "dind",
-            DockerMode::Off | DockerMode::Host => "off",
-        };
-        let labels = vec![
+        let env12 = short_prefix(&spec.env_hash, 12);
+        let template_name = make_base_snapshot_name(&spec.env_hash);
+        let mut labels = vec![
             format!("{LBL_MANAGED}=true"),
-            format!("{LBL_KIND}={}", req.kind.as_label()),
-            format!("{LBL_WT}={}", short_prefix(&req.worktree_hash, 12)),
-            format!("{LBL_ENV}={}", short_prefix(&req.snapshot.env_hash, 12)),
-            format!("{LBL_REPO}={}", repo_id_hash8(&req.repo_id)),
-            format!("{LBL_DOCKER}={docker_label}"),
-            format!("{LBL_MEM}={eff_mem}"),
+            format!("{LBL_KIND}={LBL_KIND_SNAPSHOT}"),
+            format!("{LBL_SNAP_KIND}=base"),
+            format!("{LBL_ENV}={env12}"),
+            format!("{LBL_ARCH}=amd64"),
+            format!("{LBL_DOCKER}={}", docker_mode_label(plan.docker_mode)),
         ];
+        validate_sprite_labels(&labels)?;
 
+        let config = resource_spec_to_sprite_config(&spec.resources);
         let create_body = CreateSpriteRequest {
-            name: sprite_name.clone(),
+            name: template_name.clone(),
             url_settings: SpriteUrlSettings { auth: "sprite" },
             wait_for_capacity: false,
-            labels,
+            labels: labels.clone(),
+            config,
         };
         let (status, req_id, retry_after, text) = self
             .send_json_request(
@@ -2337,20 +2286,605 @@ impl Provider for SpritesProvider {
             ProviderError::Transport(format!("invalid Fly Sprites create response JSON: {err}"))
         })?;
 
-        if let Err(err) = self
-            .provision_new_sprite(&created.name, req, recipe.as_ref())
-            .await
-        {
+        // Guard against un-opted-in orgs still defaulting to `backend: "sprites_1"`.
+        if is_sprites_1(&created) {
+            self.best_effort_delete_sprite(&created.name).await;
+            return Err(sprites_2_opt_in_error(None));
+        }
+
+        if let Err(err) = self.provision_base_template(&created.name, &plan).await {
             self.best_effort_delete_sprite(&created.name).await;
             return Err(err);
+        }
+
+        let cp_id = match self.create_checkpoint(&created.name, None).await {
+            Ok(id) => id,
+            Err(err) => {
+                self.best_effort_delete_sprite(&created.name).await;
+                return Err(err);
+            }
+        };
+
+        // Atomic commit marker: only mark ready AFTER checkpoint succeeds.
+        upsert_label_entry(&mut labels, LBL_SNAP_CP, &cp_id);
+        upsert_label_entry(&mut labels, LBL_SNAP_READY, "1");
+        if let Err(err) = self.update_sprite(&created.name, Some(labels), None).await {
+            self.best_effort_delete_sprite(&created.name).await;
+            return Err(err);
+        }
+
+        Ok(SnapshotRef {
+            id: SpriteCheckpointRef::new(&created.name, &cp_id).to_snapshot_id(),
+            tag: format!("sprites:base:amd64:{env12}"),
+            env_hash: spec.env_hash.clone(),
+            arch: TargetArch::X86_64,
+        })
+    }
+
+    async fn capture_snapshot(
+        &self,
+        sandbox_id: &SandboxId,
+        meta: &SnapshotMeta,
+    ) -> Result<SnapshotRef, ProviderError> {
+        let env12 = short_prefix(&meta.env_hash, 12);
+        let repo8 = meta.repo.as_deref().filter(|s| !s.is_empty()).map(|r| {
+            if let Some(h) = r.strip_prefix("hash:") {
+                h.to_string()
+            } else {
+                repo_id_hash8(r)
+            }
+        });
+
+        let (template_name, mut template_labels, snap_tag, superseded_ids) = match meta.kind {
+            SnapshotKind::Deps => {
+                let lock = meta
+                    .lock_hash
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ProviderError::Other(
+                            "Deps Snapshot capture requires `lock_hash`".to_string(),
+                        )
+                    })?;
+                let repo_h = repo8.as_deref().ok_or_else(|| {
+                    ProviderError::Other("Deps Snapshot capture requires `repo`".to_string())
+                })?;
+                let lock12 = short_prefix(lock, 12);
+                let name = make_deps_snapshot_name(&meta.env_hash, lock);
+                let labels = vec![
+                    format!("{LBL_MANAGED}=true"),
+                    format!("{LBL_KIND}={LBL_KIND_SNAPSHOT}"),
+                    format!("{LBL_SNAP_KIND}=deps"),
+                    format!("{LBL_ENV}={env12}"),
+                    format!("{LBL_LOCK}={lock12}"),
+                    format!("{LBL_REPO}={repo_h}"),
+                    format!("{LBL_ARCH}=amd64"),
+                ];
+                let tag = format!("sprites:deps:amd64:{env12}:{lock12}");
+                (name, labels, tag, Vec::new())
+            }
+            SnapshotKind::Saved => {
+                let snap_name = meta.name.as_deref().ok_or_else(|| {
+                    ProviderError::Other(
+                        "Saved Snapshot capture requires a snapshot name".to_string(),
+                    )
+                })?;
+                validate_sprites_snapshot_name(snap_name)?;
+
+                let existing_saved = self
+                    .list_snapshots(&SnapshotFilter {
+                        kind: Some(SnapshotKind::Saved),
+                        ..Default::default()
+                    })
+                    .await?;
+                let superseded: Vec<SnapshotId> = existing_saved
+                    .into_iter()
+                    .filter(|s| s.name.as_deref() == Some(snap_name))
+                    .map(|s| s.id)
+                    .collect();
+
+                let name = make_saved_snapshot_name(snap_name);
+                let mut labels = vec![
+                    format!("{LBL_MANAGED}=true"),
+                    format!("{LBL_KIND}={LBL_KIND_SNAPSHOT}"),
+                    format!("{LBL_SNAP_KIND}=saved"),
+                    format!("{LBL_SNAP_NAME}={snap_name}"),
+                    format!("{LBL_ENV}={env12}"),
+                    format!("{LBL_ARCH}=amd64"),
+                ];
+                if let Some(lock) = meta.lock_hash.as_deref().filter(|s| !s.is_empty()) {
+                    labels.push(format!("{LBL_LOCK}={}", short_prefix(lock, 12)));
+                }
+                if let Some(ref repo_h) = repo8 {
+                    labels.push(format!("{LBL_REPO}={repo_h}"));
+                }
+                let src_name = meta
+                    .source_sandbox
+                    .as_deref()
+                    .unwrap_or(sandbox_id.0.as_str());
+                if !src_name.is_empty() {
+                    labels.push(format!("{LBL_SRC}={src_name}"));
+                }
+                let tag = format!("sprites:saved:{snap_name}");
+                (name, labels, tag, superseded)
+            }
+            other => {
+                return Err(ProviderError::Unsupported {
+                    provider: "sprites",
+                    operation: Cow::Owned(format!(
+                        "capture_snapshot for kind `{}`",
+                        other.as_label()
+                    )),
+                });
+            }
+        };
+
+        // Guard legacy `sprites_1` source Sandboxes cleanly before taking a checkpoint / hitting 404 on `/fork`.
+        let source_sprite = self.get_sprite(&sandbox_id.0).await?;
+        if is_sprites_1(&source_sprite) {
+            return Err(sprites_2_opt_in_error(Some(&source_sprite.name)));
+        }
+        let source_labels = parse_sprite_labels(source_sprite.labels.as_deref().unwrap_or(&[]));
+        let docker_lbl = source_labels
+            .get(LBL_DOCKER)
+            .map(String::as_str)
+            .unwrap_or("off");
+        template_labels.push(format!("{LBL_DOCKER}={docker_lbl}"));
+        validate_sprite_labels(&template_labels)?;
+
+        // 1. Take temporary checkpoint on source Sandbox.
+        let tmp_cp = self.create_checkpoint(&sandbox_id.0, None).await?;
+
+        // 2. Fork source checkpoint into sleeping Template Sprite (ephemeral_disk: false).
+        let fork_req = ForkSpriteRequest {
+            id: tmp_cp.clone(),
+            new_sprite_name: template_name.clone(),
+            labels: template_labels.clone(),
+            url_settings: SpriteUrlSettings { auth: "sprite" },
+            ephemeral_disk: false,
+        };
+        let forked = match self.fork_sprite(&sandbox_id.0, &fork_req, false).await {
+            Ok(sp) => sp,
+            Err(err) => {
+                self.best_effort_delete_checkpoint(&sandbox_id.0, &tmp_cp)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        // 3. Take canonical checkpoint (`v1`) on the new Template Sprite (fresh forks have 0 checkpoints).
+        let snap_cp = match self.create_checkpoint(&forked.name, None).await {
+            Ok(id) => id,
+            Err(err) => {
+                self.best_effort_delete_sprite(&forked.name).await;
+                self.best_effort_delete_checkpoint(&sandbox_id.0, &tmp_cp)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        // 4. Atomically commit Template Sprite by adding `offrig:snap_cp` + `offrig:snap_ready=1`.
+        upsert_label_entry(&mut template_labels, LBL_SNAP_CP, &snap_cp);
+        upsert_label_entry(&mut template_labels, LBL_SNAP_READY, "1");
+        if let Err(err) = self
+            .update_sprite(&forked.name, Some(template_labels), None)
+            .await
+        {
+            self.best_effort_delete_sprite(&forked.name).await;
+            self.best_effort_delete_checkpoint(&sandbox_id.0, &tmp_cp)
+                .await;
+            return Err(err);
+        }
+
+        // 5. Best-effort cleanup of temporary checkpoint on source Sandbox.
+        self.best_effort_delete_checkpoint(&sandbox_id.0, &tmp_cp)
+            .await;
+
+        // 6. Best-effort cleanup of superseded Saved Snapshot(s) after new one is committed.
+        let new_id = SpriteCheckpointRef::new(&forked.name, &snap_cp).to_snapshot_id();
+        for old_id in superseded_ids {
+            if old_id != new_id {
+                let _ = self.delete_snapshot(&old_id).await;
+            }
+        }
+
+        Ok(SnapshotRef {
+            id: new_id,
+            tag: snap_tag,
+            env_hash: meta.env_hash.clone(),
+            arch: TargetArch::X86_64,
+        })
+    }
+
+    async fn list_snapshots(
+        &self,
+        filter: &SnapshotFilter,
+    ) -> Result<Vec<SnapshotInfo>, ProviderError> {
+        if filter.kind == Some(SnapshotKind::BaseIntermediate) {
+            return Ok(Vec::new());
+        }
+        if let Some(arch) = filter.arch
+            && arch != TargetArch::X86_64
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::new();
+
+        // 1. Sprites 2 Template Snapshots: single paginated `GET /v1/sprites?prefix=offrig-snap-`
+        //    (zero wake-on-list, zero `GET /checkpoints` calls).
+        let template_sprites = self.list_sprites_with_prefix(SNAP_SPRITE_PREFIX).await?;
+        for sprite in template_sprites {
+            let labels = parse_sprite_labels(sprite.labels.as_deref().unwrap_or(&[]));
+            if labels.get(LBL_MANAGED).map(String::as_str) != Some("true")
+                || labels.get(LBL_KIND).map(String::as_str) != Some(LBL_KIND_SNAPSHOT)
+                || labels.get(LBL_SNAP_READY).map(String::as_str) != Some("1")
+            {
+                continue;
+            }
+            let Some(cp_id) = labels.get(LBL_SNAP_CP).filter(|s| !s.is_empty()).cloned() else {
+                continue;
+            };
+            let kind = match labels.get(LBL_SNAP_KIND).map(String::as_str) {
+                Some("base") => SnapshotKind::Base,
+                Some("deps") => SnapshotKind::Deps,
+                Some("saved") => SnapshotKind::Saved,
+                _ => continue,
+            };
+            if let Some(f_kind) = filter.kind
+                && kind != f_kind
+            {
+                continue;
+            }
+            let env_hash = labels.get(LBL_ENV).cloned().unwrap_or_default();
+            let lock_hash = labels.get(LBL_LOCK).cloned().filter(|s| !s.is_empty());
+            let repo = labels
+                .get(LBL_REPO)
+                .filter(|s| !s.is_empty())
+                .map(|h| format!("hash:{h}"));
+            let name = labels.get(LBL_SNAP_NAME).cloned().filter(|s| !s.is_empty());
+            let source_sandbox = labels.get(LBL_SRC).cloned().filter(|s| !s.is_empty());
+            let arch = labels
+                .get(LBL_ARCH)
+                .and_then(|s| TargetArch::parse(s))
+                .or(Some(TargetArch::X86_64));
+
+            if let Some(ref f_env) = filter.env_hash
+                && !hash_prefix_matches(&env_hash, f_env)
+            {
+                continue;
+            }
+            if let Some(ref f_lock) = filter.lock_hash
+                && !lock_hash
+                    .as_deref()
+                    .is_some_and(|l| hash_prefix_matches(l, f_lock))
+            {
+                continue;
+            }
+            if let Some(ref f_repo) = filter.repo
+                && !repo.as_deref().is_some_and(|r| repo_id_matches(r, f_repo))
+            {
+                continue;
+            }
+
+            let tag = match kind {
+                SnapshotKind::Base => format!("sprites:base:amd64:{env_hash}"),
+                SnapshotKind::Deps => format!(
+                    "sprites:deps:amd64:{env_hash}:{}",
+                    lock_hash.as_deref().unwrap_or("")
+                ),
+                SnapshotKind::Saved => {
+                    format!("sprites:saved:{}", name.as_deref().unwrap_or(&sprite.name))
+                }
+                SnapshotKind::BaseIntermediate => continue,
+            };
+            let mut snap_labels = labels;
+            snap_labels.insert("sprites.checkpoint_id".to_string(), cp_id.clone());
+            snap_labels.insert("sprites.sprite_name".to_string(), sprite.name.clone());
+
+            results.push(SnapshotInfo {
+                id: SpriteCheckpointRef::new(&sprite.name, cp_id).to_snapshot_id(),
+                tag,
+                kind,
+                name,
+                env_hash,
+                parent_env_hash: None,
+                repo,
+                lock_hash,
+                arch,
+                created_at: sprite.created_at.clone(),
+                size_bytes: None,
+                source_sandbox,
+                labels: snap_labels,
+            });
+        }
+
+        // 2. Read-only backward compatibility for pre-existing legacy `sprites_1` Sandboxes
+        //    carrying `offrig:has_saved=1`.
+        if filter.kind.is_none() || filter.kind == Some(SnapshotKind::Saved) {
+            let legacy_sandboxes = self.list_sprites_with_prefix("offrig-sb-").await?;
+            for sprite in legacy_sandboxes {
+                if !is_sprites_1(&sprite) {
+                    continue;
+                }
+                let labels = parse_sprite_labels(sprite.labels.as_deref().unwrap_or(&[]));
+                if labels.get(LBL_MANAGED).map(String::as_str) != Some("true")
+                    || labels.get(LBL_SPRITES_HAS_SAVED).map(String::as_str) != Some("1")
+                {
+                    continue;
+                }
+                let checkpoints = self.list_sprite_checkpoints(&sprite.name).await?;
+                let mut newest_by_name: BTreeMap<String, (String, String, SnapshotInfo)> =
+                    BTreeMap::new();
+                for cp in checkpoints {
+                    if cp.id == "Current" || cp.is_auto.unwrap_or(false) {
+                        continue;
+                    }
+                    if cp.health.as_deref().is_some_and(|h| !h.is_empty()) {
+                        continue;
+                    }
+                    let Some(raw_comment) = cp.comment.as_deref() else {
+                        continue;
+                    };
+                    let Ok(meta) = serde_json::from_str::<SavedCheckpointComment>(raw_comment)
+                    else {
+                        continue;
+                    };
+                    if meta.offrig != 1 || meta.kind != "saved" {
+                        continue;
+                    }
+                    let repo_token = meta.repo.map(|h| format!("hash:{h}"));
+                    let mut snap_labels = BTreeMap::new();
+                    snap_labels.insert("sprites.checkpoint_id".to_string(), cp.id.clone());
+                    snap_labels.insert("sprites.sprite_name".to_string(), sprite.name.clone());
+                    snap_labels.insert(
+                        "sprites.backend".to_string(),
+                        SPRITES_BACKEND_V1.to_string(),
+                    );
+
+                    let cp_ref = SpriteCheckpointRef::new(&sprite.name, &cp.id);
+                    let info = SnapshotInfo {
+                        id: cp_ref.to_snapshot_id(),
+                        tag: format!("sprites:saved:{}", meta.name),
+                        kind: SnapshotKind::Saved,
+                        name: Some(meta.name.clone()),
+                        env_hash: meta.env,
+                        parent_env_hash: None,
+                        repo: repo_token,
+                        lock_hash: meta.lock,
+                        arch: TargetArch::parse(&meta.arch).or(Some(TargetArch::X86_64)),
+                        created_at: cp.create_time.clone(),
+                        size_bytes: None,
+                        source_sandbox: Some(sprite.name.clone()),
+                        labels: snap_labels,
+                    };
+                    let sort_time = cp.create_time.unwrap_or_default();
+                    let replace = match newest_by_name.get(&meta.name) {
+                        None => true,
+                        Some((prev_t, prev_id, _)) => (&sort_time, &cp.id) > (prev_t, prev_id),
+                    };
+                    if replace {
+                        newest_by_name.insert(meta.name, (sort_time, cp.id, info));
+                    }
+                }
+
+                for (_, _, info) in newest_by_name.into_values() {
+                    if let Some(ref f_env) = filter.env_hash
+                        && !hash_prefix_matches(&info.env_hash, f_env)
+                    {
+                        continue;
+                    }
+                    if let Some(ref f_lock) = filter.lock_hash
+                        && !info
+                            .lock_hash
+                            .as_deref()
+                            .is_some_and(|l| hash_prefix_matches(l, f_lock))
+                    {
+                        continue;
+                    }
+                    if let Some(ref f_repo) = filter.repo
+                        && !info
+                            .repo
+                            .as_deref()
+                            .is_some_and(|r| repo_id_matches(r, f_repo))
+                    {
+                        continue;
+                    }
+                    results.push(info);
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
+        let cp_ref = SpriteCheckpointRef::parse(&id.0)
+            .ok_or_else(|| ProviderError::SnapshotNotFound(id.0.clone()))?;
+        if cp_ref.sprite_name.starts_with(SNAP_SPRITE_PREFIX) {
+            let path = format!("/v1/sprites/{}", percent_encode(&cp_ref.sprite_name));
+            let (status, req_id, retry_after, text) = self
+                .send_json_request::<()>(
+                    Method::DELETE,
+                    &path,
+                    &[],
+                    None,
+                    self.limits.http_budget(),
+                    "DELETE /v1/sprites/{template}",
+                )
+                .await?;
+            if status == StatusCode::NOT_FOUND {
+                return Err(ProviderError::SnapshotNotFound(id.0.clone()));
+            }
+            if !status.is_success() {
+                return Err(self.format_http_error(
+                    "DELETE /v1/sprites/{template}",
+                    status,
+                    req_id.as_deref(),
+                    retry_after.as_deref(),
+                    &text,
+                ));
+            }
+            Ok(())
+        } else {
+            self.delete_sprite_checkpoint(&cp_ref).await
+        }
+    }
+
+    async fn rollback_sandbox(
+        &self,
+        existing_sandbox: Option<&SandboxId>,
+        snapshot: &SnapshotInfo,
+        req: &CreateSandboxReq,
+    ) -> Result<SandboxInfo, ProviderError> {
+        let cp_ref = SpriteCheckpointRef::parse(&snapshot.id.0)
+            .ok_or_else(|| ProviderError::SnapshotNotFound(snapshot.id.0.clone()))?;
+
+        // Sprites 2 Template Snapshots use standard delete + fork-from-snapshot + start,
+        // enabling cross-Sandbox rollback and rollback after `sandbox rm`.
+        if cp_ref.sprite_name.starts_with(SNAP_SPRITE_PREFIX) {
+            if let Some(old_id) = existing_sandbox {
+                self.delete_sandbox(old_id).await?;
+            }
+            let created = self.create_sandbox(req).await?;
+            self.start_sandbox(&created.id).await?;
+            return Ok(created);
+        }
+
+        // Legacy `sprites_1` per-Sandbox checkpoint: preserve in-place restore behavior.
+        let owner = snapshot
+            .source_sandbox
+            .as_deref()
+            .unwrap_or(&cp_ref.sprite_name);
+        let snap_label = snapshot.name.as_deref().unwrap_or(&snapshot.tag);
+
+        let Some(target_id) = existing_sandbox else {
+            return Err(ProviderError::Unsupported {
+                provider: "sprites",
+                operation: Cow::Owned(format!(
+                    "cross-Sandbox rollback (legacy sprites_1 Saved Snapshot `{snap_label}` belongs to Sandbox `{owner}` and can only be restored in place onto `{owner}`)"
+                )),
+            });
+        };
+        if owner != target_id.0 || cp_ref.sprite_name != target_id.0 {
+            return Err(ProviderError::Unsupported {
+                provider: "sprites",
+                operation: Cow::Owned(format!(
+                    "cross-Sandbox rollback (legacy sprites_1 Saved Snapshot `{snap_label}` belongs to Sandbox `{owner}`, not `{}`)",
+                    target_id.0
+                )),
+            });
+        }
+
+        let path = format!(
+            "/v1/sprites/{}/checkpoints/{}/restore",
+            percent_encode(&cp_ref.sprite_name),
+            percent_encode(&cp_ref.checkpoint_id)
+        );
+        self.stream_ndjson_action::<()>(
+            &path,
+            None,
+            self.limits.snapshot_budget(),
+            ProviderError::SnapshotNotFound(snapshot.id.0.clone()),
+            "POST /checkpoints/{id}/restore",
+        )
+        .await?;
+
+        let refreshed = self.get_sprite(&target_id.0).await?;
+        Ok(sprite_to_sandbox_info(&refreshed))
+    }
+
+    async fn create_sandbox(&self, req: &CreateSandboxReq) -> Result<SandboxInfo, ProviderError> {
+        if req.snapshot.arch != TargetArch::X86_64 {
+            return Err(ProviderError::Unsupported {
+                provider: "sprites",
+                operation: "non-x86_64 Sandboxes (Fly Sprites runs strictly linux/amd64)".into(),
+            });
+        }
+        if req.docker_mode == DockerMode::Host {
+            return Err(ProviderError::Unsupported {
+                provider: "sprites",
+                operation: "`run.docker = \"host\"` (hosted Fly Sprites microVMs have no host Docker socket; use `docker = \"dind\"`)".into(),
+            });
+        }
+        let caps = self.base_capabilities(None);
+        validate_resource_spec("SpritesProvider", &caps, &req.resources, false)?;
+
+        let cp_ref = SpriteCheckpointRef::parse(&req.snapshot.id.0)
+            .ok_or_else(|| ProviderError::SnapshotNotFound(req.snapshot.id.0.clone()))?;
+
+        let sprite_name = make_sprite_name(req.kind, &req.worktree_hash, &req.repo_slug);
+        let eff_mem = req
+            .resources
+            .memory_mib
+            .unwrap_or(SPRITES_DEFAULT_MEMORY_MIB);
+        let eff_cpu = req.resources.cpu.unwrap_or(SPRITES_MAX_CPU);
+        let docker_label = docker_mode_label(req.docker_mode);
+        let mut labels = vec![
+            format!("{LBL_MANAGED}=true"),
+            format!("{LBL_KIND}={}", req.kind.as_label()),
+            format!("{LBL_WT}={}", short_prefix(&req.worktree_hash, 12)),
+            format!("{LBL_ENV}={}", short_prefix(&req.snapshot.env_hash, 12)),
+            format!("{LBL_REPO}={}", repo_id_hash8(&req.repo_id)),
+            format!("{LBL_DOCKER}={docker_label}"),
+            format!("{LBL_MEM}={eff_mem}"),
+            format!("{LBL_CPU}={eff_cpu}"),
+        ];
+        validate_sprite_labels(&labels)?;
+
+        // `ephemeral_disk: true` ONLY for `Isolated` (`false` for `Sandbox` and `Builder`,
+        // since `Builder` must be checkpointed to produce a Deps Snapshot).
+        let fork_req = ForkSpriteRequest {
+            id: cp_ref.checkpoint_id.clone(),
+            new_sprite_name: sprite_name,
+            labels: labels.clone(),
+            url_settings: SpriteUrlSettings { auth: "sprite" },
+            ephemeral_disk: req.kind == SandboxKind::Isolated,
+        };
+        let mut created = self
+            .fork_sprite(&cp_ref.sprite_name, &fork_req, true)
+            .await?;
+
+        // If `req.resources` differs from the forked Sprite's inherited `config`, update `config`
+        // (preserving `labels`) while the forked Sprite is still `cold` (zero extra restart needed).
+        let inherited_mem = created
+            .config
+            .as_ref()
+            .and_then(|c| c.max_ram_gb)
+            .map(ram_gb_to_mib)
+            .unwrap_or(SPRITES_DEFAULT_MEMORY_MIB);
+        let inherited_cpu = created
+            .config
+            .as_ref()
+            .and_then(|c| c.max_cpus)
+            .unwrap_or(SPRITES_MAX_CPU);
+        let desired_mem = req.resources.memory_mib.unwrap_or(inherited_mem);
+        let desired_cpu = req.resources.cpu.unwrap_or(inherited_cpu);
+
+        if desired_mem != inherited_mem || desired_cpu != inherited_cpu {
+            upsert_label_entry(&mut labels, LBL_MEM, &desired_mem.to_string());
+            upsert_label_entry(&mut labels, LBL_CPU, &desired_cpu.to_string());
+            let new_cfg = SpriteConfig {
+                max_cpus: Some(desired_cpu),
+                max_ram_gb: Some(mib_to_ram_gb(desired_mem)),
+                ..Default::default()
+            };
+            match self
+                .update_sprite(&created.name, Some(labels), Some(new_cfg))
+                .await
+            {
+                Ok(updated) => created = updated,
+                Err(err) => {
+                    self.best_effort_delete_sprite(&created.name).await;
+                    return Err(err);
+                }
+            }
         }
 
         if let Ok(mut guard) = self.docker_mode_cache.lock() {
             guard.insert(created.name.clone(), req.docker_mode);
         }
-        let mut info = sprite_to_sandbox_info(&created);
-        info.state = SandboxState::Running;
-        Ok(info)
+        Ok(sprite_to_sandbox_info(&created))
     }
 
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
@@ -2398,7 +2932,7 @@ impl Provider for SpritesProvider {
                         percent_encode(&id.0),
                         percent_encode(&sess.id)
                     );
-                    let _ = self
+                    if let Ok((k_status, _, _, _)) = self
                         .send_json_request::<()>(
                             Method::POST,
                             &kill_path,
@@ -2407,7 +2941,12 @@ impl Provider for SpritesProvider {
                             self.limits.http_budget(),
                             "POST /v1/sprites/{name}/exec/{sid}/kill",
                         )
-                        .await;
+                        .await
+                        && k_status != StatusCode::GONE
+                        && k_status != StatusCode::NOT_FOUND
+                    {
+                        let _ = k_status;
+                    }
                 }
             }
         }
@@ -2451,22 +2990,27 @@ impl Provider for SpritesProvider {
         id: &SandboxId,
         resources: &ResourceSpec,
     ) -> Result<SandboxInfo, ProviderError> {
-        if resources.cpu.is_some() {
-            return Err(ProviderError::InvalidResource(format!(
-                "Fly Sprites does not support resizing `cpu` (fixed at {SPRITES_MAX_CPU} vCPUs)"
-            )));
-        }
         if resources.disk_mib.is_some() {
             return Err(ProviderError::InvalidResource(format!(
                 "Fly Sprites does not support resizing `disk_mib` (fixed at {SPRITES_MAX_DISK_MIB} MiB sparse volume)"
             )));
         }
-        let Some(memory_mib) = resources.memory_mib else {
+        if resources.cpu.is_none() && resources.memory_mib.is_none() {
             return Err(ProviderError::InvalidResource(
-                "Fly Sprites resize requires `--memory` (`memory_mib`)".to_string(),
+                "Fly Sprites resize requires `--memory` (`memory_mib`) and/or `--cpu` (`cpu`)"
+                    .to_string(),
             ));
-        };
-        if !(MIN_MEMORY_MIB..=SPRITES_MAX_MEMORY_MIB).contains(&memory_mib) {
+        }
+        if let Some(cpu) = resources.cpu
+            && !(1..=SPRITES_MAX_CPU).contains(&cpu)
+        {
+            return Err(ProviderError::InvalidResource(format!(
+                "requested `cpu = {cpu}` is out of Fly Sprites bounds (1..={SPRITES_MAX_CPU} vCPUs)"
+            )));
+        }
+        if let Some(memory_mib) = resources.memory_mib
+            && !(MIN_MEMORY_MIB..=SPRITES_MAX_MEMORY_MIB).contains(&memory_mib)
+        {
             return Err(ProviderError::InvalidResource(format!(
                 "requested `memory_mib = {memory_mib}` is out of Fly Sprites bounds \
                  ({MIN_MEMORY_MIB}..={SPRITES_MAX_MEMORY_MIB} MiB)"
@@ -2474,10 +3018,52 @@ impl Provider for SpritesProvider {
         }
 
         let before = self.get_sprite(&id.0).await?;
-        self.set_memory_policy(&id.0, memory_mib).await?;
-        let updated = self
-            .upsert_sprite_label(&id.0, LBL_MEM, &memory_mib.to_string())
-            .await?;
+        let updated = if is_sprites_1(&before) {
+            if resources.cpu.is_some() {
+                return Err(ProviderError::InvalidResource(format!(
+                    "legacy Fly Sprites 1 Sandbox `{}` does not support resizing `cpu` (fixed at {SPRITES_MAX_CPU} vCPUs); \
+                     run `offrig sandbox reset` to migrate to Sprites 2",
+                    id.0
+                )));
+            }
+            let memory_mib = resources.memory_mib.ok_or_else(|| {
+                ProviderError::InvalidResource(
+                    "Fly Sprites 1 resize requires `--memory` (`memory_mib`)".to_string(),
+                )
+            })?;
+            self.set_memory_policy_v1(&id.0, memory_mib).await?;
+            self.upsert_sprite_label(&id.0, LBL_MEM, &memory_mib.to_string())
+                .await?
+        } else {
+            let mut labels = before.labels.clone().unwrap_or_default();
+            let parsed_labels = parse_sprite_labels(&labels);
+            let current_cpu = before
+                .config
+                .as_ref()
+                .and_then(|c| c.max_cpus)
+                .or_else(|| parsed_labels.get(LBL_CPU).and_then(|s| s.parse().ok()))
+                .unwrap_or(SPRITES_MAX_CPU);
+            let current_mem = before
+                .config
+                .as_ref()
+                .and_then(|c| c.max_ram_gb)
+                .map(ram_gb_to_mib)
+                .or_else(|| parsed_labels.get(LBL_MEM).and_then(|s| s.parse().ok()))
+                .unwrap_or(SPRITES_DEFAULT_MEMORY_MIB);
+
+            let target_cpu = resources.cpu.unwrap_or(current_cpu);
+            let target_mem = resources.memory_mib.unwrap_or(current_mem);
+            upsert_label_entry(&mut labels, LBL_CPU, &target_cpu.to_string());
+            upsert_label_entry(&mut labels, LBL_MEM, &target_mem.to_string());
+            let new_cfg = SpriteConfig {
+                max_cpus: Some(target_cpu),
+                max_ram_gb: Some(mib_to_ram_gb(target_mem)),
+                ..Default::default()
+            };
+            self.update_sprite(&id.0, Some(labels), Some(new_cfg))
+                .await?
+        };
+
         if before.status == "running" || before.status == "warm" {
             self.restart_sprite_and_wait_ready(&id.0).await?;
         }
@@ -2493,6 +3079,9 @@ impl Provider for SpritesProvider {
         for sprite in sprites {
             let labels = parse_sprite_labels(sprite.labels.as_deref().unwrap_or(&[]));
             if labels.get(LBL_MANAGED).map(String::as_str) != Some("true") {
+                continue;
+            }
+            if is_snapshot_sprite(&sprite, &labels) {
                 continue;
             }
             let info = sprite_to_sandbox_info(&sprite);
@@ -2555,43 +3144,88 @@ impl Provider for SpritesProvider {
     }
 
     async fn refresh_lease(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        let cmd = format!(
-            "curl -sf --unix-socket /.sprite/api.sock -X PUT \
-             -H 'Content-Type: application/json' \
-             -d '{{\"expire\":\"5m\"}}' \
-             http://sprite/v1/tasks/{SPRITE_TASK_NAME} >/dev/null"
-        );
-        let (code, _out, err) = self
-            .exec_command_ws(&id.0, &["sh", "-c", &cmd], None, self.limits.http_budget())
+        let path = format!("/v1/sprites/{}/keep-awake", percent_encode(&id.0));
+        let (status, req_id, retry_after, text) = self
+            .send_json_request(
+                Method::POST,
+                &path,
+                &[],
+                Some(&KeepAwakeRequest {
+                    duration_ms: SPRITES_KEEP_AWAKE_DURATION_MS,
+                }),
+                self.limits.http_budget(),
+                "POST /v1/sprites/{name}/keep-awake",
+            )
             .await?;
-        if code != 0 {
-            return Err(ProviderError::Other(format!(
-                "Fly Sprites Tasks API lease refresh failed on `{}` (exit={code}): {}",
-                id.0,
-                self.redact(String::from_utf8_lossy(&err).trim())
-            )));
+        if status.is_success() {
+            return Ok(());
         }
-        Ok(())
+        if status == StatusCode::NOT_FOUND {
+            // Check whether this is a legacy `sprites_1` Sandbox lacking `/keep-awake`
+            // vs. a missing Sandbox.
+            let sprite = self.get_sprite(&id.0).await?;
+            if is_sprites_1(&sprite) {
+                let cmd = format!(
+                    "curl -sf --unix-socket /.sprite/api.sock -X PUT \
+                     -H 'Content-Type: application/json' \
+                     -d '{{\"expire\":\"5m\"}}' \
+                     http://sprite/v1/tasks/{SPRITE_TASK_NAME} >/dev/null"
+                );
+                let (code, _out, err) = self
+                    .exec_command_ws(&id.0, &["sh", "-c", &cmd], None, self.limits.http_budget())
+                    .await?;
+                if code != 0 {
+                    return Err(ProviderError::Other(format!(
+                        "Fly Sprites Tasks API lease refresh failed on `{}` (exit={code}): {}",
+                        id.0,
+                        self.redact(String::from_utf8_lossy(&err).trim())
+                    )));
+                }
+                return Ok(());
+            }
+        }
+        Err(self.format_http_error(
+            "POST /v1/sprites/{name}/keep-awake",
+            status,
+            req_id.as_deref(),
+            retry_after.as_deref(),
+            &text,
+        ))
     }
 
     async fn release_lease(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        // Avoid waking an already-sleeping Sprite just to delete an expired task.
-        match self.get_sprite(&id.0).await {
-            Ok(sprite) if sprite.status != "running" => return Ok(()),
+        // Avoid waking an already-sleeping Sprite just to release an expired keep-awake hold.
+        let sprite = match self.get_sprite(&id.0).await {
+            Ok(sp) if sp.status != "running" => return Ok(()),
+            Ok(sp) => Some(sp),
             Err(ProviderError::SandboxNotFound(_)) => return Ok(()),
-            Ok(_) | Err(_) => {}
-        }
-        let cmd = format!(
-            "curl -sf --unix-socket /.sprite/api.sock -X DELETE \
-             http://sprite/v1/tasks/{SPRITE_TASK_NAME} >/dev/null || true"
-        );
+            Err(_) => None,
+        };
         let release_budget = TimeoutBudget {
             limit: "Fly Sprites lease release",
             env_var: ENV_SPRITES_HTTP_TIMEOUT_SECS,
             duration: Duration::from_secs(5),
         };
+        if sprite.as_ref().is_some_and(is_sprites_1) {
+            let cmd = format!(
+                "curl -sf --unix-socket /.sprite/api.sock -X DELETE \
+                 http://sprite/v1/tasks/{SPRITE_TASK_NAME} >/dev/null || true"
+            );
+            let _ = self
+                .exec_command_ws(&id.0, &["sh", "-c", &cmd], None, release_budget)
+                .await;
+            return Ok(());
+        }
+        let path = format!("/v1/sprites/{}/keep-awake", percent_encode(&id.0));
         let _ = self
-            .exec_command_ws(&id.0, &["sh", "-c", &cmd], None, release_budget)
+            .send_json_request::<()>(
+                Method::DELETE,
+                &path,
+                &[],
+                None,
+                release_budget,
+                "DELETE /v1/sprites/{name}/keep-awake",
+            )
             .await;
         Ok(())
     }
@@ -2680,6 +3314,103 @@ fn next_hex_nonce(len: usize) -> String {
     hex[..len.min(hex.len())].to_string()
 }
 
+fn is_sprites_1(sprite: &SpriteResponse) -> bool {
+    sprite.backend.as_deref() == Some(SPRITES_BACKEND_V1)
+}
+
+fn is_snapshot_sprite(sprite: &SpriteResponse, labels: &BTreeMap<String, String>) -> bool {
+    labels.get(LBL_KIND).map(String::as_str) == Some(LBL_KIND_SNAPSHOT)
+        || sprite.name.starts_with(SNAP_SPRITE_PREFIX)
+}
+
+fn docker_mode_label(mode: DockerMode) -> &'static str {
+    match mode {
+        DockerMode::Dind => "dind",
+        DockerMode::Off | DockerMode::Host => "off",
+    }
+}
+
+fn mib_to_ram_gb(mib: u64) -> f64 {
+    (mib as f64) / 1024.0
+}
+
+fn ram_gb_to_mib(gb: f64) -> u64 {
+    (gb * 1024.0).round() as u64
+}
+
+fn resource_spec_to_sprite_config(spec: &ResourceSpec) -> Option<SpriteConfig> {
+    if spec.cpu.is_none() && spec.memory_mib.is_none() {
+        return None;
+    }
+    Some(SpriteConfig {
+        max_cpus: spec.cpu,
+        max_ram_gb: spec.memory_mib.map(mib_to_ram_gb),
+        max_disk_gb: None,
+        ephemeral_disk: None,
+    })
+}
+
+fn sprites_2_opt_in_error(legacy_sandbox: Option<&str>) -> ProviderError {
+    if let Some(name) = legacy_sandbox {
+        ProviderError::Other(format!(
+            "Sandbox `{name}` runs on legacy Fly Sprites backend `sprites_1`, which does not \
+             support `/fork` shared snapshots; enable Sprites 2 in your Fly.io Organization \
+             Settings (https://fly.io/dashboard) and run `offrig sandbox reset` to migrate"
+        ))
+    } else {
+        ProviderError::Other(
+            "Fly Sprites organization is still provisioned on legacy backend `sprites_1`; \
+             enable Sprites 2 in your Fly.io Organization Settings (https://fly.io/dashboard) \
+             to use shared snapshots and `/fork`"
+                .to_string(),
+        )
+    }
+}
+
+fn validate_sprite_labels(labels: &[String]) -> Result<(), ProviderError> {
+    for entry in labels {
+        if entry.len() > MAX_SPRITE_LABEL_BYTES {
+            let key = entry.split_once('=').map(|(k, _)| k).unwrap_or(entry);
+            return Err(ProviderError::Other(format!(
+                "Fly Sprites label `{key}` ({} bytes) exceeds {MAX_SPRITE_LABEL_BYTES}-byte platform limit",
+                entry.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn upsert_label_entry(labels: &mut Vec<String>, key: &str, val: &str) {
+    let entry = format!("{key}={val}");
+    let prefix = format!("{key}=");
+    for item in labels.iter_mut() {
+        if item.starts_with(&prefix) {
+            *item = entry;
+            return;
+        }
+    }
+    labels.push(entry);
+}
+
+fn make_base_snapshot_name(env_hash: &str) -> String {
+    let env12 = sanitize_dns_slug(short_prefix(env_hash, 12), 12);
+    let nonce4 = next_hex_nonce(4);
+    format!("{SNAP_BASE_PREFIX}{env12}-{nonce4}")
+}
+
+fn make_deps_snapshot_name(env_hash: &str, lock_hash: &str) -> String {
+    let env12 = sanitize_dns_slug(short_prefix(env_hash, 12), 12);
+    let lock12 = sanitize_dns_slug(short_prefix(lock_hash, 12), 12);
+    let nonce4 = next_hex_nonce(4);
+    format!("offrig-snap-deps-{env12}-{lock12}-{nonce4}")
+}
+
+fn make_saved_snapshot_name(snap_name: &str) -> String {
+    let slug16 = sanitize_dns_slug(snap_name, 16);
+    let nonce6 = next_hex_nonce(6);
+    format!("offrig-snap-saved-{slug16}-{nonce6}")
+}
+
 fn make_sprite_name(kind: SandboxKind, worktree_hash: &str, repo_slug: &str) -> String {
     let wt12 = sanitize_dns_slug(worktree_hash, 12);
     match kind {
@@ -2688,9 +3419,13 @@ fn make_sprite_name(kind: SandboxKind, worktree_hash: &str, repo_slug: &str) -> 
             let nonce4 = next_hex_nonce(4);
             format!("offrig-sb-{wt12}-{slug12}-{nonce4}")
         }
-        SandboxKind::Isolated | SandboxKind::Builder => {
+        SandboxKind::Isolated => {
             let nonce8 = next_hex_nonce(8);
             format!("offrig-iso-{wt12}-{nonce8}")
+        }
+        SandboxKind::Builder => {
+            let nonce8 = next_hex_nonce(8);
+            format!("offrig-bld-{wt12}-{nonce8}")
         }
     }
 }
@@ -2713,18 +3448,23 @@ fn sprite_to_sandbox_info(sprite: &SpriteResponse) -> SandboxInfo {
         .unwrap_or_else(|| {
             if sprite.name.starts_with("offrig-iso-") {
                 SandboxKind::Isolated
+            } else if sprite.name.starts_with("offrig-bld-") {
+                SandboxKind::Builder
             } else {
                 SandboxKind::Sandbox
             }
         });
     let state = match sprite.status.as_str() {
         "running" => SandboxState::Running,
-        "warm" | "cold" => SandboxState::Stopped,
+        "warm" | "cold" | "suspended" => SandboxState::Stopped,
         "" => SandboxState::Created,
         other => SandboxState::Other(other.to_string()),
     };
     if !sprite.status.is_empty() {
         labels.insert("sprites.status".to_string(), sprite.status.clone());
+    }
+    if let Some(ref backend) = sprite.backend {
+        labels.insert("sprites.backend".to_string(), backend.clone());
     }
     let env_hash = labels.get(LBL_ENV).cloned().unwrap_or_default();
     let worktree_hash = labels.get(LBL_WT).cloned().unwrap_or_default();
@@ -2733,10 +3473,22 @@ fn sprite_to_sandbox_info(sprite: &SpriteResponse) -> SandboxInfo {
         Some("dind") => DockerMode::Dind,
         _ => DockerMode::Off,
     };
-    let mem_mib = labels
-        .get(LBL_MEM)
-        .and_then(|s| s.parse::<u64>().ok())
+    let cpu = sprite
+        .config
+        .as_ref()
+        .and_then(|c| c.max_cpus)
+        .or_else(|| labels.get(LBL_CPU).and_then(|s| s.parse::<u32>().ok()))
+        .unwrap_or(SPRITES_MAX_CPU);
+    let mem_mib = sprite
+        .config
+        .as_ref()
+        .and_then(|c| c.max_ram_gb)
+        .map(ram_gb_to_mib)
+        .or_else(|| labels.get(LBL_MEM).and_then(|s| s.parse::<u64>().ok()))
         .unwrap_or(SPRITES_DEFAULT_MEMORY_MIB);
+    let image = sprite.version.clone().or_else(|| {
+        (sprite.backend.as_deref() == Some(SPRITES_BACKEND_V2)).then(|| "v2".to_string())
+    });
 
     SandboxInfo {
         id: SandboxId(sprite.name.clone()),
@@ -2749,12 +3501,12 @@ fn sprite_to_sandbox_info(sprite: &SpriteResponse) -> SandboxInfo {
         worktree_hash,
         worktree_path: None,
         repo_id,
-        image: sprite.version.clone(),
+        image,
         image_id: None,
         arch: Some(TargetArch::X86_64),
         created_at: sprite.created_at.clone(),
         resources: ResourceSpec {
-            cpu: Some(SPRITES_MAX_CPU),
+            cpu: Some(cpu),
             memory_mib: Some(mem_mib),
             disk_mib: Some(SPRITES_MAX_DISK_MIB),
         },

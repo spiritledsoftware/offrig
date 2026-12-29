@@ -45,7 +45,7 @@ If a client registers multiple MCP roots, always pass `cwd` explicitly on **Work
 
 - **`local` & `ssh` (Docker / Podman):** Full **Base Snapshot** and **Deps Snapshot** sharing, live `offrig_sandbox_resize` for CPU/memory, and optional `docker = "dind"` or `docker = "host"`. `docker = "host"` requires explicit user-local opt-in (`allow_host_docker = true` in `[rigs.<NAME>]` or `offrig rig add --allow-host-docker`).
 - **`daytona` / `boat` / `cloudflare` / `modal` / `e2b`:** Managed cloud **Providers** with remote **Snapshots** and automatic idle stop. Check `offrig_rig_status` for per-**Provider** `supports_resize`, `max_cpu`, `max_memory_mib`, and `max_disk_mib`.
-- **`sprites` (Fly Sprites):** Does not share **Base Snapshots** or **Deps Snapshots** across **Sandboxes**; dependencies are installed per-**Sandbox**, and **Saved Snapshots** are scoped per-**Sandbox** and restored in place via `offrig_snap_rollback`.
+- **`sprites` (Fly Sprites 2):** Shares **Base Snapshots**, **Deps Snapshots**, and **Saved Snapshots** across **Sandboxes** via `/fork` Template Sprites (`Sprites-Api-Version: 2026-12-01`), supports CPU and memory `offrig_sandbox_resize`, and requires enabling **Sprites 2** in Fly.io Organization Settings. Legacy `sprites_1` Sandboxes remain readable and can be migrated with `offrig sandbox reset`.
 
 ## Operations Kept CLI-Only
 
