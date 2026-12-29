@@ -542,6 +542,11 @@ fn dispatch_http(
     // POST /v1/sprites
     if method == "POST" && path == "/v1/sprites" {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        assert_eq!(
+            v["url_settings"]["auth"].as_str(),
+            Some("sprite"),
+            "POST /v1/sprites must always set url_settings.auth = \"sprite\""
+        );
         let name = v["name"].as_str().unwrap_or("").to_string();
         let labels: Vec<String> = v["labels"]
             .as_array()
@@ -725,6 +730,11 @@ fn dispatch_http(
     // POST /v1/sprites/{name}/fork
     if method == "POST" && segs.len() == 2 && segs[1] == "fork" {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        assert_eq!(
+            v["url_settings"]["auth"].as_str(),
+            Some("sprite"),
+            "POST /v1/sprites/{{name}}/fork must always set url_settings.auth = \"sprite\""
+        );
         let cp_id = v["id"].as_str().unwrap_or("").to_string();
         let new_name = v["new_sprite_name"].as_str().unwrap_or("").to_string();
         let ephemeral_disk = v["ephemeral_disk"].as_bool().unwrap_or(false);
@@ -1258,8 +1268,9 @@ async fn sprites_v2_shared_snapshots_fork_atomic_labels_ephemeral_disk_and_paren
         );
     }
 
-    // Create persistent Sandbox (with custom resources), Isolated, and Builder.
+    // Create persistent Sandbox (with custom resources + lock_hash), Isolated, and Builder.
     let mut sb_req = sample_create_req(base_ref.clone(), SandboxKind::Sandbox, "111111111111");
+    sb_req.lock_hash = "fedcba9876543210".into();
     sb_req.resources = ResourceSpec {
         cpu: Some(4),
         memory_mib: Some(4096),
@@ -1268,7 +1279,19 @@ async fn sprites_v2_shared_snapshots_fork_atomic_labels_ephemeral_disk_and_paren
     let sb1 = prov.create_sandbox(&sb_req).await.unwrap();
     assert_eq!(sb1.resources.cpu, Some(4));
     assert_eq!(sb1.resources.memory_mib, Some(4096));
+    assert_eq!(sb1.lock_hash, "fedcba987654");
+    assert_eq!(sb1.image_id.as_deref(), Some(base_ref.id.0.as_str()));
+    assert_eq!(sb1.image.as_deref(), Some(base_ref.id.0.as_str()));
     assert_eq!(prov.delete_sandbox_warning(&sb1), None);
+
+    // Verify lock_hash & image_id round-trip through list_sandboxes.
+    let listed_sbs = prov
+        .list_sandboxes(&offrig::provider::SandboxFilter::default())
+        .await
+        .unwrap();
+    let sb1_listed = listed_sbs.iter().find(|s| s.id == sb1.id).unwrap();
+    assert_eq!(sb1_listed.lock_hash, "fedcba987654");
+    assert_eq!(sb1_listed.image_id.as_deref(), Some(base_ref.id.0.as_str()));
 
     let iso = prov
         .create_sandbox(&sample_create_req(
@@ -1372,7 +1395,10 @@ async fn sprites_v2_shared_snapshots_fork_atomic_labels_ephemeral_disk_and_paren
     );
 
     // Parent deletion independence: delete sb1, then fork a brand-new Sandbox from saved_snap!
+    // Also verify default-resource Sandbox forked from a custom-sized Template (4 vCPU / 4096 MiB)
+    // triggers a cold PUT overriding inherited config back to defaults (8 vCPU / 8192 MiB).
     prov.delete_sandbox(&sb1.id).await.unwrap();
+    srv.state.lock().unwrap().config_updates.clear();
     let sb_from_saved = prov
         .create_sandbox(&sample_create_req(
             saved_snap.clone(),
@@ -1382,6 +1408,55 @@ async fn sprites_v2_shared_snapshots_fork_atomic_labels_ephemeral_disk_and_paren
         .await
         .unwrap();
     assert_ne!(sb_from_saved.id, sb1.id);
+    assert_eq!(sb_from_saved.resources.cpu, Some(8));
+    assert_eq!(
+        sb_from_saved.resources.memory_mib,
+        Some(SPRITES_DEFAULT_MEMORY_MIB)
+    );
+    assert!(
+        srv.state
+            .lock()
+            .unwrap()
+            .config_updates
+            .iter()
+            .any(|(n, c, r)| n == &sb_from_saved.name && *c == Some(8) && *r == Some(8.0)),
+        "default-resource fork from custom-sized template must PUT default config"
+    );
+
+    // rollback_sandbox create-before-delete failure safety: if start_sandbox fails on the
+    // replacement, existing sb_from_saved must NOT be deleted and the leaked replacement is removed.
+    let saved_info = listed
+        .iter()
+        .find(|s| s.id == saved_snap.id)
+        .unwrap()
+        .clone();
+    srv.state.lock().unwrap().force_ws_status =
+        Some((500, r#"{"error":"simulated boot failure"}"#.into()));
+    let rb_err = prov
+        .rollback_sandbox(
+            Some(&sb_from_saved.id),
+            &saved_info,
+            &sample_create_req(saved_snap.clone(), SandboxKind::Sandbox, "222222222222"),
+        )
+        .await
+        .unwrap_err();
+    assert!(rb_err.to_string().contains("500"), "got: {rb_err}");
+    {
+        let st = srv.state.lock().unwrap();
+        assert!(
+            st.sprites.contains_key(&sb_from_saved.name),
+            "existing Sandbox must survive failed rollback"
+        );
+        let sb_count = st
+            .sprites
+            .values()
+            .filter(|s| s.name.starts_with("offrig-sb-222222222222-"))
+            .count();
+        assert_eq!(
+            sb_count, 1,
+            "failed replacement Sandbox must be cleaned up on start_sandbox failure"
+        );
+    }
 
     // Delete Template Snapshot deletes the Template Sprite; second delete returns SnapshotNotFound.
     prov.delete_snapshot(&saved_snap.id).await.unwrap();
@@ -1460,10 +1535,11 @@ async fn sprites_v2_config_resize_keep_awake_and_410_exec_kill() {
         Err(ProviderError::InvalidResource(_))
     ));
 
-    // 2. stop_sandbox filters to is_active==true, treats HTTP 410 exec_session_exited cleanly,
-    //    and calls DELETE /keep-awake.
+    // 2. stop_sandbox releases keep-awake BEFORE killing active exec sessions,
+    //    filters to is_active==true, and treats HTTP 410 exec_session_exited cleanly.
     {
         let mut st = srv.state.lock().unwrap();
+        st.keep_awake_delete_calls.clear();
         let sp = st.sprites.get_mut(&sb.name).unwrap();
         sp.status = "running".into();
         sp.active_exec_sessions = vec![
@@ -1476,6 +1552,10 @@ async fn sprites_v2_config_resize_keep_awake_and_410_exec_kill() {
     prov.stop_sandbox(&sb.id).await.unwrap();
     {
         let st = srv.state.lock().unwrap();
+        assert!(
+            st.keep_awake_delete_calls.contains(&sb.name),
+            "stop_sandbox must release /keep-awake before exec kill transitions Sprite to warm"
+        );
         assert!(
             !st.killed_exec_sessions
                 .iter()
