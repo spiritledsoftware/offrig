@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/spiritledsoftware/offrig/compare/v0.12.0...v0.13.0) (2026-12-29)
+
+
+### Features
+
+* **provider:** add Vercel Sandbox Provider, ADR-0026, and secret-session tainting ([#237](https://github.com/spiritledsoftware/offrig/issues/237)) ([1137990](https://github.com/spiritledsoftware/offrig/commit/1137990e49ffa2090107416f7842ba73dd140dd8))
+
 ## [0.12.0](https://github.com/spiritledsoftware/offrig/compare/v0.11.4...v0.12.0) (2026-12-29)
 
 
