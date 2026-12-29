@@ -23,6 +23,7 @@ offrig rig add vercel --provider vercel \
 - **`--project <id-or-name>`:** Required Vercel project ID (`prj_...`) or project name (env `OFFRIG_VERCEL_PROJECT_ID` / `VERCEL_PROJECT_ID`).
 - **`--team <id-or-slug>`:** Optional Vercel team ID (`team_...`) or slug (env `OFFRIG_VERCEL_TEAM_ID` / `VERCEL_TEAM_ID`).
 - **`--region <region>`:** Vercel Sandbox region (default `iad1`; **Snapshots** are region-locked).
+- **`--arch <x86_64|aarch64>`:** Target Linux CPU architecture (default `x86_64`; `aarch64` selects Vercel `arm64` microVMs).
 - **`--base-image <image>`:** Default VCR base image (default `vcr.vercel.com/vercel/sandbox/ubuntu:latest`).
 - **`--snapshot-expiration-days <N>`:** Sliding **Snapshot** retention (`0` for no expiry, or `1..=3650`; default `30`).
 - **`--api-url <url>`:** Override the Vercel REST API base URL (default `https://api.vercel.com`, env `OFFRIG_VERCEL_API_URL`; `https://` required for non-loopback hosts).
@@ -37,6 +38,7 @@ provider = "vercel"
 project = "prj_..."
 team = "team_..."
 region = "iad1"
+# arch = "x86_64" # or "aarch64"
 # base_image = "vcr.vercel.com/vercel/sandbox/ubuntu:latest"
 # snapshot_expiration_days = 30
 # api_url = "https://api.vercel.com"

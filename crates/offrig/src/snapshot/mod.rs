@@ -1292,11 +1292,19 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
     )
     .await;
 
+    async fn stop_woken_sandbox_discarding(provider: &dyn Provider, id: &SandboxId) {
+        if let Some(tainter) = provider.secret_session_tainter() {
+            let _ = tainter.discard_stop_session(id).await;
+        } else {
+            let _ = provider.stop_sandbox(id).await;
+        }
+    }
+
     let session = match session_res {
         Ok(s) => s,
         Err(err) => {
             if !initially_running {
-                let _ = provider.stop_sandbox(&sb.id).await;
+                stop_woken_sandbox_discarding(provider, &sb.id).await;
             }
             return Err(err);
         }
@@ -1323,7 +1331,7 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
         Ok(resp) => resp,
         Err(err) => {
             if !initially_running {
-                let _ = provider.stop_sandbox(&sb.id).await;
+                stop_woken_sandbox_discarding(provider, &sb.id).await;
             }
             return Err(err);
         }
@@ -1339,7 +1347,7 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
     }
     if !scan.matches.is_empty() {
         if !initially_running {
-            let _ = provider.stop_sandbox(&sb.id).await;
+            stop_woken_sandbox_discarding(provider, &sb.id).await;
         }
         return Err(format_secret_scan_error(&scan.matches, true));
     }

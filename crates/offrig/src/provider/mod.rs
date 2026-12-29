@@ -97,6 +97,13 @@ pub const LBL_LAST_STOP_WARNING: &str = "dev.offrig.last_stop_warning";
 #[async_trait]
 pub trait SecretSessionTainter: Send + Sync {
     async fn taint_session(&self, id: &SandboxId) -> Result<(), ProviderError>;
+
+    /// Stop a live **Sandbox** session without capturing a snapshot, preserving
+    /// its prior clean snapshot (used when a pre-save `SecretScan` aborts or
+    /// detects leaked secrets on a sandbox woken solely for scanning).
+    async fn discard_stop_session(&self, _id: &SandboxId) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 
 /// Type-erased bidirectional byte stream returned by `Provider::open_worker_stream`.
@@ -1071,6 +1078,8 @@ pub struct ProviderRuntimeEnv {
     pub vercel_project_env: Option<String>,
     #[serde(default)]
     pub vercel_team_env: Option<String>,
+    #[serde(default)]
+    pub vercel_token_descriptor: Option<String>,
     #[serde(default, with = "crate::secrets::ipc_option_serde")]
     pub vercel_token: Option<SecretValue>,
 }
@@ -1121,6 +1130,7 @@ impl ProviderRuntimeEnv {
             vercel_api_url_env: lookup(ENV_VERCEL_API_URL),
             vercel_project_env,
             vercel_team_env,
+            vercel_token_descriptor: None,
             vercel_token: None,
         }
     }
@@ -1393,6 +1403,7 @@ impl ProviderRuntimeEnv {
                 let resolved_tok = resolver
                     .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
                     .await?;
+                env.vercel_token_descriptor = Some(tok_source.descriptor());
                 env.vercel_token = Some(resolved_tok);
             }
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
@@ -1824,6 +1835,7 @@ pub async fn build_provider_for_rig_with_test_overrides(
             team,
             token,
             region,
+            arch,
             base_image,
             snapshot_expiration_days,
             api_url,
@@ -1836,15 +1848,26 @@ pub async fn build_provider_for_rig_with_test_overrides(
                     base_image.as_deref(),
                     runtime_env,
                 )?;
-            let tok_source =
-                resolve_effective_vercel_token_source(token.as_ref(), |k| std::env::var(k).ok());
-            let resolved_tok = match &runtime_env.vercel_token {
-                Some(t) => t.clone(),
+            let (resolved_tok, tok_desc) = match &runtime_env.vercel_token {
+                Some(t) => {
+                    let desc = runtime_env
+                        .vercel_token_descriptor
+                        .clone()
+                        .unwrap_or_else(|| {
+                            crate::secrets::effective_vercel_token_source(token.as_ref())
+                                .descriptor()
+                        });
+                    (t.clone(), desc)
+                }
                 None => {
+                    let tok_source = resolve_effective_vercel_token_source(token.as_ref(), |k| {
+                        std::env::var(k).ok()
+                    });
                     let resolver = LocalSecretResolver::new();
-                    resolver
+                    let resolved = resolver
                         .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
-                        .await?
+                        .await?;
+                    (resolved, tok_source.descriptor())
                 }
             };
             let provider = VercelProvider::new(VercelProviderConfig {
@@ -1852,8 +1875,9 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 project: project.clone(),
                 team: eff_team,
                 token: resolved_tok,
-                token_descriptor: tok_source.descriptor(),
+                token_descriptor: tok_desc,
                 region: eff_region,
+                arch: *arch,
                 base_image: eff_base_image,
                 snapshot_expiration_days: snapshot_expiration_days
                     .unwrap_or(DEFAULT_VERCEL_SNAPSHOT_EXPIRATION_DAYS),

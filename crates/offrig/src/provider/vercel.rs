@@ -42,7 +42,7 @@ use crate::config::{
     DEFAULT_VERCEL_BASE_IMAGE, DEFAULT_VERCEL_IDLE_MINUTES, DockerMode, MIN_MEMORY_MIB,
     validate_vercel_idle_minutes, validate_vercel_snapshot_expiration_days,
 };
-use crate::provider::base_image::shell_single_quote;
+use crate::provider::base_image::{CURATED_UBUNTU_2404_DOCKERFILE, shell_single_quote};
 use crate::provider::docker::ENV_BUILD_TIMEOUT_SECS;
 use crate::provider::sidecar::{WorkerSidecar, WorkerSidecarLocator};
 use crate::provider::{
@@ -101,11 +101,13 @@ const MAX_ERROR_BODY_CHARS: usize = 512;
 const MAX_TAG_VALUE_BYTES: usize = 256;
 
 const WORKER_REMOTE_PATH: &str = "/usr/local/lib/offrig/offrigd";
+const WORKER_ERR_PATH: &str = "/var/lib/offrig/worker.err";
 const WORKER_ENV_SH_PATH: &str = "/usr/local/lib/offrig/env.sh";
 const WORKER_ENV_SH_MARKER: &str = "# offrig-vercel-env-v1";
 const SUPERVISOR_REMOTE_SOCKET: &str = "/run/offrig/supervisor.sock";
 const SUPERVISOR_LOG_PATH: &str = "/run/offrig/supervisor.log";
 const WORKER_UID_GID: &str = "1000:1000";
+const WS_HANDSHAKE_MAX_BYTES: usize = 64 * 1024;
 
 const STREAM_GO_MARKER: &[u8] = b"OFFRIG_STREAM_GO";
 const STREAM_COLD_MARKER: &[u8] = b"OFFRIG_STREAM_COLD";
@@ -161,6 +163,7 @@ pub struct VercelProviderConfig {
     pub token: SecretValue,
     pub token_descriptor: String,
     pub region: String,
+    pub arch: Option<TargetArch>,
     pub base_image: String,
     pub snapshot_expiration_days: u64,
     pub api_url: String,
@@ -218,10 +221,8 @@ impl VercelRuntimeLimits {
             .unwrap_or(DEFAULT_DIND_TIMEOUT_SECS);
         let secret_scan = parse_optional_timeout_env(ENV_VERCEL_SECRET_SCAN_TIMEOUT_SECS)?
             .unwrap_or(DEFAULT_SECRET_SCAN_TIMEOUT_SECS);
-        let max_pages = match parse_optional_timeout_env(ENV_VERCEL_MAX_PAGES)? {
-            Some(v) => usize::try_from(v).unwrap_or(usize::MAX),
-            None => DEFAULT_MAX_PAGES,
-        };
+        let max_pages =
+            parse_optional_positive_usize_env(ENV_VERCEL_MAX_PAGES)?.unwrap_or(DEFAULT_MAX_PAGES);
         Ok(Self {
             http: Duration::from_secs(http),
             build: Duration::from_secs(build),
@@ -386,12 +387,12 @@ pub fn validate_vercel_resources(
         if reject_disk {
             return Err(ProviderError::InvalidResource(format!(
                 "Vercel Sandbox uses a fixed 64 GiB ({VERCEL_FIXED_DISK_MIB} MiB) NVMe disk and \
-                 does not support resizing `disk_mib`"
+                 does not support resizing `disk_mib` (omit `[resources].disk_mib` / `--disk`)"
             )));
         }
         if disk == 0 {
             return Err(ProviderError::InvalidResource(
-                "`disk_mib` must be at least 1 MiB".to_string(),
+                "`disk_mib` must be at least 1 MiB (adjust `[resources].disk_mib`)".to_string(),
             ));
         }
         if disk > VERCEL_FIXED_DISK_MIB {
@@ -407,19 +408,19 @@ pub fn validate_vercel_resources(
         (None, Some(mem)) => {
             if mem < MIN_MEMORY_MIB {
                 return Err(ProviderError::InvalidResource(format!(
-                    "`memory_mib` must be at least {MIN_MEMORY_MIB} MiB"
+                    "`memory_mib` must be at least {MIN_MEMORY_MIB} MiB (adjust `[resources].memory_mib`)"
                 )));
             }
             if mem % VERCEL_MEMORY_MIB_PER_VCPU != 0 {
                 return Err(ProviderError::InvalidResource(format!(
                     "Vercel Sandbox `memory_mib = {mem}` is invalid: memory must equal \
-                     `vcpus * {VERCEL_MEMORY_MIB_PER_VCPU}` MiB (2 GiB per vCPU)"
+                     `vcpus * {VERCEL_MEMORY_MIB_PER_VCPU}` MiB (2 GiB per vCPU; adjust `[resources].memory_mib`)"
                 )));
             }
             let derived = mem / VERCEL_MEMORY_MIB_PER_VCPU;
             u32::try_from(derived).map_err(|_| {
                 ProviderError::InvalidResource(format!(
-                    "Vercel Sandbox `memory_mib = {mem}` exceeds maximum vCPU range"
+                    "Vercel Sandbox `memory_mib = {mem}` exceeds maximum vCPU range (adjust `[resources].memory_mib`)"
                 ))
             })?
         }
@@ -437,7 +438,7 @@ pub fn validate_vercel_resources(
     if let Some(mem) = spec.memory_mib {
         if mem < MIN_MEMORY_MIB {
             return Err(ProviderError::InvalidResource(format!(
-                "`memory_mib` must be at least {MIN_MEMORY_MIB} MiB"
+                "`memory_mib` must be at least {MIN_MEMORY_MIB} MiB (adjust `[resources].memory_mib`)"
             )));
         }
         if mem != expected_mem {
@@ -957,10 +958,13 @@ struct ExtendTimeoutBody {
 #[derive(Debug, Clone)]
 struct CachedSessionState {
     session_id: String,
+    role: String,
     started_at_ms: u64,
     timeout_ms: u64,
-    persistent: bool,
+    desired_idle_ms: u64,
+    persistent: Option<bool>,
     tainted_session_id: Option<String>,
+    worker_opened: bool,
     docker_mode: DockerMode,
     arch: TargetArch,
 }
@@ -1029,6 +1033,8 @@ struct VercelProviderInner {
     inferred_team: Mutex<Option<String>>,
     plan_cache: Mutex<Option<CachedPlanInfo>>,
     sessions: Mutex<HashMap<String, CachedSessionState>>,
+    sandbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    min_active_timeout_secs: AtomicU64,
 }
 
 /// Hosted Firecracker microVM **Provider** for Vercel Sandbox (`ADR-0025`).
@@ -1068,6 +1074,8 @@ impl VercelProvider {
                 inferred_team: Mutex::new(inferred),
                 plan_cache: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
+                sandbox_locks: Mutex::new(HashMap::new()),
+                min_active_timeout_secs: AtomicU64::new(0),
             }),
         })
     }
@@ -1076,6 +1084,65 @@ impl VercelProvider {
 impl VercelProviderInner {
     fn redact(&self, text: &str) -> String {
         redact_secrets_with_base64(text, &[self.config.token.expose()])
+    }
+
+    fn redact_with_extra(&self, text: &str, extra: &[&str]) -> String {
+        let mut secrets = Vec::with_capacity(1 + extra.len());
+        secrets.push(self.config.token.expose());
+        for s in extra {
+            if !s.is_empty() {
+                secrets.push(*s);
+            }
+        }
+        redact_secrets_with_base64(text, &secrets)
+    }
+
+    fn sandbox_lock(&self, sandbox_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.sandbox_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(sandbox_name.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn remove_sandbox_lock(&self, sandbox_name: &str) {
+        self.sandbox_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_name);
+    }
+
+    fn record_active_timeout_ms(&self, timeout_ms: u64) {
+        let secs = (timeout_ms / 1_000).max(60);
+        let mut cur = self.min_active_timeout_secs.load(Ordering::Relaxed);
+        loop {
+            let next = if cur == 0 { secs } else { cur.min(secs) };
+            if next == cur {
+                break;
+            }
+            match self.min_active_timeout_secs.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    async fn ensure_plan(&self) -> VercelPlan {
+        if let Some(info) = self
+            .plan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return info.plan;
+        }
+        self.discover_plan().await.plan
     }
 
     fn effective_idle_minutes(&self) -> u64 {
@@ -1682,8 +1749,7 @@ impl VercelProviderInner {
         };
         let still_referenced = sandboxes.iter().any(|sb| {
             !ignore_sandbox_names.contains(sb.name.as_str())
-                && (sb.current_snapshot_id.as_deref() == Some(snap_id)
-                    || sb.source_snapshot_id.as_deref() == Some(snap_id))
+                && effective_sandbox_snapshot_id(sb) == Some(snap_id)
         });
         if !still_referenced {
             let _ = self.delete_snapshot_api(snap_id).await;
@@ -1691,12 +1757,27 @@ impl VercelProviderInner {
     }
 
     fn cache_session_from_dto(&self, sb: &NamedSandboxDto, session: Option<&SessionDto>) {
+        self.cache_session_from_dto_with_idle(sb, session, None);
+    }
+
+    fn cache_session_from_dto_with_idle(
+        &self,
+        sb: &NamedSandboxDto,
+        session: Option<&SessionDto>,
+        explicit_desired_idle_ms: Option<u64>,
+    ) {
         let Some(sid) = session
             .map(|s| s.id.as_str())
             .or(sb.current_session_id.as_deref())
         else {
             return;
         };
+        let role = sb
+            .tags
+            .as_ref()
+            .and_then(|t| t.get(TAG_ROLE))
+            .cloned()
+            .unwrap_or_else(|| ROLE_SBX_SANDBOX.to_string());
         let meta = sb
             .tags
             .as_ref()
@@ -1712,7 +1793,7 @@ impl VercelProviderInner {
             .or(sb.architecture.as_deref())
             .or_else(|| meta.get("ar").map(String::as_str))
             .and_then(parse_arch_token)
-            .unwrap_or(TargetArch::X86_64);
+            .unwrap_or_else(|| self.config.arch.unwrap_or(TargetArch::X86_64));
         let started_at_ms = session
             .and_then(|s| {
                 s.started_at
@@ -1725,25 +1806,41 @@ impl VercelProviderInner {
             .and_then(|s| s.timeout)
             .or(sb.timeout)
             .unwrap_or_else(|| self.effective_idle_ms());
-        let persistent = sb.persistent.unwrap_or(false);
 
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let existing_tainted = map
-            .get(&sb.name)
-            .filter(|prev| prev.session_id == sid)
-            .and_then(|prev| prev.tainted_session_id.clone());
+        let prev_same = map.get(&sb.name).filter(|prev| prev.session_id == sid);
+        let existing_tainted = prev_same.and_then(|prev| prev.tainted_session_id.clone());
+        let existing_worker_opened = prev_same.is_some_and(|prev| prev.worker_opened);
+        let desired_idle_ms = explicit_desired_idle_ms
+            .or_else(|| prev_same.map(|prev| prev.desired_idle_ms))
+            .or(sb.timeout)
+            .unwrap_or_else(|| self.effective_idle_ms());
         map.insert(
             sb.name.clone(),
             CachedSessionState {
                 session_id: sid.to_string(),
+                role,
                 started_at_ms,
                 timeout_ms,
-                persistent,
+                desired_idle_ms,
+                persistent: sb.persistent,
                 tainted_session_id: existing_tainted,
+                worker_opened: existing_worker_opened,
                 docker_mode,
                 arch,
             },
         );
+        drop(map);
+        self.record_active_timeout_ms(desired_idle_ms);
+    }
+
+    fn mark_worker_opened(&self, sandbox_name: &str, session_id: &str) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(sandbox_name)
+            && entry.session_id == session_id
+        {
+            entry.worker_opened = true;
+        }
     }
 
     fn clear_cached_session(&self, name: &str) {
@@ -1972,14 +2069,12 @@ impl VercelProviderInner {
             }
         }
 
-        self.plan_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or(CachedPlanInfo {
-                plan: VercelPlan::Unknown,
-                team_slug: None,
-            })
+        let fallback = CachedPlanInfo {
+            plan: VercelPlan::Unknown,
+            team_slug: None,
+        };
+        let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get_or_insert(fallback).clone()
     }
 
     fn locate_sidecar(&self, arch: TargetArch) -> Result<WorkerSidecar, ProviderError> {
@@ -1992,6 +2087,9 @@ impl VercelProviderInner {
     }
 
     async fn taint_session_impl(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let lock = self.sandbox_lock(&id.0);
+        let _guard = lock.lock().await;
+
         let cached = self
             .sessions
             .lock()
@@ -2000,34 +2098,56 @@ impl VercelProviderInner {
             .cloned();
 
         if let Some(ref c) = cached
-            && (c.tainted_session_id.as_deref() == Some(c.session_id.as_str()) || !c.persistent)
+            && (c.tainted_session_id.as_deref() == Some(c.session_id.as_str())
+                || c.role == ROLE_SBX_ISOLATED
+                || c.role == ROLE_SBX_BUILDER)
         {
             return Ok(());
         }
 
         let got = self.get_sandbox(&id.0, false).await?;
         let sb = &got.sandbox;
+        if !sb.status.eq_ignore_ascii_case("running") {
+            return Err(ProviderError::Transport(format!(
+                "cannot taint Vercel Sandbox `{}` before staging secrets: expected status `running`, got `{}`",
+                id.0, sb.status
+            )));
+        }
+
+        let role = sb
+            .tags
+            .as_ref()
+            .and_then(|t| t.get(TAG_ROLE))
+            .map(String::as_str)
+            .unwrap_or(ROLE_SBX_SANDBOX);
         let current_sid = got
             .session
             .as_ref()
             .map(|s| s.id.clone())
             .or_else(|| sb.current_session_id.clone());
 
-        if !sb.persistent.unwrap_or(false) {
+        if role == ROLE_SBX_ISOLATED || role == ROLE_SBX_BUILDER {
+            self.cache_session_from_dto(sb, got.session.as_ref());
+            return Ok(());
+        }
+
+        if sb.persistent == Some(false) {
             if let Some(sid) = current_sid {
                 self.cache_session_from_dto(sb, got.session.as_ref());
                 let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = map.get_mut(&id.0) {
                     entry.tainted_session_id = Some(sid);
-                    entry.persistent = false;
+                    entry.persistent = Some(false);
                 }
             }
             return Ok(());
         }
 
-        // Fail-closed: PATCH { persistent: false } MUST succeed before any secret is staged.
+        // Fail-closed: PATCH { persistent: false, keepLastSnapshots: null } MUST succeed
+        // whenever `sb.persistent != Some(false)` (including `None`) before any secret is staged.
         let patch = PatchSandboxBody {
             persistent: Some(false),
+            keep_last_snapshots: Some(None),
             ..Default::default()
         };
         let updated = self.patch_sandbox(&id.0, &patch).await?;
@@ -2036,24 +2156,356 @@ impl VercelProviderInner {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get_mut(&id.0) {
                 entry.tainted_session_id = Some(sid);
-                entry.persistent = false;
+                entry.persistent = Some(false);
             }
         }
         Ok(())
     }
 
+    /// Stop a live Vercel session WITHOUT taking a snapshot (`persistent: false` + `POST /stop`),
+    /// preserving the prior clean snapshot when a pre-save `SecretScan` aborts or detects a leak.
+    async fn discard_stop_session_impl(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let lock = self.sandbox_lock(&id.0);
+        let _guard = lock.lock().await;
+
+        let got = self.get_sandbox(&id.0, false).await?;
+        let sb = &got.sandbox;
+        if sb.status.eq_ignore_ascii_case("stopped") {
+            self.clear_cached_session(&id.0);
+            return Ok(());
+        }
+
+        if sb.persistent != Some(false) {
+            self.patch_sandbox(
+                &id.0,
+                &PatchSandboxBody {
+                    persistent: Some(false),
+                    keep_last_snapshots: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+
+        if let Some(sid) = got
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .or_else(|| sb.current_session_id.clone())
+        {
+            self.stop_session_api(&sid).await?;
+        }
+        self.clear_cached_session(&id.0);
+        Ok(())
+    }
+
+    async fn start_sandbox_locked(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let got = self.get_sandbox(&id.0, false).await?;
+        let sb = &got.sandbox;
+        if sb.status.eq_ignore_ascii_case("running") {
+            self.cache_session_from_dto(sb, got.session.as_ref());
+            return Ok(());
+        }
+
+        let is_wt = sb
+            .tags
+            .as_ref()
+            .and_then(|t| t.get(TAG_ROLE))
+            .is_some_and(|r| r == ROLE_SBX_SANDBOX);
+
+        // CRITICAL G2 RECOVERY: If a persistent Worktree Sandbox stopped while tainted
+        // (`persistent == Some(false)`), `GET ?resume=true` hangs server-side >84 s on Vercel.
+        // Verify effective snapshot (`currentSnapshotId.or(sourceSnapshotId)`) is alive (else
+        // fail loud with `offrig sandbox reset`), then `DELETE ?deleteOrphanSnapshots=false` and
+        // recreate with the exact same `name` (with bounded retry, reconciliation, and 1-vCPU
+        // anchor preservation fallback).
+        if is_wt && sb.persistent == Some(false) {
+            let Some(snap_id) = effective_sandbox_snapshot_id(sb).map(str::to_string) else {
+                return Err(ProviderError::SnapshotNotFound(format!(
+                    "{} (no snapshot available after tainted stop; run `offrig sandbox reset`)",
+                    id.0
+                )));
+            };
+            let snap_alive = self
+                .get_snapshot_api(&snap_id)
+                .await?
+                .is_some_and(|s| s.status.eq_ignore_ascii_case("created"));
+            if !snap_alive {
+                return Err(ProviderError::SnapshotNotFound(format!(
+                    "{snap_id} (Vercel snapshot expired or deleted; run `offrig sandbox reset`)"
+                )));
+            }
+
+            let (cpu_opt, mem_opt, arch_opt) = resolve_sandbox_compute(sb);
+            let vcpus = cpu_opt.unwrap_or(DEFAULT_VERCEL_CPU);
+            let memory = mem_opt.unwrap_or(u64::from(vcpus) * VERCEL_MEMORY_MIB_PER_VCPU);
+            let region = sb
+                .region
+                .clone()
+                .unwrap_or_else(|| self.config.region.clone());
+            let architecture = arch_token(
+                arch_opt.unwrap_or_else(|| self.config.arch.unwrap_or(TargetArch::X86_64)),
+            )
+            .to_string();
+            let plan = self.ensure_plan().await;
+            let timeout = sb
+                .timeout
+                .unwrap_or_else(|| self.effective_idle_ms())
+                .min(plan.max_session_ms())
+                .max(60_000);
+            let snapshot_expiration = sb
+                .snapshot_expiration
+                .unwrap_or_else(|| self.snapshot_expiration_ms());
+            let mut tags = sb.tags.clone().unwrap_or_default();
+            tags.remove(TAG_WARN);
+
+            self.delete_sandbox_api(&id.0, false).await?;
+            self.clear_cached_session(&id.0);
+
+            let recreate_body = CreateSandboxBody {
+                project_id: self.config.project.clone(),
+                name: id.0.clone(),
+                region: region.clone(),
+                architecture: architecture.clone(),
+                image: None,
+                source: Some(SandboxSourceBody {
+                    source_type: "snapshot",
+                    snapshot_id: snap_id.clone(),
+                }),
+                resources: VercelResourcesBody { vcpus, memory },
+                timeout,
+                persistent: true,
+                snapshot_expiration,
+                keep_last_snapshots: None,
+                tags: tags.clone(),
+            };
+
+            let backoffs = [Duration::from_millis(200), Duration::from_millis(500)];
+            let mut last_err: Option<ProviderError> = None;
+            for attempt in 0..=backoffs.len() {
+                match self.create_sandbox_api(&recreate_body).await {
+                    Ok(recreated) => {
+                        self.cache_session_from_dto_with_idle(
+                            &recreated.sandbox,
+                            recreated.session.as_ref(),
+                            Some(timeout),
+                        );
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        // Reconcile in case a timed-out POST actually succeeded server-side.
+                        if let Ok(Some(existing)) = self.get_sandbox_optional(&id.0).await {
+                            if existing.sandbox.status.eq_ignore_ascii_case("running") {
+                                self.cache_session_from_dto_with_idle(
+                                    &existing.sandbox,
+                                    existing.session.as_ref(),
+                                    Some(timeout),
+                                );
+                                return Ok(());
+                            }
+                            if existing.sandbox.persistent == Some(true)
+                                && let Ok(resumed) = self.get_sandbox(&id.0, true).await
+                            {
+                                self.cache_session_from_dto_with_idle(
+                                    &resumed.sandbox,
+                                    resumed.session.as_ref(),
+                                    Some(timeout),
+                                );
+                                return Ok(());
+                            }
+                        }
+                        last_err = Some(err);
+                        if attempt < backoffs.len() {
+                            tokio::time::sleep(backoffs[attempt]).await;
+                        }
+                    }
+                }
+            }
+
+            let recreate_err = last_err.unwrap_or_else(|| {
+                ProviderError::Transport(format!(
+                    "failed recreating Vercel Sandbox `{}` during G2 recovery",
+                    id.0
+                ))
+            });
+
+            // Fallback: attempt a minimal 1-vCPU stopped anchor restore so `NamedSandbox` and
+            // `snap_id` are never silently orphaned if capacity/resources rejected recreation.
+            let anchor_restored = async {
+                let anchor_body = CreateSandboxBody {
+                    project_id: self.config.project.clone(),
+                    name: id.0.clone(),
+                    region,
+                    architecture,
+                    image: None,
+                    source: Some(SandboxSourceBody {
+                        source_type: "snapshot",
+                        snapshot_id: snap_id.clone(),
+                    }),
+                    resources: VercelResourcesBody {
+                        vcpus: 1,
+                        memory: VERCEL_MEMORY_MIB_PER_VCPU,
+                    },
+                    timeout: 60_000,
+                    persistent: false,
+                    snapshot_expiration,
+                    keep_last_snapshots: None,
+                    tags: tags.clone(),
+                };
+                let created = self.create_sandbox_api(&anchor_body).await?;
+                if let Some(sid) = created
+                    .session
+                    .as_ref()
+                    .map(|s| s.id.as_str())
+                    .or(created.sandbox.current_session_id.as_deref())
+                {
+                    self.stop_session_api(sid).await?;
+                }
+                // Keep `persistent: false` so the next `start_sandbox` retry uses G2 delete+recreate
+                // rather than `GET ?resume=true` (which hangs on Vercel after a non-snapshotted stop).
+                self.patch_sandbox(
+                    &id.0,
+                    &PatchSandboxBody {
+                        persistent: Some(false),
+                        snapshot_expiration: Some(snapshot_expiration),
+                        keep_last_snapshots: Some(None),
+                        current_snapshot_id: Some(snap_id.clone()),
+                        resources: Some(VercelResourcesBody { vcpus, memory }),
+                        tags: Some(tags),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok::<(), ProviderError>(())
+            }
+            .await
+            .is_ok();
+
+            if anchor_restored {
+                return Err(ProviderError::Transport(format!(
+                    "G2 recovery recreate failed for Vercel Sandbox `{}` ({recreate_err}); \
+                     preserved Sandbox anchor in stopped state pointing to snapshot `{snap_id}` — retry to resume",
+                    id.0
+                )));
+            }
+            return Err(ProviderError::Transport(format!(
+                "G2 recovery recreate failed for Vercel Sandbox `{}` ({recreate_err}); \
+                 1-vCPU anchor fallback also failed — Layer-2 snapshot `{snap_id}` remains preserved on Vercel",
+                id.0
+            )));
+        }
+
+        // Standard fast resume path (~331 ms): GET /v2/sandboxes/{name}?projectId=...&resume=true.
+        // Note: HTTP 410 `snapshot_not_found` fails loud via `map_http_error` (never silently wipes!).
+        let resumed = self.get_sandbox(&id.0, true).await?;
+        self.cache_session_from_dto(&resumed.sandbox, resumed.session.as_ref());
+        Ok(())
+    }
+
+    async fn stop_sandbox_locked(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let got = self.get_sandbox(&id.0, false).await?;
+        let sb = &got.sandbox;
+        if sb.status.eq_ignore_ascii_case("stopped") {
+            self.clear_cached_session(&id.0);
+            return Ok(());
+        }
+
+        let Some(sid) = got
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .or_else(|| sb.current_session_id.clone())
+        else {
+            self.clear_cached_session(&id.0);
+            return Ok(());
+        };
+
+        let is_wt = sb
+            .tags
+            .as_ref()
+            .and_then(|t| t.get(TAG_ROLE))
+            .is_some_and(|r| r == ROLE_SBX_SANDBOX);
+
+        if is_wt {
+            let cached_requires_scan = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id.0)
+                .is_some_and(|c| {
+                    c.tainted_session_id.as_deref() == Some(sid.as_str()) || c.worker_opened
+                });
+            let require_supervisor = sb.persistent != Some(true) || cached_requires_scan;
+
+            // Option A clean stop: secret-scan -> quiesce -> explicit snapshot -> PATCH persistent:true.
+            self.run_pre_snapshot_secret_scan(&id.0, &sid, require_supervisor)
+                .await?;
+            self.quiesce_supervisor(&sid).await;
+
+            let prev_snap_id = effective_sandbox_snapshot_id(sb).map(str::to_string);
+            let snap = self.create_session_snapshot_api(&sid).await?;
+
+            let mut updated_tags = sb.tags.clone();
+            if let Some(ref mut t) = updated_tags {
+                t.remove(TAG_WARN);
+            }
+            self.patch_sandbox(
+                &id.0,
+                &PatchSandboxBody {
+                    persistent: Some(true),
+                    snapshot_expiration: Some(self.snapshot_expiration_ms()),
+                    keep_last_snapshots: Some(None),
+                    current_snapshot_id: Some(snap.id.clone()),
+                    tags: updated_tags,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            self.clear_cached_session(&id.0);
+
+            // R6 explicit orphan cleanup: reclaim superseded Worktree-only snapshot promptly.
+            if let Some(old_snap) = prev_snap_id
+                && old_snap != snap.id
+            {
+                let ignore = HashSet::new();
+                self.delete_snapshot_if_unreferenced(&old_snap, &ignore)
+                    .await;
+            }
+            return Ok(());
+        }
+
+        // Ephemeral (`Isolated` / `Builder`): stop session without snapshotting.
+        self.stop_session_api(&sid).await?;
+        self.clear_cached_session(&id.0);
+        Ok(())
+    }
+
     /// Run `offrigd secret-scan --socket /run/offrig/supervisor.sock --json` via `POST /cmd`
     /// (`sudo: true` so it can read `0600 root:root` `supervisor.token`, `#227`).
+    ///
+    /// Fails CLOSED if `offrigd` or `supervisor.sock` is missing on a tainted/active sandbox,
+    /// or if exit `0` returns unparseable JSON or `clean != true`.
     async fn run_pre_snapshot_secret_scan(
         &self,
         sandbox_name: &str,
         session_id: &str,
+        require_supervisor: bool,
     ) -> Result<(), ProviderError> {
         let timeout_secs = self.limits.secret_scan.as_secs().max(5);
+        let missing_action = if require_supervisor {
+            "echo 'offrigd or supervisor socket missing on tainted/active sandbox' >&2; exit 12"
+        } else {
+            "if [ -x /usr/local/lib/offrig/offrigd ] || [ -S /run/offrig/supervisor.sock ]; then \
+               echo 'offrigd supervisor socket missing while offrigd is installed' >&2; exit 12; \
+             fi; \
+             printf '{\"clean\":true,\"matches\":[],\"skipped_unstarted\":true}\\n'"
+        };
         let script = format!(
             "if [ -S {SUPERVISOR_REMOTE_SOCKET} ] && [ -x {WORKER_REMOTE_PATH} ]; then \
                exec {WORKER_REMOTE_PATH} secret-scan --socket {SUPERVISOR_REMOTE_SOCKET} \
                  --timeout-secs {timeout_secs} --json; \
+             else \
+               {missing_action}; \
              fi"
         );
         let (code, stdout, stderr) = self
@@ -2067,15 +2519,70 @@ impl VercelProviderInner {
             )
             .await?;
         match code {
-            0 => Ok(()),
+            0 => {
+                #[derive(Deserialize)]
+                struct ScanMatch {
+                    path: String,
+                    secret_name: String,
+                }
+                #[derive(Deserialize)]
+                struct ScanJson {
+                    clean: bool,
+                    #[serde(default)]
+                    matches: Vec<ScanMatch>,
+                    #[serde(default)]
+                    message: Option<String>,
+                }
+                match serde_json::from_slice::<ScanJson>(&stdout) {
+                    Ok(parsed) if parsed.clean && parsed.matches.is_empty() => Ok(()),
+                    Ok(parsed) if !parsed.matches.is_empty() => {
+                        let items: Vec<String> = parsed
+                            .matches
+                            .iter()
+                            .take(10)
+                            .map(|m| format!("{} (secret: {})", m.path, m.secret_name))
+                            .collect();
+                        Err(ProviderError::Other(format!(
+                            "pre-snapshot secret scan aborted stop/snapshot of Vercel Sandbox \
+                             `{sandbox_name}`: {} leaked file(s): {}",
+                            parsed.matches.len(),
+                            items.join(", ")
+                        )))
+                    }
+                    Ok(parsed) => {
+                        let extra = parsed
+                            .message
+                            .as_deref()
+                            .map(|m| format!(": {}", self.redact(m)))
+                            .unwrap_or_default();
+                        Err(ProviderError::Other(format!(
+                            "pre-snapshot secret scan returned non-clean report on exit 0 for \
+                             Vercel Sandbox `{sandbox_name}`{extra}"
+                        )))
+                    }
+                    Err(err) => Err(ProviderError::Other(format!(
+                        "pre-snapshot secret scan returned unparseable JSON on exit 0 for \
+                         Vercel Sandbox `{sandbox_name}` (fail-closed): {err}"
+                    ))),
+                }
+            }
             10 => {
-                let detail = format_secret_scan_leak_detail(&stdout, &stderr);
+                let detail = self.redact(&format_secret_scan_leak_detail(&stdout, &stderr));
                 Err(ProviderError::Other(format!(
                     "pre-snapshot secret scan aborted stop/snapshot of Vercel Sandbox \
-                     `{sandbox_name}` (exit 10): {detail}"
+                     `{sandbox_name}` (exit 10): {}",
+                    truncate_utf8_bytes(&detail, MAX_ERROR_BODY_CHARS)
                 )))
             }
             11 => Err(self.limits.secret_scan_budget().to_error()),
+            12 => {
+                let detail = self.redact(String::from_utf8_lossy(&stderr).trim());
+                Err(ProviderError::Other(format!(
+                    "pre-snapshot secret scan failed closed on Vercel Sandbox `{sandbox_name}`: \
+                     {} (refusing to snapshot without an active `offrigd` supervisor scan)",
+                    truncate_utf8_bytes(&detail, MAX_ERROR_BODY_CHARS)
+                )))
+            }
             other => {
                 let err_tail = self.redact(String::from_utf8_lossy(&stderr).trim());
                 Err(ProviderError::Other(format!(
@@ -2276,6 +2783,7 @@ impl VercelProviderInner {
         })?;
 
         let (health_url, ws_url) = derive_interactive_urls(&interactive.url, &interactive.token)?;
+        let ws_secrets = [interactive.token.as_str()];
 
         // Poll controller `/health` (up to 5 retries, 100 ms base backoff).
         let mut backoff = Duration::from_millis(100);
@@ -2297,15 +2805,21 @@ impl VercelProviderInner {
                     backoff = (backoff * 2).min(Duration::from_secs(2));
                 }
                 Ok(resp) => {
-                    return Err(ProviderError::Transport(self.redact(&format!(
-                        "Vercel interactive controller `/health` returned HTTP {} for `{sandbox_name}`",
-                        resp.status().as_u16()
-                    ))));
+                    return Err(ProviderError::Transport(self.redact_with_extra(
+                        &format!(
+                            "Vercel interactive controller `/health` returned HTTP {} for `{sandbox_name}`",
+                            resp.status().as_u16()
+                        ),
+                        &ws_secrets,
+                    )));
                 }
                 Err(err) => {
-                    return Err(ProviderError::Transport(self.redact(&format!(
-                        "Vercel interactive controller `/health` failed for `{sandbox_name}`: {err}"
-                    ))));
+                    return Err(ProviderError::Transport(self.redact_with_extra(
+                        &format!(
+                            "Vercel interactive controller `/health` failed for `{sandbox_name}`: {err}"
+                        ),
+                        &ws_secrets,
+                    )));
                 }
             }
         }
@@ -2316,9 +2830,10 @@ impl VercelProviderInner {
         }
 
         let ws_req = ws_url.as_str().into_client_request().map_err(|err| {
-            ProviderError::Transport(
-                self.redact(&format!("invalid Vercel interactive WebSocket URL: {err}")),
-            )
+            ProviderError::Transport(self.redact_with_extra(
+                &format!("invalid Vercel interactive WebSocket URL: {err}"),
+                &ws_secrets,
+            ))
         })?;
         let ws_budget = self.limits.ws_budget();
         let (ws, _) =
@@ -2326,15 +2841,15 @@ impl VercelProviderInner {
                 .await
                 .map_err(|_| ws_budget.to_error())?
                 .map_err(|err| {
-                    ProviderError::Transport(self.redact(&format!(
-                        "Vercel interactive WebSocket connect failed for `{sandbox_name}`: {err}"
-                    )))
+                    ProviderError::Transport(self.redact_with_extra(
+                &format!("Vercel interactive WebSocket connect failed for `{sandbox_name}`: {err}"),
+                &ws_secrets,
+            ))
                 })?;
 
         let (mut ws_tx, mut ws_rx) = ws.split();
 
-        let err_nonce = next_hex_nonce(10);
-        let worker_err_path = format!("/var/lib/offrig/worker.{err_nonce}.err");
+        let worker_err_path = WORKER_ERR_PATH;
         let require_dind = if docker_mode == DockerMode::Dind {
             " --require-dind"
         } else {
@@ -2342,20 +2857,21 @@ impl VercelProviderInner {
         };
         let warm_script = format!(
             "stty raw -echo -opost -isig -ixon -icrnl 2>/dev/null || true; \
+             if [ -d /var/lib/offrig ]; then exec 2>{err_path}; fi; \
              if [ -x {WORKER_REMOTE_PATH} ] && \
                 [ \"$({WORKER_REMOTE_PATH} --fingerprint 2>/dev/null || true)\" = {fp} ] && \
                 [ -f {WORKER_ENV_SH_PATH} ] && \
                 grep -qxF {marker} {WORKER_ENV_SH_PATH} 2>/dev/null && \
                 sudo -n {WORKER_REMOTE_PATH} probe-supervisor --socket {SUPERVISOR_REMOTE_SOCKET}{require_dind} --match-self >/dev/null 2>&1; then \
                printf 'OFFRIG_STREAM_GO'; \
-               exec sudo -n sh -c 'export PATH=\"$1\" HOME=\"$2\"; . {WORKER_ENV_SH_PATH}; exec {WORKER_REMOTE_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig --drop-user {WORKER_UID_GID}' _ \"$PATH\" \"$HOME\" 2>{err_path}; \
+               exec sudo -n sh -c 'export PATH=\"$1\" HOME=\"$2\"; . {WORKER_ENV_SH_PATH}; exec {WORKER_REMOTE_PATH} worker --workspace /workspace --state-dir /var/lib/offrig --runtime-dir /run/offrig --drop-user {WORKER_UID_GID}' _ \"$PATH\" \"$HOME\"; \
              else \
                printf 'OFFRIG_STREAM_COLD'; \
                exit 42; \
              fi",
             fp = shell_single_quote(fingerprint),
             marker = shell_single_quote(WORKER_ENV_SH_MARKER),
-            err_path = shell_single_quote(&worker_err_path),
+            err_path = shell_single_quote(worker_err_path),
         );
 
         let start_frame = serde_json::json!({
@@ -2370,23 +2886,30 @@ impl VercelProviderInner {
             .send(Message::Text(start_frame.into()))
             .await
             .map_err(|err| {
-                ProviderError::Transport(self.redact(&format!(
-                    "failed sending Vercel interactive start frame for `{sandbox_name}`: {err}"
-                )))
+                ProviderError::Transport(self.redact_with_extra(
+                    &format!(
+                        "failed sending Vercel interactive start frame for `{sandbox_name}`: {err}"
+                    ),
+                    &ws_secrets,
+                ))
             })?;
 
         let mut pre_buf: Vec<u8> = Vec::new();
         let mut early_stdout: Vec<u8> = Vec::new();
         let mut go_seen = false;
         let mut cold_seen = false;
+        let mut handshake_overflow = false;
         let mut exit_code: Option<i32> = None;
 
         let handshake_res = tokio::time::timeout(ws_budget.duration, async {
             while let Some(msg_res) = ws_rx.next().await {
                 let msg = msg_res.map_err(|err| {
-                    ProviderError::Transport(self.redact(&format!(
-                        "Vercel interactive WebSocket handshake error on `{sandbox_name}`: {err}"
-                    )))
+                    ProviderError::Transport(self.redact_with_extra(
+                        &format!(
+                            "Vercel interactive WebSocket handshake error on `{sandbox_name}`: {err}"
+                        ),
+                        &ws_secrets,
+                    ))
                 })?;
                 match msg {
                     Message::Binary(data) => {
@@ -2403,7 +2926,8 @@ impl VercelProviderInner {
                             cold_seen = true;
                             break;
                         }
-                        if pre_buf.len() > 64 * 1024 {
+                        if pre_buf.len() > WS_HANDSHAKE_MAX_BYTES {
+                            handshake_overflow = true;
                             break;
                         }
                     }
@@ -2446,12 +2970,20 @@ impl VercelProviderInner {
             if cold_seen || exit_code == Some(42) {
                 return Ok(None);
             }
-            let err_tail = self
-                .read_worker_err_tail(session_id, &worker_err_path)
-                .await;
-            let pre_text = self.redact(String::from_utf8_lossy(&pre_buf).trim());
+            if handshake_overflow {
+                let pre_text =
+                    self.redact_with_extra(String::from_utf8_lossy(&pre_buf).trim(), &ws_secrets);
+                return Err(ProviderError::WorkerSidecar(format!(
+                    "Vercel worker stream on `{sandbox_name}` exceeded the 64 KiB \
+                     ({WS_HANDSHAKE_MAX_BYTES} B) pre-`OFFRIG_STREAM_GO` handshake output cap: {}",
+                    truncate_utf8_bytes(&pre_text, MAX_ERROR_BODY_CHARS)
+                )));
+            }
+            let err_tail = self.read_worker_err_tail(session_id, worker_err_path).await;
+            let pre_text =
+                self.redact_with_extra(String::from_utf8_lossy(&pre_buf).trim(), &ws_secrets);
             let detail = if !err_tail.is_empty() {
-                err_tail
+                self.redact_with_extra(&err_tail, &ws_secrets)
             } else {
                 truncate_utf8_bytes(&pre_text, MAX_ERROR_BODY_CHARS).to_string()
             };
@@ -2461,12 +2993,16 @@ impl VercelProviderInner {
             )));
         }
 
+        self.mark_worker_opened(sandbox_name, session_id);
+
         let (client_io, bridge_io) = tokio::io::duplex(WS_DUPLEX_BUF_BYTES);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_io);
         let (close_tx, mut rx_close) = tokio::sync::watch::channel(false);
         let mut tx_close = close_tx.subscribe();
         let (tx_abort_tx, mut tx_abort_rx) = tokio::sync::oneshot::channel::<()>();
         let (rx_abort_tx, mut rx_abort_rx) = tokio::sync::oneshot::channel::<()>();
+        let pong_flush_notify = Arc::new(tokio::sync::Notify::new());
+        let pong_flush_rx = Arc::clone(&pong_flush_notify);
         let ping_interval = self
             .config
             .ws_ping_interval_override
@@ -2474,10 +3010,18 @@ impl VercelProviderInner {
 
         // Reader task: forwards server binary frames -> bridge_wr; drains EOF stdout cleanly (`#229`).
         tokio::spawn(async move {
-            if !early_stdout.is_empty() && bridge_wr.write_all(&early_stdout).await.is_err() {
-                let _ = tx_abort_tx.send(());
-                drop(ws_rx);
-                return;
+            if !early_stdout.is_empty() {
+                let write_ok = tokio::select! {
+                    biased;
+                    _ = rx_close.changed() => false,
+                    _ = &mut rx_abort_rx => false,
+                    res = bridge_wr.write_all(&early_stdout) => res.is_ok(),
+                };
+                if !write_ok {
+                    let _ = tx_abort_tx.send(());
+                    drop(ws_rx);
+                    return;
+                }
             }
             loop {
                 tokio::select! {
@@ -2490,9 +3034,21 @@ impl VercelProviderInner {
                         };
                         match msg {
                             Message::Binary(data) => {
-                                if !data.is_empty() && bridge_wr.write_all(&data).await.is_err() {
-                                    break;
+                                if !data.is_empty() {
+                                    let write_ok = tokio::select! {
+                                        biased;
+                                        _ = rx_close.changed() => false,
+                                        _ = &mut rx_abort_rx => false,
+                                        res = bridge_wr.write_all(&data) => res.is_ok(),
+                                    };
+                                    if !write_ok {
+                                        break;
+                                    }
                                 }
+                            }
+                            Message::Ping(_) => {
+                                // tungstenite queues the Pong on the shared stream; wake ws_tx to flush it promptly.
+                                pong_flush_notify.notify_one();
                             }
                             Message::Text(txt) => {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.trim())
@@ -2527,6 +3083,11 @@ impl VercelProviderInner {
                     biased;
                     _ = tx_close.changed() => break,
                     _ = &mut tx_abort_rx => break,
+                    _ = pong_flush_rx.notified() => {
+                        if ws_tx.flush().await.is_err() {
+                            break;
+                        }
+                    }
                     _ = ping_ticker.tick() => {
                         ping_seq += 1;
                         let payload = Bytes::from(format!("offrig-ping-{ping_seq}"));
@@ -2537,12 +3098,27 @@ impl VercelProviderInner {
                     read_res = bridge_rd.read(&mut buf) => {
                         match read_res {
                             Ok(0) => {
-                                // Client half-closed stdin: keep draining stdout in `ws_rx` until
-                                // server exits or `VercelWorkerStream` is dropped (`#229`).
-                                tokio::select! {
-                                    biased;
-                                    _ = tx_close.changed() => {}
-                                    _ = &mut tx_abort_rx => {}
+                                // Client half-closed stdin: keep draining stdout in `ws_rx` AND
+                                // keep sending 25 s WS Pings + flushing server Pongs until server
+                                // exits or `VercelWorkerStream` is dropped (`#229`).
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = tx_close.changed() => break,
+                                        _ = &mut tx_abort_rx => break,
+                                        _ = pong_flush_rx.notified() => {
+                                            if ws_tx.flush().await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        _ = ping_ticker.tick() => {
+                                            ping_seq += 1;
+                                            let payload = Bytes::from(format!("offrig-ping-{ping_seq}"));
+                                            if ws_tx.send(Message::Ping(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -2560,8 +3136,10 @@ impl VercelProviderInner {
                     }
                 }
             }
-            let _ = ws_tx.send(Message::Close(None)).await;
             let _ = rx_abort_tx.send(());
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), ws_tx.send(Message::Close(None)))
+                    .await;
             drop(ws_tx);
         });
 
@@ -2698,6 +3276,44 @@ impl VercelProviderInner {
             );
         }
 
+        if !parsed.mise_files.is_empty() {
+            let mise_version = parse_curated_dockerfile_arg("MISE_VERSION", "v2026.12.21");
+            let mise_sha_x64 = parse_curated_dockerfile_arg(
+                "MISE_SHA256_X64",
+                "e8c01e000951df171ffa0b5fcdcaf730ac2975d72d1340931b9dddbf2c44319e",
+            );
+            let mise_sha_arm64 = parse_curated_dockerfile_arg(
+                "MISE_SHA256_ARM64",
+                "b235f46599d79305e058d844a2fc4e5c08a4c2123521c88f3b81f015fad3e343",
+            );
+            root_script.push_str(&format!(
+                "if ! command -v mise >/dev/null 2>&1; then\n\
+                   if ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || [ ! -d /etc/ssl/certs ]; then\n\
+                     if command -v apt-get >/dev/null 2>&1; then\n\
+                       DEBIAN_FRONTEND=noninteractive apt-get update -qq\n\
+                       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl ca-certificates xz-utils\n\
+                       rm -rf /var/lib/apt/lists/*\n\
+                     elif command -v apk >/dev/null 2>&1; then\n\
+                       apk add --no-cache curl ca-certificates xz\n\
+                     elif command -v dnf >/dev/null 2>&1; then\n\
+                       dnf install -y curl ca-certificates xz && dnf clean all\n\
+                     fi\n\
+                   fi\n\
+                   case \"$(uname -m)\" in\n\
+                     x86_64|amd64) mise_arch=\"x64\"; expected_sha=\"{mise_sha_x64}\" ;;\n\
+                     aarch64|arm64) mise_arch=\"arm64\"; expected_sha=\"{mise_sha_arm64}\" ;;\n\
+                     *) echo \"offrig: unsupported architecture for mise: $(uname -m)\" >&2; exit 1 ;;\n\
+                   esac\n\
+                   tarball=\"mise-{mise_version}-linux-${{mise_arch}}.tar.xz\"\n\
+                   curl -fsSL \"https://github.com/jdx/mise/releases/download/{mise_version}/${{tarball}}\" -o \"/tmp/${{tarball}}\"\n\
+                   printf '%s  %s\\n' \"${{expected_sha}}\" \"/tmp/${{tarball}}\" | sha256sum -c -\n\
+                   tar -xJf \"/tmp/${{tarball}}\" -C /tmp\n\
+                   install -m 0755 /tmp/mise/bin/mise /usr/local/bin/mise\n\
+                   rm -rf \"/tmp/${{tarball}}\" /tmp/mise\n\
+                 fi\n"
+            ));
+        }
+
         if !parsed.packages.is_empty() {
             let pkg_list: String = parsed
                 .packages
@@ -2751,10 +3367,6 @@ impl VercelProviderInner {
             let mise_script = format!(
                 "set -eu\n\
                  . {WORKER_ENV_SH_PATH}\n\
-                 if ! command -v mise >/dev/null 2>&1; then\n\
-                   curl -fsSL https://mise.run | sh\n\
-                 fi\n\
-                 export PATH=\"$HOME/.local/bin:$PATH\"\n\
                  cp -R /tmp/offrig-mise-stage/. /workspace/\n\
                  cd /workspace\n\
                  mise trust -y /workspace\n\
@@ -2836,11 +3448,7 @@ impl VercelProviderInner {
         let env_hash = meta.get("e").cloned().unwrap_or_default();
         let lock_hash = meta.get("l").cloned().unwrap_or_default();
         let repo_id = meta.get("r").cloned().filter(|s| !s.is_empty());
-        let arch = sb
-            .architecture
-            .as_deref()
-            .or_else(|| meta.get("ar").map(String::as_str))
-            .and_then(parse_arch_token);
+        let (cpu, memory_mib, arch) = resolve_sandbox_compute(sb);
         let docker_mode = match meta.get("d").map(String::as_str) {
             Some("dind") => DockerMode::Dind,
             _ => DockerMode::Off,
@@ -2856,19 +3464,19 @@ impl VercelProviderInner {
         };
 
         let mut labels = tags.clone();
+        let eff_snap = effective_sandbox_snapshot_id(sb).map(str::to_string);
 
         // Cross-check stopped Worktree Sandboxes for expired/deleted snapshots & tainted stops.
         if kind == SandboxKind::Sandbox && state == SandboxState::Stopped {
             if let Some(active_map) = active_snapshots {
-                let snap_alive = sb
-                    .current_snapshot_id
+                let snap_alive = eff_snap
                     .as_deref()
                     .is_some_and(|sid| active_map.contains_key(sid));
                 if !snap_alive {
                     state = SandboxState::Other("expired".to_string());
                 }
             }
-            if !sb.persistent.unwrap_or(false) && !labels.contains_key(LBL_LAST_STOP_WARNING) {
+            if sb.persistent == Some(false) && !labels.contains_key(LBL_LAST_STOP_WARNING) {
                 labels.insert(
                     LBL_LAST_STOP_WARNING.to_string(),
                     TAINTED_STOP_WARNING.to_string(),
@@ -2882,18 +3490,6 @@ impl VercelProviderInner {
             labels.insert(LBL_LAST_STOP_WARNING.to_string(), warn.clone());
         }
 
-        let cpu = sb
-            .resources
-            .as_ref()
-            .and_then(|r| r.vcpus)
-            .or(sb.vcpus)
-            .or_else(|| meta.get("c").and_then(|v| v.parse::<u32>().ok()));
-        let memory_mib = sb
-            .resources
-            .as_ref()
-            .and_then(|r| r.memory)
-            .or(sb.memory)
-            .or_else(|| cpu.map(|c| u64::from(c) * VERCEL_MEMORY_MIB_PER_VCPU));
         let resources = ResourceSpec {
             cpu,
             memory_mib,
@@ -2911,8 +3507,8 @@ impl VercelProviderInner {
             worktree_hash,
             worktree_path,
             repo_id,
-            image: sb.current_snapshot_id.clone(),
-            image_id: sb.current_snapshot_id.clone(),
+            image: eff_snap.clone(),
+            image_id: eff_snap,
             arch,
             created_at: sb.created_at.as_ref().and_then(json_timestamp_iso),
             resources,
@@ -2976,8 +3572,14 @@ impl VercelProviderInner {
             SnapshotKind::BaseIntermediate => format!("vercel:base-int:{}", anchor.name),
         };
 
+        let id = if kind == SnapshotKind::Saved {
+            SnapshotId(format!("{}@{}", snap.id, anchor.name))
+        } else {
+            SnapshotId(snap.id.clone())
+        };
+
         Some(SnapshotInfo {
-            id: SnapshotId(snap.id.clone()),
+            id,
             tag,
             kind,
             name,
@@ -3002,6 +3604,10 @@ impl VercelProviderInner {
 impl SecretSessionTainter for VercelSecretSessionTainter {
     async fn taint_session(&self, id: &SandboxId) -> Result<(), ProviderError> {
         self.inner.taint_session_impl(id).await
+    }
+
+    async fn discard_stop_session(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        self.inner.discard_stop_session_impl(id).await
     }
 }
 
@@ -3045,7 +3651,7 @@ impl Provider for VercelProvider {
             ),
         };
         Ok(RigCapabilities {
-            arch: TargetArch::X86_64,
+            arch: self.inner.config.arch.unwrap_or(TargetArch::X86_64),
             runtime_kind: ContainerRuntimeKind::Vercel,
             runtime_version: Some(version),
             rootless: Some(false),
@@ -3163,12 +3769,13 @@ impl Provider for VercelProvider {
             ),
         );
 
-        let build_timeout_ms =
-            self.inner
-                .limits
-                .build
-                .as_millis()
-                .min(u128::from(self.inner.effective_plan().max_session_ms())) as u64;
+        let plan = self.inner.ensure_plan().await;
+        let build_timeout_ms = self
+            .inner
+            .limits
+            .build
+            .as_millis()
+            .min(u128::from(plan.max_session_ms())) as u64;
 
         let create_body = CreateSandboxBody {
             project_id: self.inner.config.project.clone(),
@@ -3189,16 +3796,17 @@ impl Provider for VercelProvider {
         };
 
         let created = self.inner.create_sandbox_api(&create_body).await?;
-        let build_sid = created
+        let Some(build_sid) = created
             .session
             .as_ref()
             .map(|s| s.id.clone())
             .or_else(|| created.sandbox.current_session_id.clone())
-            .ok_or_else(|| {
-                ProviderError::ImageBuild(format!(
-                    "Vercel /v4/sandboxes omitted session ID when creating Layer-0 builder `{build_name}`"
-                ))
-            })?;
+        else {
+            self.inner.best_effort_cleanup_sandbox(&build_name).await;
+            return Err(ProviderError::ImageBuild(format!(
+                "Vercel /v4/sandboxes omitted session ID when creating Layer-0 builder `{build_name}`"
+            )));
+        };
 
         let build_res = async {
             self.inner
@@ -3230,9 +3838,50 @@ impl Provider for VercelProvider {
             let old_snap_id = existing_anchor
                 .as_ref()
                 .and_then(|a| a.sandbox.current_snapshot_id.clone());
+
+            // If `existing_anchor` is non-stopped (e.g. a previously crashed build or
+            // `seed_non_ready_base_snapshot`), stop its session with `persistent: false` BEFORE
+            // promoting so it never stays `running` or auto-snapshots over the new Base Snapshot.
+            if let Some(ref existing) = existing_anchor
+                && !existing.sandbox.status.eq_ignore_ascii_case("stopped")
+            {
+                let stop_res = async {
+                    if existing.sandbox.persistent != Some(false) {
+                        self.inner
+                            .patch_sandbox(
+                                &anchor_name,
+                                &PatchSandboxBody {
+                                    persistent: Some(false),
+                                    keep_last_snapshots: Some(None),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                    }
+                    if let Some(existing_sid) = existing
+                        .session
+                        .as_ref()
+                        .map(|s| s.id.as_str())
+                        .or(existing.sandbox.current_session_id.as_deref())
+                    {
+                        self.inner.stop_session_api(existing_sid).await?;
+                    }
+                    Ok::<(), ProviderError>(())
+                }
+                .await;
+                if let Err(err) = stop_res {
+                    self.inner.best_effort_cleanup_sandbox(&build_name).await;
+                    let _ = self.inner.delete_snapshot_api(&snap.id).await;
+                    return Err(err);
+                }
+            }
+
             let promote_res = self.inner.patch_sandbox(&anchor_name, &patch_body).await;
             self.inner.best_effort_cleanup_sandbox(&build_name).await;
-            promote_res?;
+            if let Err(err) = promote_res {
+                let _ = self.inner.delete_snapshot_api(&snap.id).await;
+                return Err(err);
+            }
             if let Some(old_id) = old_snap_id
                 && old_id != snap.id
             {
@@ -3260,6 +3909,9 @@ impl Provider for VercelProvider {
         sandbox_id: &SandboxId,
         meta: &SnapshotMeta,
     ) -> Result<SnapshotRef, ProviderError> {
+        let lock = self.inner.sandbox_lock(&sandbox_id.0);
+        let _guard = lock.lock().await;
+
         match meta.kind {
             SnapshotKind::Saved => {
                 let name = meta.name.as_deref().ok_or_else(|| {
@@ -3272,7 +3924,7 @@ impl Provider for VercelProvider {
                 let got = self.inner.get_sandbox(&sandbox_id.0, false).await?;
                 let sb = &got.sandbox;
                 let is_running = sb.status.eq_ignore_ascii_case("running");
-                let snap_id = if is_running {
+                let (snap_id, prev_wt_snap_id) = if is_running {
                     let sid = got
                         .session
                         .as_ref()
@@ -3284,6 +3936,7 @@ impl Provider for VercelProvider {
                                 sandbox_id.0
                             ))
                         })?;
+                    let prev_snap = effective_sandbox_snapshot_id(sb).map(str::to_string);
                     self.inner.quiesce_supervisor(&sid).await;
                     let snap = self.inner.create_session_snapshot_api(&sid).await?;
                     self.inner.clear_cached_session(&sandbox_id.0);
@@ -3295,24 +3948,29 @@ impl Provider for VercelProvider {
                         .and_then(|t| t.get(TAG_ROLE))
                         .is_some_and(|r| r == ROLE_SBX_SANDBOX);
                     if is_wt {
-                        let _ = self
-                            .inner
+                        let mut updated_tags = sb.tags.clone();
+                        if let Some(ref mut t) = updated_tags {
+                            t.remove(TAG_WARN);
+                        }
+                        self.inner
                             .patch_sandbox(
                                 &sandbox_id.0,
                                 &PatchSandboxBody {
                                     persistent: Some(true),
                                     keep_last_snapshots: Some(None),
                                     current_snapshot_id: Some(snap.id.clone()),
+                                    tags: updated_tags,
                                     ..Default::default()
                                 },
                             )
-                            .await;
+                            .await?;
                     }
-                    snap.id
+                    (snap.id, if is_wt { prev_snap } else { None })
                 } else {
-                    let Some(existing_snap) = sb.current_snapshot_id.clone() else {
+                    let Some(existing_snap) = effective_sandbox_snapshot_id(sb).map(str::to_string)
+                    else {
                         return Err(ProviderError::SnapshotNotFound(format!(
-                            "stopped Vercel Sandbox `{}` has no currentSnapshotId",
+                            "stopped Vercel Sandbox `{}` has no snapshot available",
                             sandbox_id.0
                         )));
                     };
@@ -3327,7 +3985,7 @@ impl Provider for VercelProvider {
                             sandbox_id.0
                         )));
                     }
-                    existing_snap
+                    (existing_snap, None)
                 };
 
                 // Generation-scoped Saved Snapshot anchor (`#230`): create new generation BEFORE
@@ -3448,9 +4106,17 @@ impl Provider for VercelProvider {
                             .await;
                     }
                 }
+                if let Some(prev_wt) = prev_wt_snap_id
+                    && prev_wt != snap_id
+                {
+                    let ignore = HashSet::new();
+                    self.inner
+                        .delete_snapshot_if_unreferenced(&prev_wt, &ignore)
+                        .await;
+                }
 
                 Ok(SnapshotRef {
-                    id: SnapshotId(snap_id),
+                    id: SnapshotId(format!("{snap_id}@{anchor_name}")),
                     tag: format!("vercel:saved:{name}"),
                     env_hash: meta.env_hash.clone(),
                     arch: meta.arch,
@@ -3505,7 +4171,8 @@ impl Provider for VercelProvider {
                 );
 
                 // Promote the builder NamedSandbox in-place into a stopped persistent `snap:deps` anchor (G3).
-                self.inner
+                if let Err(err) = self
+                    .inner
                     .patch_sandbox(
                         &sandbox_id.0,
                         &PatchSandboxBody {
@@ -3517,7 +4184,68 @@ impl Provider for VercelProvider {
                             ..Default::default()
                         },
                     )
-                    .await?;
+                    .await
+                {
+                    let _ = self.inner.delete_snapshot_api(&snap.id).await;
+                    return Err(err);
+                }
+
+                // Best-effort clean up superseded `snap:deps` anchors matching `(repo, env_hash, lock_hash, arch)`.
+                if let Ok(all_sandboxes) = self.inner.list_managed_sandboxes_all().await {
+                    let target_arch = Some(meta.arch);
+                    for old in all_sandboxes {
+                        if old.name == sandbox_id.0 {
+                            continue;
+                        }
+                        if old
+                            .region
+                            .as_deref()
+                            .is_some_and(|r| !r.eq_ignore_ascii_case(&self.inner.config.region))
+                        {
+                            continue;
+                        }
+                        let Some(tags) = old.tags.as_ref() else {
+                            continue;
+                        };
+                        if tags.get(TAG_ROLE).map(String::as_str) != Some(ROLE_SNAP_DEPS) {
+                            continue;
+                        }
+                        let kv = tags
+                            .get(TAG_META)
+                            .map(|v| parse_kv_tag(v))
+                            .unwrap_or_default();
+                        let old_env = kv.get("e").map(String::as_str).unwrap_or("");
+                        let old_lock = kv.get("l").map(String::as_str);
+                        let old_repo = kv.get("r").map(String::as_str);
+                        let old_arch = old
+                            .architecture
+                            .as_deref()
+                            .or_else(|| kv.get("ar").map(String::as_str))
+                            .and_then(parse_arch_token);
+                        let env_match = hash_prefix_matches(old_env, &meta.env_hash);
+                        let lock_match = match (old_lock, meta.lock_hash.as_deref()) {
+                            (Some(a), Some(b)) => hash_prefix_matches(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        let repo_match = match (old_repo, meta.repo.as_deref()) {
+                            (Some(a), Some(b)) => repo_id_matches(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if env_match && lock_match && repo_match && old_arch == target_arch {
+                            let _ = self.inner.delete_sandbox_api(&old.name, false).await;
+                            if let Some(old_snap) = old.current_snapshot_id
+                                && old_snap != snap.id
+                            {
+                                let ignore = HashSet::new();
+                                self.inner
+                                    .delete_snapshot_if_unreferenced(&old_snap, &ignore)
+                                    .await;
+                            }
+                        }
+                    }
+                }
 
                 Ok(SnapshotRef {
                     id: SnapshotId(snap.id),
@@ -3594,9 +4322,13 @@ impl Provider for VercelProvider {
             results.push(info);
         }
 
-        // Deduplicate any generation-scoped Saved Snapshots sharing the same `name`,
-        // keeping the newest `created_at` entry.
+        // Deduplicate any generation-scoped Saved Snapshots by `name` and any superseded
+        // Deps Snapshots by `(repo, env_hash, lock_hash, arch)`, keeping the newest `created_at`.
         let mut best_saved: HashMap<String, usize> = HashMap::new();
+        let mut best_deps: HashMap<
+            (Option<String>, String, Option<String>, Option<TargetArch>),
+            usize,
+        > = HashMap::new();
         let mut deduped: Vec<SnapshotInfo> = Vec::with_capacity(results.len());
         for info in results {
             if info.kind == SnapshotKind::Saved
@@ -3609,6 +4341,20 @@ impl Provider for VercelProvider {
                     continue;
                 }
                 best_saved.insert(name.clone(), deduped.len());
+            } else if info.kind == SnapshotKind::Deps {
+                let key = (
+                    info.repo.clone(),
+                    info.env_hash.clone(),
+                    info.lock_hash.clone(),
+                    info.arch,
+                );
+                if let Some(&idx) = best_deps.get(&key) {
+                    if info.created_at >= deduped[idx].created_at {
+                        deduped[idx] = info;
+                    }
+                    continue;
+                }
+                best_deps.insert(key, deduped.len());
             }
             deduped.push(info);
         }
@@ -3617,39 +4363,67 @@ impl Provider for VercelProvider {
     }
 
     async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
+        let (raw_snap_id, anchor_opt) = split_snapshot_id(&id.0);
         let sandboxes = self.inner.list_managed_sandboxes_all().await?;
 
-        // Reject if any active Sandbox (`sbx:*`) references this snapshot.
-        let in_use = sandboxes.iter().any(|sb| {
-            let is_sbx = sb
-                .tags
-                .as_ref()
-                .and_then(|t| t.get(TAG_ROLE))
-                .is_some_and(|r| r.starts_with("sbx:"));
-            is_sbx
-                && (sb.current_snapshot_id.as_deref() == Some(id.0.as_str())
-                    || sb.source_snapshot_id.as_deref() == Some(id.0.as_str()))
-        });
-        if in_use {
+        // A `sbx:*` Sandbox actively references `raw_snap_id` only via its effective active
+        // snapshot (`currentSnapshotId.or(sourceSnapshotId)`), NOT historical `sourceSnapshotId`
+        // once it has moved onto a newer `currentSnapshotId`.
+        let sbx_in_use = sandboxes
+            .iter()
+            .any(|sb| is_sbx_role(sb) && effective_sandbox_snapshot_id(sb) == Some(raw_snap_id));
+
+        if let Some(target_anchor) = anchor_opt {
+            let Some(anchor) = sandboxes
+                .iter()
+                .find(|sb| is_snap_role(sb) && sb.name == target_anchor)
+            else {
+                return Err(ProviderError::SnapshotNotFound(id.0.clone()));
+            };
+            self.inner.delete_sandbox_api(&anchor.name, false).await?;
+
+            // Only delete the underlying Vercel snapshot if no remaining `snap:*` anchor
+            // and no active `sbx:*` sandbox still references `raw_snap_id`.
+            let other_snap_anchor_refs = sandboxes.iter().any(|sb| {
+                is_snap_role(sb)
+                    && sb.name != target_anchor
+                    && effective_sandbox_snapshot_id(sb) == Some(raw_snap_id)
+            });
+            if !sbx_in_use && !other_snap_anchor_refs {
+                let _ = self.inner.delete_snapshot_api(raw_snap_id).await;
+            }
+            return Ok(());
+        }
+
+        if sbx_in_use {
             return Err(ProviderError::SnapshotInUse(id.0.clone()));
         }
 
-        let matching_anchors: Vec<&NamedSandboxDto> = sandboxes
+        let target_anchors: Vec<&NamedSandboxDto> = sandboxes
             .iter()
             .filter(|sb| {
-                let is_snap = sb
+                let role = sb
                     .tags
                     .as_ref()
                     .and_then(|t| t.get(TAG_ROLE))
-                    .is_some_and(|r| r.starts_with("snap:"));
-                is_snap && sb.current_snapshot_id.as_deref() == Some(id.0.as_str())
+                    .map(String::as_str);
+                matches!(role, Some(ROLE_SNAP_BASE | ROLE_SNAP_DEPS))
+                    && effective_sandbox_snapshot_id(sb) == Some(raw_snap_id)
             })
             .collect();
 
-        if matching_anchors.is_empty() {
+        let saved_anchor_refs = sandboxes.iter().any(|sb| {
+            sb.tags
+                .as_ref()
+                .and_then(|t| t.get(TAG_ROLE))
+                .is_some_and(|r| r == ROLE_SNAP_SAVED)
+                && effective_sandbox_snapshot_id(sb) == Some(raw_snap_id)
+        });
+
+        if target_anchors.is_empty() && !saved_anchor_refs {
             let live = self
                 .inner
-                .get_snapshot_api(&id.0)
+                .get_snapshot_api(raw_snap_id)
                 .await?
                 .is_some_and(|s| s.status.eq_ignore_ascii_case("created"));
             if !live {
@@ -3657,10 +4431,12 @@ impl Provider for VercelProvider {
             }
         }
 
-        for anchor in &matching_anchors {
+        for anchor in &target_anchors {
             self.inner.delete_sandbox_api(&anchor.name, false).await?;
         }
-        self.inner.delete_snapshot_api(&id.0).await?;
+        if !saved_anchor_refs {
+            self.inner.delete_snapshot_api(raw_snap_id).await?;
+        }
         Ok(())
     }
 
@@ -3674,6 +4450,19 @@ impl Provider for VercelProvider {
             });
         }
         let profile = validate_vercel_resources(&req.resources, false)?;
+        let eff_idle_minutes = req
+            .runtime_policy
+            .as_ref()
+            .map(|p| p.idle_minutes)
+            .unwrap_or_else(|| self.inner.effective_idle_minutes());
+        validate_vercel_idle_minutes(eff_idle_minutes, &self.inner.config.rig_name)
+            .map_err(ProviderError::InvalidResource)?;
+
+        let plan = self.inner.ensure_plan().await;
+        let desired_idle_ms = eff_idle_minutes
+            .saturating_mul(60_000)
+            .min(plan.max_session_ms());
+
         let (name, role, persistent) = match req.kind {
             SandboxKind::Sandbox => (
                 format_worktree_sandbox_name(&req.worktree_hash, &next_hex_nonce(6)),
@@ -3719,11 +4508,12 @@ impl Provider for VercelProvider {
                 .limits
                 .build
                 .as_millis()
-                .min(u128::from(self.inner.effective_plan().max_session_ms())) as u64
+                .min(u128::from(plan.max_session_ms())) as u64
         } else {
-            self.inner.effective_idle_ms()
+            desired_idle_ms
         };
 
+        let (raw_snap_id, _anchor) = split_snapshot_id(&req.snapshot.id.0);
         let body = CreateSandboxBody {
             project_id: self.inner.config.project.clone(),
             name: name.clone(),
@@ -3732,7 +4522,7 @@ impl Provider for VercelProvider {
             image: None,
             source: Some(SandboxSourceBody {
                 source_type: "snapshot",
-                snapshot_id: req.snapshot.id.0.clone(),
+                snapshot_id: raw_snap_id.to_string(),
             }),
             resources: VercelResourcesBody {
                 vcpus: profile.vcpus,
@@ -3746,8 +4536,11 @@ impl Provider for VercelProvider {
         };
 
         let created = self.inner.create_sandbox_api(&body).await?;
-        self.inner
-            .cache_session_from_dto(&created.sandbox, created.session.as_ref());
+        self.inner.cache_session_from_dto_with_idle(
+            &created.sandbox,
+            created.session.as_ref(),
+            Some(desired_idle_ms.max(60_000)),
+        );
 
         let Some(info) = self.inner.dto_to_sandbox_info(&created.sandbox, None) else {
             self.inner.best_effort_cleanup_sandbox(&name).await;
@@ -3758,175 +4551,69 @@ impl Provider for VercelProvider {
         Ok(info)
     }
 
+    async fn rollback_sandbox(
+        &self,
+        existing_sandbox: Option<&SandboxId>,
+        _snapshot: &SnapshotInfo,
+        req: &CreateSandboxReq,
+    ) -> Result<SandboxInfo, ProviderError> {
+        // Validate `req` and target snapshot liveness BEFORE deleting any existing Sandbox.
+        if req.docker_mode == DockerMode::Host {
+            return Err(ProviderError::Unsupported {
+                provider: "vercel",
+                operation: "`run.docker = \"host\"` (hosted Vercel Sandboxes are Firecracker \
+                    microVMs with no host Docker socket; use `docker = \"dind\"`)"
+                    .into(),
+            });
+        }
+        validate_vercel_resources(&req.resources, false)?;
+        if let Some(ref policy) = req.runtime_policy {
+            validate_vercel_idle_minutes(policy.idle_minutes, &self.inner.config.rig_name)
+                .map_err(ProviderError::InvalidResource)?;
+        }
+        let (raw_snap_id, _anchor) = split_snapshot_id(&req.snapshot.id.0);
+        let snap_alive = self
+            .inner
+            .get_snapshot_api(raw_snap_id)
+            .await?
+            .is_some_and(|s| s.status.eq_ignore_ascii_case("created"));
+        if !snap_alive {
+            return Err(ProviderError::SnapshotNotFound(format!(
+                "{raw_snap_id} (target rollback snapshot expired or deleted)"
+            )));
+        }
+
+        if let Some(existing) = existing_sandbox {
+            self.delete_sandbox(existing).await?;
+        }
+        let created = self.create_sandbox(req).await?;
+        if let Err(err) = self.start_sandbox(&created.id).await {
+            self.inner.best_effort_cleanup_sandbox(&created.id.0).await;
+            return Err(err);
+        }
+        Ok(created)
+    }
+
     async fn start_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        let got = self.inner.get_sandbox(&id.0, false).await?;
-        let sb = &got.sandbox;
-        if sb.status.eq_ignore_ascii_case("running") {
-            self.inner.cache_session_from_dto(sb, got.session.as_ref());
-            return Ok(());
-        }
-
-        let is_wt = sb
-            .tags
-            .as_ref()
-            .and_then(|t| t.get(TAG_ROLE))
-            .is_some_and(|r| r == ROLE_SBX_SANDBOX);
-
-        // CRITICAL G2 RECOVERY: If a persistent Worktree Sandbox stopped while tainted
-        // (`persistent == false`), `GET ?resume=true` hangs server-side >84 s on Vercel.
-        // Verify `currentSnapshotId` is alive (else fail loud with `offrig sandbox reset`),
-        // then `DELETE ?deleteOrphanSnapshots=false` and recreate with the exact same `name`.
-        if is_wt && !sb.persistent.unwrap_or(false) {
-            let Some(ref snap_id) = sb.current_snapshot_id else {
-                return Err(ProviderError::SnapshotNotFound(format!(
-                    "{} (no snapshot available after tainted stop; run `offrig sandbox reset`)",
-                    id.0
-                )));
-            };
-            let snap_alive = self
-                .inner
-                .get_snapshot_api(snap_id)
-                .await?
-                .is_some_and(|s| s.status.eq_ignore_ascii_case("created"));
-            if !snap_alive {
-                return Err(ProviderError::SnapshotNotFound(format!(
-                    "{snap_id} (Vercel snapshot expired or deleted; run `offrig sandbox reset`)"
-                )));
-            }
-
-            let vcpus = sb
-                .resources
-                .as_ref()
-                .and_then(|r| r.vcpus)
-                .unwrap_or(DEFAULT_VERCEL_CPU);
-            let memory = sb
-                .resources
-                .as_ref()
-                .and_then(|r| r.memory)
-                .unwrap_or(u64::from(vcpus) * VERCEL_MEMORY_MIB_PER_VCPU);
-            let region = sb
-                .region
-                .clone()
-                .unwrap_or_else(|| self.inner.config.region.clone());
-            let architecture = sb
-                .architecture
-                .clone()
-                .unwrap_or_else(|| "amd64".to_string());
-            let timeout = sb
-                .timeout
-                .unwrap_or_else(|| self.inner.effective_idle_ms())
-                .max(60_000);
-            let snapshot_expiration = sb
-                .snapshot_expiration
-                .unwrap_or_else(|| self.inner.snapshot_expiration_ms());
-            let mut tags = sb.tags.clone().unwrap_or_default();
-            tags.remove(TAG_WARN);
-
-            self.inner.delete_sandbox_api(&id.0, false).await?;
-
-            let recreate_body = CreateSandboxBody {
-                project_id: self.inner.config.project.clone(),
-                name: id.0.clone(),
-                region,
-                architecture,
-                image: None,
-                source: Some(SandboxSourceBody {
-                    source_type: "snapshot",
-                    snapshot_id: snap_id.clone(),
-                }),
-                resources: VercelResourcesBody { vcpus, memory },
-                timeout,
-                persistent: true,
-                snapshot_expiration,
-                keep_last_snapshots: None,
-                tags,
-            };
-            let recreated = self.inner.create_sandbox_api(&recreate_body).await?;
-            self.inner
-                .cache_session_from_dto(&recreated.sandbox, recreated.session.as_ref());
-            return Ok(());
-        }
-
-        // Standard fast resume path (~331 ms): GET /v2/sandboxes/{name}?projectId=...&resume=true.
-        // Note: HTTP 410 `snapshot_not_found` fails loud via `map_http_error` (never silently wipes!).
-        let resumed = self.inner.get_sandbox(&id.0, true).await?;
-        self.inner
-            .cache_session_from_dto(&resumed.sandbox, resumed.session.as_ref());
-        Ok(())
+        let lock = self.inner.sandbox_lock(&id.0);
+        let _guard = lock.lock().await;
+        self.inner.start_sandbox_locked(id).await
     }
 
     async fn stop_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
-        let got = self.inner.get_sandbox(&id.0, false).await?;
-        let sb = &got.sandbox;
-        if sb.status.eq_ignore_ascii_case("stopped") {
-            self.inner.clear_cached_session(&id.0);
-            return Ok(());
-        }
-
-        let Some(sid) = got
-            .session
-            .as_ref()
-            .map(|s| s.id.clone())
-            .or_else(|| sb.current_session_id.clone())
-        else {
-            self.inner.clear_cached_session(&id.0);
-            return Ok(());
-        };
-
-        let is_wt = sb
-            .tags
-            .as_ref()
-            .and_then(|t| t.get(TAG_ROLE))
-            .is_some_and(|r| r == ROLE_SBX_SANDBOX);
-
-        if is_wt {
-            // Option A clean stop: secret-scan -> quiesce -> explicit snapshot -> PATCH persistent:true.
-            self.inner.run_pre_snapshot_secret_scan(&id.0, &sid).await?;
-            self.inner.quiesce_supervisor(&sid).await;
-
-            let prev_snap_id = sb.current_snapshot_id.clone();
-            let snap = self.inner.create_session_snapshot_api(&sid).await?;
-
-            let mut updated_tags = sb.tags.clone();
-            if let Some(ref mut t) = updated_tags {
-                t.remove(TAG_WARN);
-            }
-            self.inner
-                .patch_sandbox(
-                    &id.0,
-                    &PatchSandboxBody {
-                        persistent: Some(true),
-                        snapshot_expiration: Some(self.inner.snapshot_expiration_ms()),
-                        keep_last_snapshots: Some(None),
-                        current_snapshot_id: Some(snap.id.clone()),
-                        tags: updated_tags,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            self.inner.clear_cached_session(&id.0);
-
-            // R6 explicit orphan cleanup: reclaim superseded Worktree-only snapshot promptly.
-            if let Some(old_snap) = prev_snap_id
-                && old_snap != snap.id
-            {
-                let ignore = HashSet::new();
-                self.inner
-                    .delete_snapshot_if_unreferenced(&old_snap, &ignore)
-                    .await;
-            }
-            return Ok(());
-        }
-
-        // Ephemeral (`Isolated` / `Builder`): stop session without snapshotting.
-        self.inner.stop_session_api(&sid).await?;
-        self.inner.clear_cached_session(&id.0);
-        Ok(())
+        let lock = self.inner.sandbox_lock(&id.0);
+        let _guard = lock.lock().await;
+        self.inner.stop_sandbox_locked(id).await
     }
 
     async fn delete_sandbox(&self, id: &SandboxId) -> Result<(), ProviderError> {
+        let lock = self.inner.sandbox_lock(&id.0);
+        let guard = lock.lock().await;
+
         let Some(got) = self.inner.get_sandbox_optional(&id.0).await? else {
             self.inner.clear_cached_session(&id.0);
+            drop(guard);
+            self.inner.remove_sandbox_lock(&id.0);
             return Ok(());
         };
         let sb = &got.sandbox;
@@ -3939,10 +4626,12 @@ impl Provider for VercelProvider {
             .is_some_and(|r| r == ROLE_SNAP_DEPS)
         {
             self.inner.clear_cached_session(&id.0);
+            drop(guard);
+            self.inner.remove_sandbox_lock(&id.0);
             return Ok(());
         }
 
-        let prev_snap = sb.current_snapshot_id.clone();
+        let prev_snap = effective_sandbox_snapshot_id(sb).map(str::to_string);
         self.inner.delete_sandbox_api(&id.0, true).await?;
         self.inner.clear_cached_session(&id.0);
 
@@ -3954,6 +4643,8 @@ impl Provider for VercelProvider {
                 .delete_snapshot_if_unreferenced(&snap_id, &ignore)
                 .await;
         }
+        drop(guard);
+        self.inner.remove_sandbox_lock(&id.0);
         Ok(())
     }
 
@@ -3963,31 +4654,36 @@ impl Provider for VercelProvider {
         resources: &ResourceSpec,
     ) -> Result<SandboxInfo, ProviderError> {
         let profile = validate_vercel_resources(resources, true)?;
+        let lock = self.inner.sandbox_lock(&id.0);
+        let _guard = lock.lock().await;
+
         let got = self.inner.get_sandbox(&id.0, false).await?;
         let was_running = got.sandbox.status.eq_ignore_ascii_case("running");
 
         if was_running {
-            self.stop_sandbox(id).await?;
+            self.inner.stop_sandbox_locked(id).await?;
         }
 
         let mut updated_tags = got.sandbox.tags.clone();
-        if let Some(ref mut t) = updated_tags
-            && let Some(meta_raw) = t.get(TAG_META).cloned()
-        {
-            let mut kv = parse_kv_tag(&meta_raw);
-            kv.insert("c".to_string(), profile.vcpus.to_string());
-            let rebuilt: String = kv
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(";");
-            t.insert(
-                TAG_META.to_string(),
-                truncate_utf8_bytes(&rebuilt, MAX_TAG_VALUE_BYTES).to_string(),
-            );
+        if let Some(ref mut t) = updated_tags {
+            t.remove(TAG_WARN);
+            if let Some(meta_raw) = t.get(TAG_META).cloned() {
+                let mut kv = parse_kv_tag(&meta_raw);
+                kv.insert("c".to_string(), profile.vcpus.to_string());
+                let rebuilt: String = kv
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                t.insert(
+                    TAG_META.to_string(),
+                    truncate_utf8_bytes(&rebuilt, MAX_TAG_VALUE_BYTES).to_string(),
+                );
+            }
         }
 
-        self.inner
+        if let Err(err) = self
+            .inner
             .patch_sandbox(
                 &id.0,
                 &PatchSandboxBody {
@@ -3995,14 +4691,21 @@ impl Provider for VercelProvider {
                         vcpus: profile.vcpus,
                         memory: profile.memory_mib,
                     }),
+                    keep_last_snapshots: Some(None),
                     tags: updated_tags,
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+        {
+            if was_running {
+                let _ = self.inner.start_sandbox_locked(id).await;
+            }
+            return Err(err);
+        }
 
         if was_running {
-            self.start_sandbox(id).await?;
+            self.inner.start_sandbox_locked(id).await?;
         }
 
         let refreshed = self.inner.get_sandbox(&id.0, false).await?;
@@ -4150,8 +4853,14 @@ impl Provider for VercelProvider {
         if let Some(d) = self.inner.config.lease_refresh_override {
             return Some(d);
         }
-        let idle_secs = self.inner.effective_idle_minutes().saturating_mul(60);
-        let half = (idle_secs / 2).clamp(15, 300);
+        let rig_secs = self.inner.effective_idle_minutes().saturating_mul(60);
+        let active_min = self.inner.min_active_timeout_secs.load(Ordering::Relaxed);
+        let eff_secs = if active_min > 0 {
+            rig_secs.min(active_min)
+        } else {
+            rig_secs
+        };
+        let half = (eff_secs / 2).clamp(15, 300);
         Some(Duration::from_secs(half))
     }
 
@@ -4164,8 +4873,13 @@ impl Provider for VercelProvider {
             .get(&id.0)
             .cloned();
 
-        let (sid, started_at_ms, current_timeout_ms) = match cached {
-            Some(c) => (c.session_id, c.started_at_ms, c.timeout_ms),
+        let (sid, started_at_ms, current_timeout_ms, cached_desired_ms) = match cached {
+            Some(c) => (
+                c.session_id,
+                c.started_at_ms,
+                c.timeout_ms,
+                c.desired_idle_ms,
+            ),
             None => {
                 let got = self.inner.get_sandbox(&id.0, false).await?;
                 if !got.sandbox.status.eq_ignore_ascii_case("running") {
@@ -4183,16 +4897,22 @@ impl Provider for VercelProvider {
                 else {
                     return Ok(());
                 };
-                (c.session_id, c.started_at_ms, c.timeout_ms)
+                (
+                    c.session_id,
+                    c.started_at_ms,
+                    c.timeout_ms,
+                    c.desired_idle_ms,
+                )
             }
         };
 
+        let plan = self.inner.ensure_plan().await;
+        let plan_max_ms = plan.max_session_ms();
         let now_ms = now_epoch_ms();
         let elapsed_ms = now_ms.saturating_sub(started_at_ms);
         let remaining_ms = current_timeout_ms.saturating_sub(elapsed_ms);
-        let desired_idle_ms = self.inner.effective_idle_ms();
+        let desired_idle_ms = cached_desired_ms.min(plan_max_ms);
         let needed = desired_idle_ms.saturating_sub(remaining_ms);
-        let plan_max_ms = self.inner.effective_plan().max_session_ms();
         let headroom = plan_max_ms.saturating_sub(current_timeout_ms);
         let extension = needed.min(headroom);
 
@@ -4330,7 +5050,8 @@ fn parse_sandbox_envelope(bytes: &[u8], name: &str) -> Result<GetSandboxResponse
 
 fn vercel_env_bootstrap_script() -> String {
     format!(
-        "mkdir -p /workspace /home/ubuntu /var/cache/offrig/cargo /var/cache/offrig/npm \
+        "set -eu\n\
+         mkdir -p /workspace /home/ubuntu /var/cache/offrig/cargo /var/cache/offrig/npm \
          /var/cache/offrig/pnpm-home /var/cache/offrig/pnpm-store /var/cache/offrig/uv \
          /var/cache/offrig/pip /var/cache/offrig/go/pkg/mod /var/cache/offrig/turbo \
          /var/cache/offrig/mise /var/cache/offrig/mise-cache /var/lib/offrig /run/offrig \
@@ -4346,14 +5067,21 @@ fn vercel_env_bootstrap_script() -> String {
     )
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn derive_interactive_urls(raw_url: &str, token: &str) -> Result<(String, String), ProviderError> {
     let parsed = reqwest::Url::parse(raw_url).map_err(|err| {
-        ProviderError::Transport(format!(
-            "invalid Vercel /interactive URL `{raw_url}`: {err}"
-        ))
+        ProviderError::Transport(format!("invalid Vercel /interactive URL: {err}"))
     })?;
     let host = parsed.host_str().ok_or_else(|| {
-        ProviderError::Transport(format!("Vercel /interactive URL missing host: `{raw_url}`"))
+        ProviderError::Transport("Vercel /interactive URL missing host".to_string())
     })?;
     let host_port = match parsed.port() {
         Some(p) => format!("{host}:{p}"),
@@ -4361,7 +5089,16 @@ fn derive_interactive_urls(raw_url: &str, token: &str) -> Result<(String, String
     };
     let (http_scheme, ws_scheme) = match parsed.scheme() {
         "https" | "wss" => ("https", "wss"),
-        "http" | "ws" => ("http", "ws"),
+        "http" | "ws" => {
+            if !is_loopback_host(host) {
+                return Err(ProviderError::Transport(format!(
+                    "refusing plaintext `{}` Vercel /interactive URL for non-loopback host `{host}` \
+                     (HTTPS/WSS is required outside localhost)",
+                    parsed.scheme()
+                )));
+            }
+            ("http", "ws")
+        }
         other => {
             return Err(ProviderError::Transport(format!(
                 "unsupported Vercel /interactive URL scheme `{other}`"
@@ -4377,6 +5114,92 @@ fn derive_interactive_urls(raw_url: &str, token: &str) -> Result<(String, String
         percent_encode(token)
     );
     Ok((health_url, ws_url))
+}
+
+fn effective_sandbox_snapshot_id(sb: &NamedSandboxDto) -> Option<&str> {
+    sb.current_snapshot_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| sb.source_snapshot_id.as_deref().filter(|s| !s.is_empty()))
+}
+
+fn resolve_sandbox_compute(sb: &NamedSandboxDto) -> (Option<u32>, Option<u64>, Option<TargetArch>) {
+    let meta = sb
+        .tags
+        .as_ref()
+        .and_then(|t| t.get(TAG_META))
+        .map(|v| parse_kv_tag(v))
+        .unwrap_or_default();
+    let cpu = sb
+        .resources
+        .as_ref()
+        .and_then(|r| r.vcpus)
+        .or(sb.vcpus)
+        .or_else(|| meta.get("c").and_then(|v| v.parse::<u32>().ok()));
+    let memory = sb
+        .resources
+        .as_ref()
+        .and_then(|r| r.memory)
+        .or(sb.memory)
+        .or_else(|| cpu.map(|c| u64::from(c) * VERCEL_MEMORY_MIB_PER_VCPU));
+    let arch = sb
+        .architecture
+        .as_deref()
+        .or_else(|| meta.get("ar").map(String::as_str))
+        .and_then(parse_arch_token);
+    (cpu, memory, arch)
+}
+
+fn split_snapshot_id(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('@') {
+        Some((snap, anchor)) if !snap.is_empty() && !anchor.is_empty() => (snap, Some(anchor)),
+        _ => (raw, None),
+    }
+}
+
+fn is_sbx_role(sb: &NamedSandboxDto) -> bool {
+    sb.tags
+        .as_ref()
+        .and_then(|t| t.get(TAG_ROLE))
+        .is_some_and(|r| r.starts_with("sbx:"))
+}
+
+fn is_snap_role(sb: &NamedSandboxDto) -> bool {
+    sb.tags
+        .as_ref()
+        .and_then(|t| t.get(TAG_ROLE))
+        .is_some_and(|r| r.starts_with("snap:"))
+}
+
+fn parse_optional_positive_usize_env(var: &'static str) -> Result<Option<usize>, ProviderError> {
+    let Ok(raw) = std::env::var(var) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(v) if v > 0 => Ok(Some(v)),
+        _ => Err(ProviderError::InvalidEnv {
+            env_var: var,
+            value: raw,
+            reason: "expected a positive integer page count (>= 1)".to_string(),
+        }),
+    }
+}
+
+fn parse_curated_dockerfile_arg(arg_name: &str, fallback: &str) -> String {
+    let prefix = format!("ARG {arg_name}=");
+    for line in CURATED_UBUNTU_2404_DOCKERFILE.lines() {
+        if let Some(rest) = line.trim().strip_prefix(&prefix) {
+            let val = rest.trim().trim_matches('"');
+            if !val.is_empty() {
+                return val.to_string();
+            }
+        }
+    }
+    fallback.to_string()
 }
 
 fn infer_team_from_jwt(token: &str) -> Option<String> {
@@ -4932,5 +5755,25 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(out, b"out");
         assert_eq!(err, b"err");
+    }
+
+    #[test]
+    fn interactive_urls_reject_non_loopback_plaintext_and_split_snapshot_ids() {
+        assert!(derive_interactive_urls("http://sb-123.vercel.run/ws/interactive", "tok").is_err());
+        assert!(derive_interactive_urls("ws://sb-123.vercel.run/ws/interactive", "tok").is_err());
+        let (h, w) =
+            derive_interactive_urls("https://sb-123.vercel.run/ws/interactive", "tok").unwrap();
+        assert_eq!(h, "https://sb-123.vercel.run/health");
+        assert_eq!(w, "wss://sb-123.vercel.run/ws/interactive?token=tok");
+        let (lh, lw) =
+            derive_interactive_urls("http://127.0.0.1:9999/ws/interactive", "tok").unwrap();
+        assert_eq!(lh, "http://127.0.0.1:9999/health");
+        assert_eq!(lw, "ws://127.0.0.1:9999/ws/interactive?token=tok");
+
+        assert_eq!(split_snapshot_id("snap_1"), ("snap_1", None));
+        assert_eq!(
+            split_snapshot_id("snap_1@offrig-snap-saved-iad1-foo-abcdef"),
+            ("snap_1", Some("offrig-snap-saved-iad1-foo-abcdef"))
+        );
     }
 }

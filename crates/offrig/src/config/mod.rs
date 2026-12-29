@@ -1005,6 +1005,8 @@ pub enum RigProviderConfig {
         #[serde(default)]
         region: Option<String>,
         #[serde(default)]
+        arch: Option<TargetArch>,
+        #[serde(default)]
         base_image: Option<String>,
         #[serde(default)]
         snapshot_expiration_days: Option<u64>,
@@ -1234,17 +1236,25 @@ impl RigConfig {
                 team,
                 token,
                 region,
+                arch,
                 api_url,
                 ..
             } => {
                 let url = api_url.as_deref().unwrap_or(DEFAULT_VERCEL_API_URL);
                 let reg = region.as_deref().unwrap_or(DEFAULT_VERCEL_REGION);
                 let tok_desc = effective_vercel_token_source(token.as_ref()).descriptor();
+                let arch_suffix = arch
+                    .map(|a| format!(", arch={}", a.as_str()))
+                    .unwrap_or_default();
                 match team {
                     Some(t) => {
-                        format!("{url} (project={project}, team={t}, region={reg}, {tok_desc})")
+                        format!(
+                            "{url} (project={project}, team={t}, region={reg}{arch_suffix}, {tok_desc})"
+                        )
                     }
-                    None => format!("{url} (project={project}, region={reg}, {tok_desc})"),
+                    None => {
+                        format!("{url} (project={project}, region={reg}{arch_suffix}, {tok_desc})")
+                    }
                 }
             }
         }
@@ -1508,6 +1518,7 @@ impl RigConfig {
                 team,
                 token,
                 region,
+                arch,
                 base_image,
                 snapshot_expiration_days,
                 api_url,
@@ -1554,9 +1565,10 @@ impl RigConfig {
                 let exp =
                     snapshot_expiration_days.unwrap_or(DEFAULT_VERCEL_SNAPSHOT_EXPIRATION_DAYS);
                 let team_str = eff_team.as_deref().unwrap_or("-");
+                let arch_str = arch.map(|a| a.as_str()).unwrap_or("x86_64");
                 let tok_desc = effective_vercel_token_source(token.as_ref()).descriptor();
                 format!(
-                    "vercel:{eff_url}:{project}:{team_str}:{eff_region}:{eff_img}:exp={exp}:idle={idle}:{tok_desc}"
+                    "vercel:{eff_url}:{project}:{team_str}:{eff_region}:arch={arch_str}:{eff_img}:exp={exp}:idle={idle}:{tok_desc}"
                 )
             }
         }
@@ -3211,19 +3223,21 @@ fn reject_cloudflare_only_fields(
             path,
             src,
             tok.span().start,
-            format!("`rigs.{name}.token` is only valid for providers `cloudflare` and `sprites`"),
+            format!(
+                "`rigs.{name}.token` is only valid for providers `cloudflare`, `sprites`, and `vercel`"
+            ),
         ));
     }
     Ok(())
 }
 
-fn reject_modal_only_fields(
+fn reject_modal_exclusive_fields(
     path: &Path,
     src: &str,
     name: &str,
     inner: &RigConfigFile,
 ) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 11] = [
+    let checks: [(&str, Option<usize>); 10] = [
         ("app", inner.app.as_ref().map(|v| v.span().start)),
         (
             "modal_environment",
@@ -3242,7 +3256,6 @@ fn reject_modal_only_fields(
         ("runtime", inner.runtime.as_ref().map(|v| v.span().start)),
         ("gpu", inner.gpu.as_ref().map(|v| v.span().start)),
         ("regions", inner.regions.as_ref().map(|v| v.span().start)),
-        ("arch", inner.arch.as_ref().map(|v| v.span().start)),
         (
             "snapshot_ttl_days",
             inner.snapshot_ttl_days.as_ref().map(|v| v.span().start),
@@ -3257,6 +3270,24 @@ fn reject_modal_only_fields(
                 format!("`rigs.{name}.{field}` is only valid for provider `modal`"),
             ));
         }
+    }
+    Ok(())
+}
+
+fn reject_modal_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    reject_modal_exclusive_fields(path, src, name, inner)?;
+    if let Some(arch) = &inner.arch {
+        return Err(spanned_error(
+            path,
+            src,
+            arch.span().start,
+            format!("`rigs.{name}.arch` is only valid for providers `modal` and `vercel`"),
+        ));
     }
     Ok(())
 }
@@ -4018,7 +4049,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 reject_daytona_only_fields(path, src, name, inner)?;
                 reject_boat_only_fields(path, src, name, inner)?;
                 reject_cloudflare_exclusive_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
+                reject_modal_exclusive_fields(path, src, name, inner)?;
                 reject_e2b_only_fields(path, src, name, inner)?;
                 reject_instavm_only_fields(path, src, name, inner)?;
                 let Some(project) = &inner.project else {
@@ -4061,6 +4092,19 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         src,
                         region.span().start,
                         format!("`rigs.{name}`: {msg}"),
+                    ));
+                }
+                if let Some(arch) = &inner.arch
+                    && TargetArch::parse(arch.get_ref()).is_none()
+                {
+                    return Err(spanned_error(
+                        path,
+                        src,
+                        arch.span().start,
+                        format!(
+                            "`rigs.{name}.arch`: invalid target architecture `{}` (expected \"x86_64\" or \"aarch64\")",
+                            arch.get_ref()
+                        ),
                     ));
                 }
                 if let Some(base_image) = &inner.base_image
@@ -4650,6 +4694,7 @@ impl ConfigLayerMerger {
                     region: rig.region.map(|s| {
                         validate_vercel_region(s.get_ref()).unwrap_or_else(|_| s.into_inner())
                     }),
+                    arch: rig.arch.and_then(|s| TargetArch::parse(s.get_ref())),
                     base_image: rig.base_image.map(|s| {
                         validate_vercel_base_image(s.get_ref()).unwrap_or_else(|_| s.into_inner())
                     }),

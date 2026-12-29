@@ -514,6 +514,7 @@ fn build_rig_table(rig: &RigConfig) -> Table {
             team,
             token,
             region,
+            arch,
             base_image,
             snapshot_expiration_days,
             api_url,
@@ -528,6 +529,9 @@ fn build_rig_table(rig: &RigConfig) -> Table {
             }
             if let Some(r) = region {
                 table["region"] = value(r.as_str());
+            }
+            if let Some(a) = arch {
+                table["arch"] = value(a.as_str());
             }
             if let Some(img) = base_image {
                 table["base_image"] = value(img.as_str());

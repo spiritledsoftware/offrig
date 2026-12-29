@@ -726,7 +726,7 @@ pub struct RigAddArgs {
     /// Cloud region preference (repeatable for `--provider modal`, single value like `iad1` for `--provider vercel`).
     #[arg(long = "region", value_name = "REGION")]
     pub region: Vec<String>,
-    /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal`).
+    /// Target Linux CPU architecture (`x86_64` or `aarch64`, `--provider modal` or `--provider vercel`).
     #[arg(long)]
     pub arch: Option<String>,
     /// Named Image / Snapshot retention TTL in days (`0` = no expiry, `--provider modal`).

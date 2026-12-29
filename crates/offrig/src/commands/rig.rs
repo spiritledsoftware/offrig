@@ -968,6 +968,7 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
             team,
             token,
             region,
+            arch,
             base_image,
             snapshot_expiration_days,
             api_url,
@@ -976,6 +977,7 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
             entry.team = team;
             entry.token_source = token.as_ref().map(SecretSource::descriptor);
             entry.region = region;
+            entry.arch = arch;
             entry.base_image = base_image;
             entry.snapshot_expiration_days = snapshot_expiration_days;
             entry.api_url = api_url;
@@ -1760,6 +1762,14 @@ async fn run_rig_add(
                     ));
                 }
             };
+            let arch = match args.arch.as_deref() {
+                Some(raw) => Some(TargetArch::parse(raw).ok_or_else(|| {
+                    OffrigError::Config(format!(
+                        "invalid `--arch` `{raw}` (expected \"x86_64\" or \"aarch64\")"
+                    ))
+                })?),
+                None => None,
+            };
             let base_image = match args.base_image.as_deref() {
                 Some(raw) => Some(validate_vercel_base_image(raw).map_err(OffrigError::Config)?),
                 None => None,
@@ -1784,6 +1794,7 @@ async fn run_rig_add(
                     team,
                     token,
                     region,
+                    arch,
                     base_image,
                     snapshot_expiration_days: args.snapshot_expiration_days,
                     api_url,
@@ -1888,7 +1899,7 @@ fn reject_cloudflare_only_flags(args: &RigAddArgs, provider: &str) -> Result<(),
     reject_cloudflare_exclusive_flags(args, provider)?;
     if args.token_env.is_some() || args.token_file.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--token-env` / `--token-file` are only valid with `--provider cloudflare` or `--provider sprites`, not `{provider}`"
+            "`--token-env` / `--token-file` are only valid with `--provider cloudflare`, `--provider sprites`, or `--provider vercel`, not `{provider}`"
         )));
     }
     Ok(())
@@ -1939,9 +1950,9 @@ fn reject_modal_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), Offr
             "`--region` is only valid with `--provider modal` or `--provider vercel`, not `{provider}`"
         )));
     }
-    if args.arch.is_some() {
+    if args.arch.is_some() && provider != "vercel" {
         return Err(OffrigError::Cli(format!(
-            "`--arch` is only valid with `--provider modal`, not `{provider}`"
+            "`--arch` is only valid with `--provider modal` or `--provider vercel`, not `{provider}`"
         )));
     }
     if args.snapshot_ttl_days.is_some() {

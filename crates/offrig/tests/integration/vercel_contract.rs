@@ -31,9 +31,10 @@ use offrig::product_telemetry::scrub::scrub_message;
 use offrig::provider::base_image::CURATED_UBUNTU_2404_DOCKERFILE;
 use offrig::provider::vercel::{VercelProvider, VercelProviderConfig};
 use offrig::provider::{
-    BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, LBL_LAST_STOP_WARNING, Provider,
-    ProviderError, ProviderRuntimeEnv, ResourceSpec, SandboxFilter, SandboxId, SandboxKind,
-    SandboxState, SecretSessionTainter, SnapshotKind, SnapshotMeta, TargetArch,
+    BaseSnapshotBuild, BaseSnapshotSpec, ContainerRuntimeKind, CreateSandboxReq,
+    LBL_LAST_STOP_WARNING, Provider, ProviderError, ProviderRuntimeEnv, ResourceSpec,
+    SandboxFilter, SandboxId, SandboxKind, SandboxState, SecretSessionTainter, SnapshotFilter,
+    SnapshotKind, SnapshotMeta, TargetArch,
 };
 use offrig::runner::{ExecutionSink, RunIoConfig, build_daemon_run_request, execute_run_core};
 use offrig::secrets::{SecretResolver, SecretValue};
@@ -42,7 +43,7 @@ use offrig::sync::{SyncStats, WorktreeLayout};
 use offrig::telemetry::WritebackStats;
 use offrig_protocol::{
     ClientHello, GitCredentialRequest, GitCredentialResponse, PROTOCOL_VERSION, ProtocolLimits,
-    RunEvent, RunStart, WorkerSession,
+    RunEvent, RunStart, RuntimePolicy, WorkerSession,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -177,6 +178,13 @@ struct MockState {
     ws_pings_received: usize,
     keep_last_snapshots_violations: usize,
     interactive_missing_body_415: usize,
+    omit_persistent_on_get: bool,
+    omit_resources_on_get: bool,
+    fail_create_for_vcpus_gt_1: usize,
+    interactive_url_override: Option<String>,
+    cmd_scripts: Vec<String>,
+    stop_session_calls: Vec<String>,
+    snapshot_create_calls: usize,
     guest_root: Option<PathBuf>,
     host_offrigd: Option<PathBuf>,
     guest_worker_installed: HashMap<String, bool>,
@@ -211,6 +219,7 @@ impl MockVercelServer {
             expected_token: token.to_string(),
             plan: plan.to_string(),
             secret_scan_exit_code: 0,
+            secret_scan_stdout: r#"{"clean":true,"matches":[]}"#.to_string(),
             ..Default::default()
         }));
         let st_clone = Arc::clone(&state);
@@ -235,6 +244,15 @@ impl MockVercelServer {
     }
 
     fn provider(&self, rig_name: &str, worker_bin: Option<PathBuf>) -> VercelProvider {
+        self.provider_with_arch(rig_name, worker_bin, None)
+    }
+
+    fn provider_with_arch(
+        &self,
+        rig_name: &str,
+        worker_bin: Option<PathBuf>,
+        arch: Option<TargetArch>,
+    ) -> VercelProvider {
         let token = self.state.lock().unwrap().expected_token.clone();
         VercelProvider::new(VercelProviderConfig {
             rig_name: rig_name.to_string(),
@@ -243,6 +261,7 @@ impl MockVercelServer {
             token: SecretValue::new(token),
             token_descriptor: "env:OFFRIG_VERCEL_TOKEN".to_string(),
             region: "iad1".to_string(),
+            arch,
             base_image: "vcr.vercel.com/vercel/sandbox/ubuntu:latest".to_string(),
             snapshot_expiration_days: 30,
             api_url: self.base_url.clone(),
@@ -328,22 +347,33 @@ async fn write_http_response(
     stream.flush().await
 }
 
+fn sandbox_json_opts(sb: &MockSandbox, omit_persistent: bool, omit_resources: bool) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(sb.name));
+    obj.insert("status".into(), json!(sb.status));
+    obj.insert("region".into(), json!(sb.region));
+    obj.insert("architecture".into(), json!(sb.architecture));
+    if !omit_persistent {
+        obj.insert("persistent".into(), json!(sb.persistent));
+    }
+    obj.insert("timeout".into(), json!(sb.timeout));
+    obj.insert("snapshotExpiration".into(), json!(sb.snapshot_expiration));
+    obj.insert("currentSessionId".into(), json!(sb.current_session_id));
+    obj.insert("currentSnapshotId".into(), json!(sb.current_snapshot_id));
+    obj.insert("sourceSnapshotId".into(), json!(sb.source_snapshot_id));
+    if !omit_resources {
+        obj.insert(
+            "resources".into(),
+            json!({ "vcpus": sb.vcpus, "memory": sb.memory }),
+        );
+    }
+    obj.insert("tags".into(), json!(sb.tags));
+    obj.insert("createdAt".into(), json!(sb.created_at));
+    Value::Object(obj)
+}
+
 fn sandbox_json(sb: &MockSandbox) -> Value {
-    json!({
-        "name": sb.name,
-        "status": sb.status,
-        "region": sb.region,
-        "architecture": sb.architecture,
-        "persistent": sb.persistent,
-        "timeout": sb.timeout,
-        "snapshotExpiration": sb.snapshot_expiration,
-        "currentSessionId": sb.current_session_id,
-        "currentSnapshotId": sb.current_snapshot_id,
-        "sourceSnapshotId": sb.source_snapshot_id,
-        "resources": { "vcpus": sb.vcpus, "memory": sb.memory },
-        "tags": sb.tags,
-        "createdAt": sb.created_at,
-    })
+    sandbox_json_opts(sb, false, false)
 }
 
 fn session_json(s: &MockSession) -> Value {
@@ -459,6 +489,13 @@ fn dispatch_http_request(
         let snap_exp = val["snapshotExpiration"].as_u64().unwrap_or(0);
         let vcpus = val["resources"]["vcpus"].as_u64().unwrap_or(2) as u32;
         let memory = val["resources"]["memory"].as_u64().unwrap_or(4096);
+        if vcpus > 1 && st.fail_create_for_vcpus_gt_1 > 0 {
+            st.fail_create_for_vcpus_gt_1 -= 1;
+            return json_resp(
+                503,
+                json!({"error": {"code": "capacity_unavailable", "message": "transient capacity error"}}),
+            );
+        }
         let source_snap = val
             .get("source")
             .and_then(|s| s.get("snapshotId"))
@@ -501,7 +538,7 @@ fn dispatch_http_request(
             timeout,
             snapshot_expiration: snap_exp,
             current_session_id: Some(sid.clone()),
-            current_snapshot_id: source_snap.clone(),
+            current_snapshot_id: None,
             source_snapshot_id: source_snap,
             vcpus,
             memory,
@@ -579,6 +616,7 @@ fn dispatch_http_request(
             architecture: sess.architecture.clone(),
         };
         st.snapshots.insert(snap_id.clone(), snap.clone());
+        st.snapshot_create_calls += 1;
         if let Some(sb) = st.sandboxes.get_mut(&sess.sandbox_name) {
             sb.status = "stopped".to_string();
             sb.current_snapshot_id = Some(snap_id);
@@ -592,6 +630,7 @@ fn dispatch_http_request(
     {
         let sid = pct_decode(sid_raw);
         if method == "POST" && sub == "stop" {
+            st.stop_session_calls.push(sid.clone());
             if let Some(sess) = st.sessions.get(&sid).cloned()
                 && let Some(sb) = st.sandboxes.get_mut(&sess.sandbox_name)
             {
@@ -648,10 +687,14 @@ fn dispatch_http_request(
                 return json_resp(415, json!({"error": {"message": "Unsupported Media Type"}}));
             }
             st.interactive_count += 1;
+            let url = st
+                .interactive_url_override
+                .clone()
+                .unwrap_or_else(|| format!("{base_url}/ws/interactive"));
             return json_resp(
                 200,
                 json!({
-                    "url": format!("{base_url}/ws/interactive"),
+                    "url": url,
                     "token": format!("ws_{sid}"),
                 }),
             );
@@ -671,6 +714,7 @@ fn dispatch_http_request(
                         .join(" ")
                 })
                 .unwrap_or_default();
+            st.cmd_scripts.push(args_joined.clone());
             let (exit_code, stdout) = if args_joined.contains("secret-scan") {
                 st.secret_scan_calls += 1;
                 (st.secret_scan_exit_code, st.secret_scan_stdout.clone())
@@ -769,7 +813,9 @@ fn dispatch_http_request(
                 .as_deref()
                 .and_then(|id| st.sessions.get(id))
                 .map(session_json);
-            return json_resp(200, json!({"sandbox": sandbox_json(&sb), "session": sess}));
+            let sb_val =
+                sandbox_json_opts(&sb, st.omit_persistent_on_get, st.omit_resources_on_get);
+            return json_resp(200, json!({"sandbox": sb_val, "session": sess}));
         }
         if method == "PATCH" {
             let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -1539,7 +1585,11 @@ async fn vercel_option_a_tainting_all_seams_and_fail_closed_git_cred() {
     );
 
     // Clean secret scan (exit 0) -> explicit snapshot -> PATCH persistent:true!
-    server.state.lock().unwrap().secret_scan_exit_code = 0;
+    {
+        let mut st = server.state.lock().unwrap();
+        st.secret_scan_exit_code = 0;
+        st.secret_scan_stdout = r#"{"clean":true,"matches":[]}"#.to_string();
+    }
     provider.stop_sandbox(&sb.id).await.unwrap();
     {
         let st = server.state.lock().unwrap();
@@ -1616,6 +1666,7 @@ async fn vercel_option_a_tainting_all_seams_and_fail_closed_git_cred() {
                 team: Some("team_test123".to_string()),
                 token: None,
                 region: Some("iad1".to_string()),
+                arch: None,
                 base_image: None,
                 snapshot_expiration_days: None,
                 api_url: Some(server.base_url.clone()),
@@ -1755,7 +1806,10 @@ async fn vercel_g2_tainted_timeout_recovery_and_410_expired_snapshot() {
         let rec = st.sandboxes.get_mut(&sb.id.0).unwrap();
         rec.status = "stopped".to_string();
         rec.persistent = true;
-        if let Some(snap_id) = rec.current_snapshot_id.clone()
+        if let Some(snap_id) = rec
+            .current_snapshot_id
+            .clone()
+            .or_else(|| rec.source_snapshot_id.clone())
             && let Some(snap) = st.snapshots.get_mut(&snap_id)
         {
             snap.status = "deleted".to_string();
@@ -1862,8 +1916,9 @@ async fn vercel_r6_cleanup_additive_extend_timeout_and_cli_config_redaction() {
     provider.delete_sandbox(&sb.id).await.unwrap();
     {
         let st = server.state.lock().unwrap();
+        let saved_raw_id = saved_ref.id.0.split('@').next().unwrap();
         assert_eq!(st.snapshots[&base_ref.id.0].status, "created");
-        assert_eq!(st.snapshots[&saved_ref.id.0].status, "created");
+        assert_eq!(st.snapshots[saved_raw_id].status, "created");
         assert_eq!(
             st.snapshots[&snap_2_id].status, "deleted",
             "orphaned Worktree-only snapshot must be explicitly deleted on delete_sandbox"
@@ -2041,4 +2096,386 @@ async fn vercel_r6_cleanup_additive_extend_timeout_and_cli_config_redaction() {
     let _ = provider.delete_sandbox(&sb_lease.id).await;
     let _ = provider.delete_snapshot(&saved_ref.id).await;
     let _ = provider.delete_snapshot(&base_ref.id).await;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cycle 1 Review Regressions (B1–B8, B-B1–B-B4)
+// ---------------------------------------------------------------------------
+
+fn write_fake_linux_aarch64_elf(path: &Path) {
+    let mut elf = vec![0u8; 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    fs::write(path, &elf).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn vercel_cycle1_review_regressions_b1_through_b8() {
+    let tmp = TempDir::new("reg");
+    let fake_arm_sidecar = tmp.path.join("offrigd-linux-aarch64");
+    write_fake_linux_aarch64_elf(&fake_arm_sidecar);
+
+    let server = MockVercelServer::start("vcp_reg_token_987654321", "hobby").await;
+    let provider = server.provider("vrc-reg", Some(fake_arm_sidecar));
+
+    // B5 & B6: Layer-0 `root_script` has `set -eu` and SHA-256 pinned `mise` (never `mise.run`).
+    let env_hash = "d".repeat(64);
+    let spec = BaseSnapshotSpec {
+        arch: TargetArch::Aarch64,
+        env_hash: env_hash.clone(),
+        build: BaseSnapshotBuild::CuratedDerived {
+            base_dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
+            base_env_hash: env_hash.clone(),
+            docker_mode: DockerMode::Off,
+            packages: vec!["jq".to_string()],
+            mise_files: vec![(
+                "mise.toml".to_string(),
+                b"[tools]\nnode = \"22\"\n".to_vec(),
+            )],
+            setup: None,
+        },
+        force_rebuild: false,
+        no_cache: false,
+        resources: ResourceSpec::default(),
+    };
+
+    // B-B3: Running existing Base anchor must be stopped (persistent:false + POST /stop) before promote.
+    let existing_anchor_name = format!("offrig-snap-base-iad1-arm64-{}", &env_hash[..12]);
+    {
+        let mut st = server.state.lock().unwrap();
+        let mut tags = BTreeMap::new();
+        tags.insert("dev.offrig.managed".to_string(), "true".to_string());
+        tags.insert("dev.offrig.role".to_string(), "sbx:builder".to_string());
+        st.sandboxes.insert(
+            existing_anchor_name.clone(),
+            MockSandbox {
+                name: existing_anchor_name.clone(),
+                status: "running".to_string(),
+                region: "iad1".to_string(),
+                architecture: "arm64".to_string(),
+                persistent: true,
+                timeout: 300_000,
+                snapshot_expiration: 0,
+                current_session_id: Some("sbx_stale_anchor".to_string()),
+                current_snapshot_id: None,
+                source_snapshot_id: None,
+                vcpus: 2,
+                memory: 4096,
+                tags,
+                created_at: now_ms(),
+            },
+        );
+        st.sessions.insert(
+            "sbx_stale_anchor".to_string(),
+            MockSession {
+                id: "sbx_stale_anchor".to_string(),
+                sandbox_name: existing_anchor_name.clone(),
+                timeout: 300_000,
+                started_at: now_ms(),
+                architecture: "arm64".to_string(),
+            },
+        );
+    }
+
+    let base_ref = provider.ensure_base_snapshot(&spec).await.unwrap();
+    {
+        let st = server.state.lock().unwrap();
+        assert!(
+            st.stop_session_calls
+                .iter()
+                .any(|s| s == "sbx_stale_anchor"),
+            "ensure_base_snapshot must stop running existing anchor before promoting"
+        );
+        assert_eq!(
+            st.sandboxes
+                .get(&existing_anchor_name)
+                .map(|s| s.status.as_str()),
+            Some("stopped"),
+            "promoted base anchor must be stopped so lookup_base_snapshot hits"
+        );
+        let root_cmd = st
+            .cmd_scripts
+            .iter()
+            .find(|s| s.contains("mkdir -p /workspace"))
+            .expect("Layer-0 root script executed");
+        assert!(
+            root_cmd.starts_with("-c set -eu\n"),
+            "Layer-0 root script must start with `set -eu`, got: {root_cmd}"
+        );
+        assert!(
+            root_cmd.contains("sha256sum -c -") && !root_cmd.contains("mise.run"),
+            "Layer-0 mise install must use SHA-256 verification and never curl mise.run"
+        );
+    }
+    assert!(
+        provider
+            .lookup_base_snapshot(&spec)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // B8: `create_sandbox` honors `runtime_policy.idle_minutes`, lazily clamps to Hobby 45m
+    // (without prior `probe()`), and `arch: Some(TargetArch::Aarch64)` probes `aarch64`.
+    let sb = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base_ref.clone(),
+            worktree_hash: "e".repeat(64),
+            worktree_path: "/tmp/wt-reg".to_string(),
+            repo_id: "repo-reg".to_string(),
+            repo_slug: "repo-reg".to_string(),
+            lock_hash: "f".repeat(64),
+            resources: ResourceSpec {
+                cpu: Some(4),
+                memory_mib: Some(8192),
+                disk_mib: None,
+            },
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: Some(RuntimePolicy {
+                idle_minutes: 60, // exceeds Hobby 45m -> must clamp to 2_700_000 ms lazily
+                hold_cap_minutes: 60,
+                memory_guard: Default::default(),
+            }),
+        })
+        .await
+        .unwrap();
+    {
+        let st = server.state.lock().unwrap();
+        let last_create = st.create_calls.last().unwrap();
+        assert_eq!(
+            last_create["timeout"].as_u64(),
+            Some(2_700_000),
+            "unprimed plan_cache must lazily discover Hobby plan and clamp 60m to 45m"
+        );
+    }
+
+    let arm_provider = server.provider_with_arch("vrc-arm", None, Some(TargetArch::Aarch64));
+    let arm_caps = arm_provider.probe().await.unwrap();
+    assert_eq!(arm_caps.arch, TargetArch::Aarch64);
+
+    // B-B2: Fail-closed tainting when `persistent` is omitted (`None`) on GET.
+    {
+        let mut st = server.state.lock().unwrap();
+        st.omit_persistent_on_get = true;
+        st.patch_persistent_false_count = 0;
+    }
+    let tainter = provider.secret_session_tainter().unwrap();
+    tainter.taint_session(&sb.id).await.unwrap();
+    {
+        let mut st = server.state.lock().unwrap();
+        assert_eq!(
+            st.patch_persistent_false_count, 1,
+            "omitted `persistent: None` must fail-closed and issue PATCH persistent:false"
+        );
+        st.omit_persistent_on_get = false;
+    }
+
+    // B1: Fail-closed `run_pre_snapshot_secret_scan` on unparseable/non-clean exit 0 JSON & exit 12.
+    {
+        let mut st = server.state.lock().unwrap();
+        st.secret_scan_exit_code = 0;
+        st.secret_scan_stdout = String::new();
+    }
+    let bad_json_err = provider.stop_sandbox(&sb.id).await.unwrap_err();
+    assert!(
+        bad_json_err.to_string().contains("unparseable JSON"),
+        "exit 0 with empty stdout must fail closed, got: {bad_json_err}"
+    );
+    {
+        let mut st = server.state.lock().unwrap();
+        st.secret_scan_exit_code = 12;
+        st.secret_scan_stdout = String::new();
+    }
+    let missing_sock_err = provider.stop_sandbox(&sb.id).await.unwrap_err();
+    assert!(
+        missing_sock_err.to_string().contains("failed closed"),
+        "exit 12 missing supervisor socket must fail closed, got: {missing_sock_err}"
+    );
+    {
+        let mut st = server.state.lock().unwrap();
+        st.secret_scan_exit_code = 0;
+        st.secret_scan_stdout = r#"{"clean":true,"matches":[]}"#.to_string();
+    }
+
+    // B2: `discard_stop_session` stops tainted session WITHOUT creating a snapshot.
+    let snaps_before_discard = server.state.lock().unwrap().snapshot_create_calls;
+    tainter.discard_stop_session(&sb.id).await.unwrap();
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(
+            st.snapshot_create_calls, snaps_before_discard,
+            "discard_stop_session must never snapshot tainted disk"
+        );
+        let rec = st.sandboxes.get(&sb.id.0).unwrap();
+        assert_eq!(rec.status, "stopped");
+        assert!(!rec.persistent);
+        assert!(
+            rec.current_snapshot_id.is_none() && rec.source_snapshot_id.is_some(),
+            "first-session tainted stop has current_snapshot_id=None and source_snapshot_id=Some"
+        );
+    }
+
+    // B-B2: Tainting a stopped sandbox must fail closed.
+    assert!(tainter.taint_session(&sb.id).await.is_err());
+
+    // B7 & B-B1: First-session tainted timeout recovery with omitted nested `resources` preserves
+    // custom `4 vCPU / 8192 MiB` + `arm64`, AND 1-vCPU anchor fallback preserves anchor on failure.
+    {
+        let mut st = server.state.lock().unwrap();
+        st.omit_resources_on_get = true;
+        st.fail_create_for_vcpus_gt_1 = 10; // force all 3 recreate attempts at 4 vCPU to fail
+    }
+    let fallback_err = provider.start_sandbox(&sb.id).await.unwrap_err();
+    assert!(
+        fallback_err.to_string().contains(&base_ref.id.0),
+        "failed G2 recreate must surface preserved snapshot id: {fallback_err}"
+    );
+    {
+        let mut st = server.state.lock().unwrap();
+        let preserved = st
+            .sandboxes
+            .get(&sb.id.0)
+            .expect("1-vCPU anchor fallback must preserve sandbox anchor");
+        assert_eq!(preserved.status, "stopped");
+        assert!(!preserved.persistent);
+        assert_eq!(preserved.vcpus, 4);
+        assert_eq!(preserved.memory, 8192);
+        assert_eq!(
+            preserved.current_snapshot_id.as_deref(),
+            Some(base_ref.id.0.as_str())
+        );
+        st.fail_create_for_vcpus_gt_1 = 0;
+    }
+
+    // Now retry G2 recovery with resources omitted on GET: must recreate at 4 vCPU / 8192 MiB / arm64!
+    provider.start_sandbox(&sb.id).await.unwrap();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.omit_resources_on_get = false;
+        let last_create = st.create_calls.last().unwrap();
+        assert_eq!(last_create["resources"]["vcpus"].as_u64(), Some(4));
+        assert_eq!(last_create["resources"]["memory"].as_u64(), Some(8192));
+        assert_eq!(last_create["architecture"].as_str(), Some("arm64"));
+    }
+
+    // B3: Non-loopback plaintext `http://` interactive URL is refused.
+    {
+        server.state.lock().unwrap().interactive_url_override =
+            Some("http://sb-remote.vercel.run/ws/interactive".to_string());
+    }
+    let http_err = provider
+        .open_worker_stream(&sb.id)
+        .await
+        .err()
+        .expect("non-loopback http:// interactive URL must fail");
+    assert!(
+        http_err.to_string().contains("refusing plaintext"),
+        "non-loopback http:// interactive URL must be refused, got: {http_err}"
+    );
+    server.state.lock().unwrap().interactive_url_override = None;
+
+    // Clean stop moves `sb` onto a new Layer-2 snapshot `snap_wt_new` (distinct from `base_ref`).
+    provider.stop_sandbox(&sb.id).await.unwrap();
+
+    // B-B4: Historical `sourceSnapshotId` (`base_ref`) must NOT permanently block deleting `base_ref`
+    // once `sb` has moved onto its own newer `currentSnapshotId`.
+    provider.delete_snapshot(&base_ref.id).await.unwrap();
+
+    // B4: Saving two Saved Snapshots from the same stopped sandbox creates unique `@anchor` IDs;
+    // deleting `snap-a` must NOT delete `snap-b` or the underlying Vercel snapshot!
+    let saved_a = provider
+        .capture_snapshot(
+            &sb.id,
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                name: Some("snap-a".to_string()),
+                env_hash: env_hash.clone(),
+                lock_hash: None,
+                repo: Some("repo-reg".to_string()),
+                arch: TargetArch::Aarch64,
+                source_sandbox: Some(sb.id.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let saved_b = provider
+        .capture_snapshot(
+            &sb.id,
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                name: Some("snap-b".to_string()),
+                env_hash: env_hash.clone(),
+                lock_hash: None,
+                repo: Some("repo-reg".to_string()),
+                arch: TargetArch::Aarch64,
+                source_sandbox: Some(sb.id.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(saved_a.id, saved_b.id);
+    assert!(saved_a.id.0.contains('@') && saved_b.id.0.contains('@'));
+
+    provider.delete_snapshot(&saved_a.id).await.unwrap();
+    let remaining_saved = provider
+        .list_snapshots(&SnapshotFilter {
+            kind: Some(SnapshotKind::Saved),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining_saved.len(), 1);
+    assert_eq!(remaining_saved[0].name.as_deref(), Some("snap-b"));
+
+    // B-B3: `rollback_sandbox` validates `req` BEFORE deleting `existing_sandbox`.
+    let invalid_rb = provider
+        .rollback_sandbox(
+            Some(&sb.id),
+            &remaining_saved[0],
+            &CreateSandboxReq {
+                kind: SandboxKind::Sandbox,
+                snapshot: saved_b.clone(),
+                worktree_hash: "e".repeat(64),
+                worktree_path: "/tmp/wt-reg".to_string(),
+                repo_id: "repo-reg".to_string(),
+                repo_slug: "repo-reg".to_string(),
+                lock_hash: "f".repeat(64),
+                resources: ResourceSpec {
+                    cpu: Some(3), // invalid odd vCPU
+                    memory_mib: Some(6144),
+                    disk_mib: None,
+                },
+                docker_mode: DockerMode::Off,
+                allow_host_docker: false,
+                quiet_warnings: true,
+                runtime_policy: None,
+            },
+        )
+        .await;
+    assert!(invalid_rb.is_err());
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .contains_key(&sb.id.0),
+        "failed rollback validation must NOT delete existing sandbox"
+    );
+
+    // Cleanup & assert zero `keepLastSnapshots` violations across all operations.
+    let _ = provider.delete_sandbox(&sb.id).await;
+    let _ = provider.delete_snapshot(&saved_b.id).await;
+    assert_eq!(
+        server.state.lock().unwrap().keep_last_snapshots_violations,
+        0
+    );
 }
