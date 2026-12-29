@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use offrig_protocol::GlobRuleSet;
+use offrig_protocol::{GlobRuleSet, RemoteOnlyRules};
 
 use crate::sync::git_view::discover_git_dirs;
+use crate::sync::index::is_writeback_temp_path;
 
 /// Sound top-down ignore matcher evaluating global gitignore, `.git/info/exclude`,
 /// nested `.gitignore`, and nested `.offrigignore` files.
@@ -172,18 +173,31 @@ fn apply_match<T>(state: &mut Option<bool>, m: Match<T>) {
     }
 }
 
-/// Extract conservative top-level ignore patterns from `.gitignore` and `.offrigignore`
-/// suitable for `offrigd`'s zero-dependency [`GlobRuleSet`] (`extra_prune_rules`) during
+/// Extract conservative ignore patterns from root and nested `.gitignore` / `.offrigignore`
+/// files suitable for `offrigd`'s zero-dependency [`GlobRuleSet`] (`extra_prune_rules`) during
 /// Pass B directory walks.
+///
+/// Delegates to [`collect_extra_prune_rules_with_remote_only`] with no extra `remote_only`
+/// patterns beyond built-ins.
+pub fn collect_extra_prune_rules(worktree_root: &Path) -> Vec<String> {
+    collect_extra_prune_rules_with_remote_only(worktree_root, &[])
+}
+
+/// Extract conservative ignore patterns from root `.gitignore` / `.offrigignore` and
+/// directory-scoped `!` negations from nested `.gitignore` / `.offrigignore` files so
+/// `offrigd` never over-prunes whitelisted paths inside subdirectories.
 ///
 /// Only patterns supported by `GlobRuleSet` (without character-class `[...]`, brace
 /// alternation `{...}`, or `\` escape syntax) are emitted; any supported negation rules
-/// in the same files are included in order so we never over-prune a whitelisted path.
-/// When an unsupported or invalid negation rule (`!...`) is encountered, all previously
-/// collected rules are cleared so earlier positive patterns cannot over-prune paths that
-/// the negation re-includes, while subsequent positive rules (which override earlier
-/// negations) may still be emitted.
-pub fn collect_extra_prune_rules(worktree_root: &Path) -> Vec<String> {
+/// in the root files are included in order, and nested negations are appended as
+/// directory-scoped `GlobRuleSet` negations (`!<dir>/<pat>` or `!<dir>/**/<pat>`).
+/// When an unsupported, invalid, or unreadable negation is encountered in a nested ignore
+/// file, that subtree is conservatively un-pruned via `!<dir>/**` + `!<dir>` (or all rules
+/// are cleared if `<dir>` itself cannot be represented safely in `GlobRuleSet`).
+pub fn collect_extra_prune_rules_with_remote_only(
+    worktree_root: &Path,
+    remote_only_patterns: &[String],
+) -> Vec<String> {
     let mut rules = Vec::new();
     for filename in [".gitignore", ".offrigignore"] {
         let path = worktree_root.join(filename);
@@ -228,7 +242,158 @@ pub fn collect_extra_prune_rules(worktree_root: &Path) -> Vec<String> {
             }
         }
     }
+
+    if rules.is_empty() {
+        return rules;
+    }
+
+    // Step 2: Walk non-symlink, non-`.git`, non-`remote_only`, non-parent-ignored
+    // subdirectories to emit directory-scoped negations from nested `.gitignore` and
+    // `.offrigignore` files so `offrigd` never over-prunes whitelisted nested paths.
+    let remote_only =
+        RemoteOnlyRules::new(remote_only_patterns).unwrap_or_else(|_| RemoteOnlyRules::builtin());
+    let mut ign_matcher = WorktreeIgnoreMatcher::new(worktree_root);
+    let mut stack = vec![(worktree_root.to_path_buf(), String::new())];
+
+    while let Some((dir_abs, dir_rel)) = stack.pop() {
+        if !dir_rel.is_empty() {
+            for filename in [".gitignore", ".offrigignore"] {
+                collect_nested_negations(&dir_abs.join(filename), &dir_rel, &mut rules);
+                if rules.is_empty() {
+                    return rules;
+                }
+            }
+        }
+
+        let rd = match fs::read_dir(&dir_abs) {
+            Ok(rd) => rd,
+            Err(_) => {
+                if !dir_rel.is_empty() {
+                    unprune_subtree(&mut rules, &dir_rel);
+                    if rules.is_empty() {
+                        return rules;
+                    }
+                }
+                continue;
+            }
+        };
+
+        let mut children: Vec<(PathBuf, String)> = Vec::new();
+        for item in rd.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == ".git" {
+                continue;
+            }
+            let child_rel = if dir_rel.is_empty() {
+                name
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            if is_writeback_temp_path(&child_rel) || remote_only.should_prune_dir(&child_rel) {
+                continue;
+            }
+            // Git cannot revive files inside an already-ignored directory, so we can
+            // stop descending once a directory is ignored top-down.
+            if ign_matcher.is_ignored(&child_rel, true) {
+                continue;
+            }
+            children.push((item.path(), child_rel));
+        }
+
+        // Push in reverse lexicographical order so DFS pops deterministically.
+        children.sort_by(|a, b| b.1.cmp(&a.1));
+        stack.extend(children);
+    }
+
     rules
+}
+
+fn dir_has_glob_metachars(dir_rel: &str) -> bool {
+    dir_rel.contains(['*', '?', '[', ']', '{', '}', '\\', '!'])
+}
+
+fn unprune_subtree(rules: &mut Vec<String>, dir_rel: &str) {
+    if dir_has_glob_metachars(dir_rel) {
+        rules.clear();
+        return;
+    }
+    let subtree = format!("!{dir_rel}/**");
+    let self_dir = format!("!{dir_rel}");
+    if GlobRuleSet::validate_pattern(&subtree).is_ok()
+        && GlobRuleSet::validate_pattern(&self_dir).is_ok()
+    {
+        rules.push(subtree);
+        rules.push(self_dir);
+    } else {
+        rules.clear();
+    }
+}
+
+fn collect_nested_negations(path: &Path, dir_rel: &str, rules: &mut Vec<String>) {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+        Ok(meta) if meta.file_type().is_dir() => return,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+        Ok(_) => {}
+    }
+
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+    };
+
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
+        if raw_line.is_empty() || raw_line.starts_with('#') || !raw_line.starts_with('!') {
+            continue;
+        }
+        if raw_line.contains(['[', ']', '\\', '{', '}']) || dir_has_glob_metachars(dir_rel) {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+        let line = raw_line.trim_end_matches(' ');
+        let pat = &line[1..];
+        if pat.is_empty() {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+        let has_leading_slash = pat.starts_with('/');
+        let body = pat.strip_prefix('/').unwrap_or(pat);
+        if body.trim_end_matches('/').is_empty() {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+        let anchored_in_dir = has_leading_slash || body.trim_end_matches('/').contains('/');
+        let rewritten = if anchored_in_dir {
+            format!("!{dir_rel}/{body}")
+        } else {
+            format!("!{dir_rel}/**/{body}")
+        };
+        if GlobRuleSet::validate_pattern(&rewritten).is_ok() {
+            rules.push(rewritten);
+        } else {
+            unprune_subtree(rules, dir_rel);
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -368,5 +533,38 @@ mod tests {
         assert!(!matcher.is_ignored("foo.dat", false));
         assert!(!glob.matches_file("foo.dat"));
         assert!(glob.matches_file(" foo.dat"));
+    }
+
+    #[test]
+    fn nested_gitignore_negations_are_scoped_and_never_over_prune() {
+        let tmp = TempDir::new("nested-negations");
+        fs::write(tmp.0.join(".gitignore"), "*.log\nout/\n").unwrap();
+        fs::create_dir_all(tmp.0.join("sub/deep")).unwrap();
+        fs::create_dir_all(tmp.0.join("sub/out")).unwrap();
+        fs::create_dir_all(tmp.0.join("other/out")).unwrap();
+        fs::write(tmp.0.join("sub/.gitignore"), "!important.log\n!out/\n").unwrap();
+
+        let rules = collect_extra_prune_rules(&tmp.0);
+        let glob = GlobRuleSet::new(&rules).unwrap();
+        assert!(!glob.matches_file("sub/important.log"));
+        assert!(!glob.matches_file("sub/deep/important.log"));
+        assert!(!glob.should_prune_dir("sub/out"));
+        assert!(!glob.matches_file("sub/out/artifact.txt"));
+        // Outside `sub/`, root rules still prune cleanly.
+        assert!(glob.matches_file("other/debug.log"));
+        assert!(glob.should_prune_dir("other/out"));
+
+        // Unsupported nested negation falls back to un-pruning that subtree without
+        // disabling pruning for sibling subtrees.
+        let tmp2 = TempDir::new("nested-unsupported-negation");
+        fs::write(tmp2.0.join(".gitignore"), "*.log\n").unwrap();
+        fs::create_dir_all(tmp2.0.join("sub")).unwrap();
+        fs::create_dir_all(tmp2.0.join("other")).unwrap();
+        fs::write(tmp2.0.join("sub/.gitignore"), "![a].log\n").unwrap();
+
+        let rules2 = collect_extra_prune_rules(&tmp2.0);
+        let glob2 = GlobRuleSet::new(&rules2).unwrap();
+        assert!(!glob2.matches_file("sub/a.log"));
+        assert!(glob2.matches_file("other/debug.log"));
     }
 }
