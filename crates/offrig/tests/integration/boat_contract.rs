@@ -274,6 +274,7 @@ struct MockBoatState {
     fail_resume_expired_409: bool,
     fail_delete_snapshot_in_progress: bool,
     fail_lease_patches: bool,
+    next_create_state: Option<String>,
     page_size: usize,
     ssh_endpoint: String,
     machine_ip: String,
@@ -695,10 +696,14 @@ fn handle_mock_boat_request(
                     .collect()
             })
             .unwrap_or_default();
+        let initial_state = st
+            .next_create_state
+            .take()
+            .unwrap_or_else(|| "ready".to_string());
         let sb = MockSandbox {
             id: id.clone(),
             name: json_body["name"].as_str().unwrap_or(&id).to_string(),
-            state: "ready".to_string(),
+            state: initial_state,
             hydrated: false,
             hydrate_polls_left: 1,
             stop_failing_polls_left: 0,
@@ -1810,4 +1815,82 @@ async fn boat_provider_conformance_suite() {
         &fixture,
     )
     .await;
+}
+
+#[tokio::test]
+async fn boat_create_sandbox_rolls_back_on_post_create_wait_failure() {
+    let tmp = TempDir::new("rollback");
+    let api_key = "boat_rollback_secret_key";
+    let state = Arc::new(Mutex::new(MockBoatState::standard(api_key)));
+    let (base_url, _srv) = start_mock_boat_server(Arc::clone(&state)).await;
+    let fake_elf = tmp.path.join("offrigd-x86_64");
+    write_fake_x86_64_elf(&fake_elf);
+    let keygen = tmp.path.join("stub-keygen.sh");
+    write_stub_ssh_keygen(&keygen);
+    let provider = BoatProvider::new(BoatProviderConfig {
+        rig_name: "boat-rb".to_string(),
+        api_url: base_url,
+        api_key: SecretValue::new(api_key.to_string()),
+        api_key_descriptor: "env:BOAT_API_KEY".to_string(),
+        org: None,
+        machine_type: BoatMachineType::Default,
+        idle_minutes: Some(15),
+        no_env: true,
+        ssh_bin: None,
+        ssh_keygen_bin: Some(keygen.to_string_lossy().into_owned()),
+        worker_bin: Some(fake_elf),
+        cache_dir: Some(tmp.path.join("cache")),
+        lease_refresh_override: None,
+    })
+    .unwrap();
+
+    // Seed a ready base snapshot directly in mock state.
+    let snap_name = "offrig-base-x86_64-aaaaaaaaaaaa".to_string();
+    state.lock().unwrap().snapshots.insert(
+        snap_name.clone(),
+        MockSnapshot {
+            name: snap_name.clone(),
+            status: "ready".to_string(),
+            saving_polls_left: 0,
+            source_sandbox_id: "sb-builder".to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+        },
+    );
+    state.lock().unwrap().next_create_state = Some("cancelled".to_string());
+
+    let err = provider
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: offrig::provider::SnapshotRef {
+                id: offrig::provider::SnapshotId(snap_name.clone()),
+                tag: snap_name,
+                env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+                arch: TargetArch::X86_64,
+            },
+            worktree_hash: "1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            worktree_path: "/tmp/wt".to_string(),
+            repo_id: "my-repo".to_string(),
+            repo_slug: "my-repo".to_string(),
+            lock_hash: "2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "expected post-create wait error"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.delete_sandbox_headers.len(),
+        1,
+        "failed post-create wait must invoke DELETE /sandboxes/{{id}} rollback"
+    );
 }

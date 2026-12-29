@@ -62,6 +62,7 @@ struct MockSpritesState {
     sprites: BTreeMap<String, MockSprite>,
     next_cp_seq: u64,
     checkpoint_list_calls: Vec<String>,
+    checkpoint_post_calls: Vec<String>,
     checkpoint_delete_calls: Vec<(String, String)>,
     restore_calls: Vec<(String, String)>,
     restart_calls: Vec<String>,
@@ -75,6 +76,7 @@ struct MockSpritesState {
     emit_ws_error_frame: Option<String>,
     fail_next_lease_refresh: bool,
     fail_next_worker_setup_dind_timeout: bool,
+    fail_next_put_label: bool,
     truncate_next_checkpoint: bool,
     truncate_next_restore: bool,
     linger_on_exit: bool,
@@ -403,8 +405,10 @@ async fn handle_ws_upgrade(
     // If installing offrigd via atomic setup command, either simulate DinD readiness timeout
     // or mark worker_installed = true.
     let mut fail_dind_timeout = false;
-    if full_cmd.contains("install -m 0755 /tmp/offrigd.upload /usr/local/bin/.offrigd.new")
-        && full_cmd.contains("mv -f /usr/local/bin/.offrigd.new /usr/local/bin/offrigd")
+    if full_cmd.contains("/tmp/offrigd.upload.")
+        && full_cmd.contains("/usr/local/bin/.offrigd.new.")
+        && full_cmd.contains("install -m 0755")
+        && full_cmd.contains("/usr/local/bin/offrigd")
     {
         let mut st = state.lock().unwrap();
         if st.fail_next_worker_setup_dind_timeout {
@@ -592,6 +596,15 @@ fn dispatch_http(
                 );
             }
             "PUT" => {
+                if st.fail_next_put_label {
+                    st.fail_next_put_label = false;
+                    return (
+                        500,
+                        "application/json",
+                        vec![],
+                        br#"{"error":"label write failed"}"#.to_vec(),
+                    );
+                }
                 // Full replacement semantics matching live Fly Sprites (Phase 1 Exp 1).
                 let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 let Some(sp) = st.sprites.get_mut(&sprite_name) else {
@@ -690,6 +703,7 @@ fn dispatch_http(
 
     // POST /v1/sprites/{name}/checkpoint
     if method == "POST" && segs.len() == 2 && segs[1] == "checkpoint" {
+        st.checkpoint_post_calls.push(sprite_name.clone());
         let truncate = st.truncate_next_checkpoint;
         st.truncate_next_checkpoint = false;
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -1216,7 +1230,8 @@ async fn open_worker_stream_cold_upload_64k_chunking_and_zero_5s_linger() {
                 .get(&sb.name)
                 .unwrap()
                 .uploaded_files
-                .contains_key("/tmp/offrigd.upload")
+                .keys()
+                .any(|k| k.starts_with("/tmp/offrigd.upload."))
         );
     }
 
@@ -1518,7 +1533,7 @@ async fn provisioned_env_sh_bypasses_sprite_cargo_wrapper_and_preserves_cache() 
         let cold_setup_cmd = st
             .exec_commands
             .iter()
-            .find(|(_, cmd)| cmd.contains("/tmp/offrigd.upload"))
+            .find(|(_, cmd)| cmd.contains("/tmp/offrigd.upload."))
             .map(|(_, cmd)| cmd.as_str())
             .expect("cold open_worker_stream must run supervisor/worker setup");
         assert_eq!(
@@ -1849,4 +1864,129 @@ async fn sprites_provider_conformance_suite() {
     };
     common::provider_conformance::run_provider_conformance_suite::<SpritesProvider, _>(&fixture)
         .await;
+}
+
+#[tokio::test]
+async fn sprites_provision_flock_stop_supervisor_and_label_before_checkpoint() {
+    let token = "spr_p1_29_30_secret";
+    let srv = MockSpritesServer::start(token).await;
+    let tmp = std::env::temp_dir().join(format!("offrig-sprites-p1-29-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fake_elf = tmp.join("offrigd-linux-amd64");
+    let mut elf = vec![0u8; 64];
+    elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    std::fs::write(&fake_elf, &elf).unwrap();
+
+    let prov = SpritesProvider::new(SpritesProviderConfig {
+        rig_name: "sprites-p1".to_string(),
+        api_url: srv.base_url.clone(),
+        token: SecretValue::new(token.to_string()),
+        token_descriptor: "env:SPRITES_TOKEN".to_string(),
+        worker_bin: Some(fake_elf),
+        lease_initial_delay_override: None,
+        lease_refresh_override: None,
+        idle_session_ttl_override: None,
+    })
+    .unwrap();
+
+    let base = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: "FROM ubuntu:24.04".to_string(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+
+    let sb = prov
+        .create_sandbox(&CreateSandboxReq {
+            kind: SandboxKind::Sandbox,
+            snapshot: base.clone(),
+            worktree_hash: "1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            worktree_path: "/tmp/wt".to_string(),
+            repo_id: "my-repo".to_string(),
+            repo_slug: "my-repo".to_string(),
+            lock_hash: "2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+            resources: ResourceSpec::default(),
+            docker_mode: DockerMode::Off,
+            allow_host_docker: false,
+            quiet_warnings: true,
+            runtime_policy: None,
+        })
+        .await
+        .unwrap();
+
+    // P1-29: cold provision uses unique per-call temp paths, root flock + 9>&-,
+    // stop-supervisor --if-stale (no pkill), and --match-self.
+    let _stream = prov.open_worker_stream(&sb.id).await.unwrap();
+    {
+        let st = srv.state.lock().unwrap();
+        let cold_cmd = st
+            .exec_commands
+            .iter()
+            .find(|(_, cmd)| cmd.contains("/tmp/offrigd.upload."))
+            .map(|(_, cmd)| cmd.as_str())
+            .expect("cold provision command must be recorded");
+        assert!(cold_cmd.contains("sudo sh -eu -c "));
+        assert!(cold_cmd.contains("/run/offrig/worker-provision.lock"));
+        assert!(cold_cmd.contains("flock -x 9"));
+        assert!(cold_cmd.contains("/run/offrig/worker-provision.lockdir"));
+        assert!(cold_cmd.contains("trap cleanup EXIT"));
+        assert!(cold_cmd.contains("9>&- &"));
+        assert!(
+            cold_cmd.contains(
+                "stop-supervisor --socket /run/offrig/supervisor.sock --if-stale --timeout-secs 10 || true"
+            )
+        );
+        assert!(cold_cmd.contains("--match-self"));
+        assert!(!cold_cmd.contains("pkill"));
+        assert!(
+            st.sprites
+                .get(&sb.name)
+                .unwrap()
+                .uploaded_files
+                .keys()
+                .any(|k| k.starts_with("/tmp/offrigd.upload.")
+                    && k.len() > "/tmp/offrigd.upload.".len())
+        );
+    }
+
+    // P1-30: label PUT failure MUST abort before POST /checkpoint is ever called.
+    srv.state.lock().unwrap().fail_next_put_label = true;
+    let err = prov
+        .capture_snapshot(
+            &sb.id,
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                arch: TargetArch::X86_64,
+                env_hash: base.env_hash.clone(),
+                lock_hash: None,
+                repo: Some("my-repo".to_string()),
+                name: Some("before-risky-op".to_string()),
+                source_sandbox: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("500") || err.to_string().contains("label"),
+        "expected label write error: {err}"
+    );
+    assert!(
+        srv.state.lock().unwrap().checkpoint_post_calls.is_empty(),
+        "POST /checkpoint must never run when upfront label write fails"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

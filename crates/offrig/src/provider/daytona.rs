@@ -351,6 +351,47 @@ pub fn format_saved_snapshot_name(
     }
 }
 
+pub fn format_saved_snapshot_name_with_generation(
+    arch: TargetArch,
+    env_hash: &str,
+    lock_hash: Option<&str>,
+    repo_id: Option<&str>,
+    saved_name: &str,
+    generation: &str,
+) -> String {
+    let env_part = if env_hash.is_empty() {
+        "none"
+    } else {
+        short12(env_hash)
+    };
+    let lock_part = match lock_hash.filter(|s| !s.is_empty()) {
+        Some(l) => short12(l),
+        None => "none",
+    };
+    let repo_clean = repo_id.unwrap_or("");
+    if repo_clean.is_empty() {
+        format!(
+            "offrig-saved-{}-{}-{}-r0g{}-{}",
+            arch_to_daytona_token(arch),
+            env_part,
+            lock_part,
+            generation,
+            saved_name
+        )
+    } else {
+        format!(
+            "offrig-saved-{}-{}-{}-r{}g{}-{}-{}",
+            arch_to_daytona_token(arch),
+            env_part,
+            lock_part,
+            repo_clean.len(),
+            generation,
+            repo_clean,
+            saved_name
+        )
+    }
+}
+
 pub fn parse_daytona_snapshot_name(raw: &str) -> Option<ParsedDaytonaSnapshotName> {
     if let Some(rest) = raw.strip_prefix("offrig-base-") {
         let mut parts = rest.split('-');
@@ -417,7 +458,20 @@ pub fn parse_daytona_snapshot_name(raw: &str) -> Option<ParsedDaytonaSnapshotNam
             return None;
         };
 
-        let len_digits = rlen_part.strip_prefix('r')?;
+        let after_r = rlen_part.strip_prefix('r')?;
+        let len_digits = if let Some((digits, gen_tok)) = after_r.split_once('g') {
+            if gen_tok.is_empty()
+                || gen_tok.len() > 16
+                || !gen_tok
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return None;
+            }
+            digits
+        } else {
+            after_r
+        };
         if len_digits.is_empty() || !len_digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -1735,6 +1789,139 @@ impl DaytonaProvider {
         let name = format_base_snapshot_name(spec.arch, &spec.env_hash, profile);
         Ok((profile, name))
     }
+
+    async fn list_snapshots_inner(
+        &self,
+        filter: &SnapshotFilter,
+        dedup_saved: bool,
+    ) -> Result<Vec<SnapshotInfo>, ProviderError> {
+        let wanted_profile = match &filter.resources {
+            Some(res) => Some(DaytonaResourceProfile::from_spec(res)?),
+            None => None,
+        };
+        let resolved_target = self.resolve_effective_target_id().await?;
+        let max_pages = self.timeouts.max_pages;
+
+        let mut all_items = Vec::new();
+        let mut completed = false;
+        for page in 1..=max_pages {
+            let path = format!("/snapshots?name=offrig-&page={page}&limit=200");
+            let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
+            if !status.is_success() {
+                return Err(self.map_http_error(
+                    status,
+                    &body,
+                    "list_snapshots",
+                    NotFoundKind::Generic,
+                ));
+            }
+            let page_dto: PaginatedSnapshotsDto = serde_json::from_str(&body).map_err(|err| {
+                ProviderError::Other(format!("invalid Daytona PaginatedSnapshotsDto JSON: {err}"))
+            })?;
+            let items_empty = page_dto.items.is_empty();
+            for dto in &page_dto.items {
+                if let Some(info) = self.snapshot_dto_to_info(dto, resolved_target.as_deref()) {
+                    if dedup_saved
+                        && info.kind == SnapshotKind::Saved
+                        && !dto.state.eq_ignore_ascii_case("active")
+                    {
+                        continue;
+                    }
+                    all_items.push(info);
+                }
+            }
+            if items_empty || page >= page_dto.total_pages.max(1) {
+                completed = true;
+                break;
+            }
+        }
+        if !completed {
+            return Err(ProviderError::Other(format!(
+                "daytona_pagination_limit exceeded after {max_pages} pages while listing \
+                 Snapshots (raise via {ENV_DAYTONA_MAX_PAGES}, narrow the filter, or prune unused \
+                 Snapshots with `offrig snap prune`)"
+            )));
+        }
+
+        let candidates: Vec<SnapshotInfo> = if dedup_saved {
+            // Deduplicate `SnapshotKind::Saved` by logical `name` keeping the newest
+            // `(created_at, id)` BEFORE applying metadata filters so a failed post-capture
+            // cleanup of a superseded generation never returns duplicates or resurrects old
+            // generations.
+            let mut non_saved = Vec::new();
+            let mut newest_saved: BTreeMap<String, SnapshotInfo> = BTreeMap::new();
+            let mut unnamed_saved = Vec::new();
+            for info in all_items {
+                if info.kind == SnapshotKind::Saved {
+                    if let Some(ref name) = info.name {
+                        let replace = match newest_saved.get(name) {
+                            None => true,
+                            Some(cur) => {
+                                let new_key =
+                                    (info.created_at.as_deref().unwrap_or(""), info.id.0.as_str());
+                                let cur_key =
+                                    (cur.created_at.as_deref().unwrap_or(""), cur.id.0.as_str());
+                                new_key > cur_key
+                            }
+                        };
+                        if replace {
+                            newest_saved.insert(name.clone(), info);
+                        }
+                    } else {
+                        unnamed_saved.push(info);
+                    }
+                } else {
+                    non_saved.push(info);
+                }
+            }
+            non_saved.extend(newest_saved.into_values());
+            non_saved.extend(unnamed_saved);
+            non_saved
+        } else {
+            all_items
+        };
+
+        let mut results = Vec::new();
+        for info in candidates {
+            if filter.kind.is_some_and(|k| info.kind != k) {
+                continue;
+            }
+            if filter
+                .env_hash
+                .as_deref()
+                .is_some_and(|h| !hash_prefix_matches(&info.env_hash, h))
+            {
+                continue;
+            }
+            if filter
+                .repo
+                .as_deref()
+                .is_some_and(|r| info.repo.as_deref() != Some(r))
+            {
+                continue;
+            }
+            if filter.lock_hash.as_deref().is_some_and(|l| {
+                !info
+                    .lock_hash
+                    .as_deref()
+                    .is_some_and(|sl| hash_prefix_matches(sl, l))
+            }) {
+                continue;
+            }
+            if filter.arch.is_some_and(|a| info.arch != Some(a)) {
+                continue;
+            }
+            if let Some(wanted) = wanted_profile
+                && matches!(info.kind, SnapshotKind::Base | SnapshotKind::Deps)
+                && info.labels.get(LBL_RESOURCES).map(String::as_str)
+                    != Some(wanted.to_token().as_str())
+            {
+                continue;
+            }
+            results.push(info);
+        }
+        Ok(results)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1915,6 +2102,7 @@ impl Provider for DaytonaProvider {
                 .unwrap_or(DEFAULT_DAYTONA_DISK_GIB),
         };
 
+        let mut superseded_saved_ids: Vec<SnapshotId> = Vec::new();
         let target_name = match meta.kind {
             SnapshotKind::Deps => {
                 let repo = meta.repo.as_deref().ok_or_else(|| {
@@ -1923,19 +2111,55 @@ impl Provider for DaytonaProvider {
                 let lock = meta.lock_hash.as_deref().ok_or_else(|| {
                     ProviderError::Other("Deps Snapshot metadata missing `lock_hash`".to_string())
                 })?;
-                format_deps_snapshot_name(meta.arch, &meta.env_hash, lock, profile, repo)
+                let name =
+                    format_deps_snapshot_name(meta.arch, &meta.env_hash, lock, profile, repo);
+                if let Some(existing) = self.get_snapshot_by_name_or_id(&name).await? {
+                    self.delete_snapshot_and_wait(&SnapshotId(existing.id))
+                        .await?;
+                }
+                name
             }
             SnapshotKind::Saved => {
                 let saved_name = meta.name.as_deref().ok_or_else(|| {
                     ProviderError::Other("Saved Snapshot metadata missing `name`".to_string())
                 })?;
-                format_saved_snapshot_name(
+                // Capture Saved Snapshots under a fresh generation-suffixed name FIRST so a
+                // failed capture never destroys the previously active Saved Snapshot.
+                let existing_saved = self
+                    .list_snapshots_inner(
+                        &SnapshotFilter {
+                            kind: Some(SnapshotKind::Saved),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await?;
+                for s in &existing_saved {
+                    if s.name.as_deref() == Some(saved_name) {
+                        superseded_saved_ids.push(s.id.clone());
+                    }
+                }
+                let mut gen_hex = unique_ephemeral_tag();
+                let mut candidate = format_saved_snapshot_name_with_generation(
                     meta.arch,
                     &meta.env_hash,
                     meta.lock_hash.as_deref(),
                     meta.repo.as_deref(),
                     saved_name,
-                )
+                    &gen_hex,
+                );
+                if existing_saved.iter().any(|s| s.tag == candidate) {
+                    gen_hex = unique_ephemeral_tag();
+                    candidate = format_saved_snapshot_name_with_generation(
+                        meta.arch,
+                        &meta.env_hash,
+                        meta.lock_hash.as_deref(),
+                        meta.repo.as_deref(),
+                        saved_name,
+                        &gen_hex,
+                    );
+                }
+                candidate
             }
             other => {
                 return Err(ProviderError::Other(format!(
@@ -1944,33 +2168,6 @@ impl Provider for DaytonaProvider {
                 )));
             }
         };
-
-        // Handle overwrite ordering (`D1.4`):
-        // - Exact-name collision: delete-and-wait first (Daytona enforces unique snapshot names).
-        // - Saved Snapshot with different name (changed hashes): capture first, then delete old.
-        let mut superseded_saved_ids: Vec<SnapshotId> = Vec::new();
-        if meta.kind == SnapshotKind::Saved
-            && let Some(ref saved_name) = meta.name
-        {
-            let existing_saved = self
-                .list_snapshots(&SnapshotFilter {
-                    kind: Some(SnapshotKind::Saved),
-                    ..Default::default()
-                })
-                .await?;
-            for s in existing_saved {
-                if s.name.as_deref() == Some(saved_name.as_str()) {
-                    if s.tag == target_name {
-                        self.delete_snapshot_and_wait(&s.id).await?;
-                    } else {
-                        superseded_saved_ids.push(s.id);
-                    }
-                }
-            }
-        } else if let Some(existing) = self.get_snapshot_by_name_or_id(&target_name).await? {
-            self.delete_snapshot_and_wait(&SnapshotId(existing.id))
-                .await?;
-        }
 
         let encoded = pct_encode_segment(&sandbox_id.0);
         let path = format!("/sandbox/{encoded}/snapshot");
@@ -2004,13 +2201,16 @@ impl Provider for DaytonaProvider {
             )
             .await?;
 
-        // Clean up superseded Saved Snapshot(s) now that the new capture is `active`.
+        // Best-effort cleanup of superseded Saved Snapshot(s) now that the new capture is `active`.
+        let new_id = SnapshotId(ready.id);
         for old_id in superseded_saved_ids {
-            let _ = self.delete_snapshot_and_wait(&old_id).await;
+            if old_id != new_id {
+                let _ = self.delete_snapshot_and_wait(&old_id).await;
+            }
         }
 
         Ok(SnapshotRef {
-            id: SnapshotId(ready.id),
+            id: new_id,
             tag: ready.name,
             env_hash: meta.env_hash.clone(),
             arch: meta.arch,
@@ -2021,79 +2221,7 @@ impl Provider for DaytonaProvider {
         &self,
         filter: &SnapshotFilter,
     ) -> Result<Vec<SnapshotInfo>, ProviderError> {
-        let wanted_profile = match &filter.resources {
-            Some(res) => Some(DaytonaResourceProfile::from_spec(res)?),
-            None => None,
-        };
-        let resolved_target = self.resolve_effective_target_id().await?;
-        let max_pages = self.timeouts.max_pages;
-
-        let mut results = Vec::new();
-        for page in 1..=max_pages {
-            let path = format!("/snapshots?name=offrig-&page={page}&limit=200");
-            let (status, _, body) = self.send_request(Method::GET, &path, None, true).await?;
-            if !status.is_success() {
-                return Err(self.map_http_error(
-                    status,
-                    &body,
-                    "list_snapshots",
-                    NotFoundKind::Generic,
-                ));
-            }
-            let page_dto: PaginatedSnapshotsDto = serde_json::from_str(&body).map_err(|err| {
-                ProviderError::Other(format!("invalid Daytona PaginatedSnapshotsDto JSON: {err}"))
-            })?;
-            let items_empty = page_dto.items.is_empty();
-            for dto in &page_dto.items {
-                let Some(info) = self.snapshot_dto_to_info(dto, resolved_target.as_deref()) else {
-                    continue;
-                };
-                if filter.kind.is_some_and(|k| info.kind != k) {
-                    continue;
-                }
-                if filter
-                    .env_hash
-                    .as_deref()
-                    .is_some_and(|h| !hash_prefix_matches(&info.env_hash, h))
-                {
-                    continue;
-                }
-                if filter
-                    .repo
-                    .as_deref()
-                    .is_some_and(|r| info.repo.as_deref() != Some(r))
-                {
-                    continue;
-                }
-                if filter.lock_hash.as_deref().is_some_and(|l| {
-                    !info
-                        .lock_hash
-                        .as_deref()
-                        .is_some_and(|sl| hash_prefix_matches(sl, l))
-                }) {
-                    continue;
-                }
-                if filter.arch.is_some_and(|a| info.arch != Some(a)) {
-                    continue;
-                }
-                if let Some(wanted) = wanted_profile
-                    && matches!(info.kind, SnapshotKind::Base | SnapshotKind::Deps)
-                    && info.labels.get(LBL_RESOURCES).map(String::as_str)
-                        != Some(wanted.to_token().as_str())
-                {
-                    continue;
-                }
-                results.push(info);
-            }
-            if items_empty || page >= page_dto.total_pages.max(1) {
-                return Ok(results);
-            }
-        }
-        Err(ProviderError::Other(format!(
-            "daytona_pagination_limit exceeded after {max_pages} pages while listing \
-             Snapshots (raise via {ENV_DAYTONA_MAX_PAGES}, narrow the filter, or prune unused \
-             Snapshots with `offrig snap prune`)"
-        )))
+        self.list_snapshots_inner(filter, true).await
     }
 
     async fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), ProviderError> {
@@ -2175,18 +2303,29 @@ impl Provider for DaytonaProvider {
         let created: SandboxDto = serde_json::from_str(&body).map_err(|err| {
             ProviderError::Other(format!("invalid Daytona create_sandbox JSON: {err}"))
         })?;
-        let ready = self
-            .wait_sandbox_state(&SandboxId(created.id.clone()), &["started"])
-            .await?;
-
-        let info = self
-            .sandbox_dto_to_info(&ready, resolved_target.as_deref())
-            .ok_or_else(|| {
-                ProviderError::Other(format!(
-                    "newly created Daytona Sandbox `{}` missing expected offrig labels",
-                    ready.id
-                ))
-            })?;
+        let sandbox_id = SandboxId(created.id.clone());
+        let post_create = async {
+            let ready = self.wait_sandbox_state(&sandbox_id, &["started"]).await?;
+            self.sandbox_dto_to_info(&ready, resolved_target.as_deref())
+                .ok_or_else(|| {
+                    ProviderError::Other(format!(
+                        "newly created Daytona Sandbox `{}` missing expected offrig labels",
+                        ready.id
+                    ))
+                })
+        }
+        .await;
+        let info = match post_create {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = tokio::time::timeout(
+                    self.timeouts.http.min(Duration::from_secs(30)),
+                    self.delete_sandbox(&sandbox_id),
+                )
+                .await;
+                return Err(err);
+            }
+        };
 
         if req.kind == SandboxKind::Sandbox {
             self.wait_sandbox_list_visible(&info, resolved_target.as_deref())
@@ -3077,6 +3216,49 @@ mod tests {
         assert!(parse_daytona_snapshot_name("daytona-small").is_none());
         assert!(parse_daytona_snapshot_name("offrig-debug").is_none());
         assert!(parse_daytona_snapshot_name("offrig-base-amd64-nothex123456-c2m4d10").is_none());
+
+        // Generation-suffixed Saved Snapshots (P1-28) round-trip cleanly even when `saved_name`
+        // contains `-g...` suffixes, and invalid generation tokens are rejected.
+        let saved_gen = format_saved_snapshot_name_with_generation(
+            TargetArch::X86_64,
+            env,
+            Some(lock),
+            Some(repo),
+            "snap-g1234abcd",
+            "deadbeef",
+        );
+        assert!(saved_gen.contains(&format!("-r{}gdeadbeef-", repo.len())));
+        let psg = parse_daytona_snapshot_name(&saved_gen).unwrap();
+        assert_eq!(psg.kind, SnapshotKind::Saved);
+        assert_eq!(psg.arch, TargetArch::X86_64);
+        assert_eq!(psg.env_hash, "a1b2c3d4e5f6");
+        assert_eq!(psg.lock_hash.as_deref(), Some("0123456789ab"));
+        assert_eq!(psg.repo.as_deref(), Some(repo));
+        assert_eq!(psg.saved_name.as_deref(), Some("snap-g1234abcd"));
+
+        let saved_gen_no_repo = format_saved_snapshot_name_with_generation(
+            TargetArch::X86_64,
+            "",
+            None,
+            None,
+            "snap-g99",
+            "0123456789abcdef",
+        );
+        let psg2 = parse_daytona_snapshot_name(&saved_gen_no_repo).unwrap();
+        assert_eq!(psg2.repo, None);
+        assert_eq!(psg2.saved_name.as_deref(), Some("snap-g99"));
+
+        for bad in [
+            "offrig-saved-amd64-none-none-r0g-snap1",
+            "offrig-saved-amd64-none-none-r0gABCDEF01-snap1",
+            "offrig-saved-amd64-none-none-r0gzzzz-snap1",
+            "offrig-saved-amd64-none-none-r0g0123456789abcdef0-snap1",
+        ] {
+            assert!(
+                parse_daytona_snapshot_name(bad).is_none(),
+                "must reject invalid generation token `{bad}`"
+            );
+        }
     }
 
     #[test]
