@@ -3250,10 +3250,11 @@ mod tests {
                 },
             ];
             let mut blobs = HashMap::new();
-            blobs.insert("FOO.txt".to_string(), (0o644, remote_bytes));
+            blobs.insert("FOO.txt".to_string(), (0o644, remote_bytes.clone()));
             let mut pre_run = BTreeMap::new();
             pre_run.insert("foo.txt".to_string(), old_base);
 
+            let case_insensitive = fs_is_case_insensitive(wt.path());
             let (session, server) = connect_fake_worker(changes, blobs).await;
             let outcome = run_writeback(
                 &session,
@@ -3267,17 +3268,24 @@ mod tests {
             match outcome {
                 WritebackOutcome::Completed { stats, .. } => {
                     assert_eq!(stats.files_deleted, 0);
-                    assert_eq!(stats.files_written, 0);
-                    assert!(stats.conflicts.contains(&"foo.txt".to_string()));
-                    if fs_is_case_insensitive(wt.path()) {
-                        assert!(stats.conflicts.contains(&"FOO.txt".to_string()));
+                    if case_insensitive {
+                        assert_eq!(stats.files_written, 0);
+                        assert_eq!(stats.conflicts, vec!["FOO.txt", "foo.txt"]);
+                    } else {
+                        assert_eq!(stats.files_written, 1);
+                        assert_eq!(stats.conflicts, vec!["foo.txt"]);
                     }
                 }
                 WritebackOutcome::Conflict { error, .. } => {
                     panic!("KeepLocal should not abort: {error}");
                 }
             }
-            assert_eq!(read_exact_dir_names(wt.path()), vec!["foo.txt"]);
+            if case_insensitive {
+                assert_eq!(read_exact_dir_names(wt.path()), vec!["foo.txt"]);
+            } else {
+                assert_eq!(read_exact_dir_names(wt.path()), vec!["FOO.txt", "foo.txt"]);
+                assert_eq!(fs::read(wt.path().join("FOO.txt")).unwrap(), remote_bytes);
+            }
             assert_eq!(fs::read(wt.path().join("foo.txt")).unwrap(), local_edit);
             drop(session);
             let _ = server.await;
