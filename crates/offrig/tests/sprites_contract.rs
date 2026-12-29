@@ -1,5 +1,5 @@
 //! Offline in-process HTTP + WebSocket contract test suite for `SpritesProvider`
-//! (`ADR-0020`, `docs/research/fly-sprites.md`, GitHub `#42` & `#39` invariants).
+//! (`ADR-0020`, `ADR-0025`, GitHub `#42` & `#39` invariants).
 
 mod common;
 
@@ -14,13 +14,13 @@ use futures_util::{SinkExt, StreamExt};
 use offrig::config::DockerMode;
 use offrig::daemon::pool::DaemonPool;
 use offrig::provider::sprites::{
-    ENV_SPRITES_DIND_TIMEOUT_SECS, LBL_SPRITES_HAS_SAVED, SPRITES_DEFAULT_MEMORY_MIB,
-    SpritesProvider, SpritesProviderConfig,
+    ENV_SPRITES_DIND_TIMEOUT_SECS, LBL_SPRITES_HAS_SAVED, SPRITES_API_VERSION,
+    SPRITES_DEFAULT_MEMORY_MIB, SpritesProvider, SpritesProviderConfig,
 };
 use offrig::provider::{
     BaseSnapshotBuild, BaseSnapshotSpec, CreateSandboxReq, Provider, ProviderError, ResourceSpec,
-    SandboxKind, SnapshotFilter, SnapshotKind, SnapshotMeta, SnapshotRef, TargetArch,
-    run_with_lease_refresh,
+    SandboxId, SandboxKind, SnapshotFilter, SnapshotId, SnapshotKind, SnapshotMeta, SnapshotRef,
+    TargetArch, run_with_lease_refresh,
 };
 use offrig::secrets::SecretValue;
 use offrig::sync::WorktreeLayout;
@@ -46,28 +46,39 @@ struct MockCheckpoint {
 struct MockSprite {
     name: String,
     status: String,
+    backend: String,
     labels: Vec<String>,
-    memory_limit_mb: u64,
+    max_cpus: u32,
+    max_ram_gb: f64,
+    ephemeral_disk: bool,
     checkpoints: Vec<MockCheckpoint>,
     uploaded_files: HashMap<String, Vec<u8>>,
     worker_installed: bool,
-    active_exec_sessions: Vec<String>,
+    active_exec_sessions: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Default)]
 struct MockSpritesState {
     expected_token: String,
+    default_backend: String,
     running_limit: Option<u64>,
     warm_limit: Option<u64>,
     sprites: BTreeMap<String, MockSprite>,
     next_cp_seq: u64,
+    recorded_http_api_versions: Vec<(String, String, Option<String>)>,
+    recorded_ws_api_versions: Vec<Option<String>>,
+    fork_calls: Vec<(String, String, String, bool, Vec<String>)>,
     checkpoint_list_calls: Vec<String>,
     checkpoint_post_calls: Vec<String>,
     checkpoint_delete_calls: Vec<(String, String)>,
     restore_calls: Vec<(String, String)>,
     restart_calls: Vec<String>,
     killed_exec_sessions: Vec<(String, String)>,
+    exited_exec_sessions: Vec<String>,
     policy_updates: Vec<(String, u64)>,
+    config_updates: Vec<(String, Option<u32>, Option<f64>)>,
+    keep_awake_post_calls: Vec<(String, u64)>,
+    keep_awake_delete_calls: Vec<String>,
     exec_commands: Vec<(String, String)>,
     fs_write_calls: Vec<(String, String)>,
     ws_stdin_max_frame: usize,
@@ -96,9 +107,10 @@ impl MockSpritesServer {
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(MockSpritesState {
             expected_token: expected_token.to_string(),
+            default_backend: "sprites_2".to_string(),
             running_limit: Some(10),
             warm_limit: Some(10),
-            next_cp_seq: 2,
+            next_cp_seq: 1,
             ..Default::default()
         }));
         let state_clone = Arc::clone(&state);
@@ -218,6 +230,12 @@ async fn handle_ws_upgrade(
         stream.write_all(resp.as_bytes()).await?;
         return Ok(());
     }
+
+    state
+        .lock()
+        .unwrap()
+        .recorded_ws_api_versions
+        .push(headers.get("sprites-api-version").cloned());
 
     let expected_auth = format!("Bearer {}", state.lock().unwrap().expected_token);
     if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
@@ -472,6 +490,9 @@ fn dispatch_http(
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let api_version = headers.get("sprites-api-version").cloned();
+    st.recorded_http_api_versions
+        .push((method.to_string(), path.to_string(), api_version.clone()));
     let query_map: HashMap<String, String> = query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
@@ -521,6 +542,11 @@ fn dispatch_http(
     // POST /v1/sprites
     if method == "POST" && path == "/v1/sprites" {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        assert_eq!(
+            v["url_settings"]["auth"].as_str(),
+            Some("sprite"),
+            "POST /v1/sprites must always set url_settings.auth = \"sprite\""
+        );
         let name = v["name"].as_str().unwrap_or("").to_string();
         let labels: Vec<String> = v["labels"]
             .as_array()
@@ -530,12 +556,16 @@ fn dispatch_http(
                     .collect()
             })
             .unwrap_or_default();
-        let sp = MockSprite {
-            name: name.clone(),
-            status: "cold".to_string(),
-            labels,
-            memory_limit_mb: SPRITES_DEFAULT_MEMORY_MIB,
-            checkpoints: vec![
+        let backend = st.default_backend.clone();
+        let max_cpus = v["config"]["max_cpus"]
+            .as_u64()
+            .map(|c| c as u32)
+            .unwrap_or(8);
+        let max_ram_gb = v["config"]["max_ram_gb"]
+            .as_f64()
+            .unwrap_or((SPRITES_DEFAULT_MEMORY_MIB as f64) / 1024.0);
+        let checkpoints = if backend == "sprites_1" {
+            vec![
                 MockCheckpoint {
                     id: "Current".to_string(),
                     create_time: "2026-12-02T20:00:00Z".to_string(),
@@ -550,7 +580,23 @@ fn dispatch_http(
                     health: None,
                     is_auto: false,
                 },
-            ],
+            ]
+        } else {
+            Vec::new()
+        };
+        let sp = MockSprite {
+            name: name.clone(),
+            status: if backend == "sprites_2" {
+                "running".to_string()
+            } else {
+                "cold".to_string()
+            },
+            backend,
+            labels,
+            max_cpus,
+            max_ram_gb,
+            ephemeral_disk: false,
+            checkpoints,
             uploaded_files: HashMap::new(),
             worker_installed: false,
             active_exec_sessions: Vec::new(),
@@ -621,11 +667,27 @@ fn dispatch_http(
                         .filter_map(|x| x.as_str().map(str::to_owned))
                         .collect();
                 }
+                let mut cfg_cpus = None;
+                let mut cfg_ram = None;
+                if let Some(cfg) = v.get("config").and_then(|x| x.as_object()) {
+                    if let Some(c) = cfg.get("max_cpus").and_then(|x| x.as_u64()) {
+                        sp.max_cpus = c as u32;
+                        cfg_cpus = Some(c as u32);
+                    }
+                    if let Some(r) = cfg.get("max_ram_gb").and_then(|x| x.as_f64()) {
+                        sp.max_ram_gb = r;
+                        cfg_ram = Some(r);
+                    }
+                }
+                let out = sprite_json(sp);
+                if cfg_cpus.is_some() || cfg_ram.is_some() {
+                    st.config_updates.push((sprite_name, cfg_cpus, cfg_ram));
+                }
                 return (
                     200,
                     "application/json",
                     vec![],
-                    sprite_json(sp).to_string().into_bytes(),
+                    out.to_string().into_bytes(),
                 );
             }
             "DELETE" => {
@@ -665,8 +727,178 @@ fn dispatch_http(
         );
     }
 
+    // POST /v1/sprites/{name}/fork
+    if method == "POST" && segs.len() == 2 && segs[1] == "fork" {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        assert_eq!(
+            v["url_settings"]["auth"].as_str(),
+            Some("sprite"),
+            "POST /v1/sprites/{{name}}/fork must always set url_settings.auth = \"sprite\""
+        );
+        let cp_id = v["id"].as_str().unwrap_or("").to_string();
+        let new_name = v["new_sprite_name"].as_str().unwrap_or("").to_string();
+        let ephemeral_disk = v["ephemeral_disk"].as_bool().unwrap_or(false);
+        let req_labels: Option<Vec<String>> = v.get("labels").and_then(|x| x.as_array()).map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        });
+        let Some(src) = st.sprites.get_mut(&sprite_name) else {
+            return (
+                404,
+                "application/json",
+                vec![],
+                br#"{"error":"not found"}"#.to_vec(),
+            );
+        };
+        if src.backend == "sprites_1" {
+            return (404, "text/plain", vec![], b"404 page not found".to_vec());
+        }
+        if !src.checkpoints.iter().any(|c| c.id == cp_id) {
+            return (
+                404,
+                "application/json",
+                vec![],
+                br#"{"error":"checkpoint not found"}"#.to_vec(),
+            );
+        }
+        if src.status == "cold" {
+            src.status = "suspended".to_string();
+        }
+        let inherited_labels = src.labels.clone();
+        let max_cpus = src.max_cpus;
+        let max_ram_gb = src.max_ram_gb;
+        let final_labels = req_labels.unwrap_or(inherited_labels);
+        let forked = MockSprite {
+            name: new_name.clone(),
+            status: "cold".to_string(),
+            backend: "sprites_2".to_string(),
+            labels: final_labels.clone(),
+            max_cpus,
+            max_ram_gb,
+            ephemeral_disk,
+            checkpoints: Vec::new(), // Fresh forks start with 0 checkpoints on Sprites 2!
+            uploaded_files: HashMap::new(),
+            worker_installed: false,
+            active_exec_sessions: Vec::new(),
+        };
+        let out_sprite = sprite_json(&forked);
+        st.sprites.insert(new_name.clone(), forked);
+        st.fork_calls.push((
+            sprite_name,
+            cp_id,
+            new_name.clone(),
+            ephemeral_disk,
+            final_labels,
+        ));
+        let ndjson = format!(
+            "{}\n",
+            json!({
+                "type": "fork",
+                "sprite_name": new_name,
+                "sprite": out_sprite,
+            })
+        );
+        return (200, "application/x-ndjson", vec![], ndjson.into_bytes());
+    }
+
+    // POST / DELETE /v1/sprites/{name}/keep-awake
+    if segs.len() == 2 && segs[1] == "keep-awake" {
+        if method == "POST" {
+            if st.fail_next_lease_refresh {
+                st.fail_next_lease_refresh = false;
+                return (
+                    500,
+                    "application/json",
+                    vec![],
+                    br#"{"error":"keep-awake failed"}"#.to_vec(),
+                );
+            }
+            let Some(sp) = st.sprites.get(&sprite_name) else {
+                return (
+                    404,
+                    "application/json",
+                    vec![],
+                    br#"{"error":"not found"}"#.to_vec(),
+                );
+            };
+            if sp.backend == "sprites_1" {
+                return (
+                    404,
+                    "application/json",
+                    vec![],
+                    br#"{"error":"not found"}"#.to_vec(),
+                );
+            }
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let Some(duration_ms) = v.get("duration_ms").and_then(|x| x.as_u64()) else {
+                return (
+                    400,
+                    "application/json",
+                    vec![],
+                    br#"{"error":{"code":"invalid_keep_awake_duration"}}"#.to_vec(),
+                );
+            };
+            st.keep_awake_post_calls.push((sprite_name, duration_ms));
+            return (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "auto_idle": true,
+                    "idle_timeout_ms": 30000,
+                    "keep_awake_until_ms": 1798543000000u64,
+                    "max_keep_awake_ms": 3600000
+                })
+                .to_string()
+                .into_bytes(),
+            );
+        }
+        if method == "DELETE" {
+            let Some(sp) = st.sprites.get(&sprite_name) else {
+                return (
+                    404,
+                    "application/json",
+                    vec![],
+                    br#"{"error":"not found"}"#.to_vec(),
+                );
+            };
+            if sp.backend == "sprites_1" {
+                return (
+                    404,
+                    "application/json",
+                    vec![],
+                    br#"{"error":"not found"}"#.to_vec(),
+                );
+            }
+            st.keep_awake_delete_calls.push(sprite_name);
+            return (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "auto_idle": true,
+                    "idle_timeout_ms": 30000,
+                    "keep_awake_until_ms": null,
+                    "max_keep_awake_ms": 3600000
+                })
+                .to_string()
+                .into_bytes(),
+            );
+        }
+    }
+
     // POST /v1/sprites/{name}/policy/resources
     if method == "POST" && segs.len() == 3 && segs[1] == "policy" && segs[2] == "resources" {
+        if api_version.is_some() {
+            // Live Fly Sprites returns 404 when Sprites-Api-Version header is sent.
+            return (
+                404,
+                "application/json",
+                vec![],
+                br#"{"error":"not found"}"#.to_vec(),
+            );
+        }
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let limit_mb = v["memory"]["limit_mb"].as_u64().unwrap_or(8192);
         let Some(sp) = st.sprites.get_mut(&sprite_name) else {
@@ -677,7 +909,15 @@ fn dispatch_http(
                 br#"{"error":"not found"}"#.to_vec(),
             );
         };
-        sp.memory_limit_mb = limit_mb;
+        if sp.backend == "sprites_2" {
+            return (
+                409,
+                "application/json",
+                vec![],
+                br#"{"error":"POST /policy/resources is not supported on Sprites 2","code":"unsupported_on_sprites_2"}"#.to_vec(),
+            );
+        }
+        sp.max_ram_gb = (limit_mb as f64) / 1024.0;
         st.policy_updates.push((sprite_name, limit_mb));
         return (204, "application/json", vec![], vec![]);
     }
@@ -754,8 +994,12 @@ fn dispatch_http(
                 br#"{"error":"not found"}"#.to_vec(),
             );
         };
-        // Live wake-on-list behavior (Phase 1 Exp 2).
-        sp.status = "running".to_string();
+        // Live wake-on-list only on sprites_1; sprites_2 stays cold and omits comment when cold.
+        let is_v1 = sp.backend == "sprites_1";
+        if is_v1 {
+            sp.status = "running".to_string();
+        }
+        let omit_comment = !is_v1 && sp.status != "running";
         let arr: Vec<Value> = sp
             .checkpoints
             .iter()
@@ -763,7 +1007,7 @@ fn dispatch_http(
                 json!({
                     "id": c.id,
                     "create_time": c.create_time,
-                    "comment": c.comment,
+                    "comment": if omit_comment { None } else { c.comment.clone() },
                     "health": c.health,
                     "is_auto": c.is_auto,
                 })
@@ -846,7 +1090,7 @@ fn dispatch_http(
         let sessions: Vec<Value> = sp
             .active_exec_sessions
             .iter()
-            .map(|sid| json!({"id": sid, "is_active": true}))
+            .map(|(sid, active)| json!({"id": sid, "is_active": active}))
             .collect();
         return (
             200,
@@ -861,8 +1105,17 @@ fn dispatch_http(
         let sid = percent_decode(segs[2]);
         st.killed_exec_sessions
             .push((sprite_name.clone(), sid.clone()));
+        if st.exited_exec_sessions.contains(&sid) {
+            return (
+                410,
+                "application/json",
+                vec![],
+                br#"{"error":{"code":"exec_session_exited","message":"session already exited"}}"#
+                    .to_vec(),
+            );
+        }
         if let Some(sp) = st.sprites.get_mut(&sprite_name) {
-            sp.active_exec_sessions.retain(|s| s != &sid);
+            sp.active_exec_sessions.retain(|(s, _)| s != &sid);
             sp.status = "warm".to_string();
         }
         return (
@@ -882,13 +1135,25 @@ fn dispatch_http(
 }
 
 fn sprite_json(sp: &MockSprite) -> Value {
+    let version = if sp.backend == "sprites_1" {
+        Value::String("0.0.5".to_string())
+    } else {
+        Value::Null
+    };
     json!({
         "id": format!("sprite-id-{}", sp.name),
         "name": sp.name,
         "status": sp.status,
-        "version": "0.0.5",
+        "version": version,
+        "backend": sp.backend,
+        "config": {
+            "max_cpus": sp.max_cpus,
+            "max_ram_gb": sp.max_ram_gb,
+            "max_disk_gb": 100.0,
+            "ephemeral_disk": sp.ephemeral_disk,
+        },
         "labels": sp.labels,
-        "created_at": "2026-12-02T20:00:00Z",
+        "created_at": "2026-12-29T20:00:00Z",
     })
 }
 
@@ -934,7 +1199,7 @@ fn sample_create_req(snap: SnapshotRef, kind: SandboxKind, wt: &str) -> CreateSa
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn saved_snapshots_wake_guard_rmw_labels_uniqueness_and_in_place_rollback() {
+async fn sprites_v2_shared_snapshots_fork_atomic_labels_ephemeral_disk_and_parent_independence() {
     let srv = MockSpritesServer::start("tok-12345").await;
     let prov = srv.provider("tok-12345");
 
@@ -951,35 +1216,152 @@ async fn saved_snapshots_wake_guard_rmw_labels_uniqueness_and_in_place_rollback(
         })
         .await
         .unwrap();
+    assert!(base_ref.id.0.starts_with("offrig-snap-base-112233445566-"));
 
-    let sb1 = prov
+    // Verify Sprites-Api-Version: 2026-12-01 sent on all REST and WS requests.
+    {
+        let st = srv.state.lock().unwrap();
+        assert!(!st.recorded_http_api_versions.is_empty());
+        for (m, p, v) in &st.recorded_http_api_versions {
+            assert_eq!(
+                v.as_deref(),
+                Some(SPRITES_API_VERSION),
+                "expected Sprites-Api-Version header on {m} {p}"
+            );
+        }
+        assert!(!st.recorded_ws_api_versions.is_empty());
+        for v in &st.recorded_ws_api_versions {
+            assert_eq!(
+                v.as_deref(),
+                Some(SPRITES_API_VERSION),
+                "expected Sprites-Api-Version header on WS exec"
+            );
+        }
+    }
+
+    // Seed an incomplete Template Sprite lacking `offrig:snap_ready=1` -> must be invisible.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.sprites.insert(
+            "offrig-snap-base-112233445566-dead".into(),
+            MockSprite {
+                name: "offrig-snap-base-112233445566-dead".into(),
+                status: "cold".into(),
+                backend: "sprites_2".into(),
+                labels: vec![
+                    "offrig:managed=true".into(),
+                    "offrig:kind=snapshot".into(),
+                    "offrig:snap_kind=base".into(),
+                    "offrig:env=112233445566".into(),
+                    "offrig:arch=amd64".into(),
+                    "offrig:docker=off".into(),
+                    "offrig:snap_cp=v1".into(),
+                ],
+                max_cpus: 8,
+                max_ram_gb: 8.0,
+                ephemeral_disk: false,
+                checkpoints: Vec::new(),
+                uploaded_files: HashMap::new(),
+                worker_installed: false,
+                active_exec_sessions: Vec::new(),
+            },
+        );
+    }
+
+    // Create persistent Sandbox (with custom resources + lock_hash), Isolated, and Builder.
+    let mut sb_req = sample_create_req(base_ref.clone(), SandboxKind::Sandbox, "111111111111");
+    sb_req.lock_hash = "fedcba9876543210".into();
+    sb_req.resources = ResourceSpec {
+        cpu: Some(4),
+        memory_mib: Some(4096),
+        disk_mib: None,
+    };
+    let sb1 = prov.create_sandbox(&sb_req).await.unwrap();
+    assert_eq!(sb1.resources.cpu, Some(4));
+    assert_eq!(sb1.resources.memory_mib, Some(4096));
+    assert_eq!(sb1.lock_hash, "fedcba987654");
+    assert_eq!(sb1.image_id.as_deref(), Some(base_ref.id.0.as_str()));
+    assert_eq!(sb1.image.as_deref(), Some(base_ref.id.0.as_str()));
+    assert_eq!(prov.delete_sandbox_warning(&sb1), None);
+
+    // Verify lock_hash & image_id round-trip through list_sandboxes.
+    let listed_sbs = prov
+        .list_sandboxes(&offrig::provider::SandboxFilter::default())
+        .await
+        .unwrap();
+    let sb1_listed = listed_sbs.iter().find(|s| s.id == sb1.id).unwrap();
+    assert_eq!(sb1_listed.lock_hash, "fedcba987654");
+    assert_eq!(sb1_listed.image_id.as_deref(), Some(base_ref.id.0.as_str()));
+
+    let iso = prov
         .create_sandbox(&sample_create_req(
             base_ref.clone(),
-            SandboxKind::Sandbox,
+            SandboxKind::Isolated,
             "111111111111",
         ))
         .await
         .unwrap();
-    let sb2 = prov
+    let bld = prov
         .create_sandbox(&sample_create_req(
             base_ref.clone(),
-            SandboxKind::Sandbox,
-            "222222222222",
+            SandboxKind::Builder,
+            "111111111111",
         ))
         .await
         .unwrap();
 
-    // Put sb2 to warm so we can prove list_snapshots NEVER wakes it.
-    srv.state
-        .lock()
-        .unwrap()
-        .sprites
-        .get_mut(&sb2.name)
-        .unwrap()
-        .status = "warm".to_string();
+    // Verify `/fork` passed atomic replacement labels (no `snap_ready` or `kind=snapshot`),
+    // `ephemeral_disk: true` ONLY for Isolated (`false` for Sandbox & Builder),
+    // and cold config PUT occurred on sb1 without any restart!
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.fork_calls.len(), 3);
+        let find_fork = |name: &str| {
+            st.fork_calls
+                .iter()
+                .find(|(_, _, n, _, _)| n == name)
+                .unwrap()
+        };
+        let (_, _, _, sb_eph, sb_lbls) = find_fork(&sb1.name);
+        let (_, _, _, iso_eph, iso_lbls) = find_fork(&iso.name);
+        let (_, _, _, bld_eph, bld_lbls) = find_fork(&bld.name);
+        assert!(!*sb_eph, "persistent Sandbox must use ephemeral_disk=false");
+        assert!(*iso_eph, "Isolated Sandbox must use ephemeral_disk=true");
+        assert!(!*bld_eph, "Builder Sandbox must use ephemeral_disk=false");
+        for lbls in [sb_lbls, iso_lbls, bld_lbls] {
+            assert!(!lbls.iter().any(|l| l.starts_with("offrig:snap_ready=")));
+            assert!(!lbls.iter().any(|l| l == "offrig:kind=snapshot"));
+        }
+        assert!(
+            st.restart_calls.is_empty(),
+            "cold fork config PUT must not restart"
+        );
+        assert!(
+            st.config_updates
+                .iter()
+                .any(|(n, c, r)| n == &sb1.name && *c == Some(4) && *r == Some(4.0))
+        );
+    }
 
-    // Capture Saved Snapshot on sb1.
-    let meta1 = SnapshotMeta {
+    // Capture Deps Snapshot from Builder and Saved Snapshot from sb1.
+    let deps_snap = prov
+        .capture_snapshot(
+            &bld.id,
+            &SnapshotMeta {
+                kind: SnapshotKind::Deps,
+                name: None,
+                env_hash: "1122334455667788".into(),
+                repo: Some("github-acme-app".into()),
+                lock_hash: Some("fedcba9876543210".into()),
+                arch: TargetArch::X86_64,
+                source_sandbox: Some(bld.name.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deps_snap.id.0.starts_with("offrig-snap-deps-"));
+
+    let saved_meta = SnapshotMeta {
         kind: SnapshotKind::Saved,
         name: Some("before-migration".into()),
         env_hash: "1122334455667788".into(),
@@ -988,111 +1370,380 @@ async fn saved_snapshots_wake_guard_rmw_labels_uniqueness_and_in_place_rollback(
         arch: TargetArch::X86_64,
         source_sandbox: Some(sb1.name.clone()),
     };
-    let snap1 = prov.capture_snapshot(&sb1.id, &meta1).await.unwrap();
-    assert!(snap1.id.0.starts_with(&format!("{}/v", sb1.name)));
+    let saved_snap = prov.capture_snapshot(&sb1.id, &saved_meta).await.unwrap();
+    assert!(saved_snap.id.0.starts_with("offrig-snap-saved-"));
 
-    // Verify read-modify-write PUT preserved ALL original offrig:* labels alongside offrig:has_saved=1!
+    // Source Sandbox's temporary checkpoint must have been cleaned up.
     {
         let st = srv.state.lock().unwrap();
-        let labels = &st.sprites.get(&sb1.name).unwrap().labels;
-        assert!(labels.iter().any(|l| l == "offrig:managed=true"));
-        assert!(labels.iter().any(|l| l == "offrig:kind=sandbox"));
-        assert!(labels.iter().any(|l| l == "offrig:wt=111111111111"));
         assert!(
-            labels
-                .iter()
-                .any(|l| l == &format!("{LBL_SPRITES_HAS_SAVED}=1"))
+            st.sprites.get(&sb1.name).unwrap().checkpoints.is_empty(),
+            "temporary checkpoint on source Sandbox must be deleted after fork"
         );
     }
 
-    // Add an auto checkpoint and an unhealthy checkpoint on sb1 to verify filtering.
-    {
-        let mut st = srv.state.lock().unwrap();
-        let sp = st.sprites.get_mut(&sb1.name).unwrap();
-        sp.checkpoints.push(MockCheckpoint {
-            id: "auto-99".into(),
-            create_time: "2026-12-02T20:20:00Z".into(),
-            comment: Some(
-                r#"{"offrig":1,"kind":"saved","name":"auto","env":"112233445566","arch":"amd64"}"#
-                    .into(),
-            ),
-            health: None,
-            is_auto: true,
-        });
-        sp.checkpoints.push(MockCheckpoint {
-            id: "v98".into(),
-            create_time: "2026-12-02T20:20:01Z".into(),
-            comment: Some(r#"{"offrig":1,"kind":"saved","name":"broken","env":"112233445566","arch":"amd64"}"#.into()),
-            health: Some("mount_failed".into()),
-            is_auto: false,
-        });
-    }
-
-    // list_snapshots queries ONLY sb1 (sb2 stays warm and is NEVER queried).
+    // list_snapshots: ZERO GET /checkpoints calls on v2 Sprites; hides incomplete Template Sprite!
     srv.state.lock().unwrap().checkpoint_list_calls.clear();
     let listed = prov
-        .list_snapshots(&SnapshotFilter {
-            kind: Some(SnapshotKind::Saved),
-            repo: Some("github-acme-app".into()),
-            ..Default::default()
-        })
+        .list_snapshots(&SnapshotFilter::default())
         .await
         .unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].name.as_deref(), Some("before-migration"));
-    assert_eq!(listed[0].source_sandbox.as_deref(), Some(sb1.name.as_str()));
+    assert_eq!(listed.len(), 3, "expected Base + Deps + Saved: {listed:?}");
+    assert!(
+        srv.state.lock().unwrap().checkpoint_list_calls.is_empty(),
+        "v2 list_snapshots must never call GET /checkpoints"
+    );
+
+    // Parent deletion independence: delete sb1, then fork a brand-new Sandbox from saved_snap!
+    // Also verify default-resource Sandbox forked from a custom-sized Template (4 vCPU / 4096 MiB)
+    // triggers a cold PUT overriding inherited config back to defaults (8 vCPU / 8192 MiB).
+    prov.delete_sandbox(&sb1.id).await.unwrap();
+    srv.state.lock().unwrap().config_updates.clear();
+    let sb_from_saved = prov
+        .create_sandbox(&sample_create_req(
+            saved_snap.clone(),
+            SandboxKind::Sandbox,
+            "222222222222",
+        ))
+        .await
+        .unwrap();
+    assert_ne!(sb_from_saved.id, sb1.id);
+    assert_eq!(sb_from_saved.resources.cpu, Some(8));
+    assert_eq!(
+        sb_from_saved.resources.memory_mib,
+        Some(SPRITES_DEFAULT_MEMORY_MIB)
+    );
+    assert!(
+        srv.state
+            .lock()
+            .unwrap()
+            .config_updates
+            .iter()
+            .any(|(n, c, r)| n == &sb_from_saved.name && *c == Some(8) && *r == Some(8.0)),
+        "default-resource fork from custom-sized template must PUT default config"
+    );
+
+    // rollback_sandbox create-before-delete failure safety: if start_sandbox fails on the
+    // replacement, existing sb_from_saved must NOT be deleted and the leaked replacement is removed.
+    let saved_info = listed
+        .iter()
+        .find(|s| s.id == saved_snap.id)
+        .unwrap()
+        .clone();
+    srv.state.lock().unwrap().force_ws_status =
+        Some((500, r#"{"error":"simulated boot failure"}"#.into()));
+    let rb_err = prov
+        .rollback_sandbox(
+            Some(&sb_from_saved.id),
+            &saved_info,
+            &sample_create_req(saved_snap.clone(), SandboxKind::Sandbox, "222222222222"),
+        )
+        .await
+        .unwrap_err();
+    assert!(rb_err.to_string().contains("500"), "got: {rb_err}");
     {
         let st = srv.state.lock().unwrap();
-        assert_eq!(st.checkpoint_list_calls, vec![sb1.name.clone()]);
-        assert_eq!(st.sprites.get(&sb2.name).unwrap().status, "warm");
-    }
-
-    // Cross-Sandbox collision on the same Saved Snapshot name is rejected!
-    let cross_err = prov.capture_snapshot(&sb2.id, &meta1).await.unwrap_err();
-    assert!(cross_err.to_string().contains("already exists on Sandbox"));
-
-    // Same-Sandbox overwrite captures a new checkpoint and deletes the superseded one.
-    let snap2 = prov.capture_snapshot(&sb1.id, &meta1).await.unwrap();
-    assert_ne!(snap2.id, snap1.id);
-    {
-        let st = srv.state.lock().unwrap();
-        let old_cp_id = snap1.id.0.split_once('/').unwrap().1;
         assert!(
-            st.checkpoint_delete_calls
-                .contains(&(sb1.name.clone(), old_cp_id.to_string()))
+            st.sprites.contains_key(&sb_from_saved.name),
+            "existing Sandbox must survive failed rollback"
+        );
+        let sb_count = st
+            .sprites
+            .values()
+            .filter(|s| s.name.starts_with("offrig-sb-222222222222-"))
+            .count();
+        assert_eq!(
+            sb_count, 1,
+            "failed replacement Sandbox must be cleaned up on start_sandbox failure"
         );
     }
 
-    // In-place rollback on sb1 restores without deleting sb1; cross-Sandbox rollback fails fast.
-    let latest = prov
+    // Delete Template Snapshot deletes the Template Sprite; second delete returns SnapshotNotFound.
+    prov.delete_snapshot(&saved_snap.id).await.unwrap();
+    assert!(matches!(
+        prov.delete_snapshot(&saved_snap.id).await,
+        Err(ProviderError::SnapshotNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn sprites_v2_config_resize_keep_awake_and_410_exec_kill() {
+    let srv = MockSpritesServer::start("tok-12345").await;
+    let prov = srv.provider("tok-12345");
+
+    let base_ref = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "1122334455667788".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: String::new(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap();
+    let sb = prov
+        .create_sandbox(&sample_create_req(
+            base_ref,
+            SandboxKind::Sandbox,
+            "333333333333",
+        ))
+        .await
+        .unwrap();
+    prov.start_sandbox(&sb.id).await.unwrap();
+
+    // 1. Resize CPU and memory on sprites_2 via PUT config (preserving labels) + restart.
+    let resized = prov
+        .resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: Some(4),
+                memory_mib: Some(4096),
+                disk_mib: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resized.resources.cpu, Some(4));
+    assert_eq!(resized.resources.memory_mib, Some(4096));
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.restart_calls, vec![sb.name.clone()]);
+        assert!(
+            st.policy_updates.is_empty(),
+            "sprites_2 must not call /policy/resources"
+        );
+        let lbls = &st.sprites.get(&sb.name).unwrap().labels;
+        assert!(lbls.iter().any(|l| l == "offrig:managed=true"));
+        assert!(lbls.iter().any(|l| l == "offrig:cpu=4"));
+        assert!(lbls.iter().any(|l| l == "offrig:mem=4096"));
+    }
+
+    // disk_mib resize is still rejected with InvalidResource.
+    assert!(matches!(
+        prov.resize_sandbox(
+            &sb.id,
+            &ResourceSpec {
+                cpu: None,
+                memory_mib: None,
+                disk_mib: Some(50_000),
+            }
+        )
+        .await,
+        Err(ProviderError::InvalidResource(_))
+    ));
+
+    // 2. stop_sandbox releases keep-awake BEFORE killing active exec sessions,
+    //    filters to is_active==true, and treats HTTP 410 exec_session_exited cleanly.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.keep_awake_delete_calls.clear();
+        let sp = st.sprites.get_mut(&sb.name).unwrap();
+        sp.status = "running".into();
+        sp.active_exec_sessions = vec![
+            ("sess-inactive".into(), false),
+            ("sess-exited-410".into(), true),
+            ("sess-live".into(), true),
+        ];
+        st.exited_exec_sessions.push("sess-exited-410".into());
+    }
+    prov.stop_sandbox(&sb.id).await.unwrap();
+    {
+        let st = srv.state.lock().unwrap();
+        assert!(
+            st.keep_awake_delete_calls.contains(&sb.name),
+            "stop_sandbox must release /keep-awake before exec kill transitions Sprite to warm"
+        );
+        assert!(
+            !st.killed_exec_sessions
+                .iter()
+                .any(|(_, sid)| sid == "sess-inactive"),
+            "inactive exec sessions must not be killed"
+        );
+        assert!(
+            st.killed_exec_sessions
+                .iter()
+                .any(|(_, sid)| sid == "sess-exited-410")
+        );
+        assert!(
+            st.killed_exec_sessions
+                .iter()
+                .any(|(_, sid)| sid == "sess-live")
+        );
+    }
+}
+
+#[tokio::test]
+async fn sprites_v2_unopted_in_org_error_and_legacy_sprites_1_coexistence() {
+    let srv = MockSpritesServer::start("tok-12345").await;
+    let prov = srv.provider("tok-12345");
+
+    // 1. Un-opted-in org (`default_backend = "sprites_1"`): ensure_base_snapshot cleans up
+    //    the temp Sprite and returns actionable error naming Sprites 2 & Organization Settings.
+    srv.state.lock().unwrap().default_backend = "sprites_1".into();
+    let opt_in_err = prov
+        .ensure_base_snapshot(&BaseSnapshotSpec {
+            arch: TargetArch::X86_64,
+            env_hash: "1122334455667788".into(),
+            build: BaseSnapshotBuild::CuratedDefault {
+                dockerfile: String::new(),
+            },
+            force_rebuild: false,
+            no_cache: false,
+            resources: ResourceSpec::default(),
+        })
+        .await
+        .unwrap_err();
+    let msg = opt_in_err.to_string();
+    assert!(
+        msg.contains("Sprites 2") && msg.contains("Organization Settings"),
+        "got: {msg}"
+    );
+    assert!(
+        srv.state.lock().unwrap().sprites.is_empty(),
+        "temp sprites_1 Sprite must be cleaned up on opt-in guard error"
+    );
+
+    // 2. Legacy `sprites_1` Sandbox coexistence after org enables Sprites 2:
+    srv.state.lock().unwrap().default_backend = "sprites_2".into();
+    let legacy_name = "offrig-sb-155c230610cd-offrig-7adc".to_string();
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.sprites.insert(
+            legacy_name.clone(),
+            MockSprite {
+                name: legacy_name.clone(),
+                status: "warm".into(),
+                backend: "sprites_1".into(),
+                labels: vec![
+                    "offrig:managed=true".into(),
+                    "offrig:kind=sandbox".into(),
+                    "offrig:wt=155c230610cd".into(),
+                    "offrig:env=5c11acbcaa43".into(),
+                    "offrig:repo=91e14ea8".into(),
+                    "offrig:docker=off".into(),
+                    "offrig:mem=8192".into(),
+                    format!("{LBL_SPRITES_HAS_SAVED}=1"),
+                ],
+                max_cpus: 8,
+                max_ram_gb: 8.0,
+                ephemeral_disk: false,
+                checkpoints: vec![MockCheckpoint {
+                    id: "v2".into(),
+                    create_time: "2026-12-24T20:00:00Z".into(),
+                    comment: Some(
+                        r#"{"offrig":1,"kind":"saved","name":"legacy-snap","env":"5c11acbcaa43","arch":"amd64"}"#
+                            .into(),
+                    ),
+                    health: None,
+                    is_auto: false,
+                }],
+                uploaded_files: HashMap::new(),
+                worker_installed: false,
+                active_exec_sessions: Vec::new(),
+            },
+        );
+    }
+
+    // diagnose_runtime warns about legacy sprites_1 Sandbox with `offrig sandbox reset`.
+    let diag = prov.diagnose_runtime().await.unwrap();
+    let (is_warn, detail, hint) = diag.compatibility_note.unwrap();
+    assert!(is_warn);
+    assert!(detail.contains(&legacy_name));
+    assert!(hint.unwrap().contains("offrig sandbox reset"));
+
+    // delete_sandbox_warning warns on legacy sprites_1 Sandbox carrying offrig:has_saved=1.
+    let sbs = prov
+        .list_sandboxes(&offrig::provider::SandboxFilter::default())
+        .await
+        .unwrap();
+    let legacy_sb = sbs.iter().find(|s| s.name == legacy_name).unwrap();
+    assert!(prov.delete_sandbox_warning(legacy_sb).is_some());
+
+    // list_snapshots reads legacy sprites_1 Saved checkpoint; rollback_sandbox restores in place.
+    let snaps = prov
         .list_snapshots(&SnapshotFilter {
             kind: Some(SnapshotKind::Saved),
             ..Default::default()
         })
         .await
-        .unwrap()
-        .into_iter()
-        .next()
         .unwrap();
-    let dummy_req = sample_create_req(base_ref, SandboxKind::Sandbox, "111111111111");
-    assert!(matches!(
-        prov.rollback_sandbox(Some(&sb2.id), &latest, &dummy_req)
-            .await,
-        Err(ProviderError::Unsupported { .. })
-    ));
-    let restored = prov
-        .rollback_sandbox(Some(&sb1.id), &latest, &dummy_req)
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].name.as_deref(), Some("legacy-snap"));
+    let dummy_base = SnapshotRef {
+        id: SnapshotId(format!("{legacy_name}/v2")),
+        tag: "sprites:saved:legacy-snap".into(),
+        env_hash: "5c11acbcaa43".into(),
+        arch: TargetArch::X86_64,
+    };
+    let rb = prov
+        .rollback_sandbox(
+            Some(&legacy_sb.id),
+            &snaps[0],
+            &sample_create_req(dummy_base, SandboxKind::Sandbox, "155c230610cd"),
+        )
         .await
         .unwrap();
-    assert_eq!(restored.id, sb1.id);
+    assert_eq!(rb.id, legacy_sb.id);
     assert_eq!(srv.state.lock().unwrap().restore_calls.len(), 1);
 
-    // delete_snapshot succeeds and second delete returns SnapshotNotFound.
-    prov.delete_snapshot(&snap2.id).await.unwrap();
+    // capture_snapshot on legacy sprites_1 Sandbox fails cleanly with migration message (no 404).
+    let cap_err = prov
+        .capture_snapshot(
+            &legacy_sb.id,
+            &SnapshotMeta {
+                kind: SnapshotKind::Saved,
+                name: Some("new-snap".into()),
+                env_hash: "5c11acbcaa43".into(),
+                repo: None,
+                lock_hash: None,
+                arch: TargetArch::X86_64,
+                source_sandbox: Some(legacy_name.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(cap_err.to_string().contains("offrig sandbox reset"));
+
+    // resize_sandbox on legacy sprites_1 uses headerless /policy/resources and rejects cpu.
     assert!(matches!(
-        prov.delete_snapshot(&snap2.id).await,
-        Err(ProviderError::SnapshotNotFound(_))
+        prov.resize_sandbox(
+            &legacy_sb.id,
+            &ResourceSpec {
+                cpu: Some(4),
+                memory_mib: None,
+                disk_mib: None,
+            }
+        )
+        .await,
+        Err(ProviderError::InvalidResource(_))
     ));
+    srv.state.lock().unwrap().recorded_http_api_versions.clear();
+    prov.resize_sandbox(
+        &legacy_sb.id,
+        &ResourceSpec {
+            cpu: None,
+            memory_mib: Some(4096),
+            disk_mib: None,
+        },
+    )
+    .await
+    .unwrap();
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.policy_updates, vec![(legacy_name.clone(), 4096)]);
+        let policy_hdr = st
+            .recorded_http_api_versions
+            .iter()
+            .find(|(_, p, _)| p.ends_with("/policy/resources"))
+            .unwrap();
+        assert_eq!(
+            policy_hdr.2, None,
+            "legacy sprites_1 /policy/resources must omit Sprites-Api-Version header"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1133,27 +1784,6 @@ async fn checkpoint_and_restore_fail_closed_on_truncated_ndjson() {
     };
     let err = prov.capture_snapshot(&sb.id, &meta).await.unwrap_err();
     assert!(err.to_string().contains("truncated"));
-
-    // Capture a real checkpoint, then test truncated restore.
-    let snap = prov.capture_snapshot(&sb.id, &meta).await.unwrap();
-    let info = prov
-        .list_snapshots(&SnapshotFilter {
-            kind: Some(SnapshotKind::Saved),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    assert_eq!(info.id, snap.id);
-    srv.state.lock().unwrap().truncate_next_restore = true;
-    let req = sample_create_req(base_ref, SandboxKind::Sandbox, "333333333333");
-    let r_err = prov
-        .rollback_sandbox(Some(&sb.id), &info, &req)
-        .await
-        .unwrap_err();
-    assert!(r_err.to_string().contains("truncated"));
 }
 
 #[tokio::test]
@@ -1341,9 +1971,11 @@ async fn daemon_pool_refresh_active_leases_active_run_guard_invalidation_and_fai
         .unwrap();
 
     // 1. Failed refresh_lease in run_with_lease_refresh must NOT invoke release_lease!
+    prov.start_sandbox(&sb.id).await.unwrap();
     {
         let mut st = srv.state.lock().unwrap();
-        st.exec_commands.clear();
+        st.keep_awake_post_calls.clear();
+        st.keep_awake_delete_calls.clear();
         st.fail_next_lease_refresh = true;
     }
     run_with_lease_refresh(&prov, &sb.id, true, async {
@@ -1353,15 +1985,7 @@ async fn daemon_pool_refresh_active_leases_active_run_guard_invalidation_and_fai
     {
         let st = srv.state.lock().unwrap();
         assert!(
-            st.exec_commands
-                .iter()
-                .any(|(_, c)| c.contains("-X PUT") && c.contains("/v1/tasks/offrig-active")),
-            "expected failed PUT attempt"
-        );
-        assert!(
-            st.exec_commands
-                .iter()
-                .all(|(_, c)| !(c.contains("-X DELETE") && c.contains("/v1/tasks/offrig-active"))),
+            st.keep_awake_delete_calls.is_empty(),
             "failed refresh_lease must not trigger release_lease"
         );
     }
@@ -1377,25 +2001,30 @@ async fn daemon_pool_refresh_active_leases_active_run_guard_invalidation_and_fai
         .get_or_create_slot("sprites-test", "fp-lease", &sb.id.0, &layout.worktree_hash)
         .await;
 
-    srv.state.lock().unwrap().exec_commands.clear();
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.keep_awake_post_calls.clear();
+        st.keep_awake_delete_calls.clear();
+        st.sprites.get_mut(&sb.name).unwrap().status = "running".into();
+    }
     let run_guard = pool.begin_run(Some(Arc::clone(&slot)));
     // First tick records active_since without acquiring lease yet (< 60 ms).
     pool.refresh_active_leases().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // Past initial delay (60 ms) AND past idle_session_ttl (80 ms): acquire lease!
+    // Past initial delay (60 ms) AND past idle_session_ttl (80 ms): acquire lease via POST /keep-awake!
     pool.refresh_active_leases().await;
     let put_deadline = Instant::now() + Duration::from_secs(2);
     while !srv
         .state
         .lock()
         .unwrap()
-        .exec_commands
+        .keep_awake_post_calls
         .iter()
-        .any(|(_, c)| c.contains("-X PUT") && c.contains("/v1/tasks/offrig-active"))
+        .any(|(n, dur)| n == &sb.name && *dur == 300_000)
     {
         assert!(
             Instant::now() < put_deadline,
-            "DaemonPool::refresh_active_leases did not acquire lease"
+            "DaemonPool::refresh_active_leases did not acquire /keep-awake lease"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
@@ -1410,20 +2039,20 @@ async fn daemon_pool_refresh_active_leases_active_run_guard_invalidation_and_fai
         "ActiveRunGuard::drop must reset last_used_at so slot is not immediately evicted"
     );
 
-    // Next refresh_active_leases sees active_runs == 0 and lease_acquired == true -> releases lease!
+    // Next refresh_active_leases sees active_runs == 0 and lease_acquired == true -> releases via DELETE /keep-awake!
     pool.refresh_active_leases().await;
     let del_deadline = Instant::now() + Duration::from_secs(2);
     while !srv
         .state
         .lock()
         .unwrap()
-        .exec_commands
+        .keep_awake_delete_calls
         .iter()
-        .any(|(_, c)| c.contains("-X DELETE") && c.contains("/v1/tasks/offrig-active"))
+        .any(|n| n == &sb.name)
     {
         assert!(
             Instant::now() < del_deadline,
-            "DaemonPool::refresh_active_leases did not release lease after run completed"
+            "DaemonPool::refresh_active_leases did not release /keep-awake lease after run completed"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
@@ -1771,12 +2400,12 @@ async fn auth_errors_guide_flyv1_to_fm2_and_legacy_tokens_without_leaking_secret
         "error message must never leak token secret: `{bad_msg}`"
     );
 
-    // 4. WebSocket 401 with `FlyV1` macaroon also surfaces the updated hint without leaking secrets.
-    let ws_err = flyv1_prov
-        .refresh_lease(&offrig::provider::SandboxId("offrig-sb-dummy".into()))
+    // 4. `refresh_lease` 401 with `FlyV1` macaroon also surfaces the updated hint without leaking secrets.
+    let lease_err = flyv1_prov
+        .refresh_lease(&SandboxId("offrig-sb-dummy".into()))
         .await
         .unwrap_err();
-    assert_flyv1_hint_without_leak(ws_err, secret_fragment);
+    assert_flyv1_hint_without_leak(lease_err, secret_fragment);
 }
 
 fn tempfile_dir(prefix: &str) -> PathBuf {
@@ -1850,6 +2479,41 @@ impl common::provider_conformance::ProviderConformanceFixture for SpritesConform
 
     fn invalid_saved_snapshot_names(&self) -> &'static [&'static str] {
         &["-leading-hyphen", "bad/slash", "bad space"]
+    }
+
+    async fn seed_non_ready_base_snapshot(
+        &self,
+        spec: &BaseSnapshotSpec,
+    ) -> Result<bool, ProviderError> {
+        let env12 = &spec.env_hash[..12.min(spec.env_hash.len())];
+        let name = format!("offrig-snap-base-{env12}-nr01");
+        let mut st = self._srv.state.lock().unwrap();
+        st.sprites.insert(
+            name.clone(),
+            MockSprite {
+                name,
+                status: "cold".into(),
+                backend: "sprites_2".into(),
+                labels: vec![
+                    "offrig:managed=true".into(),
+                    "offrig:kind=snapshot".into(),
+                    "offrig:snap_kind=base".into(),
+                    format!("offrig:env={env12}"),
+                    "offrig:arch=amd64".into(),
+                    "offrig:docker=off".into(),
+                    "offrig:snap_cp=v1".into(),
+                    // Deliberately missing `offrig:snap_ready=1`!
+                ],
+                max_cpus: 8,
+                max_ram_gb: 8.0,
+                ephemeral_disk: false,
+                checkpoints: Vec::new(),
+                uploaded_files: HashMap::new(),
+                worker_installed: false,
+                active_exec_sessions: Vec::new(),
+            },
+        );
+        Ok(true)
     }
 }
 
@@ -1963,7 +2627,8 @@ async fn sprites_provision_flock_stop_supervisor_and_label_before_checkpoint() {
         );
     }
 
-    // P1-30: label PUT failure MUST abort before POST /checkpoint is ever called.
+    // Capture failure during Template Sprite atomic label commit MUST clean up BOTH
+    // the half-built Template Sprite AND the temporary checkpoint on the source Sandbox.
     srv.state.lock().unwrap().fail_next_put_label = true;
     let err = prov
         .capture_snapshot(
@@ -1984,9 +2649,18 @@ async fn sprites_provision_flock_stop_supervisor_and_label_before_checkpoint() {
         err.to_string().contains("500") || err.to_string().contains("label"),
         "expected label write error: {err}"
     );
-    assert!(
-        srv.state.lock().unwrap().checkpoint_post_calls.is_empty(),
-        "POST /checkpoint must never run when upfront label write fails"
-    );
+    {
+        let st = srv.state.lock().unwrap();
+        assert!(
+            !st.sprites
+                .keys()
+                .any(|k| k.starts_with("offrig-snap-saved-")),
+            "half-built Template Sprite must be deleted on commit failure"
+        );
+        assert!(
+            st.sprites.get(&sb.name).unwrap().checkpoints.is_empty(),
+            "temporary checkpoint on source Sandbox must be cleaned up on commit failure"
+        );
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
