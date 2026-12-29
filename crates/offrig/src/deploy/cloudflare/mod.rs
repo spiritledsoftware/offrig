@@ -859,16 +859,14 @@ where
                     }
                 }
                 Err(err) => {
-                    if worker_exists {
-                        return Err(OffrigError::Config(format!(
-                            "could not verify Container application absence for `{container_app_name}` via \
-                             `wrangler containers list --json` ({err}); refusing to delete Cloudflare Worker \
-                             `{worker_name}` to avoid orphaning a billed Container application. Retry with \
-                             `offrig rig destroy {} --container-app-id <id> --yes --force`",
-                            req.rig_name
-                        )));
-                    }
-                    None
+                    return Err(OffrigError::Config(format!(
+                        "could not verify Container application absence for `{container_app_name}` via \
+                         `wrangler containers list --json` ({err}); refusing to clean up orphaned \
+                         pending token or delete Cloudflare Worker `{worker_name}` to avoid orphaning \
+                         a billed Container application. Retry with \
+                         `offrig rig destroy {} --container-app-id <id> --yes --force`",
+                        req.rig_name
+                    )));
                 }
             }
         };
@@ -1242,13 +1240,18 @@ where
 
         // Resolve optional Cloudflare Access headers before deploying.
         let resolver = LocalSecretResolver::new();
-        let cf_access_id_val = match &req.cf_access_client_id {
-            Some(src) => Some(resolver.resolve("cf_access_client_id", src).await?),
-            None => None,
-        };
-        let cf_access_secret_val = match &req.cf_access_client_secret {
-            Some(src) => Some(resolver.resolve("cf_access_client_secret", src).await?),
-            None => None,
+        let (cf_access_id_val, cf_access_secret_val) = if allow_existing_worker_for_resume {
+            resolve_resume_cf_access(req, wal.rig_config.as_ref(), &resolver).await?
+        } else {
+            let id_val = match &req.cf_access_client_id {
+                Some(src) => Some(resolver.resolve("cf_access_client_id", src).await?),
+                None => None,
+            };
+            let sec_val = match &req.cf_access_client_secret {
+                Some(src) => Some(resolver.resolve("cf_access_client_secret", src).await?),
+                None => None,
+            };
+            (id_val, sec_val)
         };
 
         // Prepare GATEWAY_TOKEN & persist 0600 `.token.pending` before upload when minting a new managed token.
@@ -1387,13 +1390,6 @@ where
             .map(|s| s.created_at.clone())
             .unwrap_or_else(|| pre_deploy_now.clone());
         if need_pre_deploy_wal {
-            let pre_deploy_url = if let Some(domain) = custom_domain.as_deref() {
-                normalize_cloudflare_url(&format!("https://{domain}")).unwrap_or_default()
-            } else if let Some(ref existing) = wal.state {
-                existing.url.clone()
-            } else {
-                String::new()
-            };
             let pre_deploy_state = ManagedGatewayState {
                 schema_version: MANAGED_GATEWAY_STATE_SCHEMA_VERSION,
                 rig_name: req.rig_name.clone(),
@@ -1401,7 +1397,7 @@ where
                 account_id: account_id.clone(),
                 account_name: account_name.clone(),
                 worker_name: worker_name.clone(),
-                url: pre_deploy_url,
+                url: String::new(),
                 workers_dev,
                 custom_domain: custom_domain.clone(),
                 route: route.clone(),

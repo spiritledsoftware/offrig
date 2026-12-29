@@ -2719,6 +2719,105 @@ async fn p1_37_pre_deploy_wal_retention_cleanup_and_empty_url_resume_and_destroy
             .is_some()
     );
     assert!(pending_credential_path(&dirs.state_dir, "sigint").exists());
+
+    // E. Custom-domain deploy interrupted during `wrangler deploy` checkpoints `Deploying` with
+    //    EMPTY `url` so subsequent `deploy` (no --force) re-runs `wrangler deploy` rather than
+    //    skipping directly to readiness/TlsPendingProvisioned for an undeployed Worker.
+    let inner_e = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = inner_e.state.lock().unwrap();
+        st.deploy_results.push_back(Ok(WranglerDeployOutput {
+            worker_name: Some("offrig-gw-cdres".to_string()),
+            version_id: Some("ver-cd".to_string()),
+            targets: vec!["gw.example.com".to_string()],
+        }));
+        st.containers_list_results
+            .push_back(Ok(vec![WranglerContainerApp {
+                id: "app-cd-1".to_string(),
+                name: "offrig-gw-cdres-sandboxdo".to_string(),
+                state: Some("ready".to_string()),
+                image: None,
+            }]));
+    }
+    let wr_e = SequencedWranglerRunner::new(inner_e.clone());
+    wr_e.collision_queue
+        .lock()
+        .unwrap()
+        .push_back(Ok(WorkerCollisionStatus::Absent));
+    wr_e.collision_queue
+        .lock()
+        .unwrap()
+        .push_back(Ok(WorkerCollisionStatus::Absent));
+    wr_e.deploy_interrupted.lock().unwrap().push_back(true);
+    let deployer_e = CloudflareGatewayDeployer::with_components(
+        wr_e,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    )
+    .with_prebuilt_image_ref(Some(prebuilt.to_string()));
+    let mut cd_cmd = base_deploy_cmd("cdres", false);
+    if let RigCommand::Deploy {
+        ref mut custom_domain,
+        ..
+    } = cd_cmd
+    {
+        *custom_domain = Some("gw.example.com".to_string());
+    }
+    assert_eq!(
+        run_rig_lifecycle_with_deployer(
+            &cd_cmd,
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_e,
+            &mut sink,
+        )
+        .await
+        .unwrap_err()
+        .exit_code(),
+        130
+    );
+    let cd_mid = load_gateway_state(&dirs.state_dir, "cdres")
+        .unwrap()
+        .expect("custom-domain pre-deploy WAL must persist");
+    assert_eq!(
+        cd_mid.lifecycle_phase,
+        ManagedGatewayLifecyclePhase::Deploying
+    );
+    assert!(
+        cd_mid.url.is_empty(),
+        "pre-deploy WAL url must be empty until wrangler deploy succeeds, got {:?}",
+        cd_mid.url
+    );
+    assert_eq!(cd_mid.custom_domain.as_deref(), Some("gw.example.com"));
+
+    // Resuming without `--force` or `--custom-domain` re-runs `wrangler deploy` and preserves custom_domain!
+    run_rig_lifecycle_with_deployer(
+        &base_deploy_cmd("cdres", false),
+        &dirs.config_path,
+        &dirs.state_dir,
+        false,
+        &deployer_e,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    let cd_calls = inner_e.state.lock().unwrap().deploy_calls.clone();
+    assert_eq!(
+        cd_calls.len(),
+        1,
+        "resume must invoke wrangler deploy when pre-deploy WAL had empty url"
+    );
+    assert!(cd_calls[0].wrangler_jsonc.contains("gw.example.com"));
+    assert_eq!(
+        load_gateway_state(&dirs.state_dir, "cdres")
+            .unwrap()
+            .unwrap()
+            .url,
+        "https://gw.example.com"
+    );
 }
 
 #[tokio::test]
@@ -3087,5 +3186,48 @@ async fn p1_39_orphaned_pending_token_preserves_token_and_supports_force_destroy
     assert_eq!(
         wr_del.state.lock().unwrap().containers_delete_calls.len(),
         1
+    );
+
+    // 6. OrphanedPendingToken `rig destroy --yes --force` when Worker is ALREADY Absent (e.g.
+    //    retry after delete_worker succeeded and containers_delete failed) STILL fails closed if
+    //    `containers_list` errors, preserving `.token.pending`!
+    let pending_absent = pending_credential_path(&dirs.state_dir, "orphanabsent");
+    fs::write(&pending_absent, format!("{orphan_tok}\n")).unwrap();
+    let wr_absent = FakeWranglerRunner::authenticated(acct, "Main");
+    {
+        let mut st = wr_absent.state.lock().unwrap();
+        st.collision_status = Some(Ok(WorkerCollisionStatus::Absent));
+        st.containers_list_results
+            .push_back(Err("containers API outage".to_string()));
+    }
+    let deployer_absent = CloudflareGatewayDeployer::with_components(
+        wr_absent,
+        FakeOciMirror::default(),
+        FakeGatewayProber::always_ready(None),
+        FakePrompt::default(),
+        fast_timings(),
+    );
+    assert!(
+        run_rig_lifecycle_with_deployer(
+            &RigCommand::Destroy {
+                name: "orphanabsent".to_string(),
+                yes: true,
+                force: true,
+                container_app_id: None,
+                non_interactive: true,
+                json: true,
+            },
+            &dirs.config_path,
+            &dirs.state_dir,
+            false,
+            &deployer_absent,
+            &mut sink,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        pending_absent.exists(),
+        ".token.pending must survive when containers_list fails even if Worker is absent"
     );
 }

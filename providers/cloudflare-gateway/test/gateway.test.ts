@@ -3539,4 +3539,96 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
     ).toHaveLength(0);
   });
+
+  it("rejects /internal/destroy with 409 during in-flight boot, avoids phantom DO state, and rolls back container on post-boot registry failure", async () => {
+    const h = createHarness();
+    const entry = seedRunningSandbox(h, "sb-destroy-boot-race", { state: "stopped" });
+
+    // 1. Destroying a non-existent Sandbox must NOT create phantom DO state.
+    const ghostEntry = h.getOrCreateSandbox("sb-ghost-destroy");
+    const ghostRes = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-ghost-destroy", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(ghostRes.status).toBe(200);
+    expect(await ghostEntry.doObj.getDoState()).toBeNull();
+
+    // 2. Concurrent DELETE during in-flight boot returns 409 sandbox_booting and preserves RegistryDO row.
+    let bootExecStarted!: () => void;
+    const bootStartedP = new Promise<void>((r) => {
+      bootExecStarted = r;
+    });
+    let releaseBootExec!: (val: { exitCode: number }) => void;
+    entry.container.setExecHandler(async (cmd) => {
+      if (cmd[0] === "true") {
+        bootExecStarted();
+        return await new Promise<{ exitCode: number }>((resolve) => {
+          releaseBootExec = resolve;
+        });
+      }
+      return { exitCode: 0 };
+    });
+
+    const startPromise = handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-destroy-boot-race/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    await bootStartedP;
+
+    const delDuringBoot = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-destroy-boot-race", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    expect(delDuringBoot.status).toBe(409);
+    expect(((await delDuringBoot.json()) as { error: string }).error).toBe("sandbox_booting");
+    expect(h.registry.getSandbox("sb-destroy-boot-race")).not.toBeNull();
+
+    releaseBootExec({ exitCode: 0 });
+    const startRes = await startPromise;
+    expect(startRes.status).toBe(200);
+
+    // 3. Post-boot `patchSandboxRecord` failure (e.g. 404/503) destroys the running container
+    //    and rolls DO state back to `stopped` instead of orphaning a live container.
+    const rollbackEntry = seedRunningSandbox(h, "sb-post-boot-err", { state: "stopped" });
+    const origRegGet = h.env.REGISTRY.get.bind(h.env.REGISTRY);
+    h.env.REGISTRY.get = (id: unknown) => {
+      const stub = origRegGet(id);
+      return {
+        fetch: async (input: Request | string | URL, init?: RequestInit) => {
+          const req = input instanceof Request ? input : new Request(input, init);
+          if (
+            req.method === "PATCH" &&
+            new URL(req.url).pathname === "/internal/sandboxes/sb-post-boot-err"
+          ) {
+            return new Response(
+              JSON.stringify({ error: "sandbox_not_found", message: "deleted concurrently" }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          return stub.fetch(req);
+        },
+      };
+    };
+    const failedStart = await handleGatewayRequest(
+      new Request("https://gw.example/v1/sandboxes/sb-post-boot-err/start", {
+        method: "POST",
+        headers: { authorization: `Bearer ${h.env.GATEWAY_TOKEN}` },
+      }),
+      h.env,
+    );
+    h.env.REGISTRY.get = origRegGet;
+    expect(failedStart.status).toBe(404);
+    expect(rollbackEntry.container.running).toBe(false);
+    expect(rollbackEntry.container.destroyCount).toBe(1);
+    expect((await rollbackEntry.doObj.getDoState())?.phase).toBe("stopped");
+  });
 });
