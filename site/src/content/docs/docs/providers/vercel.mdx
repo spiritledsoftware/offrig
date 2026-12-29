@@ -1,0 +1,59 @@
+---
+title: Vercel Sandbox
+description: Offload builds onto Vercel Sandbox Firecracker microVMs over Vercel REST API and openInteractive WebSocket Worker streams.
+---
+
+The `vercel` **Provider** runs **Sandboxes** inside Firecracker microVMs on [Vercel Sandbox](https://vercel.com/docs/sandbox) (`https://api.vercel.com`, Ubuntu 26.04 LTS on `x86_64` or `arm64`), streaming the **Worker** over authenticated `openInteractive` WebSockets with zero self-hosted control plane.
+
+## Add a Vercel Sandbox Rig
+
+```bash
+export OFFRIG_VERCEL_TOKEN="vcp_..." # or VERCEL_TOKEN / VERCEL_OIDC_TOKEN
+
+offrig rig add vercel --provider vercel \
+  --project prj_... \
+  --team team_... \
+  --region iad1 \
+  --idle-minutes 5 \
+  --default
+```
+
+### Additional options
+
+- **`--project <id-or-name>`:** Required Vercel project ID (`prj_...`) or project name (env `OFFRIG_VERCEL_PROJECT_ID` / `VERCEL_PROJECT_ID`).
+- **`--team <id-or-slug>`:** Optional Vercel team ID (`team_...`) or slug (env `OFFRIG_VERCEL_TEAM_ID` / `VERCEL_TEAM_ID`).
+- **`--region <region>`:** Vercel Sandbox region (default `iad1`; **Snapshots** are region-locked).
+- **`--base-image <image>`:** Default VCR base image (default `vcr.vercel.com/vercel/sandbox/ubuntu:latest`).
+- **`--snapshot-expiration-days <N>`:** Sliding **Snapshot** retention (`0` for no expiry, or `1..=3650`; default `30`).
+- **`--api-url <url>`:** Override the Vercel REST API base URL (default `https://api.vercel.com`, env `OFFRIG_VERCEL_API_URL`; `https://` required for non-loopback hosts).
+- **`--idle-minutes <N>`:** Active **Sandbox** idle timeout in `1..=1440` minutes (default `5`; `0` is rejected because Vercel enforces finite session caps — 45 min on Hobby, 24 h on Pro/Enterprise).
+- **`--token-env <VAR>` / `--token-file <PATH>`:** Override token resolution (defaults to `OFFRIG_VERCEL_TOKEN` → `VERCEL_TOKEN` → `VERCEL_OIDC_TOKEN`).
+
+Equivalent `~/.config/offrig/config.toml`:
+
+```toml
+[rigs.vercel]
+provider = "vercel"
+project = "prj_..."
+team = "team_..."
+region = "iad1"
+# base_image = "vcr.vercel.com/vercel/sandbox/ubuntu:latest"
+# snapshot_expiration_days = 30
+# api_url = "https://api.vercel.com"
+idle_minutes = 5
+
+[rigs.vercel.token]
+env = "OFFRIG_VERCEL_TOKEN"
+```
+
+## Capabilities & notes
+
+- **Three-layer Snapshots & fail-closed secret-session tainting:** **Base**, **Deps**, and **Saved Snapshots** are shared across **Worktrees** using stopped persistent `NamedSandbox` anchors (`$0/mo` compute, `keepLastSnapshots: null`). Clean **Worktree Sandboxes** run `persistent: true`; whenever `[run].secrets`, `--secret`, or a `0x04` git credential enters a live session, `offrig` fail-closed taints that session (`persistent: false`) so unattended idle timeouts never auto-snapshot secret-bearing state. Explicit `offrig sandbox stop` / `resize` runs `offrigd secret-scan`, quiesces the supervisor, captures a clean **Snapshot**, and restores persistence; unattended tainted stops recover cleanly on next start from the last clean **Snapshot** with a warning. Expired **Snapshots** fail loud (`410`) directing you to `offrig sandbox reset`. **Saved Snapshot** names accept `1..=64` characters of `[A-Za-z0-9_-]` (no `.`).
+- **Resources, resize & plan limits:** Unspecified `[resources]` defaults to `2 vCPU / 4096 MiB`. Vercel requires `cpu` of `1` or an even integer (`1, 2, 4, 6, 8, ..., 32`), exact `memory_mib = cpu * 2048`, and fixed `64 GiB` (`65536 MiB`) NVMe disk. `offrig sandbox resize` resizes stopped **Worktree Sandboxes** via `PATCH`. `offrig rig doctor` detects plan ceilings automatically (Hobby: 4 vCPU / 8 GiB, 45 min session cap, 15 GB active snapshot cap, 10 concurrent running sandboxes; Pro: 8 vCPU / 16 GiB, 24 h; Enterprise: 32 vCPU / 64 GiB, 24 h). Both `x86_64` (default) and `arm64` are supported.
+- **Custom images & nested Docker (`dind`):** Default `vcr.vercel.com/vercel/sandbox/ubuntu:latest` produces compact ~40 MiB **Snapshots** (21.5× smaller than `universal:latest`). Custom `[env].image` must reference Vercel Container Registry (`vcr.vercel.com/...`) and include `/usr/bin/sudo` with passwordless sudoers; non-VCR images and `[env].dockerfile` are rejected upfront. `[run].docker = "dind"` runs native `docker.io` (`overlayfs` + `cgroupfs` v2 + `iptables-nft`) with both bridge and `--network=host` egress; `docker = "host"` is always refused.
+
+## Verify
+
+```bash
+offrig rig doctor vercel
+```

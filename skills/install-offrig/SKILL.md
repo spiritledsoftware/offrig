@@ -60,6 +60,7 @@ Ask the user which **Provider** they want for their default **Rig** before creat
 | `e2b` | Hosted or BYOC E2B Firecracker microVMs | `offrig rig add e2b --provider e2b --default` · `https://offrig.dev/docs/providers/e2b/` |
 | `sprites` | Fly Sprites Firecracker microVMs | `offrig rig add sprites --provider sprites --default` · `https://offrig.dev/docs/providers/sprites/` |
 | `instavm` | InstaVM Firecracker microVMs | `offrig rig add instavm --provider instavm --default` · `https://offrig.dev/docs/providers/instavm/` |
+| `vercel` | Vercel Sandbox Firecracker microVMs | `offrig rig add vercel --provider vercel --project <id-or-name> --default` · `https://offrig.dev/docs/providers/vercel/` |
 
 Fetch the chosen **Provider**'s guide before configuring it. Never print, log, or paste API keys, tokens, or SSH passphrases into chat or checked-in files; let the user set credentials locally or via their secret manager.
 

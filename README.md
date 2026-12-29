@@ -12,7 +12,7 @@
 
 <p align="center">
   MIT-licensed, client-side Rust CLI with zero hosted control plane.<br />
-  Works over SSH/Tailscale, Docker/OrbStack/Podman, Cloudflare Containers, Daytona, Modal, E2B, Boat, Fly Sprites, and InstaVM.
+  Works over SSH/Tailscale, Docker/OrbStack/Podman, Cloudflare Containers, Daytona, Modal, E2B, Boat, Fly Sprites, InstaVM, and Vercel Sandbox.
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@ offrig rig add box --provider ssh --host dev@linux-box.ts.net --default
 offrig cargo test
 ```
 
-Using a cloud sandbox instead? Setup takes one command per provider (`cloudflare`, `daytona`, `modal`, `e2b`, `boat`, `sprites`, `instavm`) — see [Providers](https://offrig.dev/docs/providers/).
+Using a cloud sandbox instead? Setup takes one command per provider (`cloudflare`, `daytona`, `modal`, `e2b`, `boat`, `sprites`, `instavm`, `vercel`) — see [Providers](https://offrig.dev/docs/providers/).
 
 Wire up the built-in 19-tool MCP server and bundled agent skill manually:
 
@@ -143,7 +143,7 @@ Official release binaries collect minimal, anonymous CLI usage and crash telemet
 
 - **[`offrig.dev/docs`](https://offrig.dev/docs/)** — user guides, **Provider** setup, CLI & configuration reference, and [`/llms.txt`](https://offrig.dev/llms.txt) for coding agents
 - [`GLOSSARY.md`](GLOSSARY.md) — canonical domain vocabulary
-- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0024`)
+- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0025`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, PR conventions, and automated release flow
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and trust-boundary scope
 - [`AGENTS.md`](AGENTS.md) — concise repository guidance for coding agents

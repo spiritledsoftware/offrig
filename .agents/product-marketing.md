@@ -6,7 +6,7 @@
 ## Product Overview
 
 **One-liner:** Client-side Rust CLI that offloads local developer and coding-agent builds and tests onto snapshotted remote Sandboxes while keeping your local git Worktree as the source of truth.
-**What it does:** `offrig` pushes local file deltas from your Worktree into a persistent per-Worktree remote Sandbox forked from a shared Base Snapshot and lockfile-keyed Deps Snapshot, streams terminal output with exit-code parity, and applies conflict-guarded Write-back on normal exit. It connects to Docker, OrbStack, Podman, SSH/Tailscale Linux machines, Cloudflare Containers, Modal, E2B, Daytona, Boat, Fly Sprites, and InstaVM behind one Rust `Provider` trait, with no hosted control plane.
+**What it does:** `offrig` pushes local file deltas from your Worktree into a persistent per-Worktree remote Sandbox forked from a shared Base Snapshot and lockfile-keyed Deps Snapshot, streams terminal output with exit-code parity, and applies conflict-guarded Write-back on normal exit. It connects to Docker, OrbStack, Podman, SSH/Tailscale Linux machines, Cloudflare Containers, Modal, E2B, Daytona, Boat, Fly Sprites, InstaVM, and Vercel Sandbox behind one Rust `Provider` trait, with no hosted control plane.
 **Product category:** Local-first remote build and coding-agent compute offloading CLI (also sits in MCP server / coding-agent developer tooling).
 **Product type:** Open-source developer CLI (MIT license) with bundled static Linux Worker (`offrigd`), stdio MCP server (`offrig mcp`), agent skill (`offrig skill`), and load-aware PATH Shims (`offrig shim`).
 **Business model:** 100% free and open-source under the MIT license (`spiritledsoftware/offrig`). No hosted service, no paid tier, no SaaS control plane.
@@ -23,7 +23,7 @@
 **Use cases:**
 - Multi-Worktree Claude Code / Codex / OpenCode / T3 Code development.
 - Homelab offloading over Tailscale/SSH to a spare desktop or server without VS Code Remote.
-- Bring-your-own cloud sandbox compute (InstaVM, Boat, Modal, E2B, Daytona, Fly Sprites, self-hosted Cloudflare Containers Gateway).
+- Bring-your-own cloud sandbox compute (Vercel Sandbox, InstaVM, Boat, Modal, E2B, Daytona, Fly Sprites, self-hosted Cloudflare Containers Gateway).
 
 ## Problems & Pain Points
 
@@ -116,7 +116,7 @@
 | Safe local-first Write-back | Atomic local-edit check aborts with exit code `124` |
 | Security boundary | Untrusted `offrig.toml` cannot run secret resolvers or mount host Docker; `ctime` secret scan + fail-closed memory-snapshot guard on InstaVM |
 | Fast community execution | Reddit request (`#67` InstaVM) researched, live-verified, and shipped in `v0.7.0` within 24 hours |
-| Multi-Provider without lock-in | Single Rust `Provider` trait + shared contract conformance suite across local Docker/OrbStack/Podman, SSH, Cloudflare Containers, Modal, E2B, Daytona, Boat, Fly Sprites, and InstaVM |
+| Multi-Provider without lock-in | Single Rust `Provider` trait + shared contract conformance suite across local Docker/OrbStack/Podman, SSH, Cloudflare Containers, Modal, E2B, Daytona, Boat, Fly Sprites, InstaVM, and Vercel Sandbox |
 
 ## Goals
 

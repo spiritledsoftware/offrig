@@ -80,6 +80,7 @@ export default defineConfig({
             { label: "E2B", slug: "docs/providers/e2b" },
             { label: "Fly Sprites", slug: "docs/providers/sprites" },
             { label: "InstaVM", slug: "docs/providers/instavm" },
+            { label: "Vercel", slug: "docs/providers/vercel" },
           ],
         },
         {
