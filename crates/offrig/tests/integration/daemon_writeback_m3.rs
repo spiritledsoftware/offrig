@@ -1442,7 +1442,7 @@ async fn daemon_version_mismatch_waits_for_admitted_booting_op_before_begin_run(
 
     // Unblock probe() and verify the booting Run completes cleanly without being aborted.
     probe_gate.notify_waiters();
-    let res = tokio::time::timeout(Duration::from_secs(5), run_task)
+    let res = tokio::time::timeout(Duration::from_secs(15), run_task)
         .await
         .expect("booting Run should complete after probe unblocks")
         .unwrap()

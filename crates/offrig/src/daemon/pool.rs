@@ -949,6 +949,36 @@ impl DaemonPool {
         }
     }
 
+    /// Account-scoped variant of [`Self::wait_idle_stops_for_worktree`] matching
+    /// `(rig, endpoint_fingerprint, credential_tag, worktree_hash)` so one account's
+    /// Run never resets another account's idle-stop timer on the same Worktree.
+    pub async fn wait_idle_stops_for_worktree_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        worktree_hash: &str,
+    ) {
+        let matching: Vec<Arc<PooledSlot>> = {
+            let guard = self.slots.lock().await;
+            guard
+                .values()
+                .filter(|s| {
+                    s.rig == rig
+                        && s.endpoint_fingerprint == endpoint_fingerprint
+                        && s.credential_tag == credential_tag
+                        && s.worktree_hash == worktree_hash
+                })
+                .cloned()
+                .collect()
+        };
+        for slot in matching {
+            slot.wait_idle_stop_if_in_flight().await;
+            slot.touch_activity_now();
+            slot.touch_last_used();
+        }
+    }
+
     /// Drive client-orchestrated idle stops for any pooled slots whose Provider advertises
     /// [`Provider::uses_client_idle_stop`] and whose idle timer has elapsed (`ADR-0018`).
     pub async fn drive_client_idle_stops(&self) {
@@ -1620,6 +1650,36 @@ impl DaemonPool {
         if sandbox_id.is_none() && worktree_hash.is_none() {
             let mut provs = self.rig_providers.lock().await;
             provs.retain(|(r, _), _| r != rig);
+        }
+    }
+
+    /// Account-scoped invalidation removing and shutting down ONLY the slot matching
+    /// `(rig, endpoint_fingerprint, credential_tag, sandbox_id)` and pruning that exact
+    /// key from `idle_stopped_keys` (used by `--recreate` so one account never disrupts
+    /// another account sharing a deterministic `SandboxId`).
+    pub async fn invalidate_sandbox_with_credential(
+        &self,
+        rig: &str,
+        endpoint_fingerprint: &str,
+        credential_tag: Option<[u8; 32]>,
+        sandbox_id: &str,
+    ) {
+        let key: SlotKey = (
+            rig.to_string(),
+            endpoint_fingerprint.to_string(),
+            credential_tag,
+            sandbox_id.to_string(),
+        );
+        let removed = {
+            let mut guard = self.slots.lock().await;
+            self.idle_stopped_keys
+                .lock()
+                .expect("idle stopped keys mutex")
+                .remove(&key);
+            guard.remove(&key)
+        };
+        if let Some(slot) = removed {
+            self.shutdown_slots(vec![slot]).await;
         }
     }
 
@@ -2995,6 +3055,31 @@ mod tests {
         assert_eq!(prov_b.release_lease_count(), 1);
         assert!(slot_a.bound_provider().is_none());
         assert!(slot_b.bound_provider().is_none());
+
+        // Scoped `--recreate` invalidation for Account B must not shut down Account A's slot
+        // sharing the same deterministic SandboxId.
+        let rec_a = pool
+            .get_or_create_slot_with_credential(
+                "shared",
+                "fp-same",
+                cred_a,
+                "offrig-sb-recreate",
+                "wt-same",
+            )
+            .await;
+        let rec_b = pool
+            .get_or_create_slot_with_credential(
+                "shared",
+                "fp-same",
+                cred_b,
+                "offrig-sb-recreate",
+                "wt-same",
+            )
+            .await;
+        pool.invalidate_sandbox_with_credential("shared", "fp-same", cred_b, "offrig-sb-recreate")
+            .await;
+        assert!(rec_b.inner.lock().await.session.is_shutting_down());
+        assert!(!rec_a.inner.lock().await.session.is_shutting_down());
     }
 
     #[test]

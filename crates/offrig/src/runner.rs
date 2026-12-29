@@ -1773,8 +1773,13 @@ async fn execute_sync_pull_core_inner(
     if let Some(ref p) = pool
         && provider.uses_client_idle_stop()
     {
-        p.wait_idle_stops_for_worktree(&req.rig, &req.layout.worktree_hash)
-            .await;
+        p.wait_idle_stops_for_worktree_with_credential(
+            &req.rig,
+            &endpoint_fp,
+            p.credential_tag(&req.provider_env),
+            &req.layout.worktree_hash,
+        )
+        .await;
     }
 
     let existing = provider
@@ -2324,8 +2329,13 @@ async fn acquire_sandbox_for_run(
     if let Some(p) = pool
         && provider.uses_client_idle_stop()
     {
-        p.wait_idle_stops_for_worktree(rig, &layout.worktree_hash)
-            .await;
+        p.wait_idle_stops_for_worktree_with_credential(
+            rig,
+            endpoint_fp,
+            credential_tag,
+            &layout.worktree_hash,
+        )
+        .await;
     }
 
     let existing = provider
@@ -2376,7 +2386,8 @@ async fn acquire_sandbox_for_run(
                 sink.warning(warn).await?;
             }
             if let Some(p) = pool {
-                p.invalidate_sandbox(rig, Some(&old.id.0), None).await;
+                p.invalidate_sandbox_with_credential(rig, endpoint_fp, credential_tag, &old.id.0)
+                    .await;
             }
             provider.delete_sandbox(&old.id).await?;
         }
@@ -4682,8 +4693,13 @@ async fn execute_forward_core_inner(
     if let Some(ref p) = pool
         && provider.uses_client_idle_stop()
     {
-        p.wait_idle_stops_for_worktree(&req.rig, &req.layout.worktree_hash)
-            .await;
+        p.wait_idle_stops_for_worktree_with_credential(
+            &req.rig,
+            &endpoint_fp,
+            p.credential_tag(&req.provider_env),
+            &req.layout.worktree_hash,
+        )
+        .await;
     }
 
     let existing = provider
