@@ -167,11 +167,11 @@ jobs:
           cargo test --doc --locked --workspace
 
   check-macos:
-    name: test (blacksmith-6vcpu-macos-latest)
+    name: test (macOS)
     needs: [changes, check-linux]
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_macos == 'true' && (needs.check-linux.result == 'success' || needs.check-linux.result == 'skipped') }}
-    timeout-minutes: 15
-    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 25
+    runs-on: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-6vcpu-macos-latest' || 'macos-15' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -179,7 +179,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: blacksmith-macos-ci
+          key: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-macos-ci' || 'gha-macos-ci' }}
       - name: Build Worker binary for integration tests
         run: cargo build --locked -p offrigd
       - name: Install cargo-nextest
