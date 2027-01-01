@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/spiritledsoftware/offrig/compare/v0.13.0...v0.14.0) (2027-01-01)
+
+
+### Features
+
+* **cli,sync,skill:** add list aliases, OOM config hint, git_max_bytes warning throttle, and skill CLI docs ([#240](https://github.com/spiritledsoftware/offrig/issues/240)) ([f0faa34](https://github.com/spiritledsoftware/offrig/commit/f0faa3440699051743417f6ad8946973281ce3f1))
+
 ## [0.13.0](https://github.com/spiritledsoftware/offrig/compare/v0.12.0...v0.13.0) (2026-12-29)
 
 
