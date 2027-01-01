@@ -615,12 +615,15 @@ struct CachedGitObj {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedGitCache {
     entries: HashMap<String, CachedGitObj>,
+    #[serde(default)]
+    warned_git_max_bytes: Option<u64>,
 }
 
 /// In-memory + disk-persisted BLAKE3 cache for immutable `.git/` files/objects.
 #[derive(Debug, Default)]
 pub struct GitObjectHashCache {
     entries: HashMap<String, CachedGitObj>,
+    warned_git_max_bytes: Option<u64>,
     dirty: bool,
 }
 
@@ -640,6 +643,7 @@ impl GitObjectHashCache {
         match rmp_serde::from_slice::<PersistedGitCache>(body) {
             Ok(parsed) => Self {
                 entries: parsed.entries,
+                warned_git_max_bytes: parsed.warned_git_max_bytes,
                 dirty: false,
             },
             Err(_) => Self::default(),
@@ -659,6 +663,7 @@ impl GitObjectHashCache {
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         let persisted = PersistedGitCache {
             entries: self.entries.clone(),
+            warned_git_max_bytes: self.warned_git_max_bytes,
         };
         let Ok(body) = rmp_serde::to_vec_named(&persisted) else {
             return;
@@ -691,6 +696,13 @@ impl GitObjectHashCache {
             self.dirty = false;
         } else {
             let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fn set_warned_git_max_bytes(&mut self, warned: Option<u64>) {
+        if self.warned_git_max_bytes != warned {
+            self.warned_git_max_bytes = warned;
+            self.dirty = true;
         }
     }
 
@@ -766,10 +778,12 @@ pub fn synthesize_git_view(
     cache: &mut GitObjectHashCache,
 ) -> Result<GitViewPlan, OffrigError> {
     if mode == SyncGitMode::Off {
+        cache.set_warned_git_max_bytes(None);
         return Ok(GitViewPlan::Off);
     }
 
     let Some(dirs) = discover_git_dirs(worktree_root) else {
+        cache.set_warned_git_max_bytes(None);
         return Ok(GitViewPlan::Skip {
             warnings: Vec::new(),
         });
@@ -785,12 +799,14 @@ pub fn synthesize_git_view(
     let raw_config = match fs::read_to_string(&config_path) {
         Ok(c) => c,
         Err(_) => {
+            cache.set_warned_git_max_bytes(None);
             return Ok(GitViewPlan::Skip { warnings });
         }
     };
     let sanitized_config = match sanitize_git_config(&raw_config) {
         GitConfigSanitizeResult::Sanitized(s) => s,
         GitConfigSanitizeResult::Skip { reason } => {
+            cache.set_warned_git_max_bytes(None);
             warnings.push(format!("skipping read-only `.git/` synthesis: {reason}"));
             return Ok(GitViewPlan::Skip { warnings });
         }
@@ -851,7 +867,10 @@ pub fn synthesize_git_view(
     if objects_root.is_dir() {
         let object_files = collect_git_object_files(&objects_root);
         let include_objects = match mode {
-            SyncGitMode::Full => true,
+            SyncGitMode::Full => {
+                cache.set_warned_git_max_bytes(None);
+                true
+            }
             SyncGitMode::Auto => {
                 let mut total = 0u64;
                 let mut exceeded = false;
@@ -864,19 +883,26 @@ pub fn synthesize_git_view(
                     }
                 }
                 if exceeded {
-                    warnings.push(format!(
-                        "`.git/objects` exceeds `sync.git_max_bytes` ({git_max_bytes} bytes); \
-                         syncing metadata-only `.git/` view (raise `sync.git_max_bytes` or set \
-                         `sync.git = \"full\"` in `offrig.toml`, `offrig.local.toml`, or \
-                         `[defaults.sync]` in `~/.config/offrig/config.toml`)"
-                    ));
+                    if cache.warned_git_max_bytes != Some(git_max_bytes) {
+                        warnings.push(format!(
+                            "`.git/objects` exceeds `sync.git_max_bytes` ({git_max_bytes} bytes); \
+                             syncing metadata-only `.git/` view (raise `sync.git_max_bytes` or set \
+                             `sync.git = \"full\"` in `offrig.toml`, `offrig.local.toml`, or \
+                             `[defaults.sync]` in `~/.config/offrig/config.toml`)"
+                        ));
+                        cache.set_warned_git_max_bytes(Some(git_max_bytes));
+                    }
                     clean_untracked_git_objects = true;
                     false
                 } else {
+                    cache.set_warned_git_max_bytes(None);
                     true
                 }
             }
-            SyncGitMode::Off => false,
+            SyncGitMode::Off => {
+                cache.set_warned_git_max_bytes(None);
+                false
+            }
         };
 
         if include_objects {
@@ -896,6 +922,8 @@ pub fn synthesize_git_view(
                 file_sources.insert(rel_path, abs);
             }
         }
+    } else {
+        cache.set_warned_git_max_bytes(None);
     }
 
     entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
@@ -1457,5 +1485,140 @@ mod tests {
                 "unexpected sanitization for `{input}`"
             );
         }
+    }
+
+    fn temp_git_worktree(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "offrig-git-view-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let git = root.join(".git");
+        fs::create_dir_all(git.join("objects").join("pack")).unwrap();
+        fs::write(
+            git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git.join("objects").join("pack").join("big.pack"),
+            vec![0u8; 32],
+        )
+        .unwrap();
+        root
+    }
+
+    fn warnings_and_clean(plan: GitViewPlan) -> (Vec<String>, bool) {
+        match plan {
+            GitViewPlan::Ready {
+                warnings,
+                clean_untracked_git_objects,
+                ..
+            } => (warnings, clean_untracked_git_objects),
+            other => panic!("expected Ready plan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn git_max_bytes_warning_throttles_persists_and_resets() {
+        let root = temp_git_worktree("throttle");
+        let cache_path = root.join("git.bin");
+
+        let mut cache = GitObjectHashCache::default();
+        let (warnings, clean) = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Auto, 8, &mut cache).unwrap(),
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("sync.git_max_bytes"));
+        assert!(clean);
+        assert_eq!(cache.warned_git_max_bytes, Some(8));
+        assert!(cache.dirty);
+
+        cache.save_if_dirty(&cache_path);
+        let mut cache = GitObjectHashCache::load(&cache_path);
+        assert_eq!(cache.warned_git_max_bytes, Some(8));
+        assert!(!cache.dirty);
+
+        let (warnings, clean) = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Auto, 8, &mut cache).unwrap(),
+        );
+        assert!(warnings.is_empty());
+        assert!(clean);
+        assert!(!cache.dirty);
+
+        // A new limit that is still exceeded warns once with the new value.
+        let (warnings, clean) = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Auto, 16, &mut cache).unwrap(),
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("(16 bytes)"));
+        assert!(clean);
+        assert_eq!(cache.warned_git_max_bytes, Some(16));
+
+        // Dropping under the limit clears the persisted warning state.
+        let (warnings, clean) = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Auto, 1024, &mut cache).unwrap(),
+        );
+        assert!(warnings.is_empty());
+        assert!(!clean);
+        assert_eq!(cache.warned_git_max_bytes, None);
+        assert!(cache.dirty);
+
+        // Re-exceeding after a reset warns again.
+        let (warnings, _) = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Auto, 8, &mut cache).unwrap(),
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(cache.warned_git_max_bytes, Some(8));
+
+        // Full and Off modes also reset the warning state.
+        let (warnings, _) = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Full, 8, &mut cache).unwrap(),
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(cache.warned_git_max_bytes, None);
+
+        let _ = warnings_and_clean(
+            synthesize_git_view(&root, SyncGitMode::Auto, 8, &mut cache).unwrap(),
+        );
+        assert_eq!(cache.warned_git_max_bytes, Some(8));
+        assert!(matches!(
+            synthesize_git_view(&root, SyncGitMode::Off, 8, &mut cache).unwrap(),
+            GitViewPlan::Off
+        ));
+        assert_eq!(cache.warned_git_max_bytes, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_cache_load_is_backward_compatible_without_warned_field() {
+        #[derive(Serialize)]
+        struct OldPersistedGitCache {
+            entries: HashMap<String, CachedGitObj>,
+        }
+
+        let root = temp_git_worktree("compat");
+        let cache_path = root.join("git.bin");
+        let old = OldPersistedGitCache {
+            entries: HashMap::new(),
+        };
+        let body = rmp_serde::to_vec_named(&old).unwrap();
+        let hash = blake3::hash(&body);
+        let mut raw = Vec::with_capacity(40 + body.len());
+        raw.extend_from_slice(&GIT_CACHE_MAGIC);
+        raw.extend_from_slice(hash.as_bytes());
+        raw.extend_from_slice(&body);
+        fs::write(&cache_path, raw).unwrap();
+
+        let cache = GitObjectHashCache::load(&cache_path);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.warned_git_max_bytes, None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

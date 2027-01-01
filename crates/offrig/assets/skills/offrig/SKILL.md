@@ -32,6 +32,9 @@ offrig --json -- cargo test
 offrig --report-file .offrig-report.json -- pnpm test
 ```
 
+- Prefer `ls` for CLI listing/status subcommands (`offrig rig ls`, `offrig sandbox ls [--all]`, `offrig snap ls`, `offrig status`, `offrig rig status`; `list` is also accepted as an alias for `ls`).
+- If `offrig` (or `offrig status`) warns `.git/objects` exceeds `sync.git_max_bytes`, raise `[sync] git_max_bytes` in `offrig.toml` (or `offrig.local.toml`).
+
 ## Worktree Isolation, Write-Back, and Flags
 
 - Each local **Worktree** gets its own persistent **Sandbox** on the active **Rig** automatically; parallel branches never clobber one another.

@@ -219,6 +219,7 @@ pub struct SnapCli {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum SnapCommand {
     /// List Snapshots managed by offrig.
+    #[command(visible_alias = "list")]
     Ls {
         /// Filter by Snapshot kind (`base`, `deps`, or `saved`).
         #[arg(long)]
@@ -333,6 +334,7 @@ pub struct SandboxCli {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum SandboxCommand {
     /// List Sandboxes managed by offrig.
+    #[command(visible_alias = "list")]
     Ls {
         /// Include Sandboxes from all repositories and any ephemeral Sandboxes.
         #[arg(long)]
@@ -747,6 +749,7 @@ pub struct RigAddArgs {
 #[allow(clippy::large_enum_variant)]
 pub enum RigCommand {
     /// List configured Rigs (plus implicit `local`) without probing the network.
+    #[command(visible_alias = "list")]
     Ls {
         /// Emit schema_version 1 JSON output.
         #[arg(long)]
@@ -2050,5 +2053,49 @@ mod tests {
         assert!(!report_err.management_json);
         assert_eq!(report_err.error.exit_code(), 125);
         assert_eq!(report_err.error.error_code(), "cli_error");
+    }
+
+    #[test]
+    fn list_alias_parses_identically_to_ls() {
+        for (list_argv, ls_argv) in [
+            (
+                vec!["offrig", "rig", "list", "--json"],
+                vec!["offrig", "rig", "ls", "--json"],
+            ),
+            (
+                vec!["offrig", "sandbox", "list", "--all", "--json"],
+                vec!["offrig", "sandbox", "ls", "--all", "--json"],
+            ),
+            (
+                vec!["offrig", "snap", "list", "--kind", "saved", "--all"],
+                vec!["offrig", "snap", "ls", "--kind", "saved", "--all"],
+            ),
+        ] {
+            let list = parse_argv(list_argv).unwrap();
+            let ls = parse_argv(ls_argv).unwrap();
+            assert_eq!(list, ls);
+        }
+
+        assert_eq!(
+            parse_argv(["offrig", "rig", "list", "--json"]).unwrap(),
+            ParsedCommand::Rig(RigCommand::Ls { json: true })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "sandbox", "list", "--all", "--json"]).unwrap(),
+            ParsedCommand::Sandbox(SandboxCommand::Ls {
+                all: true,
+                json: true,
+                rig: None,
+            })
+        );
+        assert_eq!(
+            parse_argv(["offrig", "snap", "list", "--kind", "saved", "--all"]).unwrap(),
+            ParsedCommand::Snap(SnapCommand::Ls {
+                kind: Some(SnapKindArg::Saved),
+                all: true,
+                json: false,
+                rig: None,
+            })
+        );
     }
 }

@@ -37,16 +37,6 @@ pub fn format_oom_diagnostic(ev: &OomEvent) -> String {
     let rss_mib = ev.rss_bytes / (1024 * 1024);
     let limit_mib = ev.limit_bytes / (1024 * 1024);
     let used_mib = ev.used_bytes / (1024 * 1024);
-    let sig_name = match ev.signal {
-        9 => "SIGKILL",
-        15 => "SIGTERM",
-        other => {
-            return format!(
-                "offrig: memory guard sent signal {other} to `{}` (pid {}, rss {} MiB, working set {} / {} MiB, triggered `{}`); reduce concurrency or run `offrig sandbox resize --memory <MiB>`",
-                ev.comm, ev.pid, rss_mib, used_mib, limit_mib, ev.threshold_key
-            );
-        }
-    };
     let level = match ev.trigger {
         OomTrigger::Soft => "soft",
         OomTrigger::Hard => "hard",
@@ -56,8 +46,18 @@ pub fn format_oom_diagnostic(ev: &OomEvent) -> String {
     } else {
         ev.threshold_key.as_str()
     };
+    let sig_name = match ev.signal {
+        9 => "SIGKILL",
+        15 => "SIGTERM",
+        other => {
+            return format!(
+                "offrig: memory guard ({level} threshold `{key}`) sent signal {other} to `{}` (pid {}, rss {} MiB, working set {} / {} MiB); reduce concurrency (e.g. `-j`/`--max-workers`), run `offrig sandbox resize --memory <MiB>`, or raise `[resources] memory_mib` in `offrig.toml` (check `offrig.local.toml` overrides)",
+                ev.comm, ev.pid, rss_mib, used_mib, limit_mib
+            );
+        }
+    };
     format!(
-        "offrig: memory guard ({level} threshold `{key}`) sent {sig_name} to `{}` (pid {}, rss {} MiB, working set {} / {} MiB); reduce concurrency (e.g. `-j`/`--max-workers`) or run `offrig sandbox resize --memory <MiB>`",
+        "offrig: memory guard ({level} threshold `{key}`) sent {sig_name} to `{}` (pid {}, rss {} MiB, working set {} / {} MiB); reduce concurrency (e.g. `-j`/`--max-workers`), run `offrig sandbox resize --memory <MiB>`, or raise `[resources] memory_mib` in `offrig.toml` (check `offrig.local.toml` overrides)",
         ev.comm, ev.pid, rss_mib, used_mib, limit_mib
     )
 }
@@ -362,6 +362,40 @@ mod tests {
         let part2 = carry.push(&rocket[5..]);
         let tail = carry.finish();
         assert_eq!(format!("{part1}{part2}{tail}"), "hi 🚀!");
+    }
+
+    #[test]
+    fn oom_diagnostic_names_memory_mib_config_and_overrides_for_all_signals() {
+        for (signal, trigger, key) in [
+            (9, OomTrigger::Hard, "resources.memory_guard_hard_pct"),
+            (15, OomTrigger::Soft, "resources.memory_guard_soft_pct"),
+            (11, OomTrigger::Hard, ""),
+        ] {
+            let ev = OomEvent {
+                pid: 4242,
+                comm: "node".to_string(),
+                rss_bytes: 700 * 1024 * 1024,
+                used_bytes: 980 * 1024 * 1024,
+                limit_bytes: 1024 * 1024 * 1024,
+                signal,
+                trigger,
+                threshold_key: key.to_string(),
+                timestamp: "2026-12-01T12:00:00Z".to_string(),
+                run_id: Some(7),
+            };
+            let diag = format_oom_diagnostic(&ev);
+            for expected in [
+                "[resources] memory_mib",
+                "offrig.toml",
+                "offrig.local.toml",
+                "offrig sandbox resize --memory <MiB>",
+            ] {
+                assert!(
+                    diag.contains(expected),
+                    "signal {signal} diagnostic missing `{expected}`: {diag}"
+                );
+            }
+        }
     }
 
     #[test]
