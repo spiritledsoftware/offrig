@@ -24,7 +24,7 @@ use rustix::io::Errno;
 use rustix::process::waitpid;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, waitpgid};
 use rustix::termios::{Winsize, tcsetwinsize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::process::Command;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -50,12 +50,25 @@ struct ActiveRun {
     pty_master: Option<OwnedFd>,
 }
 
-struct ActiveRunRegistration {
-    map: Arc<Mutex<HashMap<u64, ActiveRun>>>,
+struct MapEntryGuard<V> {
+    map: Arc<Mutex<HashMap<u64, V>>>,
     run_id: u64,
 }
 
-impl Drop for ActiveRunRegistration {
+impl<V> MapEntryGuard<V> {
+    fn insert(map: &Arc<Mutex<HashMap<u64, V>>>, run_id: u64, value: V) -> Option<Self> {
+        {
+            let mut guard = map.lock().ok()?;
+            guard.insert(run_id, value);
+        }
+        Some(Self {
+            map: Arc::clone(map),
+            run_id,
+        })
+    }
+}
+
+impl<V> Drop for MapEntryGuard<V> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
             guard.remove(&self.run_id);
@@ -203,19 +216,6 @@ fn reap_reparented_linux_children(live_direct_child_pids: &Arc<Mutex<HashSet<u32
         drop(live);
         if !reaped_any {
             break;
-        }
-    }
-}
-
-struct GitNonceRegistration {
-    map: Arc<Mutex<HashMap<u64, String>>>,
-    run_id: u64,
-}
-
-impl Drop for GitNonceRegistration {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.lock() {
-            guard.remove(&self.run_id);
         }
     }
 }
@@ -678,13 +678,7 @@ impl WorkerHandler for ProcessWorkerHandler {
         req: SyncPlanRequest,
     ) -> Pin<Box<dyn Future<Output = Result<SyncPlanResponse, ErrorFrame>> + Send + '_>> {
         let sync = Arc::clone(&self.sync);
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || sync.handle_sync_plan(req))
-                .await
-                .map_err(|err| {
-                    ErrorFrame::new(ErrorCode::Internal, format!("sync plan task failed: {err}"))
-                })?
-        })
+        Box::pin(async move { run_blocking("sync plan", move || sync.handle_sync_plan(req)).await })
     }
 
     fn handle_snapshot_prep(
@@ -694,16 +688,10 @@ impl WorkerHandler for ProcessWorkerHandler {
     ) -> Pin<Box<dyn Future<Output = Result<SnapshotPrepSummary, ErrorFrame>> + Send + '_>> {
         let sync = Arc::clone(&self.sync);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_blocking("snapshot prep", move || {
                 sync.handle_snapshot_prep(remote_only, sync_include)
             })
             .await
-            .map_err(|err| {
-                ErrorFrame::new(
-                    ErrorCode::Internal,
-                    format!("snapshot prep task failed: {err}"),
-                )
-            })?
         })
     }
 
@@ -713,14 +701,10 @@ impl WorkerHandler for ProcessWorkerHandler {
     ) -> Pin<Box<dyn Future<Output = Result<(), ErrorFrame>> + Send + '_>> {
         let sync = Arc::clone(&self.sync);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || sync.handle_record_lock_hash(lock_hash))
-                .await
-                .map_err(|err| {
-                    ErrorFrame::new(
-                        ErrorCode::Internal,
-                        format!("record lock hash task failed: {err}"),
-                    )
-                })?
+            run_blocking("record lock hash", move || {
+                sync.handle_record_lock_hash(lock_hash)
+            })
+            .await
         })
     }
 
@@ -731,14 +715,10 @@ impl WorkerHandler for ProcessWorkerHandler {
         let sync = Arc::clone(&self.sync);
         let limits = self.limits.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || sync.handle_writeback_plan(req, &limits))
-                .await
-                .map_err(|err| {
-                    ErrorFrame::new(
-                        ErrorCode::Internal,
-                        format!("writeback plan task failed: {err}"),
-                    )
-                })?
+            run_blocking("writeback plan", move || {
+                sync.handle_writeback_plan(req, &limits)
+            })
+            .await
         })
     }
 
@@ -749,14 +729,10 @@ impl WorkerHandler for ProcessWorkerHandler {
     {
         let sync = Arc::clone(&self.sync);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || sync.handle_writeback_hash_paths(paths))
-                .await
-                .map_err(|err| {
-                    ErrorFrame::new(
-                        ErrorCode::Internal,
-                        format!("writeback hash task failed: {err}"),
-                    )
-                })?
+            run_blocking("writeback hash", move || {
+                sync.handle_writeback_hash_paths(paths)
+            })
+            .await
         })
     }
 
@@ -767,14 +743,10 @@ impl WorkerHandler for ProcessWorkerHandler {
     {
         let sync = Arc::clone(&self.sync);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || sync.handle_writeback_commit(req))
-                .await
-                .map_err(|err| {
-                    ErrorFrame::new(
-                        ErrorCode::Internal,
-                        format!("writeback commit task failed: {err}"),
-                    )
-                })?
+            run_blocking("writeback commit", move || {
+                sync.handle_writeback_commit(req)
+            })
+            .await
         })
     }
 
@@ -1155,6 +1127,16 @@ fn map_signal(kind: RunSignalKind) -> Signal {
     }
 }
 
+async fn run_blocking<T, F>(label: &str, f: F) -> Result<T, ErrorFrame>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ErrorFrame> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|err| {
+        ErrorFrame::new(ErrorCode::Internal, format!("{label} task failed: {err}"))
+    })?
+}
+
 fn resolve_run_cwd(
     workspace_root: &Path,
     explicit_workspace: bool,
@@ -1253,7 +1235,7 @@ async fn execute_run(
 
     // Prepare per-Run ephemeral git-credential env vars if enabled.
     let mut git_env: Vec<(String, String)> = Vec::new();
-    let mut _git_nonce_guard: Option<GitNonceRegistration> = None;
+    let mut _git_nonce_guard: Option<MapEntryGuard<String>> = None;
     if let Some(sock_path) = git_cred_sock {
         let nonce = match generate_random_nonce() {
             Ok(n) => n,
@@ -1270,13 +1252,7 @@ async fn execute_run(
         let exe_path = std::env::current_exe()
             .unwrap_or_else(|_| PathBuf::from("/usr/local/lib/offrig/offrigd"));
         git_env = build_git_config_env(&req.env, &exe_path, &sock_path, req.run_id, &nonce);
-        if let Ok(mut map) = active_git_nonces.lock() {
-            map.insert(req.run_id, nonce);
-        }
-        _git_nonce_guard = Some(GitNonceRegistration {
-            map: Arc::clone(&active_git_nonces),
-            run_id: req.run_id,
-        });
+        _git_nonce_guard = MapEntryGuard::insert(&active_git_nonces, req.run_id, nonce);
     }
 
     if let Some(pty_spec) = req.pty {
@@ -1376,7 +1352,6 @@ async fn notify_supervisor_run_started(
     run_id: u64,
     pgid: u32,
     sid: Option<u32>,
-    secrets: Vec<(String, String)>,
 ) {
     if let Some(sup) = supervisor {
         let _ = sup
@@ -1384,7 +1359,7 @@ async fn notify_supervisor_run_started(
                 run_id,
                 pgid,
                 sid,
-                secrets,
+                secrets: Vec::new(),
             })
             .await;
     }
@@ -1412,13 +1387,251 @@ fn merge_oom_events(mut live: Vec<OomEvent>, buffered: Vec<OomEvent>) -> Vec<Oom
     live
 }
 
+fn run_env_vars<'a>(
+    req_env: &'a [(String, String)],
+    secrets: &'a [(String, String)],
+    git_env: &'a [(String, String)],
+) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    req_env
+        .iter()
+        .chain(secrets)
+        .chain(git_env)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+enum RunAttachment {
+    Pipe,
+    Pty(OwnedFd),
+}
+
+struct SpawnedRun {
+    child: tokio::process::Child,
+    direct_child_guard: DirectChildRegistration,
+    pg_guard: ProcessGroupGuard,
+    _active_run_guard: Option<MapEntryGuard<ActiveRun>>,
+    telemetry: RunTelemetrySampler,
+}
+
+async fn spawn_registered_run<F>(
+    program: &str,
+    run_id: u64,
+    attachment: RunAttachment,
+    spawn: F,
+    active_runs: &Arc<Mutex<HashMap<u64, ActiveRun>>>,
+    live_direct_child_pids: &Arc<Mutex<HashSet<u32>>>,
+    supervisor: &Option<Arc<SupervisorClient>>,
+) -> Result<SpawnedRun, ErrorFrame>
+where
+    F: FnOnce() -> io::Result<tokio::process::Child>,
+{
+    let telemetry = RunTelemetrySampler::start();
+    let spawn_res = {
+        let mut live = live_direct_child_pids.lock().unwrap();
+        spawn().map(|child| {
+            let guard =
+                DirectChildRegistration::register(&mut live, live_direct_child_pids, child.id());
+            (child, guard)
+        })
+    };
+    let (child, direct_child_guard) = match spawn_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = telemetry.finish().await;
+            return Err(spawn_error_frame(program, &err));
+        }
+    };
+
+    let pg_guard = ProcessGroupGuard::new(child.id());
+    let raw_pgid = child.id().unwrap_or(0);
+    let (pty_master, sid) = match attachment {
+        RunAttachment::Pipe => (None, None),
+        RunAttachment::Pty(master) => (Some(master), Some(raw_pgid)),
+    };
+    let active_run_guard = pg_guard.pgid().and_then(|pgid| {
+        MapEntryGuard::insert(active_runs, run_id, ActiveRun { pgid, pty_master })
+    });
+    notify_supervisor_run_started(supervisor, run_id, raw_pgid, sid).await;
+
+    Ok(SpawnedRun {
+        child,
+        direct_child_guard,
+        pg_guard,
+        _active_run_guard: active_run_guard,
+        telemetry,
+    })
+}
+
+fn spawn_stdin_pump<W>(
+    mut stdin: RunStdinReader,
+    mut writer: W,
+    tx: &mpsc::Sender<RunLoopMessage>,
+    shutdown_after: bool,
+) -> tokio::task::JoinHandle<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let err_tx = tx.downgrade();
+    tokio::spawn(async move {
+        loop {
+            match stdin.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if let Some(strong_tx) = err_tx.upgrade() {
+                        let _ = strong_tx.send(RunLoopMessage::StdinError(err)).await;
+                    }
+                    break;
+                }
+            }
+        }
+        if shutdown_after {
+            let _ = writer.shutdown().await;
+        }
+    })
+}
+
+enum RunLoopControl {
+    Continue,
+    Break,
+}
+
+struct RunLoopState {
+    responder: RunResponder,
+    stream_broken: bool,
+    stdin_error: Option<ProtocolError>,
+    live_oom_events: Vec<OomEvent>,
+}
+
+impl RunLoopState {
+    fn new(responder: RunResponder) -> Self {
+        Self {
+            responder,
+            stream_broken: false,
+            stdin_error: None,
+            live_oom_events: Vec::new(),
+        }
+    }
+
+    async fn dispatch_inner(
+        &mut self,
+        msg: RunLoopMessage,
+        fail_on_oom_send_err: bool,
+    ) -> RunLoopControl {
+        match msg {
+            RunLoopMessage::Stdout(bytes) => {
+                if self.responder.send_stdout(&bytes).await.is_err() {
+                    self.stream_broken = true;
+                    return RunLoopControl::Break;
+                }
+            }
+            RunLoopMessage::Stderr(bytes) => {
+                if self.responder.send_stderr(&bytes).await.is_err() {
+                    self.stream_broken = true;
+                    return RunLoopControl::Break;
+                }
+            }
+            RunLoopMessage::Oom(ev) => {
+                if self.responder.send_oom_event(&ev).await.is_err() && fail_on_oom_send_err {
+                    self.stream_broken = true;
+                    return RunLoopControl::Break;
+                }
+                self.live_oom_events.push(ev);
+            }
+            RunLoopMessage::StdinError(err) => {
+                self.stdin_error = Some(err);
+                return RunLoopControl::Break;
+            }
+        }
+        RunLoopControl::Continue
+    }
+
+    async fn dispatch(&mut self, msg: RunLoopMessage) -> RunLoopControl {
+        self.dispatch_inner(msg, true).await
+    }
+
+    async fn drain_buffered(&mut self, rx: &mut mpsc::Receiver<RunLoopMessage>) {
+        if self.stream_broken || self.stdin_error.is_some() {
+            return;
+        }
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(self.dispatch_inner(msg, false).await, RunLoopControl::Break) {
+                break;
+            }
+        }
+    }
+}
+
+async fn finalize_run(
+    program: &str,
+    run_id: u64,
+    supervisor: &Option<Arc<SupervisorClient>>,
+    mut spawned: SpawnedRun,
+    child_status: Option<io::Result<std::process::ExitStatus>>,
+    live_direct_child_pids: &Arc<Mutex<HashSet<u32>>>,
+    state: RunLoopState,
+) {
+    let RunLoopState {
+        responder,
+        stream_broken,
+        stdin_error,
+        live_oom_events,
+    } = state;
+
+    let sup_oom = notify_supervisor_run_finished(supervisor, run_id).await;
+
+    if let Some(err) = stdin_error {
+        let _ = spawned.telemetry.finish().await;
+        let _ = responder.fail(err.to_error_frame()).await;
+        return;
+    }
+
+    if stream_broken {
+        let _ = spawned.telemetry.finish().await;
+        return;
+    }
+
+    let status_res = match child_status {
+        Some(res) => res,
+        None => {
+            let res = spawned.child.wait().await;
+            spawned.pg_guard.mark_exited();
+            spawned.direct_child_guard.mark_reaped();
+            res
+        }
+    };
+    reap_exited_pgid_descendants(spawned.pg_guard.pgid(), live_direct_child_pids);
+
+    match status_res {
+        Ok(status) => {
+            let (peak_memory_bytes, cpu_ms) = spawned.telemetry.finish().await;
+            let oom_events = merge_oom_events(live_oom_events, sup_oom);
+            let complete =
+                exit_status_to_run_complete(status, peak_memory_bytes, cpu_ms, oom_events);
+            let _ = responder.finish(complete).await;
+        }
+        Err(err) => {
+            let _ = spawned.telemetry.finish().await;
+            let _ = responder
+                .fail(ErrorFrame::new(
+                    ErrorCode::Internal,
+                    format!("failed waiting on `{program}`: {err}"),
+                ))
+                .await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_pipe_run(
     req: RunStart,
     resolved_cwd: Option<PathBuf>,
     git_env: Vec<(String, String)>,
-    mut stdin: RunStdinReader,
-    mut responder: RunResponder,
+    stdin: RunStdinReader,
+    responder: RunResponder,
     active_runs: Arc<Mutex<HashMap<u64, ActiveRun>>>,
     live_direct_child_pids: Arc<Mutex<HashSet<u32>>>,
     supervisor: Option<Arc<SupervisorClient>>,
@@ -1441,13 +1654,7 @@ async fn execute_pipe_run(
     if let Some(cwd) = &resolved_cwd {
         cmd.current_dir(cwd);
     }
-    for (k, v) in &req.env {
-        cmd.env(k, v);
-    }
-    for (k, v) in &req.secrets {
-        cmd.env(k, v);
-    }
-    for (k, v) in &git_env {
+    for (k, v) in run_env_vars(&req.env, &req.secrets, &git_env) {
         cmd.env(k, v);
     }
     cmd.env_remove(ENV_SUPERVISOR_TOKEN);
@@ -1461,84 +1668,44 @@ async fn execute_pipe_run(
         return;
     }
 
-    let telemetry = RunTelemetrySampler::start();
-
-    let spawn_res = {
-        let mut live = live_direct_child_pids.lock().unwrap();
-        cmd.spawn().map(|child| {
-            let guard =
-                DirectChildRegistration::register(&mut live, &live_direct_child_pids, child.id());
-            (child, guard)
-        })
-    };
-    let (mut child, mut direct_child_guard) = match spawn_res {
-        Ok(pair) => pair,
+    let mut spawned = match spawn_registered_run(
+        program,
+        req.run_id,
+        RunAttachment::Pipe,
+        || cmd.spawn(),
+        &active_runs,
+        &live_direct_child_pids,
+        &supervisor,
+    )
+    .await
+    {
+        Ok(spawned) => spawned,
         Err(err) => {
-            let _ = telemetry.finish().await;
-            let _ = responder.fail(spawn_error_frame(program, &err)).await;
+            let _ = responder.fail(err).await;
             return;
         }
     };
 
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
-    let raw_pgid = child.id().unwrap_or(0);
-    let _reg = pg_guard.pgid().map(|pgid| {
-        if let Ok(mut guard) = active_runs.lock() {
-            guard.insert(
-                req.run_id,
-                ActiveRun {
-                    pgid,
-                    pty_master: None,
-                },
-            );
-        }
-        ActiveRunRegistration {
-            map: Arc::clone(&active_runs),
-            run_id: req.run_id,
-        }
-    });
-
-    notify_supervisor_run_started(&supervisor, req.run_id, raw_pgid, None, Vec::new()).await;
-
     let (tx, mut rx) = mpsc::channel::<RunLoopMessage>(OUTPUT_CHANNEL_CAPACITY);
     let oom_task = spawn_oom_pump(&supervisor, req.run_id, tx.clone());
 
-    let stdin_task = child.stdin.take().map(|mut child_stdin| {
-        let err_tx = tx.downgrade();
-        tokio::spawn(async move {
-            loop {
-                match stdin.next_chunk().await {
-                    Ok(Some(chunk)) => {
-                        if child_stdin.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        if let Some(strong_tx) = err_tx.upgrade() {
-                            let _ = strong_tx.send(RunLoopMessage::StdinError(err)).await;
-                        }
-                        break;
-                    }
-                }
-            }
-            let _ = child_stdin.shutdown().await;
-        })
-    });
+    let stdin_task = spawned
+        .child
+        .stdin
+        .take()
+        .map(|child_stdin| spawn_stdin_pump(stdin, child_stdin, &tx, true));
 
-    let stdout_task = child.stdout.take().map(|stdout| {
+    let stdout_task = spawned.child.stdout.take().map(|stdout| {
         let tx = tx.clone();
         tokio::spawn(pump_output(stdout, tx, RunLoopMessage::Stdout))
     });
-    let stderr_task = child.stderr.take().map(|stderr| {
+    let stderr_task = spawned.child.stderr.take().map(|stderr| {
         let tx = tx.clone();
         tokio::spawn(pump_output(stderr, tx, RunLoopMessage::Stderr))
     });
     drop(tx);
 
-    let mut stream_broken = false;
-    let mut stdin_error: Option<ProtocolError> = None;
-    let mut live_oom_events: Vec<OomEvent> = Vec::new();
+    let mut state = RunLoopState::new(responder);
     let mut child_status: Option<io::Result<std::process::ExitStatus>> = None;
 
     // Drain stdout, stderr, and live OOM events while monitoring child exit.
@@ -1554,10 +1721,10 @@ async fn execute_pipe_run(
             break;
         }
         tokio::select! {
-            status = child.wait(), if child_status.is_none() => {
-                pg_guard.mark_exited();
-                direct_child_guard.mark_reaped();
-                reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
+            status = spawned.child.wait(), if child_status.is_none() => {
+                spawned.pg_guard.mark_exited();
+                spawned.direct_child_guard.mark_reaped();
+                reap_exited_pgid_descendants(spawned.pg_guard.pgid(), &live_direct_child_pids);
                 child_status = Some(status);
             }
             _ = async {
@@ -1578,28 +1745,10 @@ async fn execute_pipe_run(
             }
             maybe_msg = rx.recv() => {
                 match maybe_msg {
-                    Some(RunLoopMessage::Stdout(bytes)) => {
-                        if responder.send_stdout(&bytes).await.is_err() {
-                            stream_broken = true;
+                    Some(msg) => {
+                        if matches!(state.dispatch(msg).await, RunLoopControl::Break) {
                             break;
                         }
-                    }
-                    Some(RunLoopMessage::Stderr(bytes)) => {
-                        if responder.send_stderr(&bytes).await.is_err() {
-                            stream_broken = true;
-                            break;
-                        }
-                    }
-                    Some(RunLoopMessage::Oom(ev)) => {
-                        if responder.send_oom_event(&ev).await.is_err() {
-                            stream_broken = true;
-                            break;
-                        }
-                        live_oom_events.push(ev);
-                    }
-                    Some(RunLoopMessage::StdinError(err)) => {
-                        stdin_error = Some(err);
-                        break;
                     }
                     None => break,
                 }
@@ -1621,75 +1770,18 @@ async fn execute_pipe_run(
     }
 
     // Drain any buffered stdout/stderr/OOM messages queued in `rx` before finishing.
-    if !stream_broken && stdin_error.is_none() {
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                RunLoopMessage::Stdout(bytes) => {
-                    if responder.send_stdout(&bytes).await.is_err() {
-                        stream_broken = true;
-                        break;
-                    }
-                }
-                RunLoopMessage::Stderr(bytes) => {
-                    if responder.send_stderr(&bytes).await.is_err() {
-                        stream_broken = true;
-                        break;
-                    }
-                }
-                RunLoopMessage::Oom(ev) => {
-                    let _ = responder.send_oom_event(&ev).await;
-                    live_oom_events.push(ev);
-                }
-                RunLoopMessage::StdinError(err) => {
-                    stdin_error = Some(err);
-                    break;
-                }
-            }
-        }
-    }
+    state.drain_buffered(&mut rx).await;
 
-    let sup_oom = notify_supervisor_run_finished(&supervisor, req.run_id).await;
-
-    if let Some(err) = stdin_error {
-        let _ = telemetry.finish().await;
-        let _ = responder.fail(err.to_error_frame()).await;
-        return;
-    }
-
-    if stream_broken {
-        let _ = telemetry.finish().await;
-        return;
-    }
-
-    let status_res = match child_status {
-        Some(res) => res,
-        None => {
-            let res = child.wait().await;
-            pg_guard.mark_exited();
-            direct_child_guard.mark_reaped();
-            res
-        }
-    };
-    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
-
-    match status_res {
-        Ok(status) => {
-            let (peak_memory_bytes, cpu_ms) = telemetry.finish().await;
-            let oom_events = merge_oom_events(live_oom_events, sup_oom);
-            let complete =
-                exit_status_to_run_complete(status, peak_memory_bytes, cpu_ms, oom_events);
-            let _ = responder.finish(complete).await;
-        }
-        Err(err) => {
-            let _ = telemetry.finish().await;
-            let _ = responder
-                .fail(ErrorFrame::new(
-                    ErrorCode::Internal,
-                    format!("failed waiting on `{program}`: {err}"),
-                ))
-                .await;
-        }
-    }
+    finalize_run(
+        program,
+        req.run_id,
+        &supervisor,
+        spawned,
+        child_status,
+        &live_direct_child_pids,
+        state,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1698,8 +1790,8 @@ async fn execute_pty_run(
     pty_spec: PtySpec,
     resolved_cwd: Option<PathBuf>,
     git_env: Vec<(String, String)>,
-    mut stdin: RunStdinReader,
-    mut responder: RunResponder,
+    stdin: RunStdinReader,
+    responder: RunResponder,
     active_runs: Arc<Mutex<HashMap<u64, ActiveRun>>>,
     live_direct_child_pids: Arc<Mutex<HashSet<u32>>>,
     supervisor: Option<Arc<SupervisorClient>>,
@@ -1751,13 +1843,7 @@ async fn execute_pty_run(
     if let Some(cwd) = &resolved_cwd {
         cmd = cmd.current_dir(cwd);
     }
-    for (k, v) in &req.env {
-        cmd = cmd.env(k, v);
-    }
-    for (k, v) in &req.secrets {
-        cmd = cmd.env(k, v);
-    }
-    for (k, v) in &git_env {
+    for (k, v) in run_env_vars(&req.env, &req.secrets, &git_env) {
         cmd = cmd.env(k, v);
     }
     cmd = cmd.env_remove(ENV_SUPERVISOR_TOKEN);
@@ -1769,125 +1855,58 @@ async fn execute_pty_run(
         return;
     }
 
-    let telemetry = RunTelemetrySampler::start();
-
-    let spawn_res = {
-        let mut live = live_direct_child_pids.lock().unwrap();
-        cmd.spawn(pts).map(|child| {
-            let guard =
-                DirectChildRegistration::register(&mut live, &live_direct_child_pids, child.id());
-            (child, guard)
-        })
-    };
-    let (mut child, mut direct_child_guard) = match spawn_res {
-        Ok(pair) => pair,
+    let mut spawned = match spawn_registered_run(
+        program,
+        req.run_id,
+        RunAttachment::Pty(master_dup),
+        move || cmd.spawn(pts).map_err(pty_spawn_to_io_error),
+        &active_runs,
+        &live_direct_child_pids,
+        &supervisor,
+    )
+    .await
+    {
+        Ok(spawned) => spawned,
         Err(err) => {
-            let _ = telemetry.finish().await;
-            let io_err = pty_spawn_to_io_error(err);
-            let _ = responder.fail(spawn_error_frame(program, &io_err)).await;
+            let _ = responder.fail(err).await;
             return;
         }
     };
 
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
-    let raw_pgid = child.id().unwrap_or(0);
-    let _reg = pg_guard.pgid().map(|pgid| {
-        if let Ok(mut guard) = active_runs.lock() {
-            guard.insert(
-                req.run_id,
-                ActiveRun {
-                    pgid,
-                    pty_master: Some(master_dup),
-                },
-            );
-        }
-        ActiveRunRegistration {
-            map: Arc::clone(&active_runs),
-            run_id: req.run_id,
-        }
-    });
-
-    notify_supervisor_run_started(
-        &supervisor,
-        req.run_id,
-        raw_pgid,
-        Some(raw_pgid),
-        Vec::new(),
-    )
-    .await;
-
-    let (pty_read, mut pty_write) = pty.into_split();
+    let (pty_read, pty_write) = pty.into_split();
     let (tx, mut rx) = mpsc::channel::<RunLoopMessage>(OUTPUT_CHANNEL_CAPACITY);
     let oom_task = spawn_oom_pump(&supervisor, req.run_id, tx.clone());
 
-    let stdin_task = tokio::spawn({
-        let err_tx = tx.downgrade();
-        async move {
-            loop {
-                match stdin.next_chunk().await {
-                    Ok(Some(chunk)) => {
-                        if pty_write.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        if let Some(strong_tx) = err_tx.upgrade() {
-                            let _ = strong_tx.send(RunLoopMessage::StdinError(err)).await;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    let stdin_task = spawn_stdin_pump(stdin, pty_write, &tx, false);
+    let read_task = tokio::spawn(pump_output(pty_read, tx, RunLoopMessage::Stdout));
 
-    let read_task = tokio::spawn(pump_pty_output(pty_read, tx));
-
-    let mut stream_broken = false;
-    let mut stdin_error: Option<ProtocolError> = None;
+    let mut state = RunLoopState::new(responder);
     let mut child_status: Option<io::Result<std::process::ExitStatus>> = None;
-    let mut live_oom_events: Vec<OomEvent> = Vec::new();
 
     loop {
         if child_status.is_none() {
             tokio::select! {
-                status = child.wait() => {
-                    pg_guard.mark_exited();
-                    direct_child_guard.mark_reaped();
-                    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
+                status = spawned.child.wait() => {
+                    spawned.pg_guard.mark_exited();
+                    spawned.direct_child_guard.mark_reaped();
+                    reap_exited_pgid_descendants(spawned.pg_guard.pgid(), &live_direct_child_pids);
                     child_status = Some(status);
                 }
                 maybe_msg = rx.recv() => {
                     match maybe_msg {
-                        Some(RunLoopMessage::Stdout(bytes)) => {
-                            if responder.send_stdout(&bytes).await.is_err() {
-                                stream_broken = true;
+                        Some(msg) => {
+                            if matches!(state.dispatch(msg).await, RunLoopControl::Break) {
                                 break;
                             }
-                        }
-                        Some(RunLoopMessage::Stderr(bytes)) => {
-                            if responder.send_stderr(&bytes).await.is_err() {
-                                stream_broken = true;
-                                break;
-                            }
-                        }
-                        Some(RunLoopMessage::Oom(ev)) => {
-                            if responder.send_oom_event(&ev).await.is_err() {
-                                stream_broken = true;
-                                break;
-                            }
-                            live_oom_events.push(ev);
-                        }
-                        Some(RunLoopMessage::StdinError(err)) => {
-                            stdin_error = Some(err);
-                            break;
                         }
                         None => {
-                            let status = child.wait().await;
-                            pg_guard.mark_exited();
-                            direct_child_guard.mark_reaped();
-                            reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
+                            let status = spawned.child.wait().await;
+                            spawned.pg_guard.mark_exited();
+                            spawned.direct_child_guard.mark_reaped();
+                            reap_exited_pgid_descendants(
+                                spawned.pg_guard.pgid(),
+                                &live_direct_child_pids,
+                            );
                             child_status = Some(status);
                             break;
                         }
@@ -1896,28 +1915,10 @@ async fn execute_pty_run(
             }
         } else {
             match tokio::time::timeout(PTY_POST_EXIT_DRAIN_IDLE, rx.recv()).await {
-                Ok(Some(RunLoopMessage::Stdout(bytes))) => {
-                    if responder.send_stdout(&bytes).await.is_err() {
-                        stream_broken = true;
+                Ok(Some(msg)) => {
+                    if matches!(state.dispatch(msg).await, RunLoopControl::Break) {
                         break;
                     }
-                }
-                Ok(Some(RunLoopMessage::Stderr(bytes))) => {
-                    if responder.send_stderr(&bytes).await.is_err() {
-                        stream_broken = true;
-                        break;
-                    }
-                }
-                Ok(Some(RunLoopMessage::Oom(ev))) => {
-                    if responder.send_oom_event(&ev).await.is_err() {
-                        stream_broken = true;
-                        break;
-                    }
-                    live_oom_events.push(ev);
-                }
-                Ok(Some(RunLoopMessage::StdinError(err))) => {
-                    stdin_error = Some(err);
-                    break;
                 }
                 Ok(None) | Err(_) => break,
             }
@@ -1930,48 +1931,16 @@ async fn execute_pty_run(
     stdin_task.abort();
     read_task.abort();
 
-    let sup_oom = notify_supervisor_run_finished(&supervisor, req.run_id).await;
-
-    if let Some(err) = stdin_error {
-        let _ = telemetry.finish().await;
-        let _ = responder.fail(err.to_error_frame()).await;
-        return;
-    }
-
-    if stream_broken {
-        let _ = telemetry.finish().await;
-        return;
-    }
-
-    let status_res = match child_status {
-        Some(res) => res,
-        None => {
-            let res = child.wait().await;
-            pg_guard.mark_exited();
-            direct_child_guard.mark_reaped();
-            res
-        }
-    };
-    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
-
-    match status_res {
-        Ok(status) => {
-            let (peak_memory_bytes, cpu_ms) = telemetry.finish().await;
-            let oom_events = merge_oom_events(live_oom_events, sup_oom);
-            let complete =
-                exit_status_to_run_complete(status, peak_memory_bytes, cpu_ms, oom_events);
-            let _ = responder.finish(complete).await;
-        }
-        Err(err) => {
-            let _ = telemetry.finish().await;
-            let _ = responder
-                .fail(ErrorFrame::new(
-                    ErrorCode::Internal,
-                    format!("failed waiting on `{program}`: {err}"),
-                ))
-                .await;
-        }
-    }
+    finalize_run(
+        program,
+        req.run_id,
+        &supervisor,
+        spawned,
+        child_status,
+        &live_direct_child_pids,
+        state,
+    )
+    .await;
 }
 
 fn spawn_error_frame(program: &str, err: &io::Error) -> ErrorFrame {
@@ -2004,30 +1973,6 @@ where
                     break;
                 }
             }
-        }
-    }
-}
-
-async fn pump_pty_output<R>(mut reader: R, tx: mpsc::Sender<RunLoopMessage>)
-where
-    R: AsyncRead + Unpin,
-{
-    let eio = Errno::IO.raw_os_error();
-    let mut buf = vec![0u8; OUTPUT_READ_BUF_BYTES];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if tx
-                    .send(RunLoopMessage::Stdout(buf[..n].to_vec()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(err) if err.raw_os_error() == Some(eio) => break,
-            Err(_) => break,
         }
     }
 }

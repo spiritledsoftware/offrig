@@ -20,89 +20,47 @@ fn main() -> ExitCode {
     install_panic_hook();
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("worker") => {
-            let mut workspace: Option<PathBuf> = None;
-            let mut state_dir: Option<PathBuf> = None;
-            let mut runtime_dir: Option<PathBuf> = None;
-            let mut scan_root: Option<PathBuf> = None;
-            let mut drop_user: Option<String> = None;
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--workspace" => match args.next() {
-                        Some(dir) => workspace = Some(PathBuf::from(dir)),
-                        None => {
-                            eprintln!("offrigd worker: missing value for `--workspace`");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--state-dir" => match args.next() {
-                        Some(dir) => state_dir = Some(PathBuf::from(dir)),
-                        None => {
-                            eprintln!("offrigd worker: missing value for `--state-dir`");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--runtime-dir" => match args.next() {
-                        Some(dir) => runtime_dir = Some(PathBuf::from(dir)),
-                        None => {
-                            eprintln!("offrigd worker: missing value for `--runtime-dir`");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--scan-root" => match args.next() {
-                        Some(dir) => scan_root = Some(PathBuf::from(dir)),
-                        None => {
-                            eprintln!("offrigd worker: missing value for `--scan-root`");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--drop-user" => match args.next() {
-                        Some(spec) => drop_user = Some(spec),
-                        None => {
-                            eprintln!("offrigd worker: missing value for `--drop-user`");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    other => {
-                        eprintln!("offrigd worker: unexpected argument `{other}`");
-                        return ExitCode::from(2);
+        Some("worker") => match parse_worker_args(&mut args) {
+            Ok(parsed) => {
+                if let Some(spec) = parsed.drop_user
+                    && let Err(code) = drop_worker_privileges_and_reexec(
+                        &spec,
+                        parsed.workspace.as_deref(),
+                        parsed.state_dir.as_deref(),
+                        parsed.runtime_dir.as_deref(),
+                        parsed.scan_root.as_deref(),
+                    )
+                {
+                    return code;
+                }
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        eprintln!("offrigd worker: failed to start runtime: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match rt.block_on(worker::run_stdio_worker(
+                    parsed.workspace,
+                    parsed.state_dir,
+                    parsed.runtime_dir,
+                    parsed.scan_root,
+                )) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("offrigd worker: {err}");
+                        ExitCode::from(1)
                     }
                 }
             }
-            if let Some(spec) = drop_user
-                && let Err(code) = drop_worker_privileges_and_reexec(
-                    &spec,
-                    workspace.as_deref(),
-                    state_dir.as_deref(),
-                    runtime_dir.as_deref(),
-                    scan_root.as_deref(),
-                )
-            {
-                return code;
+            Err(msg) => {
+                eprintln!("offrigd worker: {msg}");
+                ExitCode::from(2)
             }
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("offrigd worker: failed to start runtime: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match rt.block_on(worker::run_stdio_worker(
-                workspace,
-                state_dir,
-                runtime_dir,
-                scan_root,
-            )) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("offrigd worker: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
+        },
         Some("supervisor") => match parse_supervisor_args(&mut args) {
             Ok(config) => supervisor::run_supervisor(config),
             Err(msg) => {
@@ -231,6 +189,69 @@ fn main() -> ExitCode {
     }
 }
 
+struct WorkerArgs {
+    workspace: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
+    scan_root: Option<PathBuf>,
+    drop_user: Option<String>,
+}
+
+fn parse_worker_args(args: &mut impl Iterator<Item = String>) -> Result<WorkerArgs, String> {
+    let mut parsed = WorkerArgs {
+        workspace: None,
+        state_dir: None,
+        runtime_dir: None,
+        scan_root: None,
+        drop_user: None,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--workspace" => parsed.workspace = Some(parse_path_flag(args, "--workspace")?),
+            "--state-dir" => parsed.state_dir = Some(parse_path_flag(args, "--state-dir")?),
+            "--runtime-dir" => parsed.runtime_dir = Some(parse_path_flag(args, "--runtime-dir")?),
+            "--scan-root" => parsed.scan_root = Some(parse_path_flag(args, "--scan-root")?),
+            "--drop-user" => parsed.drop_user = Some(parse_flag_value(args, "--drop-user")?),
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_flag_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("missing value for `{flag}`"))
+}
+
+fn parse_path_flag(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<PathBuf, String> {
+    parse_flag_value(args, flag).map(PathBuf::from)
+}
+
+fn parse_u64_flag(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
+    let val = parse_flag_value(args, flag)?;
+    val.parse::<u64>()
+        .map_err(|_| format!("invalid `{flag}` value `{val}`"))
+}
+
+fn parse_positive_u64_flag(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<u64, String> {
+    let val = parse_flag_value(args, flag)?;
+    val.parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("invalid `{flag}` value `{val}`"))
+}
+
+fn parse_socket_flag(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    parse_path_flag(args, "--socket")
+}
+
+fn parse_timeout_secs_flag(args: &mut impl Iterator<Item = String>) -> Result<u64, String> {
+    parse_positive_u64_flag(args, "--timeout-secs")
+}
+
 fn parse_supervisor_args(
     args: &mut impl Iterator<Item = String>,
 ) -> Result<supervisor::SupervisorConfig, String> {
@@ -253,63 +274,16 @@ fn parse_supervisor_args(
             "--host-docker" => host_docker = true,
             "--background" => background = true,
             "--upstream-socket" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--upstream-socket`".to_string())?;
-                upstream_socket = Some(PathBuf::from(val));
+                upstream_socket = Some(parse_path_flag(args, "--upstream-socket")?);
             }
-            "--listen-socket" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--listen-socket`".to_string())?;
-                listen_socket = Some(PathBuf::from(val));
-            }
-            "--ready-file" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--ready-file`".to_string())?;
-                ready_file = Some(PathBuf::from(val));
-            }
-            "--failed-file" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--failed-file`".to_string())?;
-                failed_file = Some(PathBuf::from(val));
-            }
-            "--socket-user" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--socket-user`".to_string())?;
-                socket_user = Some(val);
-            }
-            "--runtime-dir" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--runtime-dir`".to_string())?;
-                runtime_dir = Some(PathBuf::from(val));
-            }
-            "--scan-root" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--scan-root`".to_string())?;
-                scan_root = PathBuf::from(val);
-            }
-            "--idle-minutes" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--idle-minutes`".to_string())?;
-                idle_minutes = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid `--idle-minutes` value `{val}`"))?;
-            }
-            "--hold-cap-minutes" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--hold-cap-minutes`".to_string())?;
-                hold_cap_minutes = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid `--hold-cap-minutes` value `{val}`"))?;
-            }
+            "--listen-socket" => listen_socket = Some(parse_path_flag(args, "--listen-socket")?),
+            "--ready-file" => ready_file = Some(parse_path_flag(args, "--ready-file")?),
+            "--failed-file" => failed_file = Some(parse_path_flag(args, "--failed-file")?),
+            "--socket-user" => socket_user = Some(parse_flag_value(args, "--socket-user")?),
+            "--runtime-dir" => runtime_dir = Some(parse_path_flag(args, "--runtime-dir")?),
+            "--scan-root" => scan_root = parse_path_flag(args, "--scan-root")?,
+            "--idle-minutes" => idle_minutes = parse_u64_flag(args, "--idle-minutes")?,
+            "--hold-cap-minutes" => hold_cap_minutes = parse_u64_flag(args, "--hold-cap-minutes")?,
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
@@ -383,31 +357,14 @@ fn parse_probe_supervisor_args(
     let mut timeout_secs: u64 = 2;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--socket" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--socket`".to_string())?;
-                socket = Some(PathBuf::from(val));
-            }
+            "--socket" => socket = Some(parse_socket_flag(args)?),
             "--require-dind" => require_dind = true,
             "--match-self" => match_self = true,
             "--expect-fingerprint" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--expect-fingerprint`".to_string())?;
-                expect_fingerprint = Some(val);
+                expect_fingerprint = Some(parse_flag_value(args, "--expect-fingerprint")?);
             }
             "--json" => json = true,
-            "--timeout-secs" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
-                timeout_secs = val
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("invalid `--timeout-secs` value `{val}`"))?;
-            }
+            "--timeout-secs" => timeout_secs = parse_timeout_secs_flag(args)?,
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
@@ -436,23 +393,9 @@ fn parse_stop_supervisor_args(
     let mut timeout_secs: u64 = 10;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--socket" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--socket`".to_string())?;
-                socket = Some(PathBuf::from(val));
-            }
+            "--socket" => socket = Some(parse_socket_flag(args)?),
             "--if-stale" => if_stale = true,
-            "--timeout-secs" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
-                timeout_secs = val
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("invalid `--timeout-secs` value `{val}`"))?;
-            }
+            "--timeout-secs" => timeout_secs = parse_timeout_secs_flag(args)?,
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
@@ -480,24 +423,10 @@ fn parse_secret_scan_args(
     let mut json = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--socket" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--socket`".to_string())?;
-                socket = Some(PathBuf::from(val));
-            }
+            "--socket" => socket = Some(parse_socket_flag(args)?),
             "--force-full" => force_full = true,
             "--json" => json = true,
-            "--timeout-secs" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
-                timeout_secs = val
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("invalid `--timeout-secs` value `{val}`"))?;
-            }
+            "--timeout-secs" => timeout_secs = parse_timeout_secs_flag(args)?,
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
@@ -529,34 +458,12 @@ fn parse_wait_ready_args(args: &mut impl Iterator<Item = String>) -> Result<Wait
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--ready" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--ready`".to_string())?;
-                ready = Some(PathBuf::from(val));
-            }
-            "--failed" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--failed`".to_string())?;
-                failed = Some(PathBuf::from(val));
-            }
-            "--socket" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--socket`".to_string())?;
-                socket = Some(PathBuf::from(val));
-            }
+            "--ready" => ready = Some(parse_path_flag(args, "--ready")?),
+            "--failed" => failed = Some(parse_path_flag(args, "--failed")?),
+            "--socket" => socket = Some(parse_socket_flag(args)?),
             "--require-dind" => require_dind = true,
             "--match-self" => match_self = true,
-            "--timeout-secs" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for `--timeout-secs`".to_string())?;
-                timeout_secs = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid `--timeout-secs` value `{val}`"))?;
-            }
+            "--timeout-secs" => timeout_secs = parse_timeout_secs_flag(args)?,
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
@@ -617,32 +524,26 @@ fn drop_worker_privileges_and_reexec(
             .filter(|s| !s.is_empty())
     });
 
+    let reexec = || {
+        reexec_dropped_worker(
+            &resolved,
+            workspace,
+            state_dir,
+            runtime_dir,
+            scan_root,
+            token,
+        )
+    };
     #[cfg(target_os = "linux")]
     let res = drop_supplementary_groups_and_reexec(
         resolved.uid,
         resolved.gid,
         &resolved.supp_gids,
         rustix::thread::set_thread_groups,
-        || {
-            reexec_dropped_worker(
-                &resolved,
-                workspace,
-                state_dir,
-                runtime_dir,
-                scan_root,
-                token,
-            )
-        },
+        reexec,
     );
     #[cfg(not(target_os = "linux"))]
-    let res = reexec_dropped_worker(
-        &resolved,
-        workspace,
-        state_dir,
-        runtime_dir,
-        scan_root,
-        token,
-    );
+    let res = reexec();
 
     if let Err(err) = res {
         eprintln!("offrigd worker: {err}");
@@ -879,5 +780,71 @@ mod tests {
         );
         assert!(res.is_ok());
         assert!(ok_reexec);
+    }
+
+    fn parse_args<T>(
+        parse: impl FnOnce(&mut std::vec::IntoIter<String>) -> Result<T, String>,
+        args: &[&str],
+    ) -> Result<T, String> {
+        let mut args = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>()
+            .into_iter();
+        parse(&mut args)
+    }
+
+    #[test]
+    fn timeout_secs_zero_rejected_consistently_across_subcommands() {
+        for (name, err) in [
+            (
+                "probe-supervisor",
+                parse_args(
+                    parse_probe_supervisor_args,
+                    &["--socket", "/tmp/s.sock", "--timeout-secs", "0"],
+                )
+                .err(),
+            ),
+            (
+                "stop-supervisor",
+                parse_args(
+                    parse_stop_supervisor_args,
+                    &["--socket", "/tmp/s.sock", "--timeout-secs", "0"],
+                )
+                .err(),
+            ),
+            (
+                "secret-scan",
+                parse_args(
+                    parse_secret_scan_args,
+                    &["--socket", "/tmp/s.sock", "--timeout-secs", "0"],
+                )
+                .err(),
+            ),
+            (
+                "wait-ready",
+                parse_args(
+                    parse_wait_ready_args,
+                    &["--socket", "/tmp/s.sock", "--timeout-secs", "0"],
+                )
+                .err(),
+            ),
+        ] {
+            assert_eq!(
+                err.as_deref(),
+                Some("invalid `--timeout-secs` value `0`"),
+                "{name} must reject --timeout-secs 0"
+            );
+        }
+
+        for args in [
+            vec!["--socket", "/tmp/s.sock", "--timeout-secs", "1"],
+            vec!["--socket", "/tmp/s.sock"],
+        ] {
+            assert!(parse_args(parse_probe_supervisor_args, &args).is_ok());
+            assert!(parse_args(parse_stop_supervisor_args, &args).is_ok());
+            assert!(parse_args(parse_secret_scan_args, &args).is_ok());
+            assert!(parse_args(parse_wait_ready_args, &args).is_ok());
+        }
     }
 }
