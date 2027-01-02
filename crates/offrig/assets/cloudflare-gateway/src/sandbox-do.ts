@@ -2610,6 +2610,7 @@ export class SandboxDO {
     }
 
     this.baseBuildInProgress = true;
+    let readySnapshot: SnapshotRecord | null = null;
     try {
       this.container.start({
         image: this.getBaseImageDigest(),
@@ -2716,24 +2717,33 @@ export class SandboxDO {
         "SNAPSHOT_TIMEOUT_MS",
         "fixed Gateway limit in providers/cloudflare-gateway/src/types.ts",
       );
-      const ready = await this.updateSnapshotStatus(job.snapshot_id, "ready", {
+      readySnapshot = await this.updateSnapshotStatus(job.snapshot_id, "ready", {
         cf_snapshot_id: snap.id,
         size_bytes: snap.size,
         error_message: null,
       });
-      const currentState = await this.getDoState();
-      if (currentState && currentState.role === "base_builder" && currentState.phase === "building") {
-        await this.transitionDoState(currentState, {
-          ...currentState,
-          phase: "completed",
-          cf_snapshot_id: snap.id,
-          error_message: null,
-          finished_at_ms: this.now(),
-        });
-        await this.ctx.storage.deleteAlarm();
+      try {
+        const currentState = await this.getDoState();
+        if (currentState && currentState.role === "base_builder" && currentState.phase === "building") {
+          await this.transitionDoState(currentState, {
+            ...currentState,
+            phase: "completed",
+            cf_snapshot_id: snap.id,
+            error_message: null,
+            finished_at_ms: this.now(),
+          });
+          await this.ctx.storage.deleteAlarm();
+        }
+      } catch {
+        // Snapshot is already durably `ready` in RegistryDO; never downgrade it to `failed`
+        // or transition DO state to `failed`. Any armed watchdog alarm will reconcile DO
+        // state to `completed` via `recoverEvictedBaseBuild`.
       }
-      return ready;
+      return readySnapshot;
     } catch (err) {
+      if (readySnapshot) {
+        return readySnapshot;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const currentState = await this.getDoState();
       if (
@@ -2745,6 +2755,34 @@ export class SandboxDO {
         if (existingSnap) {
           return existingSnap;
         }
+      }
+      const existingSnap = await this.getSnapshotRecord(job.snapshot_id).catch(() => null);
+      if (existingSnap && (existingSnap.status === "ready" || existingSnap.status === "failed")) {
+        if (currentState && currentState.role === "base_builder" && currentState.phase === "building") {
+          try {
+            await this.transitionDoState(
+              currentState,
+              existingSnap.status === "ready"
+                ? {
+                    ...currentState,
+                    phase: "completed",
+                    cf_snapshot_id: existingSnap.cf_snapshot_id,
+                    error_message: null,
+                    finished_at_ms: this.now(),
+                  }
+                : {
+                    ...currentState,
+                    phase: "failed",
+                    error_message: existingSnap.error_message,
+                    finished_at_ms: this.now(),
+                  },
+            );
+            await this.ctx.storage.deleteAlarm();
+          } catch {
+            // Watchdog alarm will finish reconciling DO state.
+          }
+        }
+        return existingSnap;
       }
       const failed = await this.updateSnapshotStatus(job.snapshot_id, "failed", {
         error_message: msg,

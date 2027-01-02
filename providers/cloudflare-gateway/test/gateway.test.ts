@@ -694,6 +694,110 @@ describe("RegistryDO catalog & reconciliation", () => {
         .map((s) => s.id),
     ).toEqual(["sb-bldr-1"]);
   });
+
+  it("re-verifies registry state across reconcileStaleRunningSandboxes await on concurrent restart and delete", async () => {
+    const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+    const h = createHarness({ initialNowMs: t0, imageDigest: "sha256:digest-v1" });
+
+    h.registry.upsertSnapshot({
+      id: "snap-base-reconcile",
+      tag: "offrig/base:x86_64-reconcile001",
+      kind: "base",
+      name: null,
+      env_hash: "reconcile001",
+      arch: "x86_64",
+      created_at: new Date(t0).toISOString(),
+      cf_snapshot_id: "cf-base-reconcile",
+      image_digest: "sha256:digest-v1",
+      status: "ready",
+    });
+
+    const mkSandbox = (id: string, state: "running" | "stopped") =>
+      h.registry.createSandbox({
+        id,
+        name: `offrig-${id}`,
+        kind: "sandbox",
+        state,
+        env_hash: "reconcile001",
+        lock_hash: "",
+        worktree_hash: `wt-${id}`,
+        arch: "x86_64",
+        created_at: new Date(t0).toISOString(),
+        resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
+        docker_mode: "off",
+        source_snapshot_id: "snap-base-reconcile",
+      });
+
+    mkSandbox("sb-restarted", "running");
+    mkSandbox("sb-deleted", "running");
+    mkSandbox("sb-stale", "running");
+    mkSandbox("sb-sibling-deleted", "stopped");
+
+    // All three `running` sandboxes initially report `running: false` from SandboxDO.
+    h.getOrCreateSandbox("sb-restarted").container.running = false;
+    h.getOrCreateSandbox("sb-deleted").container.running = false;
+    h.getOrCreateSandbox("sb-stale").container.running = false;
+
+    // Intercept `/internal/status` to pause across the `await` boundary while concurrent
+    // restart & delete mutations interleave in RegistryDO.
+    let statusProbes = 0;
+    let allProbesStarted!: () => void;
+    const probesStartedP = new Promise<void>((r) => {
+      allProbesStarted = r;
+    });
+    let releaseProbes!: () => void;
+    const releaseProbesP = new Promise<void>((r) => {
+      releaseProbes = r;
+    });
+
+    const origSandboxGet = h.env.SANDBOX.get.bind(h.env.SANDBOX);
+    h.env.SANDBOX.get = (id: unknown) => {
+      const stub = origSandboxGet(id);
+      return {
+        fetch: async (input: Request | string | URL, init?: RequestInit) => {
+          const req = input instanceof Request ? input : new Request(input, init);
+          if (new URL(req.url).pathname === "/internal/status") {
+            const res = await stub.fetch(req);
+            statusProbes += 1;
+            if (statusProbes === 3) {
+              allProbesStarted();
+            }
+            await releaseProbesP;
+            return res;
+          }
+          return stub.fetch(req);
+        },
+      };
+    };
+
+    const reconcilePromise = h.registry.reconcileStaleRunningSandboxes(h.registry.listSandboxes());
+    await probesStartedP;
+
+    // Interleave mutations while `reconcileStaleRunningSandboxes` is suspended at `await`:
+    // 1) `sb-restarted` is restarted (`PATCH { state: "running" }` + live container),
+    // 2) `sb-deleted` and non-running `sb-sibling-deleted` are deleted.
+    h.getOrCreateSandbox("sb-restarted").container.running = true;
+    h.registry.updateSandbox("sb-restarted", { state: "running" });
+    h.registry.deleteSandbox("sb-deleted");
+    h.registry.deleteSandbox("sb-sibling-deleted");
+
+    releaseProbes();
+    const result = await reconcilePromise;
+    h.env.SANDBOX.get = origSandboxGet;
+
+    // Deleted sandboxes MUST NOT be resurrected or included in the returned list.
+    expect(result.map((s) => s.id).sort()).toEqual(["sb-restarted", "sb-stale"]);
+    expect(h.registry.getSandbox("sb-deleted")).toBeNull();
+    expect(h.registry.getSandbox("sb-sibling-deleted")).toBeNull();
+
+    // Concurrently restarted sandbox MUST stay `running` (not downgraded to `stopped`).
+    expect(result.find((s) => s.id === "sb-restarted")?.state).toBe("running");
+    expect(h.registry.getSandbox("sb-restarted")?.state).toBe("running");
+
+    // Unmodified stale sandbox IS still reconciled to `stopped`.
+    expect(result.find((s) => s.id === "sb-stale")?.state).toBe("stopped");
+    expect(h.registry.getSandbox("sb-stale")?.state).toBe("stopped");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3630,5 +3734,76 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(rollbackEntry.container.running).toBe(false);
     expect(rollbackEntry.container.destroyCount).toBe(1);
     expect((await rollbackEntry.doObj.getDoState())?.phase).toBe("stopped");
+  });
+
+  it("preserves ready base snapshot when post-ready DO transition fails and rejects ready->failed downgrade in RegistryDO", async () => {
+    const h = createHarness();
+
+    const res = await handleGatewayRequest(
+      new Request("https://gw.example/v1/snapshots/base", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.env.GATEWAY_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          arch: "x86_64",
+          env_hash: "post-ready-clobber-01",
+          mode: "curated_derived",
+          setup: "echo build-ok",
+        }),
+      }),
+      h.env,
+    );
+    expect(res.status).toBe(202);
+    const pending = (await res.json()) as SnapshotRecord;
+    const builder = h.sandboxes.get(`builder-${pending.id}`)!;
+
+    // Inject a transient storage failure specifically on the post-ready `completed` transition.
+    const origPut = builder.state.storage.put.bind(builder.state.storage);
+    let injectedCompletedFailure = false;
+    builder.state.storage.put = async (key: string, value: unknown) => {
+      if (
+        !injectedCompletedFailure &&
+        key === "sandbox_do_state" &&
+        typeof value === "object" &&
+        value !== null &&
+        (value as { phase?: string }).phase === "completed"
+      ) {
+        injectedCompletedFailure = true;
+        throw new Error("simulated transient DO storage error on completed transition");
+      }
+      return origPut(key, value);
+    };
+
+    await builder.doObj.alarm();
+    builder.state.storage.put = origPut;
+
+    expect(injectedCompletedFailure).toBe(true);
+    // Snapshot MUST remain `ready` (never downgraded to `failed`) with its captured CF snapshot.
+    const snapAfterBuild = h.registry.getSnapshot(pending.id)!;
+    expect(snapAfterBuild.status).toBe("ready");
+    expect(snapAfterBuild.cf_snapshot_id).toBeTruthy();
+    expect(snapAfterBuild.error_message).toBeNull();
+    // Builder container was still destroyed cleanly and DO state was NOT transitioned to `failed`.
+    expect(builder.container.running).toBe(false);
+    expect(builder.container.destroyCount).toBe(1);
+    expect((await builder.doObj.getDoState())?.phase).toBe("building");
+    expect(await builder.state.storage.getAlarm()).not.toBeNull();
+
+    // Watchdog alarm reconciles the remaining `building` DO state cleanly to `completed`.
+    await builder.doObj.alarm();
+    expect((await builder.doObj.getDoState())?.phase).toBe("completed");
+    expect(await builder.state.storage.getAlarm()).toBeNull();
+    expect(h.registry.getSnapshot(pending.id)?.status).toBe("ready");
+
+    // Defense-in-depth: RegistryDO rejects downgrading a terminal `ready` snapshot to `failed`.
+    expect(() =>
+      h.registry.updateSnapshotStatus(pending.id, "failed", { error_message: "late clobber" }),
+    ).toThrow(/terminal status `ready`/);
+    const snapAfterReject = h.registry.getSnapshot(pending.id)!;
+    expect(snapAfterReject.status).toBe("ready");
+    expect(snapAfterReject.cf_snapshot_id).toBe(snapAfterBuild.cf_snapshot_id);
+    expect(snapAfterReject.error_message).toBeNull();
   });
 });
