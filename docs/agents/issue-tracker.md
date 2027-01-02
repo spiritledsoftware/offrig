@@ -20,7 +20,7 @@ Infer the repo from `git remote -v` (or pass `--repo spiritledsoftware/offrig`).
 
 Put `Fixes #<n>` in the PR body to close the GitHub issue when it merges.
 
-**PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
+**PRs as a request surface: no.**
 
 When set to `yes`, PRs run through the same labels and states as issues, using the `gh pr` equivalents:
 
