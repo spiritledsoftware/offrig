@@ -1,6 +1,6 @@
 ---
 name: offrig
-description: Offload heavy or shared-machine builds, tests, linters, and installs onto snapshotted remote Sandboxes with offrig. Use when running CPU/memory-intensive commands, configuring offrig.toml, recovering from Write-back conflicts, OOM, or Daytona disk-cap/snap prune limits, or managing Sandboxes, Snapshots, and Rigs.
+description: Offload heavy builds, tests, linters, and installs to remote snapshotted Sandboxes. Use for offrig.toml config, OOM/Write-back recovery, or Sandbox/Snapshot/Rig management.
 license: MIT
 compatibility: Requires the offrig CLI on PATH or a connected offrig MCP server.
 ---
