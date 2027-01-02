@@ -1,3 +1,5 @@
+import { PROD_HOSTNAME } from "./site.ts";
+
 export type InstallMethod = "curl" | "homebrew" | "cargo" | "agent";
 export type InstallLocation = "hero" | "footer";
 export type GithubLocation = "nav" | "closing" | "footer";
@@ -31,7 +33,6 @@ interface QueuedEvent {
 
 const DEFAULT_POSTHOG_HOST = "https://offrig.dev/_o";
 const DEFAULT_POSTHOG_UI_HOST = "https://us.posthog.com";
-const PROD_HOSTNAME = "offrig.dev";
 const MAX_QUEUED_EVENTS = 16;
 
 export const ALLOWED_REF_RE = /^[a-z0-9-]{1,32}$/;
@@ -109,6 +110,18 @@ export function extractAllowedRef(search: string): string | undefined {
   }
 }
 
+function refProperty(): Record<string, string> {
+  return activeRef ? { ref: activeRef } : {};
+}
+
+function baseTelemetryProperties(): Record<string, unknown> {
+  return {
+    ...refProperty(),
+    $current_url: `${window.location.origin}${window.location.pathname}`,
+    $geoip_disable: true,
+  };
+}
+
 function captureSiteEvent(
   event: string,
   properties: Record<string, unknown>,
@@ -118,9 +131,7 @@ function captureSiteEvent(
   }
   const payload: Record<string, unknown> = {
     ...properties,
-    ...(activeRef ? { ref: activeRef } : {}),
-    $current_url: `${window.location.origin}${window.location.pathname}`,
-    $geoip_disable: true,
+    ...baseTelemetryProperties(),
   };
   if (activePostHog) {
     try {
@@ -201,15 +212,11 @@ export async function initSiteTelemetry(): Promise<void> {
         respect_dnt: true,
       });
       activePostHog = posthog;
-      posthog.capture("$pageview", {
-        ...(activeRef ? { ref: activeRef } : {}),
-        $current_url: `${window.location.origin}${window.location.pathname}`,
-        $geoip_disable: true,
-      });
+      posthog.capture("$pageview", baseTelemetryProperties());
       for (const queued of pendingEvents.splice(0, pendingEvents.length)) {
         posthog.capture(queued.event, {
           ...queued.properties,
-          ...(activeRef ? { ref: activeRef } : {}),
+          ...refProperty(),
         });
       }
     } catch {

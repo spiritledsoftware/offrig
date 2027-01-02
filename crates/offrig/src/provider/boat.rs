@@ -100,9 +100,7 @@ const HDR_CONFIRM_DELETE: &str = "X-Ascii-Confirm-Delete";
 
 static UNIQUE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
 // Configuration, diagnostics, & timeouts
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct BoatProviderConfig {
@@ -182,9 +180,7 @@ impl BoatRuntimeLimits {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Machine tier ceiling-fit & 63-char `/saved-snapshots` grammar (`ADR-0016`)
-// ---------------------------------------------------------------------------
 
 /// Ceiling-fit a requested [`ResourceSpec`] to the smallest qualifying Boat VM class,
 /// falling back to `default_tier` when no resource field is explicitly requested.
@@ -524,9 +520,7 @@ pub fn parse_boat_snapshot_name(raw: &str) -> Option<ParsedBoatSnapshotName> {
     None
 }
 
-// ---------------------------------------------------------------------------
 // Wire DTOs (`boat.dev` Public API v1)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -634,13 +628,6 @@ struct PageInfoDto {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StopOperationDto {
-    #[serde(default)]
-    status: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SandboxDto {
     id: String,
     #[serde(default)]
@@ -666,8 +653,6 @@ struct SandboxDto {
     ttl_seconds: Option<Option<u64>>,
     #[serde(default)]
     access: Option<String>,
-    #[serde(default)]
-    stop: Option<StopOperationDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -826,9 +811,7 @@ enum NotFoundKind<'a> {
     Generic,
 }
 
-// ---------------------------------------------------------------------------
 // `BoatProvider`
-// ---------------------------------------------------------------------------
 
 pub struct BoatProvider {
     cfg: BoatProviderConfig,
@@ -1408,7 +1391,6 @@ impl BoatProvider {
             }
             // Note: `stop.status == "failing"` is auto-retried by Boat without billing;
             // keep polling without escalating to `force: true` (`ADR-0016`).
-            let _ = dto.stop.as_ref().and_then(|s| s.status.as_deref());
             if started.elapsed() >= self.timeouts.sandbox {
                 return Err(ProviderError::Timeout {
                     limit: "boat_sandbox_timeout",
@@ -3090,9 +3072,7 @@ impl Provider for BoatProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
 // VM Base Snapshot shell script builders (Layer 0)
-// ---------------------------------------------------------------------------
 
 fn parse_curated_dockerfile_arg(key: &str, fallback: &str) -> String {
     let prefix = format!("ARG {key}=");
@@ -3269,9 +3249,7 @@ pub fn render_boat_derived_script(
     out
 }
 
-// ---------------------------------------------------------------------------
 // Managed ed25519 keypair, per-stream `known_hosts`, & SSH bootstrap helpers
-// ---------------------------------------------------------------------------
 
 fn ensure_boat_cache_dir(cache_dir_override: Option<&Path>) -> Result<PathBuf, ProviderError> {
     let uid = rustix::process::getuid().as_raw();
@@ -3884,9 +3862,7 @@ impl AsyncWrite for BoatSshStream {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pure helpers (redaction, UUID v4, polling, error parsing, UTF-8 truncation)
-// ---------------------------------------------------------------------------
 
 fn check_sandbox_not_expired(dto: &SandboxDto) -> Result<(), ProviderError> {
     if dto.data_expired_at.is_some() {

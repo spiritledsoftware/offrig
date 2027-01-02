@@ -95,9 +95,7 @@ fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-// ---------------------------------------------------------------------------
 // 2. Real shell-script fake `wrangler` subprocess contract (stdin, redaction, zero pagination flags)
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[tokio::test]
@@ -173,9 +171,7 @@ exit 0
     assert!(!logged.contains(secret.expose()));
 }
 
-// ---------------------------------------------------------------------------
 // 4. Live local TcpListener `ReqwestOciMirror` + Collision + Full Deploy + Custom Domain TLS timeout
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct MockUploadSession {
@@ -633,9 +629,7 @@ async fn reqwest_oci_mirror_unwraps_index_streams_chunks_verifies_sha256_and_ded
     dest_handle.abort();
 }
 
-// ---------------------------------------------------------------------------
 // 6. `rig rotate-token` 25s settle floor, isolate flapping, & `.pending` crash recovery
-// ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
 async fn rig_rotate_token_enforces_25s_settle_floor_resets_on_401_and_recovers_pending() {
@@ -796,9 +790,7 @@ async fn rig_rotate_token_enforces_25s_settle_floor_resets_on_401_and_recovers_p
     assert!(!pending_path.exists());
 }
 
-// ---------------------------------------------------------------------------
 // 9. ReqwestGatewayProber HTTP wire contract (`{"sandboxes": [...]}` + `?include_ephemeral=true`)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn reqwest_gateway_prober_parses_sandboxes_object_envelope_and_probe_statuses() {
@@ -917,9 +909,7 @@ async fn reqwest_gateway_prober_parses_sandboxes_object_envelope_and_probe_statu
     handle.abort();
 }
 
-// ---------------------------------------------------------------------------
 // 13. Explicit WAL recovery classification & dual-token probe resolution
-// ---------------------------------------------------------------------------
 
 #[test]
 fn gateway_wal_classifies_four_file_states_legacy_json_and_dual_token_probes() {
@@ -1105,9 +1095,7 @@ fn gateway_wal_classifies_four_file_states_legacy_json_and_dual_token_probes() {
     ));
 }
 
-// ---------------------------------------------------------------------------
 // 15. Interrupted deploy WAL checkpoint, diagnostics, & clean resume
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn interrupted_deploy_checkpoints_wal_blocks_upgrade_rotate_and_resumes_cleanly() {
@@ -1359,9 +1347,7 @@ async fn interrupted_deploy_checkpoints_wal_blocks_upgrade_rotate_and_resumes_cl
     );
 }
 
-// ---------------------------------------------------------------------------
 // 16. Interrupted token-rotation recovery: discard stale pending, ambiguous fail-closed, & promote
-// ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
 async fn interrupted_token_rotation_covers_discard_stale_ambiguous_and_promote_paths() {
@@ -1631,9 +1617,7 @@ async fn interrupted_token_rotation_covers_discard_stale_ambiguous_and_promote_p
     );
 }
 
-// ---------------------------------------------------------------------------
 // 17. Resumed two-phase destroy: blocks deploy/upgrade/rotate-token, skips Guard 4 & Phase 1
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn partial_destroy_wal_blocks_other_lifecycle_verbs_and_resumes_phase2_without_force() {
@@ -2299,9 +2283,7 @@ async fn external_token_rotate_token_discard_stale_pending_reports_no_rotation()
     assert!(!json_out.output.contains(stale_pending_tok));
 }
 
-// ---------------------------------------------------------------------------
 // 14. Deploy WAL hardening (#221: P1-37, P1-38, P1-39)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct SequencedWranglerRunner {

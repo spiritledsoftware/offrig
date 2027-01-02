@@ -52,9 +52,7 @@ export const CURATED_SANDBOX_ENV: Readonly<Record<string, string>> = Object.free
   PATH: "/var/cache/offrig/mise/shims:/var/cache/offrig/pnpm-home:/var/cache/offrig/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 });
 
-// ---------------------------------------------------------------------------
 // Live-verified Cloudflare Containers `workerd` runtime types (wrangler 4.169.1)
-// ---------------------------------------------------------------------------
 
 export interface ContainerInstanceSpec {
   vcpu: number;
@@ -160,9 +158,7 @@ export interface GatewayEnv {
   SANDBOX: DurableObjectNamespaceLike;
 }
 
-// ---------------------------------------------------------------------------
 // Gateway API contract types (`/v1/*`)
-// ---------------------------------------------------------------------------
 
 export type DockerMode = "off" | "dind";
 export type SnapshotKind = "base" | "base_intermediate" | "deps" | "saved";
@@ -258,11 +254,7 @@ export interface CreateSandboxRequest {
   hold_cap_minutes?: number;
 }
 
-export interface ResizeSandboxRequest {
-  cpu?: number | null;
-  memory_mib?: number | null;
-  disk_mib?: number | null;
-}
+export type ResizeSandboxRequest = ResourceSpecInput;
 
 export interface CaptureSnapshotRequest {
   kind: SnapshotKind;
@@ -352,47 +344,50 @@ export function diskMibToDiskMb(diskMib: number): number {
  * - `memory_mib`: `256..=12_288` (defaults to `standard-3`: `8192`)
  * - `disk_mib`: `2_048..=20_480` (defaults to rig `default_disk_mib` or `16_384`)
  */
+function assertIntegerInRange(
+  value: number,
+  min: number,
+  max: number,
+  message: string,
+): void {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new GatewayHttpError(400, "invalid_resource", message);
+  }
+}
+
 export function validateAndNormalizeResources(
   spec: ResourceSpecInput | undefined,
   defaultDiskMib = DEFAULT_DISK_MIB,
 ): ResolvedResources {
-  if (
-    !Number.isInteger(defaultDiskMib) ||
-    defaultDiskMib < MIN_DISK_MIB ||
-    defaultDiskMib > MAX_DISK_MIB
-  ) {
-    throw new GatewayHttpError(
-      400,
-      "invalid_resource",
-      `default_disk_mib=${defaultDiskMib} must be an integer between ${MIN_DISK_MIB} and ${MAX_DISK_MIB} MiB`,
-    );
-  }
+  assertIntegerInRange(
+    defaultDiskMib,
+    MIN_DISK_MIB,
+    MAX_DISK_MIB,
+    `default_disk_mib=${defaultDiskMib} must be an integer between ${MIN_DISK_MIB} and ${MAX_DISK_MIB} MiB`,
+  );
 
   const cpu = spec?.cpu ?? DEFAULT_CPU;
   const memoryMib = spec?.memory_mib ?? DEFAULT_MEMORY_MIB;
   const diskMib = spec?.disk_mib ?? defaultDiskMib;
 
-  if (!Number.isInteger(cpu) || cpu < MIN_VCPU || cpu > MAX_VCPU) {
-    throw new GatewayHttpError(
-      400,
-      "invalid_resource",
-      `requested cpu=${cpu} is out of Cloudflare Containers bounds (${MIN_VCPU}..=${MAX_VCPU} vCPU)`,
-    );
-  }
-  if (!Number.isInteger(memoryMib) || memoryMib < MIN_MEMORY_MIB || memoryMib > MAX_MEMORY_MIB) {
-    throw new GatewayHttpError(
-      400,
-      "invalid_resource",
-      `requested memory_mib=${memoryMib} is out of Cloudflare Containers bounds (${MIN_MEMORY_MIB}..=${MAX_MEMORY_MIB} MiB)`,
-    );
-  }
-  if (!Number.isInteger(diskMib) || diskMib < MIN_DISK_MIB || diskMib > MAX_DISK_MIB) {
-    throw new GatewayHttpError(
-      400,
-      "invalid_resource",
-      `requested disk_mib=${diskMib} is out of Cloudflare Containers bounds (${MIN_DISK_MIB}..=${MAX_DISK_MIB} MiB)`,
-    );
-  }
+  assertIntegerInRange(
+    cpu,
+    MIN_VCPU,
+    MAX_VCPU,
+    `requested cpu=${cpu} is out of Cloudflare Containers bounds (${MIN_VCPU}..=${MAX_VCPU} vCPU)`,
+  );
+  assertIntegerInRange(
+    memoryMib,
+    MIN_MEMORY_MIB,
+    MAX_MEMORY_MIB,
+    `requested memory_mib=${memoryMib} is out of Cloudflare Containers bounds (${MIN_MEMORY_MIB}..=${MAX_MEMORY_MIB} MiB)`,
+  );
+  assertIntegerInRange(
+    diskMib,
+    MIN_DISK_MIB,
+    MAX_DISK_MIB,
+    `requested disk_mib=${diskMib} is out of Cloudflare Containers bounds (${MIN_DISK_MIB}..=${MAX_DISK_MIB} MiB)`,
+  );
 
   return {
     cpu,

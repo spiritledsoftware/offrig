@@ -280,7 +280,7 @@ fn generate_skill_bundle(manifest_dir: &Path, out_dir: &Path) {
     let mut bundle_hasher = blake3::Hasher::new();
     bundle_hasher.update(b"offrig-skill-bundle-v1\0");
 
-    let mut per_file_digests: Vec<(&str, String)> = Vec::with_capacity(SKILL_FILES.len());
+    let mut per_file_digests: Vec<String> = Vec::with_capacity(SKILL_FILES.len());
     for rel in SKILL_FILES {
         let src_path = assets_root.join(rel);
         println!("cargo:rerun-if-changed={}", src_path.display());
@@ -296,7 +296,7 @@ fn generate_skill_bundle(manifest_dir: &Path, out_dir: &Path) {
         });
 
         let file_digest = blake3::hash(text.as_bytes()).to_hex().to_string();
-        per_file_digests.push((*rel, file_digest));
+        per_file_digests.push(file_digest);
 
         bundle_hasher.update(rel.as_bytes());
         bundle_hasher.update(b"\0");
@@ -314,8 +314,8 @@ pub const SKILL_MD_BLAKE3: &str = {d0:?};
 pub const SKILL_REF_TROUBLESHOOTING_BLAKE3: &str = {d1:?};
 pub const SKILL_BUNDLE_DIGEST: &str = {bundle_digest:?};
 "#,
-        d0 = per_file_digests[0].1,
-        d1 = per_file_digests[1].1,
+        d0 = per_file_digests[0],
+        d1 = per_file_digests[1],
     );
 
     fs::write(out_dir.join("skill_bundle.rs"), generated).expect("write skill_bundle.rs");

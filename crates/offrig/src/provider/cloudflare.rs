@@ -74,9 +74,7 @@ const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
-// ---------------------------------------------------------------------------
 // Configuration, resource validation, and timeout limits
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct CloudflareProviderConfig {
@@ -204,9 +202,7 @@ fn http_url_to_ws_url(base_url: &str, path: &str) -> Result<String, ProviderErro
     Ok(format!("{}{path}", ws_base.trim_end_matches('/')))
 }
 
-// ---------------------------------------------------------------------------
 // Gateway JSON wire DTOs
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct GatewayProbeResponse {
@@ -400,9 +396,7 @@ struct CachedSandboxMeta {
     hold_cap_minutes: u64,
 }
 
-// ---------------------------------------------------------------------------
 // CloudflareProvider
-// ---------------------------------------------------------------------------
 
 pub struct CloudflareProvider {
     config: CloudflareProviderConfig,

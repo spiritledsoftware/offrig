@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { authenticateRequest } from "../src/auth.js";
 import { handleGatewayRequest } from "../src/index.js";
-import { RegistryDO } from "../src/registry-do.js";
+import { RegistryDO, type CreateSandboxCatalogInput } from "../src/registry-do.js";
 import {
   SandboxDO,
   StderrRingBuffer,
@@ -34,9 +34,7 @@ import {
   type SupervisorProbeJson,
 } from "../src/types.js";
 
-// ---------------------------------------------------------------------------
 // Real `node:sqlite` harness + fake Container/WebSocket DO test doubles
-// ---------------------------------------------------------------------------
 
 function createSqliteStorage(): DurableObjectStateLike["storage"] {
   const db = new DatabaseSync(":memory:");
@@ -163,7 +161,6 @@ class FakeContainer implements ContainerHandle {
   monitorError: Error | null = null;
   snapshotError: Error | null = null;
   private monitorResolve?: () => void;
-  private monitorReject?: (err: Error) => void;
   private execHandler: ExecHandler;
 
   constructor(
@@ -208,9 +205,8 @@ class FakeContainer implements ContainerHandle {
       this.running = false;
       return Promise.reject(err);
     }
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<void>((resolve) => {
       this.monitorResolve = resolve;
-      this.monitorReject = reject;
     });
   }
 
@@ -277,12 +273,19 @@ class FakeContainer implements ContainerHandle {
   }
 }
 
+interface SandboxEntry {
+  doObj: SandboxDO;
+  container: FakeContainer;
+  state: DurableObjectStateLike;
+  waitUntils: Promise<unknown>[];
+}
+
 interface TestHarness {
   env: GatewayEnv;
   registry: RegistryDO;
-  sandboxes: Map<string, { doObj: SandboxDO; container: FakeContainer; state: DurableObjectStateLike; waitUntils: Promise<unknown>[] }>;
+  sandboxes: Map<string, SandboxEntry>;
   setNow(ms: number): void;
-  getOrCreateSandbox(name: string): { doObj: SandboxDO; container: FakeContainer; state: DurableObjectStateLike; waitUntils: Promise<unknown>[] };
+  getOrCreateSandbox(name: string): SandboxEntry;
   wsPairs: Array<{ client: FakeWebSocket; server: FakeWebSocket }>;
 }
 
@@ -313,10 +316,7 @@ function createHarness(
     },
   };
 
-  const sandboxes = new Map<
-    string,
-    { doObj: SandboxDO; container: FakeContainer; state: DurableObjectStateLike; waitUntils: Promise<unknown>[] }
-  >();
+  const sandboxes = new Map<string, SandboxEntry>();
 
   let registry!: RegistryDO;
 
@@ -417,9 +417,66 @@ function seedBaseSnapshot(
   });
 }
 
-// ---------------------------------------------------------------------------
+function createSandbox(
+  h: TestHarness,
+  id: string,
+  overrides: Partial<CreateSandboxCatalogInput> = {},
+): SandboxRecord {
+  return h.registry.createSandbox({
+    id,
+    name: `offrig-${id}`,
+    kind: "sandbox",
+    state: "running",
+    env_hash: "env1",
+    lock_hash: "",
+    worktree_hash: `wt-${id}`,
+    arch: "x86_64",
+    created_at: new Date().toISOString(),
+    resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
+    docker_mode: "off",
+    source_snapshot_id: "snap-base",
+    ...overrides,
+  });
+}
+
+function createDeferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: [T] extends [void] ? () => void : (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return {
+    promise,
+    resolve: resolve as [T] extends [void] ? () => void : (value: T) => void,
+    reject,
+  };
+}
+
+function makeProbe(over: Partial<SupervisorProbeJson> = {}): SupervisorProbeJson {
+  return {
+    pid: 10,
+    started_marker_ns: 1000,
+    dind_ready: false,
+    dind_failed: null,
+    runtime_dir: "/run/offrig",
+    lifecycle_state: "idle",
+    phase_elapsed_ms: 130_000,
+    active_runs: 0,
+    forward_tunnels: 0,
+    reverse_tunnels: 0,
+    had_run_since_boot: true,
+    idle_minutes: 2,
+    hold_cap_minutes: 60,
+    ...over,
+  };
+}
+
 // 1. Auth fail-closed 503 + SHA-256 constant-time + ?token= rejection
-// ---------------------------------------------------------------------------
 
 describe("Gateway auth middleware", () => {
   it("fails closed with 503 when GATEWAY_TOKEN is missing or < 16 UTF-8 bytes", async () => {
@@ -458,9 +515,7 @@ describe("Gateway auth middleware", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 // 2. RegistryDO schema, dedup, 29-day + digest filtering, SnapshotInUse, stale Running
-// ---------------------------------------------------------------------------
 
 describe("RegistryDO catalog & reconciliation", () => {
   it("filters snapshots by 29-day rolling TTL, image_digest, and enforces SnapshotInUse (409)", async () => {
@@ -510,18 +565,10 @@ describe("RegistryDO catalog & reconciliation", () => {
     expect(afterRefresh.map((s) => s.id).sort()).toEqual(["snap-base", "snap-deps"]);
 
     // Referencing snap-deps from a Sandbox blocks deleteSnapshot with 409 SnapshotInUse.
-    h.registry.createSandbox({
-      id: "sb-1",
-      name: "offrig-sb-1",
-      kind: "sandbox",
-      state: "running",
+    createSandbox(h, "sb-1", {
       env_hash: "aaaaaaaaaaaa",
       lock_hash: "bbbbbbbbbbbb",
-      worktree_hash: "wt-1",
-      arch: "x86_64",
       created_at: new Date(t0).toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
       source_snapshot_id: "snap-deps",
     });
 
@@ -606,19 +653,12 @@ describe("RegistryDO catalog & reconciliation", () => {
 
     // Overwriting an in-use `saved` snapshot preserves the referenced row for its active
     // Sandbox but clears its logical `name` so only the newest row owns the name.
-    h.registry.createSandbox({
-      id: "sb-using-saved-2",
-      name: "offrig-sb-using-saved-2",
-      kind: "sandbox",
-      state: "running",
+    createSandbox(h, "sb-using-saved-2", {
       env_hash: "111111111111",
-      lock_hash: "",
       worktree_hash: "wt-saved-in-use",
       repo_id: "repo-saved-in-use",
-      arch: "x86_64",
       created_at: new Date(t0 + 1_500).toISOString(),
       resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
-      docker_mode: "off",
       source_snapshot_id: "snap-saved-2",
     });
     h.registry.upsertSnapshot({
@@ -642,34 +682,22 @@ describe("RegistryDO catalog & reconciliation", () => {
 
     // listSandboxes: explicit ephemeral `kind` returns matching ephemerals even when
     // `include_ephemeral` is false, while default `listSandboxes()` hides ephemerals.
-    h.registry.createSandbox({
-      id: "sb-iso-1",
-      name: "offrig-iso-1",
+    createSandbox(h, "sb-iso-1", {
       kind: "isolated",
-      state: "running",
       env_hash: "111111111111",
-      lock_hash: "",
       worktree_hash: "wt-ephem",
       repo_id: "repo-ephem",
-      arch: "x86_64",
       created_at: new Date(t0 + 3_000).toISOString(),
       resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
-      docker_mode: "off",
       source_snapshot_id: "snap-base-1",
     });
-    h.registry.createSandbox({
-      id: "sb-bldr-1",
-      name: "offrig-bldr-1",
+    createSandbox(h, "sb-bldr-1", {
       kind: "builder",
-      state: "running",
       env_hash: "111111111111",
-      lock_hash: "",
       worktree_hash: "",
       repo_id: "repo-ephem",
-      arch: "x86_64",
       created_at: new Date(t0 + 3_500).toISOString(),
       resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
-      docker_mode: "off",
       source_snapshot_id: "snap-base-1",
     });
 
@@ -713,18 +741,11 @@ describe("RegistryDO catalog & reconciliation", () => {
     });
 
     const mkSandbox = (id: string, state: "running" | "stopped") =>
-      h.registry.createSandbox({
-        id,
-        name: `offrig-${id}`,
-        kind: "sandbox",
+      createSandbox(h, id, {
         state,
         env_hash: "reconcile001",
-        lock_hash: "",
-        worktree_hash: `wt-${id}`,
-        arch: "x86_64",
         created_at: new Date(t0).toISOString(),
         resources: { cpu: 2, memory_mib: 4096, disk_mib: 16384 },
-        docker_mode: "off",
         source_snapshot_id: "snap-base-reconcile",
       });
 
@@ -741,14 +762,8 @@ describe("RegistryDO catalog & reconciliation", () => {
     // Intercept `/internal/status` to pause across the `await` boundary while concurrent
     // restart & delete mutations interleave in RegistryDO.
     let statusProbes = 0;
-    let allProbesStarted!: () => void;
-    const probesStartedP = new Promise<void>((r) => {
-      allProbesStarted = r;
-    });
-    let releaseProbes!: () => void;
-    const releaseProbesP = new Promise<void>((r) => {
-      releaseProbes = r;
-    });
+    const probesStarted = createDeferred();
+    const releaseProbes = createDeferred();
 
     const origSandboxGet = h.env.SANDBOX.get.bind(h.env.SANDBOX);
     h.env.SANDBOX.get = (id: unknown) => {
@@ -760,9 +775,9 @@ describe("RegistryDO catalog & reconciliation", () => {
             const res = await stub.fetch(req);
             statusProbes += 1;
             if (statusProbes === 3) {
-              allProbesStarted();
+              probesStarted.resolve();
             }
-            await releaseProbesP;
+            await releaseProbes.promise;
             return res;
           }
           return stub.fetch(req);
@@ -771,7 +786,7 @@ describe("RegistryDO catalog & reconciliation", () => {
     };
 
     const reconcilePromise = h.registry.reconcileStaleRunningSandboxes(h.registry.listSandboxes());
-    await probesStartedP;
+    await probesStarted.promise;
 
     // Interleave mutations while `reconcileStaleRunningSandboxes` is suspended at `await`:
     // 1) `sb-restarted` is restarted (`PATCH { state: "running" }` + live container),
@@ -781,7 +796,7 @@ describe("RegistryDO catalog & reconciliation", () => {
     h.registry.deleteSandbox("sb-deleted");
     h.registry.deleteSandbox("sb-sibling-deleted");
 
-    releaseProbes();
+    releaseProbes.resolve();
     const result = await reconcilePromise;
     h.env.SANDBOX.get = origSandboxGet;
 
@@ -800,54 +815,35 @@ describe("RegistryDO catalog & reconciliation", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 // 3. SandboxDO alarm (idle, Hold cap, had_run_since_boot, leak/timeout, mid-snapshot re-check)
-// ---------------------------------------------------------------------------
 
 describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
-  const baseProbe = (over: Partial<SupervisorProbeJson> = {}): SupervisorProbeJson => ({
-    pid: 10,
-    started_marker_ns: 1000,
-    dind_ready: false,
-    dind_failed: null,
-    runtime_dir: "/run/offrig",
-    lifecycle_state: "idle",
-    phase_elapsed_ms: 130_000,
-    active_runs: 0,
-    forward_tunnels: 0,
-    reverse_tunnels: 0,
-    had_run_since_boot: true,
-    idle_minutes: 2,
-    hold_cap_minutes: 60,
-    ...over,
-  });
-
   it("evaluates run_held, tunnel_held (+15s backstop), and idle alarm policies", () => {
-    expect(computeAlarmDecision(baseProbe({ lifecycle_state: "run_held", active_runs: 1 })).action).toBe(
+    expect(computeAlarmDecision(makeProbe({ lifecycle_state: "run_held", active_runs: 1 })).action).toBe(
       "rearm",
     );
     expect(
       computeAlarmDecision(
-        baseProbe({ lifecycle_state: "tunnel_held", forward_tunnels: 1, phase_elapsed_ms: 60 * 60_000 }),
+        makeProbe({ lifecycle_state: "tunnel_held", forward_tunnels: 1, phase_elapsed_ms: 60 * 60_000 }),
       ).action,
     ).toBe("rearm");
     expect(
       computeAlarmDecision(
-        baseProbe({
+        makeProbe({
           lifecycle_state: "tunnel_held",
           forward_tunnels: 1,
           phase_elapsed_ms: 60 * 60_000 + 15_000,
         }),
       ),
     ).toEqual({ action: "stop", reason: "hold_cap_expired" });
-    expect(computeAlarmDecision(baseProbe({ phase_elapsed_ms: 120_000 }))).toEqual({
+    expect(computeAlarmDecision(makeProbe({ phase_elapsed_ms: 120_000 }))).toEqual({
       action: "stop",
       reason: "idle_timeout",
     });
     // Explicit `idle_minutes === 0` disables idle auto-stop instead of falling back.
     expect(
       computeAlarmDecision(
-        baseProbe({ idle_minutes: 0, phase_elapsed_ms: 24 * 60 * 60_000 }),
+        makeProbe({ idle_minutes: 0, phase_elapsed_ms: 24 * 60 * 60_000 }),
         30,
         60,
       ).action,
@@ -856,7 +852,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     // falling back to `fallbackHoldCapMinutes`.
     expect(
       computeAlarmDecision(
-        baseProbe({
+        makeProbe({
           lifecycle_state: "tunnel_held",
           forward_tunnels: 1,
           hold_cap_minutes: 0,
@@ -870,7 +866,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     // `hold_cap_minutes === 0` with non-zero `idle_minutes` inherits `idle_minutes`.
     expect(
       computeAlarmDecision(
-        baseProbe({
+        makeProbe({
           lifecycle_state: "tunnel_held",
           forward_tunnels: 1,
           hold_cap_minutes: 0,
@@ -887,20 +883,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     const h = createHarness();
     seedBaseSnapshot(h);
     const seedSandbox = (id: string) => {
-      h.registry.createSandbox({
-        id,
-        name: `offrig-${id}`,
-        kind: "sandbox",
-        state: "running",
-        env_hash: "env1",
-        lock_hash: "lock1",
-        worktree_hash: `wt-${id}`,
-        arch: "x86_64",
-        created_at: new Date().toISOString(),
-        resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-        docker_mode: "off",
-        source_snapshot_id: "snap-base",
-      });
+      createSandbox(h, id, { lock_hash: "lock1" });
       const entry = h.getOrCreateSandbox(id);
       entry.container.running = true;
       return entry;
@@ -911,7 +894,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     await unchanged.state.storage.put("sandbox_id", "sb-unchanged");
     unchanged.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: false })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: false })) };
       }
       throw new Error(`unexpected exec: ${cmd.join(" ")}`);
     });
@@ -925,7 +908,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     await clean.state.storage.put("sandbox_id", "sb-clean");
     clean.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
@@ -943,7 +926,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     await leak.state.storage.put("sandbox_id", "sb-leak");
     leak.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return {
@@ -969,7 +952,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
     await errSb.state.storage.put("sandbox_id", "sb-scan-err");
     errSb.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(baseProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return {
@@ -1034,20 +1017,7 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
   it("rejects shell-injection fields on POST /supervisor before exec", async () => {
     const h = createHarness();
     seedBaseSnapshot(h);
-    h.registry.createSandbox({
-      id: "sb-sup-inj",
-      name: "offrig-sup-inj",
-      kind: "sandbox",
-      state: "running",
-      env_hash: "env1",
-      lock_hash: "",
-      worktree_hash: "wt-sup-inj",
-      arch: "x86_64",
-      created_at: new Date().toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
-      source_snapshot_id: "snap-base",
-    });
+    createSandbox(h, "sb-sup-inj");
     const entry = h.getOrCreateSandbox("sb-sup-inj");
     entry.container.running = true;
 
@@ -1067,28 +1037,13 @@ describe("SandboxDO alarm lifecycle & auto-snapshot", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 // 4. WS-to-exec bridge (428, 101 binaryType, 64 KiB chunking, 1 MiB cap, 8 KiB stderr, marker kill)
-// ---------------------------------------------------------------------------
 
 describe("SandboxDO WebSocket-to-exec Worker stream", () => {
   it("returns 428 on cold/mismatch, upgrades to 101 with arraybuffer binaryType, rejects text 1003, and runs marker kill", async () => {
     const h = createHarness();
     seedBaseSnapshot(h);
-    h.registry.createSandbox({
-      id: "sb-ws",
-      name: "offrig-ws",
-      kind: "sandbox",
-      state: "running",
-      env_hash: "env1",
-      lock_hash: "",
-      worktree_hash: "wt-ws",
-      arch: "x86_64",
-      created_at: new Date().toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
-      source_snapshot_id: "snap-base",
-    });
+    createSandbox(h, "sb-ws");
     const entry = h.getOrCreateSandbox("sb-ws");
     entry.container.running = true;
 
@@ -1113,10 +1068,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
 
     // Warm connect -> 101 + arraybuffer binaryType + curated cwd/env + 64 KiB slicing + 1003 on text + marker kill.
     const bigOutbound = new Uint8Array(150 * 1024).fill(0xab);
-    let resolveExit!: (code: number) => void;
-    const workerExitPromise = new Promise<number>((r) => {
-      resolveExit = r;
-    });
+    const workerExit = createDeferred<number>();
     const markerKillCalls: string[] = [];
 
     entry.container.setExecHandler(async (cmd, options) => {
@@ -1125,7 +1077,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
       }
       if (cmd[0] === "/bin/sh" && cmd[2]?.includes("OFFRIG_EXEC_MARKER=")) {
         markerKillCalls.push(cmd[2]);
-        resolveExit(0);
+        workerExit.resolve(0);
         return { exitCode: 0, stdout: "" };
       }
       if (cmd[1] === "worker") {
@@ -1148,7 +1100,7 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
                 controller.close();
               },
             }),
-            exitCode: workerExitPromise,
+            exitCode: workerExit.promise,
           },
         };
       }
@@ -1196,13 +1148,11 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
     entry.container.running = true;
     const server = new FakeWebSocket();
     const ring = new StderrRingBuffer();
-    let unblockStdin!: () => void;
+    const unblockStdin = createDeferred();
     const proc: ExecProcess = {
       stdin: new WritableStream<Uint8Array>({
         write() {
-          return new Promise<void>((resolve) => {
-            unblockStdin = resolve;
-          });
+          return unblockStdin.promise;
         },
       }),
       stdout: null,
@@ -1218,13 +1168,11 @@ describe("SandboxDO WebSocket-to-exec Worker stream", () => {
       await Promise.resolve();
     }
     expect(server.closedWith?.code).toBe(1008);
-    unblockStdin?.();
+    unblockStdin.resolve();
   });
 });
 
-// ---------------------------------------------------------------------------
 // 5. CuratedDerived builder + resource validation + resize + Layer-2 restore failure
-// ---------------------------------------------------------------------------
 
 describe("CuratedDerived builder, resource/resize validation, and Layer-2 restore errors", () => {
   it("builds CuratedDerived in ephemeral Builder DO (202 -> alarm -> ready) and unconditionally destroys", async () => {
@@ -1329,20 +1277,7 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
 
     const h = createHarness();
     seedBaseSnapshot(h);
-    h.registry.createSandbox({
-      id: "sb-rsz",
-      name: "offrig-rsz",
-      kind: "sandbox",
-      state: "running",
-      env_hash: "env1",
-      lock_hash: "",
-      worktree_hash: "wt-rsz",
-      arch: "x86_64",
-      created_at: new Date().toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
-      source_snapshot_id: "snap-base",
-    });
+    createSandbox(h, "sb-rsz");
     const entry = h.getOrCreateSandbox("sb-rsz");
     entry.container.running = true;
     await entry.state.storage.put("supervisor_started", true);
@@ -1469,20 +1404,7 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
     expect(entry.container.running).toBe(true);
 
     // Stopped resize updates resources in place without scanning, snapshotting, or starting!
-    h.registry.createSandbox({
-      id: "sb-rsz-stopped",
-      name: "offrig-rsz-stopped",
-      kind: "sandbox",
-      state: "stopped",
-      env_hash: "env1",
-      lock_hash: "",
-      worktree_hash: "wt-rsz-stopped",
-      arch: "x86_64",
-      created_at: new Date().toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
-      source_snapshot_id: "snap-base",
-    });
+    createSandbox(h, "sb-rsz-stopped", { state: "stopped" });
     const stoppedEntry = h.getOrCreateSandbox("sb-rsz-stopped");
     stoppedEntry.container.running = false;
     const stoppedRes = await handleGatewayRequest(
@@ -1509,19 +1431,8 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
   it("fails loud with HTTP 410 and `offrig sandbox reset` hint when Layer-2 snapshot expired", async () => {
     const h = createHarness();
     seedBaseSnapshot(h);
-    h.registry.createSandbox({
-      id: "sb-exp",
-      name: "offrig-exp",
-      kind: "sandbox",
+    createSandbox(h, "sb-exp", {
       state: "stopped",
-      env_hash: "env1",
-      lock_hash: "",
-      worktree_hash: "wt-exp",
-      arch: "x86_64",
-      created_at: new Date().toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
-      source_snapshot_id: "snap-base",
       latest_cf_snapshot_id: "00000000-0000-0000-0000-000000000000",
     });
     const entry = h.getOrCreateSandbox("sb-exp");
@@ -1548,28 +1459,9 @@ describe("CuratedDerived builder, resource/resize validation, and Layer-2 restor
   });
 });
 
-// ---------------------------------------------------------------------------
 // 6. Explicit SandboxDO role & container lifecycle state machine (Issue #81)
-// ---------------------------------------------------------------------------
 
 describe("SandboxDO explicit role & container lifecycle state machine", () => {
-  const mkProbe = (over: Partial<SupervisorProbeJson> = {}): SupervisorProbeJson => ({
-    pid: 10,
-    started_marker_ns: 1000,
-    dind_ready: false,
-    dind_failed: null,
-    runtime_dir: "/run/offrig",
-    lifecycle_state: "idle",
-    phase_elapsed_ms: 130_000,
-    active_runs: 0,
-    forward_tunnels: 0,
-    reverse_tunnels: 0,
-    had_run_since_boot: true,
-    idle_minutes: 2,
-    hold_cap_minutes: 60,
-    ...over,
-  });
-
   const seedRunningSandbox = (
     h: TestHarness,
     id: string,
@@ -1583,21 +1475,12 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     if (!h.registry.getSnapshot("snap-base")) {
       seedBaseSnapshot(h);
     }
-    h.registry.createSandbox({
-      id,
-      name: `offrig-${id}`,
-      kind: "sandbox",
+    createSandbox(h, id, {
       state: overrides.state ?? "stopped",
       env_hash: "env-sm",
       lock_hash: "lock-sm",
-      worktree_hash: `wt-${id}`,
-      arch: "x86_64",
-      created_at: new Date().toISOString(),
-      resources: { cpu: 2, memory_mib: 8192, disk_mib: 16384 },
-      docker_mode: "off",
       idle_minutes: overrides.idle_minutes ?? 2,
       hold_cap_minutes: overrides.hold_cap_minutes ?? 60,
-      source_snapshot_id: "snap-base",
       latest_cf_snapshot_id: overrides.latest_cf_snapshot_id ?? null,
     });
     return h.getOrCreateSandbox(id);
@@ -1657,7 +1540,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
         observedPhases.push(`${st.role}:${st.phase}`);
       }
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: false })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: false })) };
       }
       return { exitCode: 0 };
     });
@@ -1773,25 +1656,20 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(queuedState?.phase).toBe("queued");
 
     // Pause build mid-`setup` to inspect persisted storage AND simulate DO eviction!
-    let resolveStalledExec!: (val: { exitCode: number }) => void;
-    let setupStartedResolve!: () => void;
-    const setupStarted = new Promise<void>((r) => {
-      setupStartedResolve = r;
-    });
+    const setupStarted = createDeferred();
+    const stalledExec = createDeferred<{ exitCode: number }>();
 
     builder.container.setExecHandler(async (cmd) => {
       if (cmd[0] === "/bin/sh" && cmd[1] === "-eu") {
-        setupStartedResolve();
-        return await new Promise<{ exitCode: number }>((resolve) => {
-          resolveStalledExec = resolve;
-        });
+        setupStarted.resolve();
+        return await stalledExec.promise;
       }
       return { exitCode: 0 };
     });
 
     // Start alarm on instance 1 (do NOT await yet — it's stalled mid-setup!).
     const liveAlarmPromise = builder.doObj.alarm();
-    await setupStarted;
+    await setupStarted.promise;
 
     // CRITICAL AC 2: Pending build metadata MUST still be persisted while building!
     const midBuildState = await builder.doObj.getDoState();
@@ -1826,7 +1704,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(await builder.state.storage.getAlarm()).toBeNull();
 
     // Unblock the abandoned first instance's promise cleanly so Vitest exits without hanging.
-    resolveStalledExec({ exitCode: 0 });
+    stalledExec.resolve({ exitCode: 0 });
     await liveAlarmPromise.catch(() => undefined);
 
     // Case 2: Eviction right AFTER RegistryDO was already marked `ready` must NOT clobber `ready`!
@@ -1988,7 +1866,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     // Leak (exit 10) on explicit stop -> 422, container stays running, no snapshot, prior handle intact!
     sbEntry.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return {
@@ -2026,7 +1904,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     // Snapshot error on explicit stop -> 422, container stays running!
     sbEntry.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
@@ -2067,12 +1945,12 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     const h = createHarness();
 
     // Pure detector sanity check: Hold cap with SAME expired tunnel does NOT falsely abort!
-    const expiredTunnelBefore = mkProbe({
+    const expiredTunnelBefore = makeProbe({
       lifecycle_state: "tunnel_held",
       forward_tunnels: 1,
       phase_elapsed_ms: 60 * 60_000 + 20_000,
     });
-    const expiredTunnelAfter = mkProbe({
+    const expiredTunnelAfter = makeProbe({
       lifecycle_state: "tunnel_held",
       forward_tunnels: 1,
       phase_elapsed_ms: 60 * 60_000 + 23_000,
@@ -2116,8 +1994,8 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
           exitCode: 0,
           stdout: JSON.stringify(
             probes1 === 1
-              ? mkProbe({ had_run_since_boot: true, active_runs: 0 })
-              : mkProbe({ had_run_since_boot: true, lifecycle_state: "run_held", active_runs: 1 }),
+              ? makeProbe({ had_run_since_boot: true, active_runs: 0 })
+              : makeProbe({ had_run_since_boot: true, lifecycle_state: "run_held", active_runs: 1 }),
           ),
         };
       }
@@ -2214,7 +2092,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
           stdout: JSON.stringify(
             holdAbortProbes === 1
               ? expiredTunnelBefore
-              : mkProbe({ lifecycle_state: "run_held", active_runs: 1, forward_tunnels: 1 }),
+              : makeProbe({ lifecycle_state: "run_held", active_runs: 1, forward_tunnels: 1 }),
           ),
         };
       }
@@ -2261,7 +2139,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     // Case 6a: Hold-cap stop + a second tunnel joins mid-snapshot (realistic `TunnelHeld -> TunnelHeld`
     // transition where `offrigd` keeps `phase_elapsed_ms` monotonic) -> aborts cleanly without
     // re-scanning, safely promotes `capturedId` + state = "running" in RegistryDO, and re-arms alarm!
-    const secondTunnelAfter = mkProbe({
+    const secondTunnelAfter = makeProbe({
       had_run_since_boot: true,
       lifecycle_state: "tunnel_held",
       active_runs: 0,
@@ -2328,14 +2206,14 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     // Case 6b: Idle stop + `Idle -> TunnelHeld` mid-snapshot where real `offrigd` resets
     // `phase_elapsed_ms` -> MUST fail closed (cannot distinguish from transient Run before tunnel),
     // preserving prior `cf-snap-prior`, keeping container running, and re-arming alarm!
-    const idleBeforeTunnel = mkProbe({
+    const idleBeforeTunnel = makeProbe({
       had_run_since_boot: true,
       lifecycle_state: "idle",
       active_runs: 0,
       forward_tunnels: 0,
       phase_elapsed_ms: 130_000,
     });
-    const resetToTunnelAfter = mkProbe({
+    const resetToTunnelAfter = makeProbe({
       had_run_since_boot: true,
       lifecycle_state: "tunnel_held",
       active_runs: 0,
@@ -2436,18 +2314,13 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     const h = createHarness();
     const entry = seedRunningSandbox(h, "sb-boot-guard");
 
-    let bootExecStartedResolve!: () => void;
-    const bootExecStarted = new Promise<void>((r) => {
-      bootExecStartedResolve = r;
-    });
-    let resolveBootExec!: (val: { exitCode: number }) => void;
+    const bootExecStarted = createDeferred();
+    const bootExec = createDeferred<{ exitCode: number }>();
 
     entry.container.setExecHandler(async (cmd) => {
       if (cmd[0] === "true") {
-        bootExecStartedResolve();
-        return await new Promise<{ exitCode: number }>((resolve) => {
-          resolveBootExec = resolve;
-        });
+        bootExecStarted.resolve();
+        return await bootExec.promise;
       }
       return { exitCode: 0 };
     });
@@ -2460,7 +2333,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
       h.env,
     );
-    await bootExecStarted;
+    await bootExecStarted.promise;
 
     // Persisted phase is `booting` AND watchdog alarm MUST already be armed!
     expect((await entry.doObj.getDoState())?.phase).toBe("booting");
@@ -2510,7 +2383,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(await entry.state.storage.getAlarm()).not.toBeNull();
 
     // Finish the first boot cleanly and verify `bootInProgress` cleared in `finally`.
-    resolveBootExec({ exitCode: 0 });
+    bootExec.resolve({ exitCode: 0 });
     const firstStartRes = await firstStartPromise;
     expect(firstStartRes.status).toBe(200);
     expect((await entry.doObj.getDoState())?.phase).toBe("startup_grace");
@@ -2577,20 +2450,15 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       h.env,
     );
 
-    let scanStartedResolve!: () => void;
-    const scanStarted = new Promise<void>((r) => {
-      scanStartedResolve = r;
-    });
-    let resolveScan!: (val: { exitCode: number; stdout: string }) => void;
+    const scanStarted = createDeferred();
+    const scanExec = createDeferred<{ exitCode: number; stdout: string }>();
     activeStop.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
-        scanStartedResolve();
-        return await new Promise<{ exitCode: number; stdout: string }>((resolve) => {
-          resolveScan = resolve;
-        });
+        scanStarted.resolve();
+        return await scanExec.promise;
       }
       return { exitCode: 0 };
     });
@@ -2602,7 +2470,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
       h.env,
     );
-    await scanStarted;
+    await scanStarted.promise;
 
     const snapWhileStopping = await handleGatewayRequest(
       new Request("https://gw.example/v1/sandboxes/sb-guard-stop/snapshot", {
@@ -2629,7 +2497,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(workerWhileStopping.status).toBe(409);
     expect(((await workerWhileStopping.json()) as { error: string }).error).toBe("sandbox_stopping");
 
-    resolveScan({ exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) });
+    scanExec.resolve({ exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) });
     expect((await stopPromise).status).toBe(200);
 
     // 2. Stale `stopping` with verified snapshot -> /snapshot MUST recover evicted stop FIRST
@@ -2708,7 +2576,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
 
   it("fails closed when post-snapshot supervisor probe returns null during automated stop", async () => {
     const h = createHarness();
-    const before = mkProbe({ had_run_since_boot: true, active_runs: 0 });
+    const before = makeProbe({ had_run_since_boot: true, active_runs: 0 });
     expect(hasMidSnapshotActivity("idle_timeout", before, null, 2, 60)).toEqual({
       aborted: false,
       runActivity: false,
@@ -2780,18 +2648,13 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       h.env,
     );
 
-    let waitReadyStartedResolve!: () => void;
-    const waitReadyStarted = new Promise<void>((r) => {
-      waitReadyStartedResolve = r;
-    });
-    let resolveWaitReady!: (val: { exitCode: number }) => void;
+    const waitReadyStarted = createDeferred();
+    const waitReadyExec = createDeferred<{ exitCode: number }>();
 
     supRace.container.setExecHandler(async (cmd) => {
       if (cmd[2]?.includes("wait-ready")) {
-        waitReadyStartedResolve();
-        return await new Promise<{ exitCode: number }>((resolve) => {
-          resolveWaitReady = resolve;
-        });
+        waitReadyStarted.resolve();
+        return await waitReadyExec.promise;
       }
       if (cmd[1] === "probe-supervisor") {
         // Supervisor not ready yet so explicit stop takes the unchanged-disk path cleanly.
@@ -2811,7 +2674,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
       h.env,
     );
-    await waitReadyStarted;
+    await waitReadyStarted.promise;
 
     // Interleaved explicit stop destroys the container and transitions DO to `stopped`.
     const stopRes = await handleGatewayRequest(
@@ -2827,7 +2690,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(await supRace.state.storage.getAlarm()).toBeNull();
 
     // Now stale `wait-ready` resolves with exit 0 -> MUST reject with 409 and keep `stopped`!
-    resolveWaitReady({ exitCode: 0 });
+    waitReadyExec.resolve({ exitCode: 0 });
     const supRes = await supPromise;
     expect(supRes.status).toBe(409);
     expect(((await supRes.json()) as { error: string }).error).toBe("sandbox_stopped");
@@ -2859,23 +2722,18 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       h.env,
     );
 
-    let resizeProbeStartedResolve!: () => void;
-    const resizeProbeStarted = new Promise<void>((r) => {
-      resizeProbeStartedResolve = r;
-    });
-    let resolveResizeProbe!: (val: { exitCode: number; stdout?: string }) => void;
+    const resizeProbeStarted = createDeferred();
+    const resizeProbe = createDeferred<{ exitCode: number; stdout?: string }>();
     let resizeProbeCalls = 0;
 
     resizeRace.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
         resizeProbeCalls++;
         if (resizeProbeCalls === 1) {
-          resizeProbeStartedResolve();
-          return await new Promise<{ exitCode: number; stdout?: string }>((resolve) => {
-            resolveResizeProbe = resolve;
-          });
+          resizeProbeStarted.resolve();
+          return await resizeProbe.promise;
         }
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
@@ -2894,7 +2752,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
       h.env,
     );
-    await resizeProbeStarted;
+    await resizeProbeStarted.promise;
 
     // Interleaved explicit stop completes snapshot + destroy.
     const interleavedStop = await handleGatewayRequest(
@@ -2910,7 +2768,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(h.registry.getSandbox("sb-resize-stop-race")?.latest_cf_snapshot_id).toBe("cf-snap-1");
 
     // Release stalled resize probe as failed (exit 1 because container was destroyed).
-    resolveResizeProbe({ exitCode: 1 });
+    resizeProbe.resolve({ exitCode: 1 });
     const resizeRes = await resizePromise;
     expect(resizeRes.status).toBe(200);
     const resizedBody = (await resizeRes.json()) as SandboxRecord;
@@ -2930,21 +2788,16 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       h.env,
     );
 
-    let alarmProbeStartedResolve!: () => void;
-    const alarmProbeStarted = new Promise<void>((r) => {
-      alarmProbeStartedResolve = r;
-    });
-    let resolveAlarmProbe!: (val: { exitCode: number; stdout?: string }) => void;
+    const alarmProbeStarted = createDeferred();
+    const alarmProbe = createDeferred<{ exitCode: number; stdout?: string }>();
     let alarmProbeCalls = 0;
 
     alarmRace.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
         alarmProbeCalls++;
         if (alarmProbeCalls === 1) {
-          alarmProbeStartedResolve();
-          return await new Promise<{ exitCode: number; stdout?: string }>((resolve) => {
-            resolveAlarmProbe = resolve;
-          });
+          alarmProbeStarted.resolve();
+          return await alarmProbe.promise;
         }
         return { exitCode: 1 };
       }
@@ -2952,7 +2805,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     });
 
     const alarmPromise = alarmRace.doObj.alarm();
-    await alarmProbeStarted;
+    await alarmProbeStarted.promise;
 
     const alarmStopRes = await handleGatewayRequest(
       new Request("https://gw.example/v1/sandboxes/sb-alarm-stop-race/stop", {
@@ -2966,9 +2819,9 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(await alarmRace.state.storage.getAlarm()).toBeNull();
 
     // Even if the stale alarm probe returns valid supervisor JSON, alarm() MUST NOT clobber `stopped`!
-    resolveAlarmProbe({
+    alarmProbe.resolve({
       exitCode: 0,
-      stdout: JSON.stringify(mkProbe({ had_run_since_boot: false, phase_elapsed_ms: 1000 })),
+      stdout: JSON.stringify(makeProbe({ had_run_since_boot: false, phase_elapsed_ms: 1000 })),
     });
     await alarmPromise;
     expect((await alarmRace.doObj.getDoState())?.phase).toBe("stopped");
@@ -2985,17 +2838,12 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       h.env,
     );
 
-    let checkScriptStartedResolve!: () => void;
-    const checkScriptStarted = new Promise<void>((r) => {
-      checkScriptStartedResolve = r;
-    });
-    let resolveCheckScript!: (val: { exitCode: number; stdout?: string }) => void;
+    const checkScriptStarted = createDeferred();
+    const checkScriptExec = createDeferred<{ exitCode: number; stdout?: string }>();
     streamRace.container.setExecHandler(async (cmd) => {
       if (cmd[0] === "/bin/sh" && cmd[1] === "-c" && cmd[2]?.includes("probe-supervisor")) {
-        checkScriptStartedResolve();
-        return await new Promise<{ exitCode: number; stdout?: string }>((resolve) => {
-          resolveCheckScript = resolve;
-        });
+        checkScriptStarted.resolve();
+        return await checkScriptExec.promise;
       }
       if (cmd[1] === "probe-supervisor") {
         return { exitCode: 1 };
@@ -3013,7 +2861,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
       h.env,
     );
-    await checkScriptStarted;
+    await checkScriptStarted.promise;
 
     const streamStopRes = await handleGatewayRequest(
       new Request("https://gw.example/v1/sandboxes/sb-stream-stop-race/stop", {
@@ -3025,7 +2873,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(streamStopRes.status).toBe(200);
     expect((await streamRace.doObj.getDoState())?.phase).toBe("stopped");
 
-    resolveCheckScript({ exitCode: 0, stdout: "fp-abc\n1\n" });
+    checkScriptExec.resolve({ exitCode: 0, stdout: "fp-abc\n1\n" });
     const streamRes = await streamPromise;
     expect(streamRes.status).toBe(409);
     expect(((await streamRes.json()) as { error: string }).error).toBe("sandbox_stopped");
@@ -3136,7 +2984,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     );
     autoEntry.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
@@ -3195,7 +3043,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     );
     expEntry.container.setExecHandler(async (cmd) => {
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
@@ -3278,10 +3126,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       "wait-ready --socket /run/offrig/supervisor.sock --match-self --timeout-secs 30",
     );
 
-    let resolveExit!: (code: number) => void;
-    const exitPromise = new Promise<number>((r) => {
-      resolveExit = r;
-    });
+    const exit = createDeferred<number>();
     const streamCalls: Array<{ cmd: string[]; user?: string }> = [];
     entry.container.setExecHandler(async (cmd, options) => {
       streamCalls.push({ cmd, user: options?.user });
@@ -3289,7 +3134,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
         return { exitCode: 0, stdout: "1:deadbeef\n1\n" };
       }
       if (cmd[0] === "/bin/sh" && cmd[2]?.includes("OFFRIG_EXEC_MARKER=")) {
-        resolveExit(0);
+        exit.resolve(0);
         return { exitCode: 0, stdout: "" };
       }
       if (cmd[1] === "worker") {
@@ -3299,7 +3144,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
             stdin: new WritableStream<Uint8Array>({ write() {} }),
             stdout: new ReadableStream<Uint8Array>({ start() {} }),
             stderr: new ReadableStream<Uint8Array>({ start() {} }),
-            exitCode: exitPromise,
+            exitCode: exit.promise,
           },
         };
       }
@@ -3332,7 +3177,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     // Closing the WebSocket triggers marker cleanup as root (readable with PR_SET_DUMPABLE=0).
     const serverWs = h.wsPairs.at(-1)!.server;
     serverWs.close(1000, "done");
-    await exitPromise;
+    await exit.promise;
     const killCall = streamCalls.find(
       (c) => c.cmd[0] === "/bin/sh" && c.cmd[2]?.includes("OFFRIG_EXEC_MARKER="),
     );
@@ -3343,7 +3188,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     entry.container.setExecHandler(async (cmd, options) => {
       stopCalls.push({ cmd, user: options?.user });
       if (cmd[1] === "probe-supervisor") {
-        return { exitCode: 0, stdout: JSON.stringify(mkProbe({ had_run_since_boot: true })) };
+        return { exitCode: 0, stdout: JSON.stringify(makeProbe({ had_run_since_boot: true })) };
       }
       if (cmd[1] === "secret-scan") {
         return { exitCode: 0, stdout: JSON.stringify({ clean: true, matches: [] }) };
@@ -3362,9 +3207,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(scanCall?.user).toBe("root");
   });
 
-  // ---------------------------------------------------------------------------
   // 7. Gateway DO integrity hardening (#221: P1-40..P1-43)
-  // ---------------------------------------------------------------------------
 
   it("P1-40: preserves RegistryDO row when SandboxDO /internal/destroy fails", async () => {
     const h = createHarness();
@@ -3661,17 +3504,12 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(await ghostEntry.doObj.getDoState()).toBeNull();
 
     // 2. Concurrent DELETE during in-flight boot returns 409 sandbox_booting and preserves RegistryDO row.
-    let bootExecStarted!: () => void;
-    const bootStartedP = new Promise<void>((r) => {
-      bootExecStarted = r;
-    });
-    let releaseBootExec!: (val: { exitCode: number }) => void;
+    const bootExecStarted = createDeferred();
+    const bootExec = createDeferred<{ exitCode: number }>();
     entry.container.setExecHandler(async (cmd) => {
       if (cmd[0] === "true") {
-        bootExecStarted();
-        return await new Promise<{ exitCode: number }>((resolve) => {
-          releaseBootExec = resolve;
-        });
+        bootExecStarted.resolve();
+        return await bootExec.promise;
       }
       return { exitCode: 0 };
     });
@@ -3683,7 +3521,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
       }),
       h.env,
     );
-    await bootStartedP;
+    await bootExecStarted.promise;
 
     const delDuringBoot = await handleGatewayRequest(
       new Request("https://gw.example/v1/sandboxes/sb-destroy-boot-race", {
@@ -3696,7 +3534,7 @@ describe("SandboxDO explicit role & container lifecycle state machine", () => {
     expect(((await delDuringBoot.json()) as { error: string }).error).toBe("sandbox_booting");
     expect(h.registry.getSandbox("sb-destroy-boot-race")).not.toBeNull();
 
-    releaseBootExec({ exitCode: 0 });
+    bootExec.resolve({ exitCode: 0 });
     const startRes = await startPromise;
     expect(startRes.status).toBe(200);
 

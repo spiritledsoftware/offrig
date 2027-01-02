@@ -134,13 +134,16 @@ export interface SandboxQueryFilter {
   include_ephemeral?: boolean;
 }
 
-function rowToSnapshot(row: SnapshotRow): SnapshotRecord {
-  let labels: Record<string, string> = {};
+function parseLabelsJson(raw: string): Record<string, string> {
   try {
-    labels = JSON.parse(row.labels_json || "{}") as Record<string, string>;
+    return JSON.parse(raw || "{}") as Record<string, string>;
   } catch {
-    labels = {};
+    return {};
   }
+}
+
+function rowToSnapshot(row: SnapshotRow): SnapshotRecord {
+  const labels = parseLabelsJson(row.labels_json);
   return {
     id: row.id,
     tag: row.tag,
@@ -164,12 +167,7 @@ function rowToSnapshot(row: SnapshotRow): SnapshotRecord {
 }
 
 function rowToSandbox(row: SandboxRow): SandboxRecord {
-  let labels: Record<string, string> = {};
-  try {
-    labels = JSON.parse(row.labels_json || "{}") as Record<string, string>;
-  } catch {
-    labels = {};
-  }
+  const labels = parseLabelsJson(row.labels_json);
   if (row.last_stop_warning) {
     labels[LAST_STOP_WARNING_LABEL] = row.last_stop_warning;
   } else {

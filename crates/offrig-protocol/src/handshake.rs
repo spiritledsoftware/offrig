@@ -114,9 +114,10 @@ where
     Ok((PrefixedIo::new(Vec::new(), io), client_hello))
 }
 
-/// Streaming KMP prefix-table matcher for the 8-byte `MAGIC_BANNER` (`OFFRIG\x00\x01`).
-/// Since all bytes in `MAGIC_BANNER` are distinct, the fallback state after a
-/// mismatch is simply `1` if the byte equals `b'O'`, else `0`.
+/// Streaming prefix matcher for the 8-byte `MAGIC_BANNER` (`OFFRIG\x00\x01`).
+/// Since `b'O'` does not appear again in `MAGIC_BANNER`, no proper suffix of a
+/// matched prefix is itself a prefix; the fallback state after a mismatch is
+/// simply `1` if the byte equals `b'O'`, else `0`.
 async fn scan_for_magic_banner<R>(
     reader: &mut R,
     limits: &ProtocolLimits,

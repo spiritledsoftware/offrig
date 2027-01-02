@@ -29,9 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
-// ---------------------------------------------------------------------------
 // In-process mock Fly Sprites HTTP + WebSocket server
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct MockCheckpoint {
@@ -69,8 +67,6 @@ struct MockSpritesState {
     recorded_ws_api_versions: Vec<Option<String>>,
     fork_calls: Vec<(String, String, String, bool, Vec<String>)>,
     checkpoint_list_calls: Vec<String>,
-    checkpoint_post_calls: Vec<String>,
-    checkpoint_delete_calls: Vec<(String, String)>,
     restore_calls: Vec<(String, String)>,
     restart_calls: Vec<String>,
     killed_exec_sessions: Vec<(String, String)>,
@@ -181,7 +177,7 @@ async fn handle_connection(
         .get("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
     {
-        return handle_ws_upgrade(stream, &raw, &target, &headers, state).await;
+        return handle_ws_upgrade(stream, &target, &headers, state).await;
     }
 
     let content_len: usize = headers
@@ -216,7 +212,6 @@ async fn handle_connection(
 
 async fn handle_ws_upgrade(
     mut stream: TcpStream,
-    _raw: &[u8],
     target: &str,
     headers: &HashMap<String, String>,
     state: Arc<Mutex<MockSpritesState>>,
@@ -943,7 +938,6 @@ fn dispatch_http(
 
     // POST /v1/sprites/{name}/checkpoint
     if method == "POST" && segs.len() == 2 && segs[1] == "checkpoint" {
-        st.checkpoint_post_calls.push(sprite_name.clone());
         let truncate = st.truncate_next_checkpoint;
         st.truncate_next_checkpoint = false;
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -1024,8 +1018,6 @@ fn dispatch_http(
     // DELETE /v1/sprites/{name}/checkpoints/{id}
     if method == "DELETE" && segs.len() == 3 && segs[1] == "checkpoints" {
         let cp_id = percent_decode(segs[2]);
-        st.checkpoint_delete_calls
-            .push((sprite_name.clone(), cp_id.clone()));
         let Some(sp) = st.sprites.get_mut(&sprite_name) else {
             return (
                 404,
@@ -1194,9 +1186,7 @@ fn sample_create_req(snap: SnapshotRef, kind: SandboxKind, wt: &str) -> CreateSa
     }
 }
 
-// ---------------------------------------------------------------------------
 // Contract tests
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn sprites_v2_shared_snapshots_fork_atomic_labels_ephemeral_disk_and_parent_independence() {

@@ -97,9 +97,7 @@ const LBL_RESOURCES: &str = "dev.offrig.resources";
 
 static UNIQUE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
 // Configuration & timeouts
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct DaytonaProviderConfig {
@@ -177,9 +175,7 @@ impl DaytonaRuntimeLimits {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Resource profile & bijective `offrig-` Snapshot naming grammar (`ADR-0013`)
-// ---------------------------------------------------------------------------
 
 /// Integer Daytona resource profile (`cpu`, `memory_gib`, `disk_gib`) baked into
 /// Layer-0 **Base Snapshots** and Layer-1 **Deps Snapshots**.
@@ -507,9 +503,7 @@ pub fn parse_daytona_snapshot_name(raw: &str) -> Option<ParsedDaytonaSnapshotNam
     None
 }
 
-// ---------------------------------------------------------------------------
 // Daytona v0/v1 REST DTOs (`https://app.daytona.io/api`, `v0.238.0`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -647,9 +641,7 @@ struct SshAccessDto {
     ssh_command: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
 // DaytonaProvider
-// ---------------------------------------------------------------------------
 
 pub struct DaytonaProvider {
     cfg: DaytonaProviderConfig,
@@ -2635,9 +2627,7 @@ impl Provider for DaytonaProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Remote SSH bootstrap helpers & guarded stream
-// ---------------------------------------------------------------------------
 
 fn build_upload_worker_shell_cmd(nonce: u64) -> String {
     let body = format!(
@@ -2981,9 +2971,7 @@ impl AsyncWrite for DaytonaSshStream {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Small pure helpers
-// ---------------------------------------------------------------------------
 
 fn pct_encode_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());

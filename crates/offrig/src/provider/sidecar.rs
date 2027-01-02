@@ -174,7 +174,6 @@ pub fn parse_sha256_manifest(
 pub struct SidecarSearchEnv<'a> {
     pub env_override: Option<PathBuf>,
     pub current_exe: Option<&'a Path>,
-    pub current_dir: Option<&'a Path>,
     pub cache_dir_override: Option<&'a Path>,
     pub xdg_cache_home: Option<&'a Path>,
     pub home_dir: Option<&'a Path>,
@@ -200,7 +199,6 @@ impl WorkerSidecarLocator {
             &SidecarSearchEnv {
                 env_override,
                 current_exe: current_exe.as_deref(),
-                current_dir: None,
                 cache_dir_override: cache_dir_override.as_deref(),
                 xdg_cache_home: xdg_cache_home.as_deref(),
                 home_dir: home_dir.as_deref(),
@@ -213,7 +211,6 @@ impl WorkerSidecarLocator {
         arch: TargetArch,
         env_override: Option<PathBuf>,
         current_exe: Option<&Path>,
-        current_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) -> Result<WorkerSidecar, ProviderError> {
         self.locate_detailed_in(
@@ -221,7 +218,6 @@ impl WorkerSidecarLocator {
             &SidecarSearchEnv {
                 env_override,
                 current_exe,
-                current_dir,
                 cache_dir_override: None,
                 xdg_cache_home: None,
                 home_dir,
@@ -303,8 +299,8 @@ impl WorkerSidecarLocator {
         }
 
         // 5. Dev-mode Cargo `target/<arch>-unknown-linux-musl/{release,debug}/offrigd`
-        //    (searching ancestors of canonical_exe and current_exe only — never `current_dir`,
-        //    so untrusted repositories cannot supply a trojanized `target/` sidecar).
+        //    (searching ancestors of canonical_exe and current_exe only — never the process
+        //    working directory, so untrusted repositories cannot supply a trojanized `target/` sidecar).
         for root in find_target_dirs(canonical_exe.as_deref(), current_exe) {
             push_unique(
                 &mut candidates,
@@ -805,10 +801,8 @@ mod tests {
     fn never_searches_current_dir_target_while_preserving_current_exe_target_lookup() {
         let tmp = TempDir::new("p1-08-no-cwd-target");
         let untrusted_repo = tmp.0.join("untrusted-repo");
-        let untrusted_sub = untrusted_repo.join("nested");
         let untrusted_target = untrusted_repo.join("target/x86_64-unknown-linux-musl/release");
         let install_bin = tmp.0.join("install/bin");
-        fs::create_dir_all(&untrusted_sub).unwrap();
         fs::create_dir_all(&untrusted_target).unwrap();
         fs::create_dir_all(&install_bin).unwrap();
 
@@ -817,13 +811,12 @@ mod tests {
         let bytes = fake_elf(EM_X86_64);
         fs::write(untrusted_target.join("offrigd"), &bytes).unwrap();
 
-        // Untrusted repo's `target/.../offrigd` must never be loaded via `current_dir`.
+        // Untrusted repo's `target/.../offrigd` must never be loaded.
         let err = WorkerSidecarLocator
             .locate_detailed_in(
                 TargetArch::X86_64,
                 &SidecarSearchEnv {
                     current_exe: Some(&installed_exe),
-                    current_dir: Some(&untrusted_sub),
                     ..Default::default()
                 },
             )
@@ -846,7 +839,6 @@ mod tests {
                 TargetArch::X86_64,
                 &SidecarSearchEnv {
                     current_exe: Some(&dev_exe),
-                    current_dir: Some(&untrusted_sub),
                     ..Default::default()
                 },
             )

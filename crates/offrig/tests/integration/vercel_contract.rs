@@ -116,9 +116,7 @@ fn now_ms() -> u64 {
         .unwrap_or(1_700_000_000_000)
 }
 
-// ---------------------------------------------------------------------------
 // Realistic Loopback Mock Vercel Sandbox Server (HTTP + WSS /ws/interactive)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct MockSandbox {
@@ -1045,9 +1043,7 @@ async fn handle_interactive_ws(stream: TcpStream, state: Arc<Mutex<MockState>>, 
     writer_task.abort();
 }
 
-// ---------------------------------------------------------------------------
 // 1. Shared Provider Conformance Suite
-// ---------------------------------------------------------------------------
 
 struct VercelConformanceFixture {
     server: MockVercelServer,
@@ -1229,9 +1225,7 @@ async fn vercel_provider_conformance_suite() {
     assert_eq!(st.interactive_missing_body_415, 0);
 }
 
-// ---------------------------------------------------------------------------
 // 2. Cold -> Warm `offrigd` Bootstrap + Real `WorkerSession` + WS Ping Keepalive
-// ---------------------------------------------------------------------------
 
 fn write_fake_linux_x86_64_elf(path: &Path) {
     let mut elf = vec![0u8; 64];
@@ -1369,9 +1363,7 @@ async fn vercel_cold_to_warm_bootstrap_interactive_stream_and_ws_ping() {
     drop(stream2);
 }
 
-// ---------------------------------------------------------------------------
 // 3. Option A Secret-Session Tainting (All Seams + Fail-Closed 0x04 Git Cred + Scan Abort)
-// ---------------------------------------------------------------------------
 
 struct StaticGitCredProvider(GitCredentialResponse);
 
@@ -1712,9 +1704,7 @@ async fn vercel_option_a_tainting_all_seams_and_fail_closed_git_cred() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 4. G2 Tainted-Timeout Recovery & 410 `snapshot_not_found` Fail-Loud
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn vercel_g2_tainted_timeout_recovery_and_410_expired_snapshot() {
@@ -1830,9 +1820,7 @@ async fn vercel_g2_tainted_timeout_recovery_and_410_expired_snapshot() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 5. R6 Orphan Cleanup, Additive `extend-timeout`, Config/CLI/Doctor/Redaction/Scrub
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn vercel_r6_cleanup_additive_extend_timeout_and_cli_config_redaction() {
@@ -2098,9 +2086,7 @@ async fn vercel_r6_cleanup_additive_extend_timeout_and_cli_config_redaction() {
     let _ = provider.delete_snapshot(&base_ref.id).await;
 }
 
-// ---------------------------------------------------------------------------
 // 6. Cycle 1 Review Regressions (B1–B8, B-B1–B-B4)
-// ---------------------------------------------------------------------------
 
 fn write_fake_linux_aarch64_elf(path: &Path) {
     let mut elf = vec![0u8; 64];

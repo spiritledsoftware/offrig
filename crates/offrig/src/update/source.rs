@@ -372,13 +372,13 @@ impl HttpReleaseSource {
         url: &str,
     ) -> Result<reqwest::Response, OffrigError> {
         let safe_url = redact_url_str_for_display(url);
-        let mut last_err = None;
-        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+        let mut attempt = 0usize;
+        loop {
             match client.request(method.clone(), url).send().await {
                 Ok(resp) => {
                     if is_transient_status(resp.status()) && attempt < MAX_TRANSIENT_RETRIES {
-                        last_err = Some(format!("HTTP {} from `{safe_url}`", resp.status()));
                         tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+                        attempt += 1;
                         continue;
                     }
                     return Ok(resp);
@@ -394,8 +394,8 @@ impl HttpReleaseSource {
                     let retryable = err.is_connect() || err.is_body();
                     let safe_err = err.without_url();
                     if retryable && attempt < MAX_TRANSIENT_RETRIES {
-                        last_err = Some(safe_err.to_string());
                         tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+                        attempt += 1;
                         continue;
                     }
                     return Err(OffrigError::Sync(format!(
@@ -404,10 +404,6 @@ impl HttpReleaseSource {
                 }
             }
         }
-        Err(OffrigError::Sync(format!(
-            "HTTP request to `{safe_url}` failed after retries: {}",
-            last_err.unwrap_or_else(|| "unknown error".to_string())
-        )))
     }
 
     async fn stream_bounded_into<W: Write>(

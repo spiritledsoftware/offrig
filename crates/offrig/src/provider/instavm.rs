@@ -104,9 +104,7 @@ const LBL_HOLD_CAP_MINUTES: &str = "dev.offrig.hold_cap_minutes";
 
 static UNIQUE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
 // Configuration & timeouts
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct InstaVmProviderConfig {
@@ -178,9 +176,7 @@ impl InstaVmRuntimeLimits {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Resource sizing & normalization (`ADR-0024`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstaVmResourceProfile {
@@ -296,9 +292,7 @@ pub fn validate_instavm_resources(
     })
 }
 
-// ---------------------------------------------------------------------------
 // Pinned OCI image validation & reversible Snapshot naming (`ADR-0003`, `ADR-0024`)
-// ---------------------------------------------------------------------------
 
 /// Validate a custom `[env].image` reference for InstaVM `POST /v1/snapshots`.
 ///
@@ -596,9 +590,7 @@ pub fn parse_instavm_snapshot_name(name: &str) -> Option<ParsedInstaVmSnapshotNa
     None
 }
 
-// ---------------------------------------------------------------------------
 // Wire DTOs (`https://api.instavm.io/openapi.json` + live-verified Gate 1–8)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct ErrorBodyDto {
@@ -873,9 +865,7 @@ enum NotFoundKind<'a> {
     Generic,
 }
 
-// ---------------------------------------------------------------------------
 // `InstaVmProvider`
-// ---------------------------------------------------------------------------
 
 pub struct InstaVmProvider {
     cfg: InstaVmProviderConfig,
@@ -1186,9 +1176,7 @@ impl InstaVmProvider {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Snapshot inventory & Layer-0 helpers
-    // -----------------------------------------------------------------------
 
     fn validate_base_snapshot_spec(
         &self,
@@ -1345,9 +1333,7 @@ impl InstaVmProvider {
         }
     }
 
-    // -----------------------------------------------------------------------
     // VM resolution & lifecycle helpers
-    // -----------------------------------------------------------------------
 
     async fn get_vm_by_raw_id(
         &self,
@@ -1650,9 +1636,7 @@ impl InstaVmProvider {
         })
     }
 
-    // -----------------------------------------------------------------------
     // Isolated SSH keypair, account registration, & OpenSSH exec helpers
-    // -----------------------------------------------------------------------
 
     async fn ensure_ssh_key_ready(
         &self,
@@ -3316,9 +3300,7 @@ impl Provider for InstaVmProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Layer-0 `post_build_cmd` script renderer (never persists artifacts in `/tmp`)
-// ---------------------------------------------------------------------------
 
 pub fn render_instavm_base_post_build_script(
     is_curated: bool,
@@ -3506,9 +3488,7 @@ pub fn render_instavm_base_post_build_script(
     script
 }
 
-// ---------------------------------------------------------------------------
 // SSH bootstrap, upload, supervisor/DinD, & quiesce scripts
-// ---------------------------------------------------------------------------
 
 struct InstaVmSshTarget {
     user: String,
@@ -3809,9 +3789,7 @@ fn build_instavm_quiesce_cmd() -> String {
     format!("sh -eu -c {}", shell_single_quote(body))
 }
 
-// ---------------------------------------------------------------------------
 // Isolated ed25519 keypair & `known_hosts` cache (`0700` dir, `0600` files)
-// ---------------------------------------------------------------------------
 
 fn resolve_instavm_cache_dir(explicit: Option<&Path>) -> Result<PathBuf, ProviderError> {
     if let Some(dir) = explicit {
@@ -4014,9 +3992,7 @@ fn format_instavm_ssh_key_name(normalized_pubkey: &str) -> String {
     format!("offrig-{hex}")
 }
 
-// ---------------------------------------------------------------------------
 // Small pure utilities
-// ---------------------------------------------------------------------------
 
 fn is_user_ready_snapshot(dto: &SnapshotInfoDto) -> bool {
     dto.snapshot_type

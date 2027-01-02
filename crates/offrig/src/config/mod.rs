@@ -2486,9 +2486,7 @@ pub fn validate_env_secret_collisions(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Raw per-layer Serde structs (`#[serde(deny_unknown_fields)]` everywhere)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2753,9 +2751,7 @@ impl From<RepoRunSection> for RunSection {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Layer discovery & parsing helpers
-// ---------------------------------------------------------------------------
 
 fn resolve_user_config_path<F>(env_lookup: &mut F) -> Result<Option<(PathBuf, bool)>, OffrigError>
 where
@@ -2887,9 +2883,7 @@ pub fn byte_offset_to_line_col(src: &str, byte_idx: usize) -> (usize, usize) {
     (line, col)
 }
 
-// ---------------------------------------------------------------------------
 // Per-layer security & semantic validation
-// ---------------------------------------------------------------------------
 
 /// Validate a **Rig** name (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).
 pub fn validate_rig_name(name: &str) -> Result<(), String> {
@@ -4502,9 +4496,7 @@ fn validate_worktree_relative_path(raw: &str, field_name: &str) -> Result<(), St
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Layer merger
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
 struct ConfigLayerMerger {

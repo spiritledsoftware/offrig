@@ -508,9 +508,7 @@ impl WranglerRunner for ProcessWranglerRunner {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pure parsers (tested deterministically without spawning wrangler)
-// ---------------------------------------------------------------------------
 
 pub fn parse_wrangler_version(raw: &str) -> Result<String, OffrigError> {
     let mut found: Option<(u64, u64, u64, String)> = None;
