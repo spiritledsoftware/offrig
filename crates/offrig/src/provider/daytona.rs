@@ -1692,38 +1692,20 @@ impl DaytonaProvider {
         });
 
         // Read first `\n`-terminated sentinel line (capped at 128 bytes) bounded by `daytona_ssh_timeout`.
-        let mut line_buf = Vec::with_capacity(128);
-        let mut leftover = Vec::new();
-        let read_fut = async {
-            let mut tmp = [0u8; 128];
-            loop {
-                let n = stdout.read(&mut tmp).await?;
-                if n == 0 {
-                    break;
+        let (line_buf, leftover) =
+            match read_ssh_bootstrap_sentinel_line(&mut stdout, self.timeouts.ssh).await {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = child.kill().await;
+                    stderr_task.abort();
+                    return Err(match err {
+                        ProviderError::Transport(msg) => {
+                            ProviderError::Transport(self.redact(&msg, &[ssh_token]))
+                        }
+                        other => other,
+                    });
                 }
-                if let Some(pos) = tmp[..n].iter().position(|&b| b == b'\n') {
-                    line_buf.extend_from_slice(&tmp[..pos]);
-                    leftover.extend_from_slice(&tmp[pos + 1..n]);
-                    break;
-                }
-                line_buf.extend_from_slice(&tmp[..n]);
-                if line_buf.len() >= 128 {
-                    break;
-                }
-            }
-            Ok::<(), io::Error>(())
-        };
-
-        if let Err(err) = tokio::time::timeout(self.timeouts.ssh, read_fut).await {
-            let _ = child.kill().await;
-            stderr_task.abort();
-            let _ = err;
-            return Err(ProviderError::Timeout {
-                limit: "daytona_ssh_timeout",
-                timeout_secs: self.timeouts.ssh.as_secs(),
-                env_var: ENV_DAYTONA_SSH_TIMEOUT_SECS,
-            });
-        }
+            };
 
         let line = String::from_utf8_lossy(&line_buf)
             .trim_end_matches('\r')
@@ -2773,6 +2755,45 @@ fn build_exec_worker_shell_cmd() -> String {
     format!("sh -eu -c {}", shell_single_quote(&exec_part))
 }
 
+async fn read_ssh_bootstrap_sentinel_line<R: AsyncRead + Unpin>(
+    stdout: &mut R,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), ProviderError> {
+    let mut line_buf = Vec::with_capacity(128);
+    let mut leftover = Vec::new();
+    let read_fut = async {
+        let mut tmp = [0u8; 128];
+        loop {
+            let n = stdout.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            if let Some(pos) = tmp[..n].iter().position(|&b| b == b'\n') {
+                line_buf.extend_from_slice(&tmp[..pos]);
+                leftover.extend_from_slice(&tmp[pos + 1..n]);
+                break;
+            }
+            line_buf.extend_from_slice(&tmp[..n]);
+            if line_buf.len() >= 128 {
+                break;
+            }
+        }
+        Ok::<(), io::Error>(())
+    };
+
+    match tokio::time::timeout(timeout, read_fut).await {
+        Ok(Ok(())) => Ok((line_buf, leftover)),
+        Ok(Err(err)) => Err(ProviderError::Transport(format!(
+            "Daytona SSH bootstrap I/O failed: {err}"
+        ))),
+        Err(_) => Err(ProviderError::Timeout {
+            limit: "daytona_ssh_timeout",
+            timeout_secs: timeout.as_secs(),
+            env_var: ENV_DAYTONA_SSH_TIMEOUT_SECS,
+        }),
+    }
+}
+
 struct TempSshConfigGuard {
     dir_path: PathBuf,
     config_path: PathBuf,
@@ -3527,5 +3548,69 @@ mod tests {
             );
         }
         assert_eq!(snapshot_failure_hint("network timeout"), "");
+    }
+
+    #[tokio::test]
+    async fn ssh_bootstrap_sentinel_reader_propagates_io_error_and_timeout() {
+        struct PartialThenErrReader {
+            emitted_partial: bool,
+        }
+        impl AsyncRead for PartialThenErrReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.emitted_partial {
+                    self.emitted_partial = true;
+                    buf.put_slice(b"OFFRIG_");
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "ssh pipe broke mid-sentinel",
+                )))
+            }
+        }
+
+        let mut err_reader = PartialThenErrReader {
+            emitted_partial: false,
+        };
+        let err = read_ssh_bootstrap_sentinel_line(&mut err_reader, Duration::from_secs(1))
+            .await
+            .expect_err("I/O error inside timeout future must be propagated, not dropped");
+        match err {
+            ProviderError::Transport(msg) => {
+                assert!(
+                    msg.contains("ssh pipe broke mid-sentinel"),
+                    "expected underlying I/O error in Transport message, got: {msg}"
+                );
+            }
+            other => panic!("expected ProviderError::Transport, got {other:?}"),
+        }
+
+        struct HangingReader;
+        impl AsyncRead for HangingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let mut hanging = HangingReader;
+        let timeout_err = read_ssh_bootstrap_sentinel_line(&mut hanging, Duration::from_millis(20))
+            .await
+            .expect_err("stalled bootstrap reader must time out");
+        assert!(matches!(
+            timeout_err,
+            ProviderError::Timeout {
+                limit: "daytona_ssh_timeout",
+                env_var: ENV_DAYTONA_SSH_TIMEOUT_SECS,
+                ..
+            }
+        ));
     }
 }

@@ -550,6 +550,8 @@ fn format_base_anchor_name(
     }
 }
 
+const SAVED_ANCHOR_NONCE_LEN: usize = 6;
+
 fn format_saved_anchor_prefix(region: &str, name: &str) -> String {
     let reg = sanitize_name_component(region);
     format!("offrig-snap-saved-{reg}-{name}-")
@@ -557,6 +559,40 @@ fn format_saved_anchor_prefix(region: &str, name: &str) -> String {
 
 fn format_saved_anchor_name(region: &str, name: &str, gen6: &str) -> String {
     format!("{}{gen6}", format_saved_anchor_prefix(region, name))
+}
+
+fn saved_anchor_name_matches(anchor_name: &str, region: &str, name: &str) -> bool {
+    let prefix = format_saved_anchor_prefix(region, name);
+    anchor_name.strip_prefix(&prefix).is_some_and(|suffix| {
+        suffix.len() == SAVED_ANCHOR_NONCE_LEN
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn is_saved_anchor_for_name(anchor: &NamedSandboxDto, region: &str, name: &str) -> bool {
+    let Some(tags) = anchor.tags.as_ref() else {
+        return false;
+    };
+    if tags.get(TAG_ROLE).map(String::as_str) != Some(ROLE_SNAP_SAVED) {
+        return false;
+    }
+    if !anchor
+        .region
+        .as_deref()
+        .is_none_or(|r| r.eq_ignore_ascii_case(region))
+    {
+        return false;
+    }
+    if let Some(tag_name) = tags
+        .get(TAG_SAVED)
+        .and_then(|v| parse_kv_tag(v).remove("n"))
+        .filter(|s| !s.is_empty())
+    {
+        return tag_name == name;
+    }
+    saved_anchor_name_matches(&anchor.name, region, name)
 }
 
 fn format_worktree_sandbox_name(wt_hash: &str, nonce6: &str) -> String {
@@ -3978,33 +4014,20 @@ impl Provider for VercelProvider {
 
                 // Generation-scoped Saved Snapshot anchor (`#230`): create new generation BEFORE
                 // deleting superseded generations so failed overwrites never drop the prior anchor.
-                let prefix = format_saved_anchor_prefix(&self.inner.config.region, name);
                 let existing_anchors: Vec<NamedSandboxDto> = self
                     .inner
                     .list_managed_sandboxes_all()
                     .await
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|s| {
-                        s.tags
-                            .as_ref()
-                            .and_then(|t| t.get(TAG_ROLE))
-                            .is_some_and(|r| r == ROLE_SNAP_SAVED)
-                            && (s.name.starts_with(&prefix)
-                                || s.tags
-                                    .as_ref()
-                                    .and_then(|t| t.get(TAG_SAVED))
-                                    .and_then(|v| parse_kv_tag(v).remove("n"))
-                                    .as_deref()
-                                    == Some(name))
-                            && s.region
-                                .as_deref()
-                                .is_none_or(|r| r.eq_ignore_ascii_case(&self.inner.config.region))
-                    })
+                    .filter(|s| is_saved_anchor_for_name(s, &self.inner.config.region, name))
                     .collect();
 
-                let anchor_name =
-                    format_saved_anchor_name(&self.inner.config.region, name, &next_hex_nonce(6));
+                let anchor_name = format_saved_anchor_name(
+                    &self.inner.config.region,
+                    name,
+                    &next_hex_nonce(SAVED_ANCHOR_NONCE_LEN),
+                );
                 let mut saved_tags = BTreeMap::new();
                 saved_tags.insert(TAG_MANAGED.to_string(), "true".to_string());
                 saved_tags.insert(TAG_ROLE.to_string(), ROLE_SNAP_SAVED.to_string());
@@ -5361,6 +5384,24 @@ enum CborVal<'a> {
     Float,
 }
 
+fn take_cbor_bytes<'a>(
+    input: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+    overflow_msg: &str,
+    eof_msg: &str,
+) -> Result<&'a [u8], String> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| overflow_msg.to_string())?;
+    if end > input.len() {
+        return Err(eof_msg.to_string());
+    }
+    let slice = &input[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
 fn read_cbor_head(input: &[u8], pos: &mut usize) -> Result<(u8, u64), String> {
     if *pos >= input.len() {
         return Err("unexpected EOF in CBOR header".to_string());
@@ -5380,42 +5421,38 @@ fn read_cbor_head(input: &[u8], pos: &mut usize) -> Result<(u8, u64), String> {
             v
         }
         25 => {
-            if *pos + 2 > input.len() {
-                return Err("unexpected EOF in 2-byte CBOR arg".to_string());
-            }
-            let v = u16::from_be_bytes([input[*pos], input[*pos + 1]]);
-            *pos += 2;
+            let bytes = take_cbor_bytes(
+                input,
+                pos,
+                2,
+                "CBOR header offset overflow",
+                "unexpected EOF in 2-byte CBOR arg",
+            )?;
+            let v = u16::from_be_bytes([bytes[0], bytes[1]]);
             u64::from(v)
         }
         26 => {
-            if *pos + 4 > input.len() {
-                return Err("unexpected EOF in 4-byte CBOR arg".to_string());
-            }
-            let v = u32::from_be_bytes([
-                input[*pos],
-                input[*pos + 1],
-                input[*pos + 2],
-                input[*pos + 3],
-            ]);
-            *pos += 4;
+            let bytes = take_cbor_bytes(
+                input,
+                pos,
+                4,
+                "CBOR header offset overflow",
+                "unexpected EOF in 4-byte CBOR arg",
+            )?;
+            let v = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             u64::from(v)
         }
         27 => {
-            if *pos + 8 > input.len() {
-                return Err("unexpected EOF in 8-byte CBOR arg".to_string());
-            }
-            let v = u64::from_be_bytes([
-                input[*pos],
-                input[*pos + 1],
-                input[*pos + 2],
-                input[*pos + 3],
-                input[*pos + 4],
-                input[*pos + 5],
-                input[*pos + 6],
-                input[*pos + 7],
-            ]);
-            *pos += 8;
-            v
+            let bytes = take_cbor_bytes(
+                input,
+                pos,
+                8,
+                "CBOR header offset overflow",
+                "unexpected EOF in 8-byte CBOR arg",
+            )?;
+            u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
         }
         31 => u64::MAX, // indefinite length marker
         _ => return Err(format!("unsupported CBOR additional info {ai}")),
@@ -5443,11 +5480,13 @@ fn decode_cbor_item<'a>(
                 return Err("indefinite-length CBOR byte string unsupported".to_string());
             }
             let len = usize::try_from(arg).map_err(|_| "CBOR byte string length overflow")?;
-            if *pos + len > input.len() {
-                return Err("unexpected EOF in CBOR byte string".to_string());
-            }
-            let slice = &input[*pos..*pos + len];
-            *pos += len;
+            let slice = take_cbor_bytes(
+                input,
+                pos,
+                len,
+                "CBOR byte string length overflow",
+                "unexpected EOF in CBOR byte string",
+            )?;
             Ok(CborVal::Bytes(slice))
         }
         3 => {
@@ -5455,12 +5494,15 @@ fn decode_cbor_item<'a>(
                 return Err("indefinite-length CBOR text string unsupported".to_string());
             }
             let len = usize::try_from(arg).map_err(|_| "CBOR text string length overflow")?;
-            if *pos + len > input.len() {
-                return Err("unexpected EOF in CBOR text string".to_string());
-            }
-            let slice = std::str::from_utf8(&input[*pos..*pos + len])
+            let raw = take_cbor_bytes(
+                input,
+                pos,
+                len,
+                "CBOR text string length overflow",
+                "unexpected EOF in CBOR text string",
+            )?;
+            let slice = std::str::from_utf8(raw)
                 .map_err(|e| format!("invalid UTF-8 in CBOR text string: {e}"))?;
-            *pos += len;
             Ok(CborVal::Text(slice))
         }
         4 => {
@@ -5765,6 +5807,95 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(out, b"out");
         assert_eq!(err, b"err");
+    }
+
+    #[test]
+    fn saved_anchor_cleanup_does_not_match_hyphen_prefix_siblings() {
+        let make_anchor = |name: &str, region: Option<&str>, saved_tag: Option<&str>| {
+            let mut tags = BTreeMap::new();
+            tags.insert(TAG_ROLE.to_string(), ROLE_SNAP_SAVED.to_string());
+            if let Some(st) = saved_tag {
+                tags.insert(TAG_SAVED.to_string(), st.to_string());
+            }
+            NamedSandboxDto {
+                name: name.to_string(),
+                status: "stopped".to_string(),
+                region: region.map(str::to_string),
+                architecture: None,
+                persistent: Some(true),
+                timeout: None,
+                snapshot_expiration: None,
+                current_session_id: None,
+                current_snapshot_id: Some("snap_1".to_string()),
+                source_snapshot_id: None,
+                resources: None,
+                vcpus: None,
+                memory: None,
+                tags: Some(tags),
+                created_at: None,
+            }
+        };
+
+        // Exact anchor matches with tag and with tag-missing fallback.
+        let foo_tagged = make_anchor(
+            "offrig-snap-saved-iad1-foo-1a2b3c",
+            Some("iad1"),
+            Some("n=foo"),
+        );
+        let foo_untagged = make_anchor("offrig-snap-saved-iad1-foo-1a2b3c", Some("iad1"), None);
+        assert!(is_saved_anchor_for_name(&foo_tagged, "iad1", "foo"));
+        assert!(is_saved_anchor_for_name(&foo_untagged, "iad1", "foo"));
+
+        // Sibling snapshots sharing hyphen prefix must NEVER match `foo`.
+        let foo_bar_tagged = make_anchor(
+            "offrig-snap-saved-iad1-foo-bar-9f8e7d",
+            Some("iad1"),
+            Some("n=foo-bar"),
+        );
+        let foo_bar_untagged =
+            make_anchor("offrig-snap-saved-iad1-foo-bar-9f8e7d", Some("iad1"), None);
+        let foo_hex_sibling = make_anchor(
+            "offrig-snap-saved-iad1-foo-1a2b3c-deadbe",
+            Some("iad1"),
+            None,
+        );
+        assert!(!is_saved_anchor_for_name(&foo_bar_tagged, "iad1", "foo"));
+        assert!(!is_saved_anchor_for_name(&foo_bar_untagged, "iad1", "foo"));
+        assert!(!is_saved_anchor_for_name(&foo_hex_sibling, "iad1", "foo"));
+
+        // Sibling matches its own exact name, not another region.
+        assert!(is_saved_anchor_for_name(&foo_bar_tagged, "iad1", "foo-bar"));
+        assert!(is_saved_anchor_for_name(
+            &foo_bar_untagged,
+            "iad1",
+            "foo-bar"
+        ));
+        assert!(!is_saved_anchor_for_name(&foo_tagged, "sfo1", "foo"));
+    }
+
+    #[test]
+    fn cbor_decoder_rejects_overflowing_byte_and_text_lengths() {
+        // Major 2 (bstr), ai=27 (8-byte arg), length = u64::MAX - 1 (overflows `*pos + len` on 64-bit).
+        let mut bstr_overflow = vec![0x5b];
+        bstr_overflow.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        bstr_overflow.extend_from_slice(b"tail");
+        let err = decode_cbor_cmd_stream(&bstr_overflow)
+            .expect_err("overflowing CBOR byte string length must fail closed");
+        assert!(
+            err.contains("overflow") || err.contains("EOF"),
+            "unexpected error: {err}"
+        );
+
+        // Major 3 (tstr), ai=27 (8-byte arg), length = u64::MAX - 1.
+        let mut tstr_overflow = vec![0x7b];
+        tstr_overflow.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        tstr_overflow.extend_from_slice(b"tail");
+        let err = decode_cbor_cmd_stream(&tstr_overflow)
+            .expect_err("overflowing CBOR text string length must fail closed");
+        assert!(
+            err.contains("overflow") || err.contains("EOF"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
