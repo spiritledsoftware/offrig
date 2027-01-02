@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.14.1](https://github.com/spiritledsoftware/offrig/compare/v0.14.0...v0.14.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cloudflare-gateway:** guard base-build ready status and reconcile TOCTOU ([#253](https://github.com/spiritledsoftware/offrig/issues/253)) ([8d5c596](https://github.com/spiritledsoftware/offrig/commit/8d5c59657215bfe71b50922fd23bc2f9f7b95ae5))
+* **offrigd:** exclude virtio_balloon inflated pages from meminfo memory guard ([#262](https://github.com/spiritledsoftware/offrig/issues/262)) ([5d2b05f](https://github.com/spiritledsoftware/offrig/commit/5d2b05f96901781d46ca3b0e523bf0b244954c6a))
+* **offrigd:** fail closed on priv-drop groups and procfs PID checks ([#245](https://github.com/spiritledsoftware/offrig/issues/245)) ([#252](https://github.com/spiritledsoftware/offrig/issues/252)) ([7aa765d](https://github.com/spiritledsoftware/offrig/commit/7aa765dac17625f0b779fd428a28039fd95f3ff9))
+* **provider,sync:** fix Vercel anchor collision/CBOR overflow, Daytona SSH error drop, and writeback Chmod ([#254](https://github.com/spiritledsoftware/offrig/issues/254)) ([dd8f260](https://github.com/spiritledsoftware/offrig/commit/dd8f260d02f2ac333676956dad7cb3762960efd8))
+
+
+### Documentation
+
+* fix verified documentation drift across repo and site docs ([#242](https://github.com/spiritledsoftware/offrig/issues/242)) ([3b6bf8a](https://github.com/spiritledsoftware/offrig/commit/3b6bf8a294254cec0e3499fd6b463ca2ff4b4645))
+* **skill,agents:** tighten offrig skill description and strip setup meta-sentences ([#260](https://github.com/spiritledsoftware/offrig/issues/260)) ([a43c7fd](https://github.com/spiritledsoftware/offrig/commit/a43c7fdcf5dda1ce8de42b3fdcd2f3b6bff9e559))
+
 ## [0.14.0](https://github.com/spiritledsoftware/offrig/compare/v0.13.0...v0.14.0) (2027-01-01)
 
 
