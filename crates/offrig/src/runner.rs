@@ -4484,10 +4484,6 @@ impl LocalForwardSink {
             json,
         }
     }
-
-    pub fn should_emit_progress(&self) -> bool {
-        !self.json
-    }
 }
 
 #[async_trait]
@@ -5165,6 +5161,36 @@ mod tests {
         }
     }
 
+    fn run_complete(exit_code: i32, signal: Option<i32>) -> RunComplete {
+        RunComplete {
+            exit_code,
+            signal,
+            peak_memory_bytes: None,
+            cpu_ms: None,
+            oom_events: Vec::new(),
+        }
+    }
+
+    fn completed_termination(exit_code: i32, forwarded_interrupt: bool) -> RunTermination {
+        completed_termination_with(
+            run_complete(exit_code, None),
+            Vec::new(),
+            forwarded_interrupt,
+        )
+    }
+
+    fn completed_termination_with(
+        complete: RunComplete,
+        live_oom_events: Vec<OomEvent>,
+        forwarded_interrupt: bool,
+    ) -> RunTermination {
+        RunTermination::Completed {
+            complete,
+            live_oom_events,
+            forwarded_interrupt,
+        }
+    }
+
     #[test]
     fn evaluate_run_termination_covers_all_terminal_outcomes_and_writeback_gating() {
         let default_ctx = WritebackGateContext {
@@ -5176,17 +5202,17 @@ mod tests {
         // 1. Normal completion (exit 0 and non-zero exit) executes Write-back (ADR-0004).
         for exit_code in [0, 7] {
             let out = evaluate_run_termination(
-                RunTermination::Completed {
-                    complete: offrig_protocol::RunComplete {
+                completed_termination_with(
+                    RunComplete {
                         exit_code,
                         signal: None,
                         peak_memory_bytes: Some(1234),
                         cpu_ms: Some(55),
                         oom_events: Vec::new(),
                     },
-                    live_oom_events: Vec::new(),
-                    forwarded_interrupt: false,
-                },
+                    Vec::new(),
+                    false,
+                ),
                 default_ctx,
             );
             match out {
@@ -5214,17 +5240,17 @@ mod tests {
         // 2. OOM takes precedence over fatal signal (`ADR-0014`) and deduplicates live + complete.
         let oom = test_oom_event(4242, 9, "2026-12-01T12:00:00Z");
         let out = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
+            completed_termination_with(
+                RunComplete {
                     exit_code: 137,
                     signal: Some(9),
                     peak_memory_bytes: Some(999),
                     cpu_ms: Some(10),
                     oom_events: vec![oom.clone()],
                 },
-                live_oom_events: vec![oom.clone()],
-                forwarded_interrupt: true,
-            },
+                vec![oom.clone()],
+                true,
+            ),
             WritebackGateContext {
                 has_pty: false,
                 ro: true,
@@ -5254,17 +5280,7 @@ mod tests {
 
         // 3. Fatal signal without OOM skips with RemoteSignal.
         let out = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
-                    exit_code: 137,
-                    signal: Some(9),
-                    peak_memory_bytes: None,
-                    cpu_ms: None,
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                forwarded_interrupt: true,
-            },
+            completed_termination_with(run_complete(137, Some(9)), Vec::new(), true),
             default_ctx,
         );
         assert!(matches!(
@@ -5277,20 +5293,8 @@ mod tests {
 
         // 4. Non-PTY forwarded interrupt with non-zero exit skips with SignalInterrupt,
         //    while exit 0 or PTY mode still executes Write-back.
-        let non_pty_nonzero = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
-                    exit_code: 130,
-                    signal: None,
-                    peak_memory_bytes: None,
-                    cpu_ms: None,
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                forwarded_interrupt: true,
-            },
-            default_ctx,
-        );
+        let non_pty_nonzero =
+            evaluate_run_termination(completed_termination(130, true), default_ctx);
         assert!(matches!(
             non_pty_nonzero,
             PostRunOutcome::Complete {
@@ -5299,20 +5303,7 @@ mod tests {
             }
         ));
 
-        let non_pty_zero = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
-                    exit_code: 0,
-                    signal: None,
-                    peak_memory_bytes: None,
-                    cpu_ms: None,
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                forwarded_interrupt: true,
-            },
-            default_ctx,
-        );
+        let non_pty_zero = evaluate_run_termination(completed_termination(0, true), default_ctx);
         assert!(matches!(
             non_pty_zero,
             PostRunOutcome::Complete {
@@ -5322,17 +5313,7 @@ mod tests {
         ));
 
         let pty_nonzero = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
-                    exit_code: 130,
-                    signal: None,
-                    peak_memory_bytes: None,
-                    cpu_ms: None,
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                forwarded_interrupt: true,
-            },
+            completed_termination(130, true),
             WritebackGateContext {
                 has_pty: true,
                 ro: false,
@@ -5349,17 +5330,7 @@ mod tests {
 
         // 5. Read-only without `--pull` skips with ReadOnly; `--ro --pull` executes.
         let ro_no_pull = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
-                    exit_code: 0,
-                    signal: None,
-                    peak_memory_bytes: None,
-                    cpu_ms: None,
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                forwarded_interrupt: false,
-            },
+            completed_termination(0, false),
             WritebackGateContext {
                 has_pty: false,
                 ro: true,
@@ -5375,17 +5346,7 @@ mod tests {
         ));
 
         let ro_with_pull = evaluate_run_termination(
-            RunTermination::Completed {
-                complete: offrig_protocol::RunComplete {
-                    exit_code: 0,
-                    signal: None,
-                    peak_memory_bytes: None,
-                    cpu_ms: None,
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                forwarded_interrupt: false,
-            },
+            completed_termination(0, false),
             WritebackGateContext {
                 has_pty: false,
                 ro: true,
@@ -5417,6 +5378,30 @@ mod tests {
             live_oom_events: Vec<OomEvent>,
         },
         DropWithoutComplete,
+    }
+
+    impl MockRunBehavior {
+        fn complete(complete: RunComplete) -> Self {
+            Self::complete_with(complete, Vec::new(), Vec::new())
+        }
+
+        fn complete_with(
+            complete: RunComplete,
+            live_oom_events: Vec<OomEvent>,
+            stdout_chunks: Vec<Vec<u8>>,
+        ) -> Self {
+            Self::Complete {
+                complete,
+                live_oom_events,
+                stdout_chunks,
+            }
+        }
+
+        fn wait_forever() -> Self {
+            Self::WaitForever {
+                live_oom_events: Vec::new(),
+            }
+        }
     }
 
     struct LifecycleRecorder {
@@ -5947,25 +5932,51 @@ mod tests {
         (layout, req)
     }
 
+    fn lifecycle_fixture(
+        tmp: &TestTempDir,
+        isolated: bool,
+        ro: bool,
+        with_reverse_tunnel: bool,
+        behavior: MockRunBehavior,
+    ) -> (
+        LifecycleMockProvider,
+        Arc<LifecycleRecorder>,
+        DaemonRunRequest,
+    ) {
+        let (layout, req) = build_test_run_request(tmp.path(), isolated, ro, with_reverse_tunnel);
+        let recorder = LifecycleRecorder::new();
+        let provider =
+            LifecycleMockProvider::new(&layout.worktree_hash, behavior, Arc::clone(&recorder));
+        (provider, recorder, req)
+    }
+
+    fn start_gate_notifiers() -> (
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        )
+    }
+
     #[tokio::test]
     async fn execute_run_core_normal_completion_releases_tunnels_runs_writeback_and_shuts_down() {
         let tmp = TestTempDir::new();
-        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-        let recorder = LifecycleRecorder::new();
-        let provider = LifecycleMockProvider::new(
-            &layout.worktree_hash,
-            MockRunBehavior::Complete {
-                complete: RunComplete {
-                    exit_code: 0,
-                    signal: None,
-                    peak_memory_bytes: Some(4096),
-                    cpu_ms: Some(12),
-                    oom_events: Vec::new(),
-                },
-                live_oom_events: Vec::new(),
-                stdout_chunks: Vec::new(),
-            },
-            Arc::clone(&recorder),
+        let (provider, recorder, req) = lifecycle_fixture(
+            &tmp,
+            false,
+            false,
+            true,
+            MockRunBehavior::complete(RunComplete {
+                exit_code: 0,
+                signal: None,
+                peak_memory_bytes: Some(4096),
+                cpu_ms: Some(12),
+                oom_events: Vec::new(),
+            }),
         );
         let (_tx, rx) = mpsc::channel(4);
         let mut sink = RecordingSink::default();
@@ -6002,15 +6013,15 @@ mod tests {
     #[tokio::test]
     async fn execute_run_core_forced_abort_sends_kill_skips_writeback_and_cleans_up() {
         let tmp = TestTempDir::new();
-        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-        let recorder = LifecycleRecorder::new();
         let live_oom = test_oom_event(99, 9, "2026-12-01T12:00:00Z");
-        let provider = LifecycleMockProvider::new(
-            &layout.worktree_hash,
+        let (provider, recorder, req) = lifecycle_fixture(
+            &tmp,
+            false,
+            false,
+            true,
             MockRunBehavior::WaitForever {
                 live_oom_events: vec![live_oom],
             },
-            Arc::clone(&recorder),
         );
         let (tx, rx) = mpsc::channel(4);
         let oom_seen = Arc::new(tokio::sync::Notify::new());
@@ -6056,15 +6067,8 @@ mod tests {
         // 1. ClientDisconnected
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::WaitForever {
-                    live_oom_events: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
+            let (provider, recorder, req) =
+                lifecycle_fixture(&tmp, false, false, true, MockRunBehavior::wait_forever());
             let (tx, rx) = mpsc::channel(4);
             let rec_for_dc = Arc::clone(&recorder);
             tokio::spawn(async move {
@@ -6092,22 +6096,16 @@ mod tests {
         // 2. StreamError (stdout sink error)
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 0,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: vec![b"boom".to_vec()],
-                },
-                Arc::clone(&recorder),
+            let (provider, recorder, req) = lifecycle_fixture(
+                &tmp,
+                false,
+                false,
+                true,
+                MockRunBehavior::complete_with(
+                    run_complete(0, None),
+                    Vec::new(),
+                    vec![b"boom".to_vec()],
+                ),
             );
             let (_tx, rx) = mpsc::channel(4);
             let mut sink = RecordingSink {
@@ -6129,12 +6127,12 @@ mod tests {
         // 3. MissingCompleteFrame
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
+            let (provider, recorder, req) = lifecycle_fixture(
+                &tmp,
+                false,
+                false,
+                true,
                 MockRunBehavior::DropWithoutComplete,
-                Arc::clone(&recorder),
             );
             let (_tx, rx) = mpsc::channel(4);
             let mut sink = RecordingSink::default();
@@ -6157,15 +6155,8 @@ mod tests {
         //    both still release tunnels and shut down the unpooled Worker session.
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::WaitForever {
-                    live_oom_events: Vec::new(),
-                },
-                Arc::clone(&recorder),
-            );
+            let (provider, recorder, req) =
+                lifecycle_fixture(&tmp, false, false, true, MockRunBehavior::wait_forever());
             let (_tx, rx) = mpsc::channel(4);
             let mut sink = RecordingSink {
                 fail_on_run_started: true,
@@ -6184,22 +6175,12 @@ mod tests {
 
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), false, true, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 0,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: Vec::new(),
-                },
-                Arc::clone(&recorder),
+            let (provider, recorder, req) = lifecycle_fixture(
+                &tmp,
+                false,
+                true,
+                true,
+                MockRunBehavior::complete(run_complete(0, None)),
             );
             let (_tx, rx) = mpsc::channel(4);
             let mut sink = RecordingSink {
@@ -6227,22 +6208,12 @@ mod tests {
         // 1. Normal completion cleans up ephemeral Sandbox once and notifies `sandbox_acquired` once.
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
-                MockRunBehavior::Complete {
-                    complete: RunComplete {
-                        exit_code: 0,
-                        signal: None,
-                        peak_memory_bytes: None,
-                        cpu_ms: None,
-                        oom_events: Vec::new(),
-                    },
-                    live_oom_events: Vec::new(),
-                    stdout_chunks: Vec::new(),
-                },
-                Arc::clone(&recorder),
+            let (provider, recorder, req) = lifecycle_fixture(
+                &tmp,
+                true,
+                false,
+                false,
+                MockRunBehavior::complete(run_complete(0, None)),
             );
             let (_tx, rx) = mpsc::channel(4);
             let mut sink = RecordingSink::default();
@@ -6264,12 +6235,12 @@ mod tests {
         // 2. `start_sandbox` failure still cleans up ephemeral Sandbox once.
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
-            let recorder = LifecycleRecorder::new();
-            let mut provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
+            let (mut provider, _recorder, req) = lifecycle_fixture(
+                &tmp,
+                true,
+                false,
+                false,
                 MockRunBehavior::DropWithoutComplete,
-                Arc::clone(&recorder),
             );
             provider.fail_start_sandbox = true;
             let (_tx, rx) = mpsc::channel(4);
@@ -6291,12 +6262,12 @@ mod tests {
         // 3. Active-Run abort (`MissingCompleteFrame`) still cleans up ephemeral Sandbox once and shuts down session.
         {
             let tmp = TestTempDir::new();
-            let (layout, req) = build_test_run_request(tmp.path(), true, false, true);
-            let recorder = LifecycleRecorder::new();
-            let provider = LifecycleMockProvider::new(
-                &layout.worktree_hash,
+            let (provider, recorder, req) = lifecycle_fixture(
+                &tmp,
+                true,
+                false,
+                true,
                 MockRunBehavior::DropWithoutComplete,
-                Arc::clone(&recorder),
             );
             let (_tx, rx) = mpsc::channel(4);
             let mut sink = RecordingSink::default();
@@ -6322,12 +6293,12 @@ mod tests {
     #[tokio::test]
     async fn execute_run_core_pooled_run_releases_tunnels_without_shutting_down_warm_session() {
         let tmp = TestTempDir::new();
-        let (layout, req) = build_test_run_request(tmp.path(), false, false, true);
-        let recorder = LifecycleRecorder::new();
-        let provider = LifecycleMockProvider::new(
-            &layout.worktree_hash,
+        let (provider, recorder, req) = lifecycle_fixture(
+            &tmp,
+            false,
+            false,
+            true,
             MockRunBehavior::DropWithoutComplete,
-            Arc::clone(&recorder),
         );
         let pool = Arc::new(DaemonPool::new(4));
         let (_tx, rx) = mpsc::channel(4);
@@ -6356,17 +6327,14 @@ mod tests {
     #[tokio::test]
     async fn execute_run_core_with_owned_provider_drops_isolated_sandbox_on_future_cancel() {
         let tmp = TestTempDir::new();
-        let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
-        let recorder = LifecycleRecorder::new();
-        let start_entered = Arc::new(tokio::sync::Notify::new());
-        let start_gate = Arc::new(tokio::sync::Notify::new());
-        let deleted_notify = Arc::new(tokio::sync::Notify::new());
-
-        let mut mock = LifecycleMockProvider::new(
-            &layout.worktree_hash,
+        let (mut mock, _recorder, req) = lifecycle_fixture(
+            &tmp,
+            true,
+            false,
+            false,
             MockRunBehavior::DropWithoutComplete,
-            Arc::clone(&recorder),
         );
+        let (start_entered, start_gate, deleted_notify) = start_gate_notifiers();
         mock.start_sandbox_gate = Some((Arc::clone(&start_entered), Arc::clone(&start_gate)));
         mock.deleted_notify = Some(Arc::clone(&deleted_notify));
         let provider = Arc::new(mock);
@@ -6414,19 +6382,9 @@ mod tests {
     #[tokio::test]
     async fn execute_run_core_pre_run_client_disconnect_aborts_setup_and_cleans_up_isolated() {
         let tmp = TestTempDir::new();
-        let (layout, req) = build_test_run_request(tmp.path(), true, false, false);
-        let recorder = LifecycleRecorder::new();
-        let start_entered = Arc::new(tokio::sync::Notify::new());
-        let start_gate = Arc::new(tokio::sync::Notify::new());
-        let deleted_notify = Arc::new(tokio::sync::Notify::new());
-
-        let mut mock = LifecycleMockProvider::new(
-            &layout.worktree_hash,
-            MockRunBehavior::WaitForever {
-                live_oom_events: Vec::new(),
-            },
-            Arc::clone(&recorder),
-        );
+        let (mut mock, recorder, req) =
+            lifecycle_fixture(&tmp, true, false, false, MockRunBehavior::wait_forever());
+        let (start_entered, start_gate, deleted_notify) = start_gate_notifiers();
         mock.start_sandbox_gate = Some((Arc::clone(&start_entered), Arc::clone(&start_gate)));
         mock.deleted_notify = Some(Arc::clone(&deleted_notify));
         let provider = Arc::new(mock);

@@ -182,10 +182,6 @@ const LBL_CPU: &str = "offrig:cpu";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
-// Configuration, timeout budgets, and domain reference types
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct SpritesProviderConfig {
     pub rig_name: String,
@@ -372,10 +368,6 @@ impl AsyncWrite for SpritesWorkerStream {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Upstream Fly Sprites REST & NDJSON wire types
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct SpriteListResponse {
     #[serde(default)]
@@ -430,9 +422,6 @@ struct SpriteConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 struct SpriteResponse {
-    #[serde(default)]
-    #[allow(dead_code)]
-    id: Option<String>,
     name: String,
     #[serde(default)]
     status: String,
@@ -550,10 +539,6 @@ struct SavedCheckpointComment {
     repo: Option<String>,
     arch: String,
 }
-
-// ---------------------------------------------------------------------------
-// SpritesProvider
-// ---------------------------------------------------------------------------
 
 pub struct SpritesProvider {
     config: SpritesProviderConfig,
@@ -752,6 +737,21 @@ impl SpritesProvider {
         Ok((status, req_id, retry_after, text))
     }
 
+    fn decode_success_json<T: serde::de::DeserializeOwned>(
+        &self,
+        op: &str,
+        status: StatusCode,
+        req_id: Option<&str>,
+        retry_after: Option<&str>,
+        text: &str,
+        invalid_json: impl FnOnce(&serde_json::Error) -> String,
+    ) -> Result<T, ProviderError> {
+        if !status.is_success() {
+            return Err(self.format_http_error(op, status, req_id, retry_after, text));
+        }
+        serde_json::from_str(text).map_err(|err| ProviderError::Transport(invalid_json(&err)))
+    }
+
     async fn probe_list_page(&self) -> Result<SpriteListResponse, ProviderError> {
         let (status, req_id, retry_after, text) = self
             .send_json_request::<()>(
@@ -763,18 +763,14 @@ impl SpritesProvider {
                 "GET /v1/sprites?max_results=1",
             )
             .await?;
-        if !status.is_success() {
-            return Err(self.format_http_error(
-                "GET /v1/sprites",
-                status,
-                req_id.as_deref(),
-                retry_after.as_deref(),
-                &text,
-            ));
-        }
-        serde_json::from_str(&text).map_err(|err| {
-            ProviderError::Transport(format!("invalid Fly Sprites list response JSON: {err}"))
-        })
+        self.decode_success_json(
+            "GET /v1/sprites",
+            status,
+            req_id.as_deref(),
+            retry_after.as_deref(),
+            &text,
+            |err| format!("invalid Fly Sprites list response JSON: {err}"),
+        )
     }
 
     async fn get_sprite(&self, name: &str) -> Result<SpriteResponse, ProviderError> {
@@ -792,20 +788,14 @@ impl SpritesProvider {
         if status == StatusCode::NOT_FOUND {
             return Err(ProviderError::SandboxNotFound(name.to_string()));
         }
-        if !status.is_success() {
-            return Err(self.format_http_error(
-                "GET /v1/sprites/{name}",
-                status,
-                req_id.as_deref(),
-                retry_after.as_deref(),
-                &text,
-            ));
-        }
-        serde_json::from_str(&text).map_err(|err| {
-            ProviderError::Transport(format!(
-                "invalid Fly Sprites sprite detail JSON for `{name}`: {err}"
-            ))
-        })
+        self.decode_success_json(
+            "GET /v1/sprites/{name}",
+            status,
+            req_id.as_deref(),
+            retry_after.as_deref(),
+            &text,
+            |err| format!("invalid Fly Sprites sprite detail JSON for `{name}`: {err}"),
+        )
     }
 
     async fn list_sprites_with_prefix(
@@ -832,18 +822,14 @@ impl SpritesProvider {
                     "GET /v1/sprites",
                 )
                 .await?;
-            if !status.is_success() {
-                return Err(self.format_http_error(
-                    "GET /v1/sprites",
-                    status,
-                    req_id.as_deref(),
-                    retry_after.as_deref(),
-                    &text,
-                ));
-            }
-            let parsed: SpriteListResponse = serde_json::from_str(&text).map_err(|err| {
-                ProviderError::Transport(format!("invalid Fly Sprites list JSON: {err}"))
-            })?;
+            let parsed: SpriteListResponse = self.decode_success_json(
+                "GET /v1/sprites",
+                status,
+                req_id.as_deref(),
+                retry_after.as_deref(),
+                &text,
+                |err| format!("invalid Fly Sprites list JSON: {err}"),
+            )?;
             all.extend(parsed.sprites);
             if !parsed.has_more {
                 return Ok(all);
@@ -890,20 +876,14 @@ impl SpritesProvider {
         if status == StatusCode::NOT_FOUND {
             return Err(ProviderError::SandboxNotFound(sprite_name.to_string()));
         }
-        if !status.is_success() {
-            return Err(self.format_http_error(
-                "PUT /v1/sprites/{name}",
-                status,
-                req_id.as_deref(),
-                retry_after.as_deref(),
-                &text,
-            ));
-        }
-        serde_json::from_str(&text).map_err(|err| {
-            ProviderError::Transport(format!(
-                "invalid Fly Sprites update response JSON for `{sprite_name}`: {err}"
-            ))
-        })
+        self.decode_success_json(
+            "PUT /v1/sprites/{name}",
+            status,
+            req_id.as_deref(),
+            retry_after.as_deref(),
+            &text,
+            |err| format!("invalid Fly Sprites update response JSON for `{sprite_name}`: {err}"),
+        )
     }
 
     /// Read-modify-write Sprite labels (`PUT /v1/sprites/{name}` replaces the entire
@@ -3322,10 +3302,6 @@ impl Provider for SpritesProvider {
         self.release_lease_for_sprite(&sprite).await
     }
 }
-
-// ---------------------------------------------------------------------------
-// Pure helpers (naming, labels, validation, error parsing, percent-encoding)
-// ---------------------------------------------------------------------------
 
 pub fn validate_sprites_snapshot_name(name: &str) -> Result<(), ProviderError> {
     if name.is_empty() || name.len() > 64 {

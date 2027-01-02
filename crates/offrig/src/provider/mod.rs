@@ -1310,17 +1310,13 @@ impl ProviderRuntimeEnv {
         match &rig.provider {
             RigProviderConfig::Daytona { api_key, .. } => {
                 let source = effective_daytona_api_key_source(api_key.as_ref());
-                let resolved = resolver
-                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
-                    .await?;
-                env.daytona_api_key = Some(resolved);
+                env.daytona_api_key =
+                    Some(resolve_rig_secret(&rig.name, "api_key", &source, resolver).await?);
             }
             RigProviderConfig::Boat { api_key, .. } => {
                 let source = effective_boat_api_key_source(api_key.as_ref());
-                let resolved = resolver
-                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
-                    .await?;
-                env.boat_api_key = Some(resolved);
+                env.boat_api_key =
+                    Some(resolve_rig_secret(&rig.name, "api_key", &source, resolver).await?);
             }
             RigProviderConfig::Cloudflare {
                 token,
@@ -1378,24 +1374,18 @@ impl ProviderRuntimeEnv {
             }
             RigProviderConfig::E2b { api_key, .. } => {
                 let source = effective_e2b_api_key_source(api_key.as_ref());
-                let resolved = resolver
-                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
-                    .await?;
-                env.e2b_api_key = Some(resolved);
+                env.e2b_api_key =
+                    Some(resolve_rig_secret(&rig.name, "api_key", &source, resolver).await?);
             }
             RigProviderConfig::Sprites { token, .. } => {
                 let tok_source = effective_sprites_token_source(token.as_ref());
-                let resolved_tok = resolver
-                    .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
-                    .await?;
-                env.sprites_token = Some(resolved_tok);
+                env.sprites_token =
+                    Some(resolve_rig_secret(&rig.name, "token", &tok_source, resolver).await?);
             }
             RigProviderConfig::InstaVm { api_key, .. } => {
                 let source = effective_instavm_api_key_source(api_key.as_ref());
-                let resolved = resolver
-                    .resolve(&format!("rigs.{}.api_key", rig.name), &source)
-                    .await?;
-                env.instavm_api_key = Some(resolved);
+                env.instavm_api_key =
+                    Some(resolve_rig_secret(&rig.name, "api_key", &source, resolver).await?);
             }
             RigProviderConfig::Vercel { token, .. } => {
                 let tok_source =
@@ -1409,6 +1399,46 @@ impl ProviderRuntimeEnv {
             RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {}
         }
         Ok(env)
+    }
+}
+
+async fn resolve_rig_secret(
+    rig_name: &str,
+    field: &str,
+    source: &crate::config::SecretSource,
+    resolver: &LocalSecretResolver,
+) -> Result<SecretValue, OffrigError> {
+    resolver
+        .resolve(&format!("rigs.{rig_name}.{field}"), source)
+        .await
+}
+
+async fn resolve_rig_secret_cached(
+    rig_name: &str,
+    field: &str,
+    source: &crate::config::SecretSource,
+    cached: Option<&SecretValue>,
+    resolver: &LocalSecretResolver,
+) -> Result<SecretValue, OffrigError> {
+    match cached {
+        Some(value) => Ok(value.clone()),
+        None => resolve_rig_secret(rig_name, field, source, resolver).await,
+    }
+}
+
+async fn resolve_optional_rig_secret_cached(
+    rig_name: &str,
+    field: &str,
+    source: Option<&crate::config::SecretSource>,
+    cached: Option<&SecretValue>,
+    resolver: &LocalSecretResolver,
+) -> Result<Option<SecretValue>, OffrigError> {
+    match (cached, source) {
+        (Some(value), _) => Ok(Some(value.clone())),
+        (None, Some(source)) => Ok(Some(
+            resolve_rig_secret(rig_name, field, source, resolver).await?,
+        )),
+        (None, None) => Ok(None),
     }
 }
 
@@ -1571,15 +1601,15 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 runtime_env,
             )?;
             let key_source = effective_daytona_api_key_source(api_key.as_ref());
-            let resolved_key = match &runtime_env.daytona_api_key {
-                Some(k) => k.clone(),
-                None => {
-                    let resolver = LocalSecretResolver::new();
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
-                        .await?
-                }
-            };
+            let resolver = LocalSecretResolver::new();
+            let resolved_key = resolve_rig_secret_cached(
+                &rig.name,
+                "api_key",
+                &key_source,
+                runtime_env.daytona_api_key.as_ref(),
+                &resolver,
+            )
+            .await?;
             let provider = DaytonaProvider::new(DaytonaProviderConfig {
                 rig_name: rig.name.clone(),
                 api_url: eff_url,
@@ -1606,15 +1636,15 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 runtime_env,
             )?;
             let key_source = effective_boat_api_key_source(api_key.as_ref());
-            let resolved_key = match &runtime_env.boat_api_key {
-                Some(k) => k.clone(),
-                None => {
-                    let resolver = LocalSecretResolver::new();
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
-                        .await?
-                }
-            };
+            let resolver = LocalSecretResolver::new();
+            let resolved_key = resolve_rig_secret_cached(
+                &rig.name,
+                "api_key",
+                &key_source,
+                runtime_env.boat_api_key.as_ref(),
+                &resolver,
+            )
+            .await?;
             let provider = BoatProvider::new(BoatProviderConfig {
                 rig_name: rig.name.clone(),
                 api_url: eff_url,
@@ -1641,38 +1671,30 @@ pub async fn build_provider_for_rig_with_test_overrides(
         } => {
             let tok_source = effective_cloudflare_token_source(token.as_ref());
             let resolver = LocalSecretResolver::new();
-            let resolved_tok = match &runtime_env.cloudflare_token {
-                Some(t) => t.clone(),
-                None => {
-                    resolver
-                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
-                        .await?
-                }
-            };
-            let resolved_cf_id = match (
-                &runtime_env.cloudflare_cf_access_client_id,
-                cf_access_client_id,
-            ) {
-                (Some(v), _) => Some(v.clone()),
-                (None, Some(src)) => Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.cf_access_client_id", rig.name), src)
-                        .await?,
-                ),
-                (None, None) => None,
-            };
-            let resolved_cf_sec = match (
-                &runtime_env.cloudflare_cf_access_client_secret,
-                cf_access_client_secret,
-            ) {
-                (Some(v), _) => Some(v.clone()),
-                (None, Some(src)) => Some(
-                    resolver
-                        .resolve(&format!("rigs.{}.cf_access_client_secret", rig.name), src)
-                        .await?,
-                ),
-                (None, None) => None,
-            };
+            let resolved_tok = resolve_rig_secret_cached(
+                &rig.name,
+                "token",
+                &tok_source,
+                runtime_env.cloudflare_token.as_ref(),
+                &resolver,
+            )
+            .await?;
+            let resolved_cf_id = resolve_optional_rig_secret_cached(
+                &rig.name,
+                "cf_access_client_id",
+                cf_access_client_id.as_ref(),
+                runtime_env.cloudflare_cf_access_client_id.as_ref(),
+                &resolver,
+            )
+            .await?;
+            let resolved_cf_sec = resolve_optional_rig_secret_cached(
+                &rig.name,
+                "cf_access_client_secret",
+                cf_access_client_secret.as_ref(),
+                runtime_env.cloudflare_cf_access_client_secret.as_ref(),
+                &resolver,
+            )
+            .await?;
             let provider = CloudflareProvider::new(CloudflareProviderConfig {
                 rig_name: rig.name.clone(),
                 url: url.clone(),
@@ -1748,15 +1770,15 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 runtime_env,
             )?;
             let key_source = effective_e2b_api_key_source(api_key.as_ref());
-            let resolved_key = match &runtime_env.e2b_api_key {
-                Some(k) => k.clone(),
-                None => {
-                    let resolver = LocalSecretResolver::new();
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
-                        .await?
-                }
-            };
+            let resolver = LocalSecretResolver::new();
+            let resolved_key = resolve_rig_secret_cached(
+                &rig.name,
+                "api_key",
+                &key_source,
+                runtime_env.e2b_api_key.as_ref(),
+                &resolver,
+            )
+            .await?;
             let provider = E2bProvider::new(E2bProviderConfig {
                 rig_name: rig.name.clone(),
                 domain: eff_domain,
@@ -1774,15 +1796,15 @@ pub async fn build_provider_for_rig_with_test_overrides(
         RigProviderConfig::Sprites { token, api_url } => {
             let eff_url = crate::config::resolve_sprites_endpoint(api_url.as_deref(), runtime_env)?;
             let tok_source = effective_sprites_token_source(token.as_ref());
-            let resolved_tok = match &runtime_env.sprites_token {
-                Some(t) => t.clone(),
-                None => {
-                    let resolver = LocalSecretResolver::new();
-                    resolver
-                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
-                        .await?
-                }
-            };
+            let resolver = LocalSecretResolver::new();
+            let resolved_tok = resolve_rig_secret_cached(
+                &rig.name,
+                "token",
+                &tok_source,
+                runtime_env.sprites_token.as_ref(),
+                &resolver,
+            )
+            .await?;
             let provider = SpritesProvider::new(SpritesProviderConfig {
                 rig_name: rig.name.clone(),
                 api_url: eff_url,
@@ -1806,15 +1828,15 @@ pub async fn build_provider_for_rig_with_test_overrides(
                 runtime_env,
             )?;
             let key_source = effective_instavm_api_key_source(api_key.as_ref());
-            let resolved_key = match &runtime_env.instavm_api_key {
-                Some(k) => k.clone(),
-                None => {
-                    let resolver = LocalSecretResolver::new();
-                    resolver
-                        .resolve(&format!("rigs.{}.api_key", rig.name), &key_source)
-                        .await?
-                }
-            };
+            let resolver = LocalSecretResolver::new();
+            let resolved_key = resolve_rig_secret_cached(
+                &rig.name,
+                "api_key",
+                &key_source,
+                runtime_env.instavm_api_key.as_ref(),
+                &resolver,
+            )
+            .await?;
             let provider = InstaVmProvider::new(InstaVmProviderConfig {
                 rig_name: rig.name.clone(),
                 api_url: eff_url,
@@ -1864,9 +1886,8 @@ pub async fn build_provider_for_rig_with_test_overrides(
                         std::env::var(k).ok()
                     });
                     let resolver = LocalSecretResolver::new();
-                    let resolved = resolver
-                        .resolve(&format!("rigs.{}.token", rig.name), &tok_source)
-                        .await?;
+                    let resolved =
+                        resolve_rig_secret(&rig.name, "token", &tok_source, &resolver).await?;
                     (resolved, tok_source.descriptor())
                 }
             };

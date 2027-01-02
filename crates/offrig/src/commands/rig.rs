@@ -50,11 +50,7 @@ pub struct RigCommandOutcome {
     pub exit_code: u8,
 }
 
-// ---------------------------------------------------------------------------
-// JSON envelopes (`schema_version: 1`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RigListEntry {
     pub name: String,
     pub provider: String,
@@ -301,10 +297,6 @@ impl RigDoctorReport {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Top-level entrypoint (works with or without a Worktree)
-// ---------------------------------------------------------------------------
 
 pub async fn run_rig(cmd: &RigCommand) -> Result<RigCommandOutcome, OffrigError> {
     let config_path = ResolvedConfig::user_config_write_path()?;
@@ -839,37 +831,7 @@ fn rig_list_entry_from_config(rig: RigConfig, implicit: bool, default_rig: &str)
         implicit,
         allow_host_docker: rig.allow_host_docker,
         idle_minutes: rig.idle_minutes,
-        api_key_source: None,
-        api_url: None,
-        target: None,
-        auto_stop_minutes: None,
-        auto_archive_days: None,
-        org: None,
-        machine_type: None,
-        no_env: None,
-        url: None,
-        token_source: None,
-        default_disk_mib: None,
-        app: None,
-        modal_environment: None,
-        profile: None,
-        server_url: None,
-        token_id_source: None,
-        token_secret_source: None,
-        runtime: None,
-        gpu: None,
-        regions: None,
-        arch: None,
-        snapshot_ttl_days: None,
-        domain: None,
-        sandbox_url: None,
-        paused_retention_days: None,
-        ssh_host: None,
-        project: None,
-        team: None,
-        region: None,
-        base_image: None,
-        snapshot_expiration_days: None,
+        ..Default::default()
     };
     match rig.provider {
         RigProviderConfig::Daytona {
@@ -1011,18 +973,14 @@ async fn run_rig_add(
     let mut note: Option<String> = None;
     let rig = match args.provider {
         RigProviderArg::Local => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            reject_hosted_only_flags(args, "local")?;
-            reject_cloudflare_only_flags(args, "local")?;
-            reject_modal_only_flags(args, "local")?;
+            reject_host_flag(args)?;
+            reject_only_flags(args, "local", FlagGroup::HostedOnly)?;
+            reject_only_flags(args, "local", FlagGroup::CloudflareOnly)?;
+            reject_only_flags(args, "local", FlagGroup::ModalOnly)?;
             if let Some(sock) = args.socket.as_deref() {
                 validate_socket_path(sock).map_err(OffrigError::Config)?;
             }
-            let rig = RigConfig {
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Local {
                     socket: args.socket.clone(),
@@ -1030,24 +988,12 @@ async fn run_rig_add(
                 allow_host_docker: args.allow_host_docker,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::Ssh => {
-            reject_hosted_only_flags(args, "ssh")?;
-            reject_cloudflare_only_flags(args, "ssh")?;
-            reject_modal_only_flags(args, "ssh")?;
+            reject_only_flags(args, "ssh", FlagGroup::HostedOnly)?;
+            reject_only_flags(args, "ssh", FlagGroup::CloudflareOnly)?;
+            reject_only_flags(args, "ssh", FlagGroup::ModalOnly)?;
             let host = args.host.as_deref().ok_or_else(|| {
                 OffrigError::Cli("`--host <HOST>` is required with `--provider ssh`".to_string())
             })?;
@@ -1074,12 +1020,7 @@ async fn run_rig_add(
                         build_provider_for_rig_with_ssh_bin(&probe_rig, runtime_env, Some(ssh_bin))
                             .await?;
                     let caps = prov.probe().await?;
-                    note = Some(format!(
-                        "Probed {} {} ({}) via {explicit_sock}",
-                        caps.runtime_kind.as_str(),
-                        caps.runtime_version.as_deref().unwrap_or("unknown"),
-                        caps.arch.as_str()
-                    ));
+                    note = Some(format_probe_note(&caps, Some(explicit_sock)));
                 } else {
                     let discovered =
                         probe_remote_ssh_socket_candidates(ssh_bin, host, probe_timeout).await?;
@@ -1141,12 +1082,7 @@ async fn run_rig_add(
                     if sock != DEFAULT_SSH_DOCKER_SOCKET {
                         final_socket = Some(sock.clone());
                     }
-                    note = Some(format!(
-                        "Probed {} {} ({}) via {sock}",
-                        caps.runtime_kind.as_str(),
-                        caps.runtime_version.as_deref().unwrap_or("unknown"),
-                        caps.arch.as_str()
-                    ));
+                    note = Some(format_probe_note(&caps, Some(&sock)));
                 }
             }
 
@@ -1162,43 +1098,22 @@ async fn run_rig_add(
             }
         }
         RigProviderArg::Daytona => {
-            reject_cloudflare_only_flags(args, "daytona")?;
-            reject_modal_only_flags(args, "daytona")?;
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider daytona`".to_string(),
-                ));
-            }
-            reject_boat_only_flags(args, "daytona")?;
-            reject_e2b_only_flags(args, "daytona")?;
-            reject_instavm_only_flags(args, "daytona")?;
-            reject_vercel_only_flags(args, "daytona")?;
+            reject_only_flags(args, "daytona", FlagGroup::CloudflareOnly)?;
+            reject_only_flags(args, "daytona", FlagGroup::ModalOnly)?;
+            reject_non_ssh_flags(args, "daytona")?;
+            reject_only_flags(args, "daytona", FlagGroup::BoatOnly)?;
+            reject_only_flags(args, "daytona", FlagGroup::E2bOnly)?;
+            reject_only_flags(args, "daytona", FlagGroup::InstaVmOnly)?;
+            reject_only_flags(args, "daytona", FlagGroup::VercelOnly)?;
             let api_key = parse_optional_secret_flag(
                 args.api_key_env.as_deref(),
                 args.api_key_file.as_deref(),
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let api_url = match args.api_url.as_deref() {
-                Some(raw) => Some(normalize_daytona_api_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let target = match args.target.as_deref() {
-                Some(raw) => Some(validate_daytona_target(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let rig = RigConfig {
+            let api_url = parse_optional_arg(args.api_url.as_deref(), normalize_daytona_api_url)?;
+            let target = parse_optional_arg(args.target.as_deref(), validate_daytona_target)?;
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Daytona {
                     api_key,
@@ -1210,43 +1125,16 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::Boat => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider boat`".to_string(),
-                ));
-            }
-            reject_daytona_only_flags(args, "boat")?;
-            reject_cloudflare_only_flags(args, "boat")?;
-            reject_modal_only_flags(args, "boat")?;
-            reject_e2b_only_flags(args, "boat")?;
-            reject_instavm_only_flags(args, "boat")?;
-            reject_vercel_only_flags(args, "boat")?;
+            reject_non_ssh_flags(args, "boat")?;
+            reject_only_flags(args, "boat", FlagGroup::DaytonaOnly)?;
+            reject_only_flags(args, "boat", FlagGroup::CloudflareOnly)?;
+            reject_only_flags(args, "boat", FlagGroup::ModalOnly)?;
+            reject_only_flags(args, "boat", FlagGroup::E2bOnly)?;
+            reject_only_flags(args, "boat", FlagGroup::InstaVmOnly)?;
+            reject_only_flags(args, "boat", FlagGroup::VercelOnly)?;
             if let Some(idle) = args.idle_minutes
                 && idle > MAX_BOAT_IDLE_MINUTES
             {
@@ -1260,21 +1148,13 @@ async fn run_rig_add(
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let api_url = match args.api_url.as_deref() {
-                Some(raw) => Some(normalize_boat_api_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let org = match args.org.as_deref() {
-                Some(raw) => Some(validate_boat_org(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let machine_type = match args.machine_type.as_deref() {
-                Some(raw) => {
-                    Some(BoatMachineType::parse_config_str(raw).map_err(OffrigError::Config)?)
-                }
-                None => None,
-            };
-            let rig = RigConfig {
+            let api_url = parse_optional_arg(args.api_url.as_deref(), normalize_boat_api_url)?;
+            let org = parse_optional_arg(args.org.as_deref(), validate_boat_org)?;
+            let machine_type = parse_optional_arg(
+                args.machine_type.as_deref(),
+                BoatMachineType::parse_config_str,
+            )?;
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Boat {
                     api_key,
@@ -1286,39 +1166,12 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::Cloudflare => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider cloudflare`".to_string(),
-                ));
-            }
-            reject_hosted_only_flags(args, "cloudflare")?;
-            reject_modal_only_flags(args, "cloudflare")?;
+            reject_non_ssh_flags(args, "cloudflare")?;
+            reject_only_flags(args, "cloudflare", FlagGroup::HostedOnly)?;
+            reject_only_flags(args, "cloudflare", FlagGroup::ModalOnly)?;
             let raw_url = args.url.as_deref().ok_or_else(|| {
                 OffrigError::Cli(format!(
                     "`--url <URL>` is required with `offrig rig add --provider cloudflare` \
@@ -1353,7 +1206,7 @@ async fn run_rig_add(
             if let Some(disk) = args.default_disk_mib {
                 validate_cloudflare_default_disk_mib(disk).map_err(OffrigError::Config)?;
             }
-            let rig = RigConfig {
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Cloudflare {
                     url,
@@ -1365,39 +1218,12 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::Modal => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider modal`".to_string(),
-                ));
-            }
-            reject_hosted_only_flags(args, "modal")?;
-            reject_cloudflare_only_flags(args, "modal")?;
+            reject_non_ssh_flags(args, "modal")?;
+            reject_only_flags(args, "modal", FlagGroup::HostedOnly)?;
+            reject_only_flags(args, "modal", FlagGroup::CloudflareOnly)?;
             if let Some(idle) = args.idle_minutes
                 && idle > MAX_MODAL_IDLE_MINUTES
             {
@@ -1405,28 +1231,20 @@ async fn run_rig_add(
                     "`--idle-minutes {idle}` exceeds Modal maximum of {MAX_MODAL_IDLE_MINUTES} minutes (24 hours; pass `0` to disable idle stop)"
                 )));
             }
-            let app = match args.app.as_deref() {
-                Some(raw) => Some(
-                    crate::provider::modal::auth::validate_modal_app_name(raw)
-                        .map_err(OffrigError::Config)?,
-                ),
-                None => None,
-            };
-            let modal_environment = match args.modal_environment.as_deref() {
-                Some(raw) => Some(validate_modal_environment(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let profile = match args.profile.as_deref() {
-                Some(raw) => Some(
-                    crate::provider::modal::auth::validate_modal_profile(raw)
-                        .map_err(OffrigError::Config)?,
-                ),
-                None => None,
-            };
-            let server_url = match args.server_url.as_deref() {
-                Some(raw) => Some(normalize_modal_server_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
+            let app = parse_optional_arg(
+                args.app.as_deref(),
+                crate::provider::modal::auth::validate_modal_app_name,
+            )?;
+            let modal_environment = parse_optional_arg(
+                args.modal_environment.as_deref(),
+                validate_modal_environment,
+            )?;
+            let profile = parse_optional_arg(
+                args.profile.as_deref(),
+                crate::provider::modal::auth::validate_modal_profile,
+            )?;
+            let server_url =
+                parse_optional_arg(args.server_url.as_deref(), normalize_modal_server_url)?;
             let token_id = parse_optional_secret_flag(
                 args.token_id_env.as_deref(),
                 args.token_id_file.as_deref(),
@@ -1473,7 +1291,7 @@ async fn run_rig_add(
                 })?),
                 None => None,
             };
-            let rig = RigConfig {
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Modal {
                     app,
@@ -1491,43 +1309,16 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::E2b => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider e2b`".to_string(),
-                ));
-            }
-            reject_daytona_only_flags(args, "e2b")?;
-            reject_boat_only_flags(args, "e2b")?;
-            reject_cloudflare_only_flags(args, "e2b")?;
-            reject_modal_only_flags(args, "e2b")?;
-            reject_instavm_only_flags(args, "e2b")?;
-            reject_vercel_only_flags(args, "e2b")?;
+            reject_non_ssh_flags(args, "e2b")?;
+            reject_only_flags(args, "e2b", FlagGroup::DaytonaOnly)?;
+            reject_only_flags(args, "e2b", FlagGroup::BoatOnly)?;
+            reject_only_flags(args, "e2b", FlagGroup::CloudflareOnly)?;
+            reject_only_flags(args, "e2b", FlagGroup::ModalOnly)?;
+            reject_only_flags(args, "e2b", FlagGroup::InstaVmOnly)?;
+            reject_only_flags(args, "e2b", FlagGroup::VercelOnly)?;
             if let Some(idle) = args.idle_minutes {
                 validate_e2b_idle_minutes(idle, &args.name).map_err(OffrigError::Config)?;
             }
@@ -1537,22 +1328,14 @@ async fn run_rig_add(
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let domain = match args.domain.as_deref() {
-                Some(raw) => Some(validate_e2b_domain(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let api_url = match args.api_url.as_deref() {
-                Some(raw) => Some(normalize_e2b_api_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let sandbox_url = match args.sandbox_url.as_deref() {
-                Some(raw) => Some(normalize_e2b_sandbox_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
+            let domain = parse_optional_arg(args.domain.as_deref(), validate_e2b_domain)?;
+            let api_url = parse_optional_arg(args.api_url.as_deref(), normalize_e2b_api_url)?;
+            let sandbox_url =
+                parse_optional_arg(args.sandbox_url.as_deref(), normalize_e2b_sandbox_url)?;
             if let Some(days) = args.paused_retention_days {
                 validate_e2b_paused_retention_days(days).map_err(OffrigError::Config)?;
             }
-            let rig = RigConfig {
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::E2b {
                     api_key,
@@ -1564,103 +1347,41 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::Sprites => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider sprites`".to_string(),
-                ));
-            }
-            if args.api_key_env.is_some() || args.api_key_file.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm` (use `--token-env` or `--token-file` for `--provider sprites`)"
-                        .to_string(),
-                ));
-            }
-            reject_daytona_only_flags(args, "sprites")?;
-            reject_boat_only_flags(args, "sprites")?;
-            reject_cloudflare_exclusive_flags(args, "sprites")?;
-            reject_modal_only_flags(args, "sprites")?;
-            reject_e2b_only_flags(args, "sprites")?;
-            reject_instavm_only_flags(args, "sprites")?;
-            reject_vercel_only_flags(args, "sprites")?;
-            let api_url = match args.api_url.as_deref() {
-                Some(raw) => Some(normalize_sprites_api_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
+            reject_non_ssh_flags(args, "sprites")?;
+            reject_api_key_flags_for_token_provider(args, "sprites")?;
+            reject_only_flags(args, "sprites", FlagGroup::DaytonaOnly)?;
+            reject_only_flags(args, "sprites", FlagGroup::BoatOnly)?;
+            reject_only_flags(args, "sprites", FlagGroup::CloudflareExclusive)?;
+            reject_only_flags(args, "sprites", FlagGroup::ModalOnly)?;
+            reject_only_flags(args, "sprites", FlagGroup::E2bOnly)?;
+            reject_only_flags(args, "sprites", FlagGroup::InstaVmOnly)?;
+            reject_only_flags(args, "sprites", FlagGroup::VercelOnly)?;
+            let api_url = parse_optional_arg(args.api_url.as_deref(), normalize_sprites_api_url)?;
             let token = parse_optional_secret_flag(
                 args.token_env.as_deref(),
                 args.token_file.as_deref(),
                 "--token-env",
                 "--token-file",
             )?;
-            let rig = RigConfig {
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Sprites { token, api_url },
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::InstaVm => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider instavm`".to_string(),
-                ));
-            }
-            reject_daytona_only_flags(args, "instavm")?;
-            reject_boat_only_flags(args, "instavm")?;
-            reject_cloudflare_only_flags(args, "instavm")?;
-            reject_modal_only_flags(args, "instavm")?;
-            reject_e2b_only_flags(args, "instavm")?;
-            reject_vercel_only_flags(args, "instavm")?;
+            reject_non_ssh_flags(args, "instavm")?;
+            reject_only_flags(args, "instavm", FlagGroup::DaytonaOnly)?;
+            reject_only_flags(args, "instavm", FlagGroup::BoatOnly)?;
+            reject_only_flags(args, "instavm", FlagGroup::CloudflareOnly)?;
+            reject_only_flags(args, "instavm", FlagGroup::ModalOnly)?;
+            reject_only_flags(args, "instavm", FlagGroup::E2bOnly)?;
+            reject_only_flags(args, "instavm", FlagGroup::VercelOnly)?;
             if let Some(idle) = args.idle_minutes {
                 validate_instavm_idle_minutes(idle, &args.name).map_err(OffrigError::Config)?;
             }
@@ -1670,15 +1391,9 @@ async fn run_rig_add(
                 "--api-key-env",
                 "--api-key-file",
             )?;
-            let api_url = match args.api_url.as_deref() {
-                Some(raw) => Some(normalize_instavm_api_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let ssh_host = match args.ssh_host.as_deref() {
-                Some(raw) => Some(validate_instavm_ssh_host(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
-            let rig = RigConfig {
+            let api_url = parse_optional_arg(args.api_url.as_deref(), normalize_instavm_api_url)?;
+            let ssh_host = parse_optional_arg(args.ssh_host.as_deref(), validate_instavm_ssh_host)?;
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::InstaVm {
                     api_key,
@@ -1688,49 +1403,17 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
         RigProviderArg::Vercel => {
-            if args.host.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--host` is only valid with `--provider ssh`".to_string(),
-                ));
-            }
-            if args.socket.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--socket` is only valid with `--provider local` or `--provider ssh`"
-                        .to_string(),
-                ));
-            }
-            if args.allow_host_docker {
-                return Err(OffrigError::Cli(
-                    "`--allow-host-docker` is not valid with `--provider vercel`".to_string(),
-                ));
-            }
-            if args.api_key_env.is_some() || args.api_key_file.is_some() {
-                return Err(OffrigError::Cli(
-                    "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm` (use `--token-env` or `--token-file` for `--provider vercel`)"
-                        .to_string(),
-                ));
-            }
-            reject_daytona_only_flags(args, "vercel")?;
-            reject_boat_only_flags(args, "vercel")?;
-            reject_cloudflare_exclusive_flags(args, "vercel")?;
-            reject_modal_only_flags(args, "vercel")?;
-            reject_e2b_only_flags(args, "vercel")?;
-            reject_instavm_only_flags(args, "vercel")?;
+            reject_non_ssh_flags(args, "vercel")?;
+            reject_api_key_flags_for_token_provider(args, "vercel")?;
+            reject_only_flags(args, "vercel", FlagGroup::DaytonaOnly)?;
+            reject_only_flags(args, "vercel", FlagGroup::BoatOnly)?;
+            reject_only_flags(args, "vercel", FlagGroup::CloudflareExclusive)?;
+            reject_only_flags(args, "vercel", FlagGroup::ModalOnly)?;
+            reject_only_flags(args, "vercel", FlagGroup::E2bOnly)?;
+            reject_only_flags(args, "vercel", FlagGroup::InstaVmOnly)?;
             if let Some(idle) = args.idle_minutes {
                 validate_vercel_idle_minutes(idle, &args.name).map_err(OffrigError::Config)?;
             }
@@ -1748,10 +1431,7 @@ async fn run_rig_add(
                     )
                 })?;
             let project = validate_vercel_project(raw_project).map_err(OffrigError::Config)?;
-            let team = match args.team.as_deref() {
-                Some(raw) => Some(validate_vercel_team(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
+            let team = parse_optional_arg(args.team.as_deref(), validate_vercel_team)?;
             let region = match args.region.as_slice() {
                 [] => None,
                 [single] => Some(validate_vercel_region(single).map_err(OffrigError::Config)?),
@@ -1770,24 +1450,19 @@ async fn run_rig_add(
                 })?),
                 None => None,
             };
-            let base_image = match args.base_image.as_deref() {
-                Some(raw) => Some(validate_vercel_base_image(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
+            let base_image =
+                parse_optional_arg(args.base_image.as_deref(), validate_vercel_base_image)?;
             if let Some(days) = args.snapshot_expiration_days {
                 validate_vercel_snapshot_expiration_days(days).map_err(OffrigError::Config)?;
             }
-            let api_url = match args.api_url.as_deref() {
-                Some(raw) => Some(normalize_vercel_api_url(raw).map_err(OffrigError::Config)?),
-                None => None,
-            };
+            let api_url = parse_optional_arg(args.api_url.as_deref(), normalize_vercel_api_url)?;
             let token = parse_optional_secret_flag(
                 args.token_env.as_deref(),
                 args.token_file.as_deref(),
                 "--token-env",
                 "--token-file",
             )?;
-            let rig = RigConfig {
+            RigConfig {
                 name: args.name.clone(),
                 provider: RigProviderConfig::Vercel {
                     project,
@@ -1802,21 +1477,14 @@ async fn run_rig_add(
                 allow_host_docker: false,
                 idle_minutes: args.idle_minutes,
                 hold_cap_minutes: None,
-            };
-            if !args.no_probe {
-                let prov =
-                    build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
-                let caps = prov.probe().await?;
-                note = Some(format!(
-                    "Probed {} {} ({})",
-                    caps.runtime_kind.as_str(),
-                    caps.runtime_version.as_deref().unwrap_or("unknown"),
-                    caps.arch.as_str()
-                ));
             }
-            rig
         }
     };
+    if !args.no_probe && note.is_none() {
+        let prov = build_provider_for_rig_with_ssh_bin(&rig, runtime_env, Some(ssh_bin)).await?;
+        let caps = prov.probe().await?;
+        note = Some(format_probe_note(&caps, None));
+    }
 
     let outcome = upsert_rig(config_path, &rig, args.default, args.force)?;
     if outcome.replaced_existing && notify_daemon {
@@ -1872,204 +1540,235 @@ fn parse_optional_secret_flag(
     }
 }
 
-fn reject_cloudflare_exclusive_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.url.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--url` is only valid with `--provider cloudflare`, not `{provider}`"
-        )));
+#[derive(Clone, Copy)]
+enum FlagGroup {
+    CloudflareExclusive,
+    CloudflareOnly,
+    ModalOnly,
+    HostedOnly,
+    VercelOnly,
+    InstaVmOnly,
+    E2bOnly,
+    DaytonaOnly,
+    BoatOnly,
+}
+
+fn reject_single_provider_flags(
+    provider: &str,
+    owner: &str,
+    flags: &[(&str, bool)],
+) -> Result<(), OffrigError> {
+    for &(flag, present) in flags {
+        if present {
+            return Err(OffrigError::Cli(format!(
+                "`--{flag}` is only valid with `--provider {owner}`, not `{provider}`"
+            )));
+        }
     }
-    if args.cf_access_client_id_env.is_some()
-        || args.cf_access_client_id_file.is_some()
-        || args.cf_access_client_secret_env.is_some()
-        || args.cf_access_client_secret_file.is_some()
-    {
-        return Err(OffrigError::Cli(format!(
-            "`--cf-access-client-*` flags are only valid with `--provider cloudflare`, not `{provider}`"
-        )));
+    Ok(())
+}
+
+fn reject_only_flags(
+    args: &RigAddArgs,
+    provider: &str,
+    group: FlagGroup,
+) -> Result<(), OffrigError> {
+    match group {
+        FlagGroup::CloudflareExclusive => {
+            reject_single_provider_flags(provider, "cloudflare", &[("url", args.url.is_some())])?;
+            if args.cf_access_client_id_env.is_some()
+                || args.cf_access_client_id_file.is_some()
+                || args.cf_access_client_secret_env.is_some()
+                || args.cf_access_client_secret_file.is_some()
+            {
+                return Err(OffrigError::Cli(format!(
+                    "`--cf-access-client-*` flags are only valid with `--provider cloudflare`, not `{provider}`"
+                )));
+            }
+            reject_single_provider_flags(
+                provider,
+                "cloudflare",
+                &[("default-disk-mib", args.default_disk_mib.is_some())],
+            )
+        }
+        FlagGroup::CloudflareOnly => {
+            reject_only_flags(args, provider, FlagGroup::CloudflareExclusive)?;
+            if args.token_env.is_some() || args.token_file.is_some() {
+                return Err(OffrigError::Cli(format!(
+                    "`--token-env` / `--token-file` are only valid with `--provider cloudflare`, `--provider sprites`, or `--provider vercel`, not `{provider}`"
+                )));
+            }
+            Ok(())
+        }
+        FlagGroup::ModalOnly => {
+            reject_single_provider_flags(
+                provider,
+                "modal",
+                &[
+                    ("app", args.app.is_some()),
+                    ("modal-environment", args.modal_environment.is_some()),
+                    ("profile", args.profile.is_some()),
+                    ("server-url", args.server_url.is_some()),
+                ],
+            )?;
+            if args.token_id_env.is_some()
+                || args.token_id_file.is_some()
+                || args.token_secret_env.is_some()
+                || args.token_secret_file.is_some()
+            {
+                return Err(OffrigError::Cli(format!(
+                    "`--token-id-*` / `--token-secret-*` flags are only valid with `--provider modal`, not `{provider}`"
+                )));
+            }
+            reject_single_provider_flags(
+                provider,
+                "modal",
+                &[
+                    ("runtime", args.runtime.is_some()),
+                    ("gpu", !args.gpu.is_empty()),
+                ],
+            )?;
+            if !args.region.is_empty() && provider != "vercel" {
+                return Err(OffrigError::Cli(format!(
+                    "`--region` is only valid with `--provider modal` or `--provider vercel`, not `{provider}`"
+                )));
+            }
+            if args.arch.is_some() && provider != "vercel" {
+                return Err(OffrigError::Cli(format!(
+                    "`--arch` is only valid with `--provider modal` or `--provider vercel`, not `{provider}`"
+                )));
+            }
+            reject_single_provider_flags(
+                provider,
+                "modal",
+                &[("snapshot-ttl-days", args.snapshot_ttl_days.is_some())],
+            )
+        }
+        FlagGroup::HostedOnly => {
+            if args.api_key_env.is_some() || args.api_key_file.is_some() {
+                return Err(OffrigError::Cli(format!(
+                    "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm`, not `{provider}`"
+                )));
+            }
+            if args.api_url.is_some() {
+                return Err(OffrigError::Cli(format!(
+                    "`--api-url` is only valid with `--provider daytona`, `boat`, `e2b`, `sprites`, `instavm`, or `vercel`, not `{provider}`"
+                )));
+            }
+            reject_only_flags(args, provider, FlagGroup::DaytonaOnly)?;
+            reject_only_flags(args, provider, FlagGroup::BoatOnly)?;
+            reject_only_flags(args, provider, FlagGroup::E2bOnly)?;
+            reject_only_flags(args, provider, FlagGroup::InstaVmOnly)?;
+            reject_only_flags(args, provider, FlagGroup::VercelOnly)
+        }
+        FlagGroup::VercelOnly => reject_single_provider_flags(
+            provider,
+            "vercel",
+            &[
+                ("project", args.project.is_some()),
+                ("team", args.team.is_some()),
+                ("base-image", args.base_image.is_some()),
+                (
+                    "snapshot-expiration-days",
+                    args.snapshot_expiration_days.is_some(),
+                ),
+            ],
+        ),
+        FlagGroup::InstaVmOnly => reject_single_provider_flags(
+            provider,
+            "instavm",
+            &[("ssh-host", args.ssh_host.is_some())],
+        ),
+        FlagGroup::E2bOnly => reject_single_provider_flags(
+            provider,
+            "e2b",
+            &[
+                ("domain", args.domain.is_some()),
+                ("sandbox-url", args.sandbox_url.is_some()),
+                (
+                    "paused-retention-days",
+                    args.paused_retention_days.is_some(),
+                ),
+            ],
+        ),
+        FlagGroup::DaytonaOnly => reject_single_provider_flags(
+            provider,
+            "daytona",
+            &[
+                ("target", args.target.is_some()),
+                ("auto-stop-minutes", args.auto_stop_minutes.is_some()),
+                ("auto-archive-days", args.auto_archive_days.is_some()),
+            ],
+        ),
+        FlagGroup::BoatOnly => reject_single_provider_flags(
+            provider,
+            "boat",
+            &[
+                ("org", args.org.is_some()),
+                ("machine-type", args.machine_type.is_some()),
+                ("no-env", args.no_env.is_some()),
+            ],
+        ),
     }
-    if args.default_disk_mib.is_some() {
+}
+
+fn reject_host_flag(args: &RigAddArgs) -> Result<(), OffrigError> {
+    if args.host.is_some() {
+        return Err(OffrigError::Cli(
+            "`--host` is only valid with `--provider ssh`".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_non_ssh_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+    reject_host_flag(args)?;
+    if args.socket.is_some() {
+        return Err(OffrigError::Cli(
+            "`--socket` is only valid with `--provider local` or `--provider ssh`".to_string(),
+        ));
+    }
+    if args.allow_host_docker {
         return Err(OffrigError::Cli(format!(
-            "`--default-disk-mib` is only valid with `--provider cloudflare`, not `{provider}`"
+            "`--allow-host-docker` is not valid with `--provider {provider}`"
         )));
     }
     Ok(())
 }
 
-fn reject_cloudflare_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    reject_cloudflare_exclusive_flags(args, provider)?;
-    if args.token_env.is_some() || args.token_file.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--token-env` / `--token-file` are only valid with `--provider cloudflare`, `--provider sprites`, or `--provider vercel`, not `{provider}`"
-        )));
-    }
-    Ok(())
-}
-
-fn reject_modal_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.app.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--app` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if args.modal_environment.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--modal-environment` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if args.profile.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--profile` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if args.server_url.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--server-url` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if args.token_id_env.is_some()
-        || args.token_id_file.is_some()
-        || args.token_secret_env.is_some()
-        || args.token_secret_file.is_some()
-    {
-        return Err(OffrigError::Cli(format!(
-            "`--token-id-*` / `--token-secret-*` flags are only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if args.runtime.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--runtime` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if !args.gpu.is_empty() {
-        return Err(OffrigError::Cli(format!(
-            "`--gpu` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    if !args.region.is_empty() && provider != "vercel" {
-        return Err(OffrigError::Cli(format!(
-            "`--region` is only valid with `--provider modal` or `--provider vercel`, not `{provider}`"
-        )));
-    }
-    if args.arch.is_some() && provider != "vercel" {
-        return Err(OffrigError::Cli(format!(
-            "`--arch` is only valid with `--provider modal` or `--provider vercel`, not `{provider}`"
-        )));
-    }
-    if args.snapshot_ttl_days.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--snapshot-ttl-days` is only valid with `--provider modal`, not `{provider}`"
-        )));
-    }
-    Ok(())
-}
-
-fn reject_hosted_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
+fn reject_api_key_flags_for_token_provider(
+    args: &RigAddArgs,
+    provider: &str,
+) -> Result<(), OffrigError> {
     if args.api_key_env.is_some() || args.api_key_file.is_some() {
         return Err(OffrigError::Cli(format!(
-            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm`, not `{provider}`"
-        )));
-    }
-    if args.api_url.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--api-url` is only valid with `--provider daytona`, `boat`, `e2b`, `sprites`, `instavm`, or `vercel`, not `{provider}`"
-        )));
-    }
-    reject_daytona_only_flags(args, provider)?;
-    reject_boat_only_flags(args, provider)?;
-    reject_e2b_only_flags(args, provider)?;
-    reject_instavm_only_flags(args, provider)?;
-    reject_vercel_only_flags(args, provider)?;
-    Ok(())
-}
-
-fn reject_vercel_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.project.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--project` is only valid with `--provider vercel`, not `{provider}`"
-        )));
-    }
-    if args.team.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--team` is only valid with `--provider vercel`, not `{provider}`"
-        )));
-    }
-    if args.base_image.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--base-image` is only valid with `--provider vercel`, not `{provider}`"
-        )));
-    }
-    if args.snapshot_expiration_days.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--snapshot-expiration-days` is only valid with `--provider vercel`, not `{provider}`"
+            "`--api-key-env` / `--api-key-file` are only valid with `--provider daytona`, `boat`, `e2b`, or `instavm` (use `--token-env` or `--token-file` for `--provider {provider}`)"
         )));
     }
     Ok(())
 }
 
-fn reject_instavm_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.ssh_host.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--ssh-host` is only valid with `--provider instavm`, not `{provider}`"
-        )));
+fn parse_optional_arg<T>(
+    raw: Option<&str>,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<Option<T>, OffrigError> {
+    match raw {
+        Some(value) => parse(value).map(Some).map_err(OffrigError::Config),
+        None => Ok(None),
     }
-    Ok(())
 }
 
-fn reject_e2b_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.domain.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--domain` is only valid with `--provider e2b`, not `{provider}`"
-        )));
+fn format_probe_note(caps: &crate::provider::RigCapabilities, via: Option<&str>) -> String {
+    let base = format!(
+        "Probed {} {} ({})",
+        caps.runtime_kind.as_str(),
+        caps.runtime_version.as_deref().unwrap_or("unknown"),
+        caps.arch.as_str()
+    );
+    match via {
+        Some(sock) => format!("{base} via {sock}"),
+        None => base,
     }
-    if args.sandbox_url.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--sandbox-url` is only valid with `--provider e2b`, not `{provider}`"
-        )));
-    }
-    if args.paused_retention_days.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--paused-retention-days` is only valid with `--provider e2b`, not `{provider}`"
-        )));
-    }
-    Ok(())
-}
-
-fn reject_daytona_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.target.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--target` is only valid with `--provider daytona`, not `{provider}`"
-        )));
-    }
-    if args.auto_stop_minutes.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--auto-stop-minutes` is only valid with `--provider daytona`, not `{provider}`"
-        )));
-    }
-    if args.auto_archive_days.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--auto-archive-days` is only valid with `--provider daytona`, not `{provider}`"
-        )));
-    }
-    Ok(())
-}
-
-fn reject_boat_only_flags(args: &RigAddArgs, provider: &str) -> Result<(), OffrigError> {
-    if args.org.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--org` is only valid with `--provider boat`, not `{provider}`"
-        )));
-    }
-    if args.machine_type.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--machine-type` is only valid with `--provider boat`, not `{provider}`"
-        )));
-    }
-    if args.no_env.is_some() {
-        return Err(OffrigError::Cli(format!(
-            "`--no-env` is only valid with `--provider boat`, not `{provider}`"
-        )));
-    }
-    Ok(())
 }
 
 /// Execute `offrig rig status` and return its structured `schema_version: 1` envelope
@@ -2478,6 +2177,65 @@ async fn run_rig_doctor(
     finish_doctor_report(report, json)
 }
 
+async fn push_keygen_ssh_binary_check(
+    checks: &mut Vec<DoctorCheck>,
+    ssh_bin: &str,
+    provider: &str,
+) {
+    let keygen_bin = resolve_ssh_keygen_bin();
+    match (
+        check_ssh_binary(ssh_bin).await,
+        check_ssh_keygen_binary(&keygen_bin).await,
+    ) {
+        (Ok(ver), Ok(kg)) => checks.push(DoctorCheck {
+            id: "ssh_binary".to_string(),
+            status: DoctorCheckStatus::Pass,
+            detail: format!("{ver} (ssh-keygen: {kg})"),
+            hint: None,
+        }),
+        (Err(err), _) => {
+            checks.push(DoctorCheck {
+                id: "ssh_binary".to_string(),
+                status: DoctorCheckStatus::Fail,
+                detail: err,
+                hint: Some(format!(
+                    "Install OpenSSH client (`ssh`) or set `OFFRIG_SSH_BIN` (required for {provider} Worker streams)."
+                )),
+            });
+        }
+        (Ok(_), Err(err)) => {
+            checks.push(DoctorCheck {
+                id: "ssh_binary".to_string(),
+                status: DoctorCheckStatus::Fail,
+                detail: err,
+                hint: Some(format!(
+                    "Install `ssh-keygen` or set `OFFRIG_SSH_KEYGEN_BIN` (required to generate {provider}'s isolated ed25519 keypair)."
+                )),
+            });
+        }
+    }
+}
+
+fn push_not_required_ssh_checks(
+    checks: &mut Vec<DoctorCheck>,
+    detail: &str,
+    ssh_binary_detail: Option<&str>,
+) {
+    let binary_detail = ssh_binary_detail.unwrap_or(detail);
+    for (id, detail) in [
+        ("ssh_binary", binary_detail),
+        ("ssh_connectivity", detail),
+        ("ssh_socket_tunnel", detail),
+    ] {
+        checks.push(DoctorCheck {
+            id: id.to_string(),
+            status: DoctorCheckStatus::Pass,
+            detail: detail.to_string(),
+            hint: None,
+        });
+    }
+}
+
 /// Run the canonical 10-check diagnostic suite for a single **Rig** (shared between
 /// `offrig rig doctor` and top-level `offrig doctor`).
 pub async fn diagnose_rig(
@@ -2646,40 +2404,7 @@ pub async fn diagnose_rig_with_state_dir(
             });
         }
         RigProviderConfig::Boat { .. } => {
-            let keygen_bin = resolve_ssh_keygen_bin();
-            match (
-                check_ssh_binary(ssh_bin).await,
-                check_ssh_keygen_binary(&keygen_bin).await,
-            ) {
-                (Ok(ver), Ok(kg)) => checks.push(DoctorCheck {
-                    id: "ssh_binary".to_string(),
-                    status: DoctorCheckStatus::Pass,
-                    detail: format!("{ver} (ssh-keygen: {kg})"),
-                    hint: None,
-                }),
-                (Err(err), _) => {
-                    checks.push(DoctorCheck {
-                        id: "ssh_binary".to_string(),
-                        status: DoctorCheckStatus::Fail,
-                        detail: err,
-                        hint: Some(
-                            "Install OpenSSH client (`ssh`) or set `OFFRIG_SSH_BIN` (required for Boat Worker streams)."
-                                .to_string(),
-                        ),
-                    });
-                }
-                (Ok(_), Err(err)) => {
-                    checks.push(DoctorCheck {
-                        id: "ssh_binary".to_string(),
-                        status: DoctorCheckStatus::Fail,
-                        detail: err,
-                        hint: Some(
-                            "Install `ssh-keygen` or set `OFFRIG_SSH_KEYGEN_BIN` (required to generate Boat's isolated ed25519 keypair)."
-                                .to_string(),
-                        ),
-                    });
-                }
-            }
+            push_keygen_ssh_binary_check(&mut checks, ssh_bin, "Boat").await;
             checks.push(DoctorCheck {
                 id: "ssh_connectivity".to_string(),
                 status: DoctorCheckStatus::Pass,
@@ -2696,120 +2421,35 @@ pub async fn diagnose_rig_with_state_dir(
             });
         }
         RigProviderConfig::Cloudflare { .. } => {
-            checks.push(DoctorCheck {
-                id: "ssh_binary".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for cloudflare Rig (uses HTTPS REST + WebSocket)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_connectivity".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for cloudflare Rig (uses HTTPS REST + WebSocket)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_socket_tunnel".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for cloudflare Rig (uses HTTPS REST + WebSocket)".to_string(),
-                hint: None,
-            });
+            push_not_required_ssh_checks(
+                &mut checks,
+                "not required for cloudflare Rig (uses HTTPS REST + WebSocket)",
+                None,
+            );
         }
         RigProviderConfig::Modal { .. } => {
-            checks.push(DoctorCheck {
-                id: "ssh_binary".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for modal Rig (uses gRPC + Task Command Router)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_connectivity".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for modal Rig (uses gRPC + Task Command Router)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_socket_tunnel".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for modal Rig (uses gRPC + Task Command Router)".to_string(),
-                hint: None,
-            });
+            push_not_required_ssh_checks(
+                &mut checks,
+                "not required for modal Rig (uses gRPC + Task Command Router)",
+                None,
+            );
         }
         RigProviderConfig::E2b { .. } => {
-            checks.push(DoctorCheck {
-                id: "ssh_binary".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_connectivity".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_socket_tunnel".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)".to_string(),
-                hint: None,
-            });
+            push_not_required_ssh_checks(
+                &mut checks,
+                "not required for e2b Rig (uses HTTPS REST + envd Connect-RPC)",
+                None,
+            );
         }
         RigProviderConfig::Sprites { .. } => {
-            checks.push(DoctorCheck {
-                id: "ssh_binary".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for sprites Rig (uses HTTPS REST + WebSocket)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_connectivity".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for sprites Rig (uses HTTPS REST + WebSocket)".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_socket_tunnel".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for sprites Rig (uses HTTPS REST + WebSocket)".to_string(),
-                hint: None,
-            });
+            push_not_required_ssh_checks(
+                &mut checks,
+                "not required for sprites Rig (uses HTTPS REST + WebSocket)",
+                None,
+            );
         }
         RigProviderConfig::InstaVm { .. } => {
-            let keygen_bin = resolve_ssh_keygen_bin();
-            match (
-                check_ssh_binary(ssh_bin).await,
-                check_ssh_keygen_binary(&keygen_bin).await,
-            ) {
-                (Ok(ver), Ok(kg)) => checks.push(DoctorCheck {
-                    id: "ssh_binary".to_string(),
-                    status: DoctorCheckStatus::Pass,
-                    detail: format!("{ver} (ssh-keygen: {kg})"),
-                    hint: None,
-                }),
-                (Err(err), _) => {
-                    checks.push(DoctorCheck {
-                        id: "ssh_binary".to_string(),
-                        status: DoctorCheckStatus::Fail,
-                        detail: err,
-                        hint: Some(
-                            "Install OpenSSH client (`ssh`) or set `OFFRIG_SSH_BIN` (required for InstaVM Worker streams)."
-                                .to_string(),
-                        ),
-                    });
-                }
-                (Ok(_), Err(err)) => {
-                    checks.push(DoctorCheck {
-                        id: "ssh_binary".to_string(),
-                        status: DoctorCheckStatus::Fail,
-                        detail: err,
-                        hint: Some(
-                            "Install `ssh-keygen` or set `OFFRIG_SSH_KEYGEN_BIN` (required to generate InstaVM's isolated ed25519 keypair)."
-                                .to_string(),
-                        ),
-                    });
-                }
-            }
+            push_keygen_ssh_binary_check(&mut checks, ssh_bin, "InstaVM").await;
             checks.push(DoctorCheck {
                 id: "ssh_connectivity".to_string(),
                 status: DoctorCheckStatus::Pass,
@@ -2826,57 +2466,20 @@ pub async fn diagnose_rig_with_state_dir(
             });
         }
         RigProviderConfig::Vercel { .. } => {
-            checks.push(DoctorCheck {
-                id: "ssh_binary".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for vercel Rig (uses HTTPS REST + interactive WebSocket Worker stream)"
-                    .to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_connectivity".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for vercel Rig".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_socket_tunnel".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for vercel Rig".to_string(),
-                hint: None,
-            });
+            push_not_required_ssh_checks(
+                &mut checks,
+                "not required for vercel Rig",
+                Some(
+                    "not required for vercel Rig (uses HTTPS REST + interactive WebSocket Worker stream)",
+                ),
+            );
         }
         RigProviderConfig::Local { .. } => {
-            checks.push(DoctorCheck {
-                id: "ssh_binary".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for local Rig".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_connectivity".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for local Rig".to_string(),
-                hint: None,
-            });
-            checks.push(DoctorCheck {
-                id: "ssh_socket_tunnel".to_string(),
-                status: DoctorCheckStatus::Pass,
-                detail: "not required for local Rig".to_string(),
-                hint: None,
-            });
+            push_not_required_ssh_checks(&mut checks, "not required for local Rig", None);
         }
     }
 
     // 6. daemon_reachable
-    let is_daytona = matches!(rig.provider, RigProviderConfig::Daytona { .. });
-    let is_boat = matches!(rig.provider, RigProviderConfig::Boat { .. });
-    let is_cloudflare = matches!(rig.provider, RigProviderConfig::Cloudflare { .. });
-    let is_modal = matches!(rig.provider, RigProviderConfig::Modal { .. });
-    let is_e2b = matches!(rig.provider, RigProviderConfig::E2b { .. });
-    let is_sprites = matches!(rig.provider, RigProviderConfig::Sprites { .. });
-    let is_instavm = matches!(rig.provider, RigProviderConfig::InstaVm { .. });
-    let is_vercel = matches!(rig.provider, RigProviderConfig::Vercel { .. });
     let mut provider_diag = ProviderDiagnostics::default();
     let caps_res = if ssh_ready {
         match build_provider_for_rig_with_ssh_bin(rig, runtime_env, Some(ssh_bin)).await {
@@ -2926,24 +2529,34 @@ pub async fn diagnose_rig_with_state_dir(
             Some(c)
         }
         Err(err) => {
-            let hint = if is_daytona {
-                "Verify your Daytona API key (`DAYTONA_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `target`."
-            } else if is_boat {
-                "Verify your Boat API key (`BOAT_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `org`."
-            } else if is_cloudflare {
-                "Verify your Cloudflare Gateway `url`, bearer token (`OFFRIG_CLOUDFLARE_TOKEN` or `[rigs.<name>].token`), and optional Cloudflare Access credentials."
-            } else if is_modal {
-                "Verify your Modal credentials (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `[rigs.<name>].token_id`/`token_secret`, or `~/.modal.toml`), `modal_environment`, and `server_url`."
-            } else if is_e2b {
-                "Verify your E2B API key (`E2B_API_KEY` or `[rigs.<name>].api_key`), `domain`, `api_url`, and `sandbox_url`."
-            } else if is_sprites {
-                "Verify your Fly Sprites API token (`SPRITES_TOKEN` or `[rigs.<name>].token`; create one at https://sprites.dev/account) and optional `api_url`."
-            } else if is_instavm {
-                "Verify your InstaVM API key (`INSTAVM_API_KEY` or `[rigs.<name>].api_key`), optional `api_url`, and `ssh_host`."
-            } else if is_vercel {
-                "Verify your Vercel bearer token (`OFFRIG_VERCEL_TOKEN`, `VERCEL_TOKEN`, `VERCEL_OIDC_TOKEN`, or `[rigs.<name>].token`), `project`, `team`, `region`, and optional `api_url`."
-            } else {
-                "Ensure Docker/Podman is running and accessible at the configured endpoint."
+            let hint = match &rig.provider {
+                RigProviderConfig::Daytona { .. } => {
+                    "Verify your Daytona API key (`DAYTONA_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `target`."
+                }
+                RigProviderConfig::Boat { .. } => {
+                    "Verify your Boat API key (`BOAT_API_KEY` or `[rigs.<name>].api_key`), `api_url`, and `org`."
+                }
+                RigProviderConfig::Cloudflare { .. } => {
+                    "Verify your Cloudflare Gateway `url`, bearer token (`OFFRIG_CLOUDFLARE_TOKEN` or `[rigs.<name>].token`), and optional Cloudflare Access credentials."
+                }
+                RigProviderConfig::Modal { .. } => {
+                    "Verify your Modal credentials (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `[rigs.<name>].token_id`/`token_secret`, or `~/.modal.toml`), `modal_environment`, and `server_url`."
+                }
+                RigProviderConfig::E2b { .. } => {
+                    "Verify your E2B API key (`E2B_API_KEY` or `[rigs.<name>].api_key`), `domain`, `api_url`, and `sandbox_url`."
+                }
+                RigProviderConfig::Sprites { .. } => {
+                    "Verify your Fly Sprites API token (`SPRITES_TOKEN` or `[rigs.<name>].token`; create one at https://sprites.dev/account) and optional `api_url`."
+                }
+                RigProviderConfig::InstaVm { .. } => {
+                    "Verify your InstaVM API key (`INSTAVM_API_KEY` or `[rigs.<name>].api_key`), optional `api_url`, and `ssh_host`."
+                }
+                RigProviderConfig::Vercel { .. } => {
+                    "Verify your Vercel bearer token (`OFFRIG_VERCEL_TOKEN`, `VERCEL_TOKEN`, `VERCEL_OIDC_TOKEN`, or `[rigs.<name>].token`), `project`, `team`, `region`, and optional `api_url`."
+                }
+                RigProviderConfig::Local { .. } | RigProviderConfig::Ssh { .. } => {
+                    "Ensure Docker/Podman is running and accessible at the configured endpoint."
+                }
             };
             checks.push(DoctorCheck {
                 id: "daemon_reachable".to_string(),
