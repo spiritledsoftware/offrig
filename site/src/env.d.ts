@@ -1,5 +1,5 @@
 /// <reference path="../.astro/types.d.ts" />
-/// <reference types="@astrojs/starlight/locals" />
+/// <reference types="@astrojs/starlight" />
 
 interface ImportMetaEnv {
   readonly PUBLIC_POSTHOG_KEY?: string;

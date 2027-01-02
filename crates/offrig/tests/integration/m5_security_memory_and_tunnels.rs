@@ -1300,8 +1300,7 @@ async fn m5_sandbox_reset_forwards_deps_secrets_for_build_and_incremental_update
 
 #[tokio::test]
 async fn m5_http_client_builder_refuses_redirects_without_forwarding_auth_headers() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::atomic::AtomicBool;
 
     let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_addr = target_listener.local_addr().unwrap();

@@ -298,7 +298,6 @@ fn synthesize_git_view_handles_linked_worktrees_credentials_and_git_max_bytes() 
 #[test]
 fn writeback_temp_artifacts_and_watched_symlink_escapes_are_excluded() {
     use offrig::sync::index::WatchedWorktreeIndex;
-    use std::os::unix::fs::symlink;
 
     let tmp = TempDir::new("wb-temp-and-jail");
     let wt = tmp.path().join("wt");

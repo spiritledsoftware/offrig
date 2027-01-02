@@ -42,9 +42,7 @@ pub const BUNDLED_SKILL_FILES: &[BundledSkillFile] = &[
     },
 ];
 
-// ---------------------------------------------------------------------------
 // JSON envelopes (`schema_version: 1`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillFileDigestEntry {
@@ -132,9 +130,7 @@ impl SkillRemoveState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Entrypoints
-// ---------------------------------------------------------------------------
 
 /// Execute `offrig skill <install|remove|show|status>` using process `cwd` and `$HOME`.
 pub fn run_skill(cmd: &SkillCommand) -> Result<String, OffrigError> {
@@ -354,9 +350,7 @@ pub fn run_skill_with_paths(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Target resolution & atomic 0644 filesystem operations
-// ---------------------------------------------------------------------------
 
 struct ResolvedSkillTarget {
     agent: Option<SkillAgentArg>,

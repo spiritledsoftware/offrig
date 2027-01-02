@@ -86,9 +86,7 @@ const MODAL_SANDBOX_ENTRYPOINT: &str = "mkdir -p /run/offrig && chmod 0755 /run/
     while [ ! -x /run/offrig/exec-supervisor.sh ]; do sleep 0.1 2>/dev/null || sleep 1; done; \
     exec /run/offrig/exec-supervisor.sh";
 
-// ---------------------------------------------------------------------------
 // Config, runtime limits, and resource validation
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct ModalProviderConfig {
@@ -211,9 +209,7 @@ fn build_modal_proto_resources(
     })
 }
 
-// ---------------------------------------------------------------------------
 // Secret-scan JSON wire models (`crates/offrigd/src/supervisor.rs`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
 struct SecretScanMatchJson {
@@ -244,9 +240,7 @@ enum StopOutcome {
     AbortedKeepRunning,
 }
 
-// ---------------------------------------------------------------------------
 // Live session cache & ModalProvider struct
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct CachedLiveSandbox {

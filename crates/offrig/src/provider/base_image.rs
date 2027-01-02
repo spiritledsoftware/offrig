@@ -1358,9 +1358,7 @@ pub(crate) fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-// ---------------------------------------------------------------------------
 // BuildKit root-anchored `.dockerignore` matcher + Dockerfile COPY/ADD hashing
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct IgnorePattern {

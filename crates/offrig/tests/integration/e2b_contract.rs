@@ -233,9 +233,7 @@ fn write_fake_x86_64_elf(path: &Path) -> String {
     format!("{}:{hash}", offrig_protocol::PROTOCOL_VERSION)
 }
 
-// ---------------------------------------------------------------------------
 // Single-listener dual-plane mock (E2B REST control plane + envd Connect-RPC)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct MockTemplate {
@@ -249,9 +247,7 @@ struct MockTemplate {
     cpu_count: u32,
     memory_mb: u64,
     min_free_disk_mb: Option<u64>,
-    from_image: Option<String>,
     from_template: Option<String>,
-    steps: Vec<Value>,
 }
 
 #[derive(Clone)]
@@ -273,9 +269,6 @@ struct MockSandbox {
     auto_resume_enabled: Option<bool>,
     paused_retention_seconds: Option<u64>,
     allow_public_traffic: Option<bool>,
-    timeout: u64,
-    worker_uploaded: bool,
-    supervisor_ready: bool,
     last_supervisor_had_dind: bool,
     guest_unresponsive_on_next_connect: bool,
 }
@@ -421,7 +414,6 @@ impl MockE2bServer {
         kill_sandbox_supervisor(&remote_root, sb_id);
         let mut st = self.state.lock().unwrap();
         if let Some(sb) = st.sandboxes.get_mut(sb_id) {
-            sb.supervisor_ready = false;
             sb.last_supervisor_had_dind = false;
         }
     }
@@ -620,16 +612,12 @@ async fn handle_conn(
     };
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
 
-    // -----------------------------------------------------------------------
     // Data plane (`envd` Connect-RPC & raw HTTP/1.1 `/files`)
-    // -----------------------------------------------------------------------
     if path.starts_with("/process.Process/") || path == "/files" {
         return handle_envd(stream, state, &method, path, query, &headers, &body).await;
     }
 
-    // -----------------------------------------------------------------------
     // Control plane (E2B REST API)
-    // -----------------------------------------------------------------------
     let auth_ok = {
         let mut st = state.lock().unwrap();
         st.api_calls += 1;
@@ -724,9 +712,6 @@ async fn handle_conn(
                 auto_resume_enabled: req["autoResume"]["enabled"].as_bool(),
                 paused_retention_seconds: req["pausedRetentionSeconds"].as_u64(),
                 allow_public_traffic: req["network"]["allowPublicTraffic"].as_bool(),
-                timeout: req["timeout"].as_u64().unwrap_or(300),
-                worker_uploaded: false,
-                supervisor_ready: false,
                 last_supervisor_had_dind: false,
                 guest_unresponsive_on_next_connect: false,
             };
@@ -816,7 +801,6 @@ async fn handle_conn(
                     sb.envd_access_token = format!("envd-tok-{sb_id}-resumed");
                     if req["memory"].as_bool() == Some(false) {
                         // Cold boot from disk resets supervisor process but preserves uploaded offrigd binary.
-                        sb.supervisor_ready = false;
                         kill_sandbox_supervisor(&remote_root, sb_id);
                     }
                     let resp = json!({
@@ -877,8 +861,7 @@ async fn handle_conn(
             let req: Value = serde_json::from_slice(&body).unwrap_or_default();
             let timeout = req["timeout"].as_u64().unwrap_or(0);
             let mut st = state.lock().unwrap();
-            if let Some(sb) = st.sandboxes.get_mut(sb_id) {
-                sb.timeout = timeout;
+            if st.sandboxes.contains_key(sb_id) {
                 st.timeout_refresh_calls.push((sb_id.to_string(), timeout));
                 (204, vec![], Vec::new())
             } else {
@@ -914,9 +897,7 @@ async fn handle_conn(
                         cpu_count: sb.cpu_count,
                         memory_mb: sb.memory_mb,
                         min_free_disk_mb: None,
-                        from_image: None,
                         from_template: None,
-                        steps: Vec::new(),
                     },
                 );
                 let resp = json!({
@@ -1030,9 +1011,7 @@ async fn handle_conn(
                     cpu_count: req["cpuCount"].as_u64().unwrap_or(2) as u32,
                     memory_mb: req["memoryMB"].as_u64().unwrap_or(4096),
                     min_free_disk_mb: req.get("minFreeDiskMb").and_then(Value::as_u64),
-                    from_image: None,
                     from_template: None,
-                    steps: Vec::new(),
                 },
             );
             let resp = json!({
@@ -1050,9 +1029,7 @@ async fn handle_conn(
             let req: Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut st = state.lock().unwrap();
             if let Some(t) = st.find_template_mut(tpl_id) {
-                t.from_image = req["fromImage"].as_str().map(str::to_string);
                 t.from_template = req["fromTemplate"].as_str().map(str::to_string);
-                t.steps = req["steps"].as_array().cloned().unwrap_or_default();
                 (
                     202,
                     vec![],
@@ -1581,16 +1558,6 @@ async fn handle_envd(
             {
                 let mut st = state.lock().unwrap();
                 st.processes.remove(&(sb_id.clone(), pid));
-                if exit_code == 0
-                    && let Some(sb) = st.sandboxes.get_mut(&sb_id)
-                {
-                    if is_install {
-                        sb.worker_uploaded = true;
-                    }
-                    if is_supervisor {
-                        sb.supervisor_ready = true;
-                    }
-                }
             }
             if !client_broken {
                 let _ = write_chunk(
@@ -1683,9 +1650,7 @@ fn make_provider(
     .unwrap()
 }
 
-// ---------------------------------------------------------------------------
 // 1. End-to-end Run + Write-back + Cold/Warm Bootstrap + 401 Refresh + Drop
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2b_end_to_end_run_writeback_cold_to_warm_bootstrap_and_401_refresh() {
@@ -1924,9 +1889,7 @@ async fn e2b_end_to_end_run_writeback_cold_to_warm_bootstrap_and_401_refresh() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 3. Pause/Connect 409 Disambiguation, Unresponsive Guest Recovery, & Retries
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2b_pause_connect_409_recovery_lease_refresh_and_should_retry_false() {
@@ -2042,9 +2005,7 @@ async fn e2b_pause_connect_409_recovery_lease_refresh_and_should_retry_false() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 6. Review Regressions: DinD Resume, Expired 404 Hint, Single-Flight 401, & Teardown
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2b_review_regressions_dind_resume_expired_404_singleflight_401_and_teardown() {
@@ -2373,9 +2334,7 @@ impl crate::common::provider_conformance::ProviderConformanceFixture for E2bConf
                 cpu_count: profile.cpu,
                 memory_mb: profile.memory_mib,
                 min_free_disk_mb: None,
-                from_image: None,
                 from_template: None,
-                steps: Vec::new(),
             },
         );
         Ok(true)
@@ -2411,9 +2370,7 @@ async fn e2b_provider_conformance_suite() {
         .await;
 }
 
-// ---------------------------------------------------------------------------
 // 7. Connect-RPC Stream Decode Errors & Truncated Oneshot Fail-Closed (P1-31, P1-32)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2b_connect_stream_decode_errors_and_truncated_oneshot_fail_closed() {

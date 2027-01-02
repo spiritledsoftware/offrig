@@ -145,7 +145,6 @@ struct MockGatewayState {
     ping_frames_received: Arc<AtomicUsize>,
     ping_notify: Arc<tokio::sync::Notify>,
     max_client_binary_frame: Arc<AtomicUsize>,
-    probe_tokens_seen: Vec<String>,
 }
 
 impl MockGatewayState {
@@ -173,7 +172,6 @@ impl MockGatewayState {
             ping_frames_received: Arc::new(AtomicUsize::new(0)),
             ping_notify: Arc::new(tokio::sync::Notify::new()),
             max_client_binary_frame: Arc::new(AtomicUsize::new(0)),
-            probe_tokens_seen: Vec::new(),
         }
     }
 
@@ -285,11 +283,8 @@ async fn handle_mock_conn(
 
     // Check auth on both HTTP and WS routes.
     let auth_ok = {
-        let mut st = state.lock().unwrap();
+        let st = state.lock().unwrap();
         let auth = headers.get("authorization").cloned().unwrap_or_default();
-        if target == "/v1/probe" {
-            st.probe_tokens_seen.push(auth.clone());
-        }
         let tok_match = auth == format!("Bearer {}", st.expected_token);
         let cf_id_match = match &st.expected_cf_id {
             Some(expected) => {

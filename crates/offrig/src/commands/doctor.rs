@@ -123,7 +123,7 @@ where
     workstation.push(check_local_daemon(&mut env_lookup).await);
 
     // 4. worker_sidecars (both x86_64 and aarch64)
-    workstation.push(check_worker_sidecars(cwd, current_exe, &mut env_lookup));
+    workstation.push(check_worker_sidecars(current_exe, &mut env_lookup));
 
     // 5. ssh_client
     let has_remote_rig = config_result
@@ -424,11 +424,7 @@ where
     }
 }
 
-fn check_worker_sidecars<F>(
-    cwd: &Path,
-    current_exe: Option<&Path>,
-    env_lookup: &mut F,
-) -> DoctorCheck
+fn check_worker_sidecars<F>(current_exe: Option<&Path>, env_lookup: &mut F) -> DoctorCheck
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -439,7 +435,6 @@ where
     let search_env = SidecarSearchEnv {
         env_override: env_override.clone(),
         current_exe,
-        current_dir: Some(cwd),
         cache_dir_override: cache_dir.as_deref(),
         xdg_cache_home: xdg_cache.as_deref(),
         home_dir: home.as_deref(),

@@ -2117,7 +2117,7 @@ impl VercelProviderInner {
     fn locate_sidecar(&self, arch: TargetArch) -> Result<WorkerSidecar, ProviderError> {
         match &self.config.worker_bin {
             Some(explicit) => {
-                WorkerSidecarLocator.locate_with(arch, Some(explicit.clone()), None, None, None)
+                WorkerSidecarLocator.locate_with(arch, Some(explicit.clone()), None, None)
             }
             None => WorkerSidecarLocator.locate(arch),
         }

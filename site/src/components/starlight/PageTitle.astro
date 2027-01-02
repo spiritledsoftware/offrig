@@ -1,7 +1,6 @@
 ---
 import Default from "@astrojs/starlight/components/PageTitle.astro";
-import type { StarlightRouteData } from "@astrojs/starlight/route-data";
-const { entry } = (Astro.locals as unknown as { starlightRoute: StarlightRouteData }).starlightRoute;
+const { entry } = Astro.locals.starlightRoute;
 const rawBody = typeof entry.body === "string" ? entry.body : "";
 const title = entry.data.title ?? "offrig";
 const desc = entry.data.description ? `${entry.data.description}\n\n` : "";

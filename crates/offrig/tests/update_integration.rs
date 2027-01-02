@@ -21,8 +21,7 @@ use offrig::provider::sidecar::sha256_hex;
 use offrig::provider::{Provider, ProviderRuntimeEnv};
 use offrig::update::notify::{UPDATE_CHECK_CACHE_FILENAME, read_cache_file};
 use offrig::update::source::{
-    ENV_UPDATE_MAX_ARCHIVE_BYTES, ENV_UPDATE_MAX_EXTRACTED_BYTES, HttpReleaseSource, UpdateLimits,
-    release_archive_name,
+    ENV_UPDATE_MAX_ARCHIVE_BYTES, HttpReleaseSource, UpdateLimits, release_archive_name,
 };
 use offrig::update::{UpdateRuntime, run_update_with_env};
 use serde_json::Value;
@@ -597,7 +596,6 @@ async fn rejects_no_stable_release_sha_mismatch_oversized_archive_and_non_404_ch
         cap_err.to_string().contains(ENV_UPDATE_MAX_ARCHIVE_BYTES),
         "{cap_err}"
     );
-    let _ = ENV_UPDATE_MAX_EXTRACTED_BYTES;
 }
 
 #[tokio::test]

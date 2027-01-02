@@ -37,9 +37,7 @@ pub enum ConnectCodecError {
     InvalidEndStreamJson(String),
 }
 
-// ---------------------------------------------------------------------------
 // Proto3 primitives
-// ---------------------------------------------------------------------------
 
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     loop {
@@ -157,9 +155,7 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u8) -> Result<(), ConnectC
     }
 }
 
-// ---------------------------------------------------------------------------
 // Connect 5-byte envelope framing
-// ---------------------------------------------------------------------------
 
 /// Wrap a raw payload in a Connect 5-byte streaming envelope (`[flags:1][len:4 BE][payload]`).
 pub fn wrap_connect_frame(flags: u8, payload: &[u8]) -> Result<Bytes, ConnectCodecError> {
@@ -236,9 +232,7 @@ pub fn try_pop_connect_frame(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Process RPC messages (`spec/envd/process/process.proto`)
-// ---------------------------------------------------------------------------
 
 /// Encode `process.StartRequest { process: ProcessConfig, stdin: bool }`.
 pub fn encode_start_request(

@@ -874,10 +874,9 @@ pub fn synthesize_git_view(
             SyncGitMode::Auto => {
                 let mut total = 0u64;
                 let mut exceeded = false;
-                for (_, abs, len) in &object_files {
+                for (_, _, len) in &object_files {
                     total = total.saturating_add(*len);
                     if total > git_max_bytes {
-                        let _ = abs;
                         exceeded = true;
                         break;
                     }

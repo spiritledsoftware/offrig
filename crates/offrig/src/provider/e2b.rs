@@ -125,9 +125,7 @@ const CLOUD_DOMAINS: [&str; 3] = ["e2b.app", "e2b.dev", "e2b.pro"];
 
 static UNIQUE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
 // Configuration, limits, & resource profile validation
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct E2bProviderConfig {
@@ -275,9 +273,7 @@ pub fn validate_e2b_resources(spec: &ResourceSpec) -> Result<E2bResourceProfile,
     })
 }
 
-// ---------------------------------------------------------------------------
 // Reversible E2B Snapshot alias grammar (`<= 128` chars, `^[a-z0-9-_]+$`)
-// ---------------------------------------------------------------------------
 
 fn arch_alias_token(arch: TargetArch) -> &'static str {
     match arch {
@@ -521,9 +517,7 @@ pub fn parse_e2b_snapshot_alias(raw: &str) -> Option<ParsedE2bAlias> {
     None
 }
 
-// ---------------------------------------------------------------------------
 // Control-plane REST DTOs
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -775,9 +769,7 @@ struct ApiErrorBody {
     error_code: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
 // Layer-0 Build System 2.0 Dockerfile parser & `env.sh` renderer
-// ---------------------------------------------------------------------------
 
 /// Parsed single-stage `CustomDockerfile` ready for E2B Build System 2.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1771,9 +1763,7 @@ fn build_custom_dockerfile_plan(
     (parsed.from_image, steps)
 }
 
-// ---------------------------------------------------------------------------
 // E2bProvider struct, endpoint cache, & HTTP transport
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct CachedSandboxEndpoint {
@@ -2542,7 +2532,6 @@ impl E2bProvider {
             Some(explicit) => WorkerSidecarLocator.locate_with(
                 TargetArch::X86_64,
                 Some(explicit.clone()),
-                None,
                 None,
                 None,
             ),
@@ -3642,9 +3631,7 @@ impl Drop for E2bWorkerStream {
     }
 }
 
-// ---------------------------------------------------------------------------
 // `Provider` trait implementation
-// ---------------------------------------------------------------------------
 
 #[async_trait]
 impl Provider for E2bProvider {
@@ -4732,9 +4719,7 @@ impl Provider for E2bProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pure helpers (filtering, redaction, semver, encoding, timestamps)
-// ---------------------------------------------------------------------------
 
 fn snapshot_matches_filter(
     parsed: &ParsedE2bAlias,
@@ -5133,9 +5118,7 @@ fn is_non_loopback_plaintext_http(url: &str) -> bool {
     !(lower == "localhost" || lower == "127.0.0.1" || lower == "::1")
 }
 
-// ---------------------------------------------------------------------------
 // Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
