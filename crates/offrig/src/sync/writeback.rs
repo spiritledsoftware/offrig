@@ -2171,7 +2171,8 @@ fn apply_phases(
         verify_no_local_symlink_ancestors(worktree_root, &change.path, &empty_deletes)?;
         let dest = worktree_root.join(&change.path);
         let norm_mode = normalize_file_mode(mode);
-        if let Ok(meta) = fs::symlink_metadata(&dest)
+        if is_exact_on_disk_path(worktree_root, &change.path, &mut phase_cache)?
+            && let Ok(meta) = fs::symlink_metadata(&dest)
             && meta.file_type().is_file()
         {
             let old_mode = meta.permissions().mode() & 0o7777;
@@ -2188,12 +2189,12 @@ fn apply_phases(
                     in_synced_scope: change.in_synced_scope,
                 });
             }
-        }
-        if change.in_synced_scope {
-            applied_commits.push(WritebackCommitEntry {
-                path: change.path.clone(),
-                kind: WritebackChangeKind::Chmod { mode: norm_mode },
-            });
+            if change.in_synced_scope {
+                applied_commits.push(WritebackCommitEntry {
+                    path: change.path.clone(),
+                    kind: WritebackChangeKind::Chmod { mode: norm_mode },
+                });
+            }
         }
     }
 
@@ -3856,5 +3857,100 @@ mod tests {
             .expect("post-rollback watched index");
         assert_eq!(after_manifest.entries, before_manifest.entries);
         assert_eq!(after_manifest.digest, before_manifest.digest);
+    }
+
+    #[test]
+    fn phase_d_chmod_requires_exact_on_disk_path_and_skips_commit_when_not_applied() {
+        let wt = TempWorktree::new("phase-d-chmod-exact");
+        let staging = StagingDirGuard::create(wt.path()).unwrap();
+
+        fs::write(wt.path().join("exact.sh"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(
+            wt.path().join("exact.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        // Case-aliased sibling on APFS (missing on case-sensitive FS): `foo.sh` must never chmod `FOO.sh`.
+        fs::write(wt.path().join("FOO.sh"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(wt.path().join("FOO.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        symlink("exact.sh", wt.path().join("link.sh")).unwrap();
+
+        let changes = vec![
+            WritebackChange {
+                path: "exact.sh".to_string(),
+                kind: WritebackChangeKind::Chmod { mode: 0o755 },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+            WritebackChange {
+                path: "foo.sh".to_string(),
+                kind: WritebackChangeKind::Chmod { mode: 0o755 },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+            WritebackChange {
+                path: "missing.sh".to_string(),
+                kind: WritebackChangeKind::Chmod { mode: 0o755 },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+            WritebackChange {
+                path: "link.sh".to_string(),
+                kind: WritebackChangeKind::Chmod { mode: 0o755 },
+                in_synced_scope: true,
+                synced_base: None,
+            },
+        ];
+
+        let outcome = apply_staged_changes_atomically(
+            wt.path(),
+            &staging,
+            SyncConflictPolicy::Overwrite,
+            &changes,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        )
+        .expect("phase D apply succeeds");
+
+        let LocalCommitResult::Committed {
+            files_written,
+            applied_commits,
+            ..
+        } = outcome
+        else {
+            panic!("expected Committed outcome");
+        };
+
+        assert_eq!(
+            files_written, 1,
+            "only exact regular file should be chmodded"
+        );
+        assert_eq!(
+            fs::symlink_metadata(wt.path().join("exact.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(wt.path().join("FOO.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "case-aliased sibling must never be chmodded via Phase D"
+        );
+        let committed_paths: Vec<&str> = applied_commits.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            committed_paths,
+            vec!["exact.sh"],
+            "skipped Chmod entries must not be committed"
+        );
     }
 }
