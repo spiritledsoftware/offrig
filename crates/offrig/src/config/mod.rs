@@ -1268,15 +1268,9 @@ impl RigConfig {
         match &self.provider {
             RigProviderConfig::Local { socket: Some(s) } => format!("local:socket:{s}"),
             RigProviderConfig::Local { socket: None } => {
-                if let Some(env_val) = runtime_env
-                    .docker_host_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    format!("local:env:{env_val}")
-                } else {
-                    "local:auto".to_string()
+                match trim_nonempty(runtime_env.docker_host_env.as_deref()) {
+                    Some(env_val) => format!("local:env:{env_val}"),
+                    None => "local:auto".to_string(),
                 }
             }
             RigProviderConfig::Ssh { host, socket } => {
@@ -1293,19 +1287,15 @@ impl RigConfig {
                     resolve_daytona_endpoint(api_url.as_deref(), target.as_deref(), runtime_env)
                         .unwrap_or_else(|_| {
                             (
-                                api_url
-                                    .as_deref()
-                                    .or(runtime_env.daytona_api_url_env.as_deref())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(DEFAULT_DAYTONA_API_URL)
-                                    .to_string(),
-                                target
-                                    .as_deref()
-                                    .or(runtime_env.daytona_target_env.as_deref())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string),
+                                fallback_string(
+                                    api_url.as_deref(),
+                                    runtime_env.daytona_api_url_env.as_deref(),
+                                    DEFAULT_DAYTONA_API_URL,
+                                ),
+                                fallback_optional(
+                                    target.as_deref(),
+                                    runtime_env.daytona_target_env.as_deref(),
+                                ),
                             )
                         });
                 let eff_target_str = eff_target.as_deref().unwrap_or("default");
@@ -1323,18 +1313,15 @@ impl RigConfig {
                     resolve_boat_endpoint(api_url.as_deref(), org.as_deref(), runtime_env)
                         .unwrap_or_else(|_| {
                             (
-                                api_url
-                                    .as_deref()
-                                    .or(runtime_env.boat_api_url_env.as_deref())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(DEFAULT_BOAT_API_URL)
-                                    .to_string(),
-                                org.as_deref()
-                                    .or(runtime_env.boat_org_env.as_deref())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string),
+                                fallback_string(
+                                    api_url.as_deref(),
+                                    runtime_env.boat_api_url_env.as_deref(),
+                                    DEFAULT_BOAT_API_URL,
+                                ),
+                                fallback_optional(
+                                    org.as_deref(),
+                                    runtime_env.boat_org_env.as_deref(),
+                                ),
                             )
                         });
                 let eff_org_str = eff_org.as_deref().unwrap_or("personal");
@@ -1388,11 +1375,7 @@ impl RigConfig {
                     );
                 let eff_env = eff_env_opt.as_deref().unwrap_or("default");
                 let eff_profile = eff_profile_opt.as_deref();
-                let eff_cfg_path = runtime_env
-                    .modal_config_path_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let eff_cfg_path = trim_nonempty(runtime_env.modal_config_path_env.as_deref())
                     .unwrap_or("default");
                 let (id_desc, sec_desc) =
                     crate::provider::modal::auth::describe_modal_credential_sources(
@@ -1434,26 +1417,21 @@ impl RigConfig {
                     runtime_env,
                 )
                 .unwrap_or_else(|_| {
-                    let d = domain
-                        .as_deref()
-                        .or(runtime_env.e2b_domain_env.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(DEFAULT_E2B_DOMAIN)
-                        .to_string();
-                    let a = api_url
-                        .as_deref()
-                        .or(runtime_env.e2b_api_url_env.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("https://api.{d}"));
-                    let s = sandbox_url
-                        .as_deref()
-                        .or(runtime_env.e2b_sandbox_url_env.as_deref())
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_string);
+                    let d = fallback_string(
+                        domain.as_deref(),
+                        runtime_env.e2b_domain_env.as_deref(),
+                        DEFAULT_E2B_DOMAIN,
+                    );
+                    let default_api_url = format!("https://api.{d}");
+                    let a = fallback_string(
+                        api_url.as_deref(),
+                        runtime_env.e2b_api_url_env.as_deref(),
+                        &default_api_url,
+                    );
+                    let s = fallback_optional(
+                        sandbox_url.as_deref(),
+                        runtime_env.e2b_sandbox_url_env.as_deref(),
+                    );
                     (d, a, s)
                 });
                 let sb = eff_sandbox_url.as_deref().unwrap_or("default");
@@ -1470,13 +1448,11 @@ impl RigConfig {
             RigProviderConfig::Sprites { token, api_url } => {
                 let eff_url = resolve_sprites_endpoint(api_url.as_deref(), runtime_env)
                     .unwrap_or_else(|_| {
-                        api_url
-                            .as_deref()
-                            .or(runtime_env.sprites_api_url_env.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(DEFAULT_SPRITES_API_URL)
-                            .to_string()
+                        fallback_string(
+                            api_url.as_deref(),
+                            runtime_env.sprites_api_url_env.as_deref(),
+                            DEFAULT_SPRITES_API_URL,
+                        )
                     });
                 let token_desc = effective_sprites_token_source(token.as_ref()).descriptor();
                 format!("sprites:{eff_url}:{token_desc}")
@@ -1490,20 +1466,16 @@ impl RigConfig {
                     resolve_instavm_endpoint(api_url.as_deref(), ssh_host.as_deref(), runtime_env)
                         .unwrap_or_else(|_| {
                             (
-                                api_url
-                                    .as_deref()
-                                    .or(runtime_env.instavm_api_url_env.as_deref())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(DEFAULT_INSTAVM_API_URL)
-                                    .to_string(),
-                                ssh_host
-                                    .as_deref()
-                                    .or(runtime_env.instavm_ssh_host_env.as_deref())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(DEFAULT_INSTAVM_SSH_HOST)
-                                    .to_string(),
+                                fallback_string(
+                                    api_url.as_deref(),
+                                    runtime_env.instavm_api_url_env.as_deref(),
+                                    DEFAULT_INSTAVM_API_URL,
+                                ),
+                                fallback_string(
+                                    ssh_host.as_deref(),
+                                    runtime_env.instavm_ssh_host_env.as_deref(),
+                                    DEFAULT_INSTAVM_SSH_HOST,
+                                ),
                             )
                         });
                 let idle = self
@@ -1532,28 +1504,16 @@ impl RigConfig {
                 )
                 .unwrap_or_else(|_| {
                     (
-                        api_url
-                            .as_deref()
-                            .or(runtime_env.vercel_api_url_env.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(DEFAULT_VERCEL_API_URL)
-                            .to_string(),
-                        team.as_deref()
-                            .or(runtime_env.vercel_team_env.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                        region
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        fallback_string(
+                            api_url.as_deref(),
+                            runtime_env.vercel_api_url_env.as_deref(),
+                            DEFAULT_VERCEL_API_URL,
+                        ),
+                        fallback_optional(team.as_deref(), runtime_env.vercel_team_env.as_deref()),
+                        trim_nonempty(region.as_deref())
                             .unwrap_or(DEFAULT_VERCEL_REGION)
                             .to_string(),
-                        base_image
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        trim_nonempty(base_image.as_deref())
                             .unwrap_or(DEFAULT_VERCEL_BASE_IMAGE)
                             .to_string(),
                     )
@@ -1575,6 +1535,65 @@ impl RigConfig {
     }
 }
 
+fn trim_nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn fallback_string(explicit: Option<&str>, env: Option<&str>, default: &str) -> String {
+    trim_nonempty(explicit.or(env))
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn fallback_optional(explicit: Option<&str>, env: Option<&str>) -> Option<String> {
+    trim_nonempty(explicit.or(env)).map(str::to_string)
+}
+
+fn resolve_endpoint_value<T>(
+    explicit: Option<&str>,
+    env: Option<&str>,
+    env_name: &str,
+    normalize: impl FnOnce(&str) -> Result<T, String>,
+    default: impl FnOnce() -> T,
+) -> Result<T, OffrigError> {
+    match explicit {
+        Some(value) => normalize(value).map_err(OffrigError::Config),
+        None => match trim_nonempty(env) {
+            Some(raw) => normalize(raw)
+                .map_err(|msg| OffrigError::Config(format!("invalid {env_name}: {msg}"))),
+            None => Ok(default()),
+        },
+    }
+}
+
+fn resolve_explicit_endpoint_value<T>(
+    explicit: Option<&str>,
+    normalize: impl FnOnce(&str) -> Result<T, String>,
+    default: impl FnOnce() -> T,
+) -> Result<T, OffrigError> {
+    match explicit {
+        Some(value) => normalize(value).map_err(OffrigError::Config),
+        None => Ok(default()),
+    }
+}
+
+fn resolve_optional_endpoint_value<T>(
+    explicit: Option<&str>,
+    env: Option<&str>,
+    env_name: &str,
+    normalize: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<Option<T>, OffrigError> {
+    match explicit {
+        Some(value) => normalize(value).map(Some).map_err(OffrigError::Config),
+        None => match trim_nonempty(env) {
+            Some(raw) => normalize(raw)
+                .map(Some)
+                .map_err(|msg| OffrigError::Config(format!("invalid {env_name}: {msg}"))),
+            None => Ok(None),
+        },
+    }
+}
+
 /// Resolve and validate effective Vercel `(api_url, team, region, base_image)` applying explicit
 /// Rig fields, caller environment fallbacks (`OFFRIG_VERCEL_API_URL`, `OFFRIG_VERCEL_TEAM_ID` /
 /// `VERCEL_TEAM_ID`), and defaults.
@@ -1585,42 +1604,26 @@ pub fn resolve_vercel_endpoint(
     base_image: Option<&str>,
     runtime_env: &ProviderRuntimeEnv,
 ) -> Result<(String, Option<String>, String, String), OffrigError> {
-    let eff_url = match api_url {
-        Some(u) => normalize_vercel_api_url(u).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .vercel_api_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_vercel_api_url(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_VERCEL_API_URL}: {msg}"))
-            })?,
-            None => DEFAULT_VERCEL_API_URL.to_string(),
-        },
-    };
-    let eff_team = match team {
-        Some(t) => Some(validate_vercel_team(t).map_err(OffrigError::Config)?),
-        None => match runtime_env
-            .vercel_team_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(validate_vercel_team(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_VERCEL_TEAM_ID}: {msg}"))
-            })?),
-            None => None,
-        },
-    };
-    let eff_region = match region {
-        Some(r) => validate_vercel_region(r).map_err(OffrigError::Config)?,
-        None => DEFAULT_VERCEL_REGION.to_string(),
-    };
-    let eff_base_image = match base_image {
-        Some(img) => validate_vercel_base_image(img).map_err(OffrigError::Config)?,
-        None => DEFAULT_VERCEL_BASE_IMAGE.to_string(),
-    };
+    let eff_url = resolve_endpoint_value(
+        api_url,
+        runtime_env.vercel_api_url_env.as_deref(),
+        ENV_VERCEL_API_URL,
+        normalize_vercel_api_url,
+        || DEFAULT_VERCEL_API_URL.to_string(),
+    )?;
+    let eff_team = resolve_optional_endpoint_value(
+        team,
+        runtime_env.vercel_team_env.as_deref(),
+        ENV_VERCEL_TEAM_ID,
+        validate_vercel_team,
+    )?;
+    let eff_region = resolve_explicit_endpoint_value(region, validate_vercel_region, || {
+        DEFAULT_VERCEL_REGION.to_string()
+    })?;
+    let eff_base_image =
+        resolve_explicit_endpoint_value(base_image, validate_vercel_base_image, || {
+            DEFAULT_VERCEL_BASE_IMAGE.to_string()
+        })?;
     Ok((eff_url, eff_team, eff_region, eff_base_image))
 }
 
@@ -1633,46 +1636,26 @@ pub fn resolve_e2b_endpoint(
     sandbox_url: Option<&str>,
     runtime_env: &ProviderRuntimeEnv,
 ) -> Result<(String, String, Option<String>), OffrigError> {
-    let eff_domain = match domain {
-        Some(d) => validate_e2b_domain(d).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .e2b_domain_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => validate_e2b_domain(raw)
-                .map_err(|msg| OffrigError::Config(format!("invalid {ENV_E2B_DOMAIN}: {msg}")))?,
-            None => DEFAULT_E2B_DOMAIN.to_string(),
-        },
-    };
-    let eff_api_url = match api_url {
-        Some(u) => normalize_e2b_api_url(u).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .e2b_api_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_e2b_api_url(raw)
-                .map_err(|msg| OffrigError::Config(format!("invalid {ENV_E2B_API_URL}: {msg}")))?,
-            None => format!("https://api.{eff_domain}"),
-        },
-    };
-    let eff_sandbox_url = match sandbox_url {
-        Some(u) => Some(normalize_e2b_sandbox_url(u).map_err(OffrigError::Config)?),
-        None => match runtime_env
-            .e2b_sandbox_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(normalize_e2b_sandbox_url(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_E2B_SANDBOX_URL}: {msg}"))
-            })?),
-            None => None,
-        },
-    };
+    let eff_domain = resolve_endpoint_value(
+        domain,
+        runtime_env.e2b_domain_env.as_deref(),
+        ENV_E2B_DOMAIN,
+        validate_e2b_domain,
+        || DEFAULT_E2B_DOMAIN.to_string(),
+    )?;
+    let eff_api_url = resolve_endpoint_value(
+        api_url,
+        runtime_env.e2b_api_url_env.as_deref(),
+        ENV_E2B_API_URL,
+        normalize_e2b_api_url,
+        || format!("https://api.{eff_domain}"),
+    )?;
+    let eff_sandbox_url = resolve_optional_endpoint_value(
+        sandbox_url,
+        runtime_env.e2b_sandbox_url_env.as_deref(),
+        ENV_E2B_SANDBOX_URL,
+        normalize_e2b_sandbox_url,
+    )?;
     Ok((eff_domain, eff_api_url, eff_sandbox_url))
 }
 
@@ -1682,20 +1665,13 @@ pub fn resolve_sprites_endpoint(
     api_url: Option<&str>,
     runtime_env: &ProviderRuntimeEnv,
 ) -> Result<String, OffrigError> {
-    match api_url {
-        Some(u) => normalize_sprites_api_url(u).map_err(OffrigError::Config),
-        None => match runtime_env
-            .sprites_api_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_sprites_api_url(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_SPRITES_API_URL}: {msg}"))
-            }),
-            None => Ok(DEFAULT_SPRITES_API_URL.to_string()),
-        },
-    }
+    resolve_endpoint_value(
+        api_url,
+        runtime_env.sprites_api_url_env.as_deref(),
+        ENV_SPRITES_API_URL,
+        normalize_sprites_api_url,
+        || DEFAULT_SPRITES_API_URL.to_string(),
+    )
 }
 
 /// Resolve and validate effective InstaVM `(api_url, ssh_host)` applying explicit Rig fields,
@@ -1705,34 +1681,20 @@ pub fn resolve_instavm_endpoint(
     ssh_host: Option<&str>,
     runtime_env: &ProviderRuntimeEnv,
 ) -> Result<(String, String), OffrigError> {
-    let eff_url = match api_url {
-        Some(u) => normalize_instavm_api_url(u).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .instavm_api_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_instavm_api_url(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_INSTAVM_API_URL}: {msg}"))
-            })?,
-            None => DEFAULT_INSTAVM_API_URL.to_string(),
-        },
-    };
-    let eff_ssh = match ssh_host {
-        Some(h) => validate_instavm_ssh_host(h).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .instavm_ssh_host_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => validate_instavm_ssh_host(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_INSTAVM_SSH_HOST}: {msg}"))
-            })?,
-            None => DEFAULT_INSTAVM_SSH_HOST.to_string(),
-        },
-    };
+    let eff_url = resolve_endpoint_value(
+        api_url,
+        runtime_env.instavm_api_url_env.as_deref(),
+        ENV_INSTAVM_API_URL,
+        normalize_instavm_api_url,
+        || DEFAULT_INSTAVM_API_URL.to_string(),
+    )?;
+    let eff_ssh = resolve_endpoint_value(
+        ssh_host,
+        runtime_env.instavm_ssh_host_env.as_deref(),
+        ENV_INSTAVM_SSH_HOST,
+        validate_instavm_ssh_host,
+        || DEFAULT_INSTAVM_SSH_HOST.to_string(),
+    )?;
     Ok((eff_url, eff_ssh))
 }
 
@@ -1743,34 +1705,19 @@ pub fn resolve_boat_endpoint(
     org: Option<&str>,
     runtime_env: &ProviderRuntimeEnv,
 ) -> Result<(String, Option<String>), OffrigError> {
-    let eff_url = match api_url {
-        Some(u) => normalize_boat_api_url(u).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .boat_api_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_boat_api_url(raw)
-                .map_err(|msg| OffrigError::Config(format!("invalid {ENV_BOAT_API_URL}: {msg}")))?,
-            None => DEFAULT_BOAT_API_URL.to_string(),
-        },
-    };
-    let eff_org = match org {
-        Some(o) => Some(validate_boat_org(o).map_err(OffrigError::Config)?),
-        None => match runtime_env
-            .boat_org_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(
-                validate_boat_org(raw)
-                    .map_err(|msg| OffrigError::Config(format!("invalid {ENV_BOAT_ORG}: {msg}")))?,
-            ),
-            None => None,
-        },
-    };
+    let eff_url = resolve_endpoint_value(
+        api_url,
+        runtime_env.boat_api_url_env.as_deref(),
+        ENV_BOAT_API_URL,
+        normalize_boat_api_url,
+        || DEFAULT_BOAT_API_URL.to_string(),
+    )?;
+    let eff_org = resolve_optional_endpoint_value(
+        org,
+        runtime_env.boat_org_env.as_deref(),
+        ENV_BOAT_ORG,
+        validate_boat_org,
+    )?;
     Ok((eff_url, eff_org))
 }
 
@@ -1781,34 +1728,19 @@ pub fn resolve_daytona_endpoint(
     target: Option<&str>,
     runtime_env: &ProviderRuntimeEnv,
 ) -> Result<(String, Option<String>), OffrigError> {
-    let eff_url = match api_url {
-        Some(u) => normalize_daytona_api_url(u).map_err(OffrigError::Config)?,
-        None => match runtime_env
-            .daytona_api_url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_daytona_api_url(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_DAYTONA_API_URL}: {msg}"))
-            })?,
-            None => DEFAULT_DAYTONA_API_URL.to_string(),
-        },
-    };
-    let eff_target = match target {
-        Some(t) => Some(validate_daytona_target(t).map_err(OffrigError::Config)?),
-        None => match runtime_env
-            .daytona_target_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(validate_daytona_target(raw).map_err(|msg| {
-                OffrigError::Config(format!("invalid {ENV_DAYTONA_TARGET}: {msg}"))
-            })?),
-            None => None,
-        },
-    };
+    let eff_url = resolve_endpoint_value(
+        api_url,
+        runtime_env.daytona_api_url_env.as_deref(),
+        ENV_DAYTONA_API_URL,
+        normalize_daytona_api_url,
+        || DEFAULT_DAYTONA_API_URL.to_string(),
+    )?;
+    let eff_target = resolve_optional_endpoint_value(
+        target,
+        runtime_env.daytona_target_env.as_deref(),
+        ENV_DAYTONA_TARGET,
+        validate_daytona_target,
+    )?;
     Ok((eff_url, eff_target))
 }
 
@@ -3001,292 +2933,436 @@ pub(crate) fn validate_user_config_text(path: &Path, src: &str) -> Result<(), Of
     merger.finish().map(|_| ())
 }
 
-fn reject_hosted_only_fields(
+fn reject_field_list(
+    path: &Path,
+    src: &str,
+    name: &str,
+    provider: &str,
+    checks: &[(&str, Option<usize>)],
+) -> Result<(), OffrigError> {
+    for &(field, span_start) in checks {
+        if let Some(pos) = span_start {
+            return Err(spanned_error(
+                path,
+                src,
+                pos,
+                format!("`rigs.{name}.{field}` is only valid for provider `{provider}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum OnlyFields {
+    Hosted,
+    Cloudflare,
+    CloudflareExclusive,
+    Modal,
+    ModalExclusive,
+    Vercel,
+    InstaVm,
+    E2b,
+    Daytona,
+    Boat,
+}
+
+fn reject_provider_only_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+    kind: OnlyFields,
+) -> Result<(), OffrigError> {
+    match kind {
+        OnlyFields::Hosted => {
+            if let Some(api_key) = &inner.api_key {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    api_key.span().start,
+                    format!(
+                        "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm`"
+                    ),
+                ));
+            }
+            if let Some(api_url) = &inner.api_url {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    api_url.span().start,
+                    format!(
+                        "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, `sprites`, `instavm`, and `vercel`"
+                    ),
+                ));
+            }
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::Daytona)?;
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::Boat)?;
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::E2b)?;
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::InstaVm)?;
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::Vercel)
+        }
+        OnlyFields::Vercel => reject_field_list(
+            path,
+            src,
+            name,
+            "vercel",
+            &[
+                ("project", inner.project.as_ref().map(|v| v.span().start)),
+                ("team", inner.team.as_ref().map(|v| v.span().start)),
+                ("region", inner.region.as_ref().map(|v| v.span().start)),
+                (
+                    "base_image",
+                    inner.base_image.as_ref().map(|v| v.span().start),
+                ),
+                (
+                    "snapshot_expiration_days",
+                    inner
+                        .snapshot_expiration_days
+                        .as_ref()
+                        .map(|v| v.span().start),
+                ),
+            ],
+        ),
+        OnlyFields::InstaVm => reject_field_list(
+            path,
+            src,
+            name,
+            "instavm",
+            &[("ssh_host", inner.ssh_host.as_ref().map(|v| v.span().start))],
+        ),
+        OnlyFields::E2b => reject_field_list(
+            path,
+            src,
+            name,
+            "e2b",
+            &[
+                ("domain", inner.domain.as_ref().map(|v| v.span().start)),
+                (
+                    "sandbox_url",
+                    inner.sandbox_url.as_ref().map(|v| v.span().start),
+                ),
+                (
+                    "paused_retention_days",
+                    inner.paused_retention_days.as_ref().map(|v| v.span().start),
+                ),
+            ],
+        ),
+        OnlyFields::Daytona => reject_field_list(
+            path,
+            src,
+            name,
+            "daytona",
+            &[
+                ("target", inner.target.as_ref().map(|v| v.span().start)),
+                (
+                    "auto_stop_minutes",
+                    inner.auto_stop_minutes.as_ref().map(|v| v.span().start),
+                ),
+                (
+                    "auto_archive_days",
+                    inner.auto_archive_days.as_ref().map(|v| v.span().start),
+                ),
+            ],
+        ),
+        OnlyFields::Boat => reject_field_list(
+            path,
+            src,
+            name,
+            "boat",
+            &[
+                ("org", inner.org.as_ref().map(|v| v.span().start)),
+                (
+                    "machine_type",
+                    inner.machine_type.as_ref().map(|v| v.span().start),
+                ),
+                ("no_env", inner.no_env.as_ref().map(|v| v.span().start)),
+            ],
+        ),
+        OnlyFields::Cloudflare => {
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::CloudflareExclusive)?;
+            if let Some(tok) = &inner.token {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    tok.span().start,
+                    format!(
+                        "`rigs.{name}.token` is only valid for providers `cloudflare`, `sprites`, and `vercel`"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        OnlyFields::CloudflareExclusive => reject_field_list(
+            path,
+            src,
+            name,
+            "cloudflare",
+            &[
+                ("url", inner.url.as_ref().map(|v| v.span().start)),
+                (
+                    "cf_access_client_id",
+                    inner.cf_access_client_id.as_ref().map(|v| v.span().start),
+                ),
+                (
+                    "cf_access_client_secret",
+                    inner
+                        .cf_access_client_secret
+                        .as_ref()
+                        .map(|v| v.span().start),
+                ),
+                (
+                    "default_disk_mib",
+                    inner.default_disk_mib.as_ref().map(|v| v.span().start),
+                ),
+            ],
+        ),
+        OnlyFields::Modal => {
+            reject_provider_only_fields(path, src, name, inner, OnlyFields::ModalExclusive)?;
+            if let Some(arch) = &inner.arch {
+                return Err(spanned_error(
+                    path,
+                    src,
+                    arch.span().start,
+                    format!("`rigs.{name}.arch` is only valid for providers `modal` and `vercel`"),
+                ));
+            }
+            Ok(())
+        }
+        OnlyFields::ModalExclusive => reject_field_list(
+            path,
+            src,
+            name,
+            "modal",
+            &[
+                ("app", inner.app.as_ref().map(|v| v.span().start)),
+                (
+                    "modal_environment",
+                    inner.modal_environment.as_ref().map(|v| v.span().start),
+                ),
+                ("profile", inner.profile.as_ref().map(|v| v.span().start)),
+                (
+                    "server_url",
+                    inner.server_url.as_ref().map(|v| v.span().start),
+                ),
+                ("token_id", inner.token_id.as_ref().map(|v| v.span().start)),
+                (
+                    "token_secret",
+                    inner.token_secret.as_ref().map(|v| v.span().start),
+                ),
+                ("runtime", inner.runtime.as_ref().map(|v| v.span().start)),
+                ("gpu", inner.gpu.as_ref().map(|v| v.span().start)),
+                ("regions", inner.regions.as_ref().map(|v| v.span().start)),
+                (
+                    "snapshot_ttl_days",
+                    inner.snapshot_ttl_days.as_ref().map(|v| v.span().start),
+                ),
+            ],
+        ),
+    }
+}
+
+fn reject_rig_host(
     path: &Path,
     src: &str,
     name: &str,
     inner: &RigConfigFile,
 ) -> Result<(), OffrigError> {
-    if let Some(api_key) = &inner.api_key {
+    if let Some(host) = &inner.host {
+        return Err(spanned_error(
+            path,
+            src,
+            host.span().start,
+            format!("`rigs.{name}.host` is only valid for provider `ssh`"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_rig_socket(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    if let Some(socket) = &inner.socket {
+        return Err(spanned_error(
+            path,
+            src,
+            socket.span().start,
+            format!("`rigs.{name}.socket` is only valid for providers `local` and `ssh`"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_hosted_rig_fields(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+    provider: &str,
+) -> Result<(), OffrigError> {
+    reject_rig_host(path, src, name, inner)?;
+    reject_rig_socket(path, src, name, inner)?;
+    if let Some(allow_hd) = &inner.allow_host_docker {
+        return Err(spanned_error(
+            path,
+            src,
+            allow_hd.span().start,
+            format!("`rigs.{name}.allow_host_docker` is not valid for provider `{provider}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rig_api_key(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+    token_provider: Option<&str>,
+) -> Result<(), OffrigError> {
+    let Some(api_key) = &inner.api_key else {
+        return Ok(());
+    };
+    if let Some(provider) = token_provider {
         return Err(spanned_error(
             path,
             src,
             api_key.span().start,
             format!(
-                "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm`"
+                "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm` (use `token` for `{provider}`)"
             ),
         ));
     }
-    if let Some(api_url) = &inner.api_url {
-        return Err(spanned_error(
-            path,
-            src,
-            api_url.span().start,
-            format!(
-                "`rigs.{name}.api_url` is only valid for providers `daytona`, `boat`, `e2b`, `sprites`, `instavm`, and `vercel`"
-            ),
-        ));
-    }
-    reject_daytona_only_fields(path, src, name, inner)?;
-    reject_boat_only_fields(path, src, name, inner)?;
-    reject_e2b_only_fields(path, src, name, inner)?;
-    reject_instavm_only_fields(path, src, name, inner)?;
-    reject_vercel_only_fields(path, src, name, inner)?;
-    Ok(())
+    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)
 }
 
-fn reject_vercel_only_fields(
+fn validate_rig_secret_field(
     path: &Path,
     src: &str,
     name: &str,
-    inner: &RigConfigFile,
+    field: &str,
+    value: &Option<Spanned<SecretDefFile>>,
 ) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 5] = [
-        ("project", inner.project.as_ref().map(|v| v.span().start)),
-        ("team", inner.team.as_ref().map(|v| v.span().start)),
-        ("region", inner.region.as_ref().map(|v| v.span().start)),
-        (
-            "base_image",
-            inner.base_image.as_ref().map(|v| v.span().start),
-        ),
-        (
-            "snapshot_expiration_days",
-            inner
-                .snapshot_expiration_days
-                .as_ref()
-                .map(|v| v.span().start),
-        ),
-    ];
-    for (field, pos) in checks {
-        if let Some(start) = pos {
+    if let Some(def) = value {
+        validate_secret_def(path, src, &format!("rigs.{name}.{field}"), def)?;
+    }
+    Ok(())
+}
+
+fn validate_rig_secret_pair(
+    path: &Path,
+    src: &str,
+    name: &str,
+    first_field: &str,
+    first: &Option<Spanned<SecretDefFile>>,
+    second_field: &str,
+    second: &Option<Spanned<SecretDefFile>>,
+) -> Result<(), OffrigError> {
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            validate_secret_def(path, src, &format!("rigs.{name}.{first_field}"), a)?;
+            validate_secret_def(path, src, &format!("rigs.{name}.{second_field}"), b)?;
+        }
+        (Some(a), None) => {
             return Err(spanned_error(
                 path,
                 src,
-                start,
-                format!("`rigs.{name}.{field}` is only valid for provider `vercel`"),
+                a.span().start,
+                format!("`rigs.{name}.{first_field}` requires `rigs.{name}.{second_field}`"),
             ));
         }
-    }
-    Ok(())
-}
-
-fn reject_instavm_only_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    if let Some(ssh_host) = &inner.ssh_host {
-        return Err(spanned_error(
-            path,
-            src,
-            ssh_host.span().start,
-            format!("`rigs.{name}.ssh_host` is only valid for provider `instavm`"),
-        ));
-    }
-    Ok(())
-}
-
-fn reject_e2b_only_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 3] = [
-        ("domain", inner.domain.as_ref().map(|v| v.span().start)),
-        (
-            "sandbox_url",
-            inner.sandbox_url.as_ref().map(|v| v.span().start),
-        ),
-        (
-            "paused_retention_days",
-            inner.paused_retention_days.as_ref().map(|v| v.span().start),
-        ),
-    ];
-    for (field, span_start) in checks {
-        if let Some(pos) = span_start {
+        (None, Some(b)) => {
             return Err(spanned_error(
                 path,
                 src,
-                pos,
-                format!("`rigs.{name}.{field}` is only valid for provider `e2b`"),
+                b.span().start,
+                format!("`rigs.{name}.{second_field}` requires `rigs.{name}.{first_field}`"),
             ));
         }
+        (None, None) => {}
     }
     Ok(())
 }
 
-fn reject_daytona_only_fields(
+fn validate_rig_arch_field(
     path: &Path,
     src: &str,
     name: &str,
-    inner: &RigConfigFile,
+    arch: &Option<Spanned<String>>,
 ) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 3] = [
-        ("target", inner.target.as_ref().map(|v| v.span().start)),
-        (
-            "auto_stop_minutes",
-            inner.auto_stop_minutes.as_ref().map(|v| v.span().start),
-        ),
-        (
-            "auto_archive_days",
-            inner.auto_archive_days.as_ref().map(|v| v.span().start),
-        ),
-    ];
-    for (field, span_start) in checks {
-        if let Some(pos) = span_start {
-            return Err(spanned_error(
-                path,
-                src,
-                pos,
-                format!("`rigs.{name}.{field}` is only valid for provider `daytona`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn reject_boat_only_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 3] = [
-        ("org", inner.org.as_ref().map(|v| v.span().start)),
-        (
-            "machine_type",
-            inner.machine_type.as_ref().map(|v| v.span().start),
-        ),
-        ("no_env", inner.no_env.as_ref().map(|v| v.span().start)),
-    ];
-    for (field, span_start) in checks {
-        if let Some(pos) = span_start {
-            return Err(spanned_error(
-                path,
-                src,
-                pos,
-                format!("`rigs.{name}.{field}` is only valid for provider `boat`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn reject_cloudflare_exclusive_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 4] = [
-        ("url", inner.url.as_ref().map(|v| v.span().start)),
-        (
-            "cf_access_client_id",
-            inner.cf_access_client_id.as_ref().map(|v| v.span().start),
-        ),
-        (
-            "cf_access_client_secret",
-            inner
-                .cf_access_client_secret
-                .as_ref()
-                .map(|v| v.span().start),
-        ),
-        (
-            "default_disk_mib",
-            inner.default_disk_mib.as_ref().map(|v| v.span().start),
-        ),
-    ];
-    for (field, span_start) in checks {
-        if let Some(pos) = span_start {
-            return Err(spanned_error(
-                path,
-                src,
-                pos,
-                format!("`rigs.{name}.{field}` is only valid for provider `cloudflare`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn reject_cloudflare_only_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    reject_cloudflare_exclusive_fields(path, src, name, inner)?;
-    if let Some(tok) = &inner.token {
-        return Err(spanned_error(
-            path,
-            src,
-            tok.span().start,
-            format!(
-                "`rigs.{name}.token` is only valid for providers `cloudflare`, `sprites`, and `vercel`"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn reject_modal_exclusive_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    let checks: [(&str, Option<usize>); 10] = [
-        ("app", inner.app.as_ref().map(|v| v.span().start)),
-        (
-            "modal_environment",
-            inner.modal_environment.as_ref().map(|v| v.span().start),
-        ),
-        ("profile", inner.profile.as_ref().map(|v| v.span().start)),
-        (
-            "server_url",
-            inner.server_url.as_ref().map(|v| v.span().start),
-        ),
-        ("token_id", inner.token_id.as_ref().map(|v| v.span().start)),
-        (
-            "token_secret",
-            inner.token_secret.as_ref().map(|v| v.span().start),
-        ),
-        ("runtime", inner.runtime.as_ref().map(|v| v.span().start)),
-        ("gpu", inner.gpu.as_ref().map(|v| v.span().start)),
-        ("regions", inner.regions.as_ref().map(|v| v.span().start)),
-        (
-            "snapshot_ttl_days",
-            inner.snapshot_ttl_days.as_ref().map(|v| v.span().start),
-        ),
-    ];
-    for (field, span_start) in checks {
-        if let Some(pos) = span_start {
-            return Err(spanned_error(
-                path,
-                src,
-                pos,
-                format!("`rigs.{name}.{field}` is only valid for provider `modal`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn reject_modal_only_fields(
-    path: &Path,
-    src: &str,
-    name: &str,
-    inner: &RigConfigFile,
-) -> Result<(), OffrigError> {
-    reject_modal_exclusive_fields(path, src, name, inner)?;
-    if let Some(arch) = &inner.arch {
+    if let Some(arch) = arch
+        && TargetArch::parse(arch.get_ref()).is_none()
+    {
         return Err(spanned_error(
             path,
             src,
             arch.span().start,
-            format!("`rigs.{name}.arch` is only valid for providers `modal` and `vercel`"),
+            format!(
+                "`rigs.{name}.arch`: invalid target architecture `{}` (expected \"x86_64\" or \"aarch64\")",
+                arch.get_ref()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rig_socket(
+    path: &Path,
+    src: &str,
+    name: &str,
+    inner: &RigConfigFile,
+) -> Result<(), OffrigError> {
+    if let Some(socket) = &inner.socket
+        && let Err(msg) = validate_socket_path(socket.get_ref())
+    {
+        return Err(spanned_error(
+            path,
+            src,
+            socket.span().start,
+            format!("`rigs.{name}`: {msg}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rig_string_field<R>(
+    path: &Path,
+    src: &str,
+    name: &str,
+    field: &Option<Spanned<String>>,
+    validate: impl FnOnce(&str) -> Result<R, String>,
+) -> Result<(), OffrigError> {
+    if let Some(value) = field
+        && let Err(msg) = validate(value.get_ref())
+    {
+        return Err(spanned_error(
+            path,
+            src,
+            value.span().start,
+            format!("`rigs.{name}`: {msg}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rig_field<T, R>(
+    path: &Path,
+    src: &str,
+    name: &str,
+    field: &Option<Spanned<T>>,
+    validate: impl FnOnce(&T) -> Result<R, String>,
+) -> Result<(), OffrigError> {
+    if let Some(value) = field
+        && let Err(msg) = validate(value.get_ref())
+    {
+        return Err(spanned_error(
+            path,
+            src,
+            value.span().start,
+            format!("`rigs.{name}`: {msg}"),
         ));
     }
     Ok(())
@@ -3311,27 +3387,11 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
         let provider = inner.provider.get_ref().as_str();
         match provider {
             "local" => {
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                reject_hosted_only_fields(path, src, name, inner)?;
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                if let Some(socket) = &inner.socket
-                    && let Err(msg) = validate_socket_path(socket.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                reject_rig_host(path, src, name, inner)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Hosted)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                validate_rig_socket(path, src, name, inner)?;
             }
             "ssh" => {
                 match &inner.host {
@@ -3354,145 +3414,47 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         ));
                     }
                 }
-                if let Some(socket) = &inner.socket
-                    && let Err(msg) = validate_socket_path(socket.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                reject_hosted_only_fields(path, src, name, inner)?;
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
+                validate_rig_socket(path, src, name, inner)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Hosted)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
             }
             "daytona" => {
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!(
-                            "`rigs.{name}.allow_host_docker` is not valid for provider `daytona`"
-                        ),
-                    ));
-                }
-                reject_boat_only_fields(path, src, name, inner)?;
-                reject_e2b_only_fields(path, src, name, inner)?;
-                reject_instavm_only_fields(path, src, name, inner)?;
-                reject_vercel_only_fields(path, src, name, inner)?;
-                if let Some(api_key) = &inner.api_key {
-                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
-                }
-                if let Some(api_url) = &inner.api_url
-                    && let Err(msg) = normalize_daytona_api_url(api_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(target) = &inner.target
-                    && let Err(msg) = validate_daytona_target(target.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        target.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                reject_hosted_rig_fields(path, src, name, inner, "daytona")?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Boat)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::E2b)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::InstaVm)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Vercel)?;
+                validate_rig_api_key(path, src, name, inner, None)?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.api_url,
+                    normalize_daytona_api_url,
+                )?;
+                validate_rig_string_field(path, src, name, &inner.target, validate_daytona_target)?;
             }
             "boat" => {
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!("`rigs.{name}.allow_host_docker` is not valid for provider `boat`"),
-                    ));
-                }
-                reject_daytona_only_fields(path, src, name, inner)?;
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                reject_e2b_only_fields(path, src, name, inner)?;
-                reject_instavm_only_fields(path, src, name, inner)?;
-                reject_vercel_only_fields(path, src, name, inner)?;
-                if let Some(api_key) = &inner.api_key {
-                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
-                }
-                if let Some(api_url) = &inner.api_url
-                    && let Err(msg) = normalize_boat_api_url(api_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(org) = &inner.org
-                    && let Err(msg) = validate_boat_org(org.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        org.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(mt) = &inner.machine_type
-                    && let Err(msg) = BoatMachineType::parse_config_str(mt.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        mt.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                reject_hosted_rig_fields(path, src, name, inner, "boat")?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Daytona)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::E2b)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::InstaVm)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Vercel)?;
+                validate_rig_api_key(path, src, name, inner, None)?;
+                validate_rig_string_field(path, src, name, &inner.api_url, normalize_boat_api_url)?;
+                validate_rig_string_field(path, src, name, &inner.org, validate_boat_org)?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.machine_type,
+                    BoatMachineType::parse_config_str,
+                )?;
                 if let Some(idle) = &inner.idle_minutes
                     && *idle.get_ref() > MAX_BOAT_IDLE_MINUTES
                 {
@@ -3507,36 +3469,9 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
             }
             "cloudflare" => {
-                reject_hosted_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!(
-                            "`rigs.{name}.allow_host_docker` is not valid for provider `cloudflare`"
-                        ),
-                    ));
-                }
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Hosted)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                reject_hosted_rig_fields(path, src, name, inner, "cloudflare")?;
                 match &inner.url {
                     Some(url) => {
                         if let Err(msg) = normalize_cloudflare_url(url.get_ref()) {
@@ -3557,153 +3492,61 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         ));
                     }
                 }
-                if let Some(tok) = &inner.token {
-                    validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
-                }
-                match (&inner.cf_access_client_id, &inner.cf_access_client_secret) {
-                    (Some(id), Some(sec)) => {
-                        validate_secret_def(
-                            path,
-                            src,
-                            &format!("rigs.{name}.cf_access_client_id"),
-                            id,
-                        )?;
-                        validate_secret_def(
-                            path,
-                            src,
-                            &format!("rigs.{name}.cf_access_client_secret"),
-                            sec,
-                        )?;
-                    }
-                    (Some(id), None) => {
-                        return Err(spanned_error(
-                            path,
-                            src,
-                            id.span().start,
-                            format!(
-                                "`rigs.{name}.cf_access_client_id` requires `rigs.{name}.cf_access_client_secret`"
-                            ),
-                        ));
-                    }
-                    (None, Some(sec)) => {
-                        return Err(spanned_error(
-                            path,
-                            src,
-                            sec.span().start,
-                            format!(
-                                "`rigs.{name}.cf_access_client_secret` requires `rigs.{name}.cf_access_client_id`"
-                            ),
-                        ));
-                    }
-                    (None, None) => {}
-                }
-                if let Some(disk) = &inner.default_disk_mib
-                    && let Err(msg) = validate_cloudflare_default_disk_mib(*disk.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        disk.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                validate_rig_secret_field(path, src, name, "token", &inner.token)?;
+                validate_rig_secret_pair(
+                    path,
+                    src,
+                    name,
+                    "cf_access_client_id",
+                    &inner.cf_access_client_id,
+                    "cf_access_client_secret",
+                    &inner.cf_access_client_secret,
+                )?;
+                validate_rig_field(path, src, name, &inner.default_disk_mib, |v| {
+                    validate_cloudflare_default_disk_mib(*v)
+                })?;
             }
             "modal" => {
-                reject_hosted_only_fields(path, src, name, inner)?;
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!(
-                            "`rigs.{name}.allow_host_docker` is not valid for provider `modal`"
-                        ),
-                    ));
-                }
-                if let Some(app) = &inner.app
-                    && let Err(msg) =
-                        crate::provider::modal::auth::validate_modal_app_name(app.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        app.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(env_name) = &inner.modal_environment
-                    && let Err(msg) = validate_modal_environment(env_name.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        env_name.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(prof) = &inner.profile
-                    && let Err(msg) =
-                        crate::provider::modal::auth::validate_modal_profile(prof.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        prof.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(url) = &inner.server_url
-                    && let Err(msg) = normalize_modal_server_url(url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                match (&inner.token_id, &inner.token_secret) {
-                    (Some(id), Some(sec)) => {
-                        validate_secret_def(path, src, &format!("rigs.{name}.token_id"), id)?;
-                        validate_secret_def(path, src, &format!("rigs.{name}.token_secret"), sec)?;
-                    }
-                    (Some(id), None) => {
-                        return Err(spanned_error(
-                            path,
-                            src,
-                            id.span().start,
-                            format!("`rigs.{name}.token_id` requires `rigs.{name}.token_secret`"),
-                        ));
-                    }
-                    (None, Some(sec)) => {
-                        return Err(spanned_error(
-                            path,
-                            src,
-                            sec.span().start,
-                            format!("`rigs.{name}.token_secret` requires `rigs.{name}.token_id`"),
-                        ));
-                    }
-                    (None, None) => {}
-                }
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Hosted)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_hosted_rig_fields(path, src, name, inner, "modal")?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.app,
+                    crate::provider::modal::auth::validate_modal_app_name,
+                )?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.modal_environment,
+                    validate_modal_environment,
+                )?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.profile,
+                    crate::provider::modal::auth::validate_modal_profile,
+                )?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.server_url,
+                    normalize_modal_server_url,
+                )?;
+                validate_rig_secret_pair(
+                    path,
+                    src,
+                    name,
+                    "token_id",
+                    &inner.token_id,
+                    "token_secret",
+                    &inner.token_secret,
+                )?;
                 let parsed_runtime = match &inner.runtime {
                     Some(rt) => match ModalRuntime::parse_config_str(rt.get_ref()) {
                         Ok(r) => r,
@@ -3765,19 +3608,7 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                         }
                     }
                 }
-                if let Some(arch) = &inner.arch
-                    && TargetArch::parse(arch.get_ref()).is_none()
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        arch.span().start,
-                        format!(
-                            "`rigs.{name}.arch`: invalid target architecture `{}` (expected \"x86_64\" or \"aarch64\")",
-                            arch.get_ref()
-                        ),
-                    ));
-                }
+                validate_rig_arch_field(path, src, name, &inner.arch)?;
                 if let Some(idle) = &inner.idle_minutes
                     && *idle.get_ref() > MAX_MODAL_IDLE_MINUTES
                 {
@@ -3792,267 +3623,98 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                 }
             }
             "e2b" => {
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!("`rigs.{name}.allow_host_docker` is not valid for provider `e2b`"),
-                    ));
-                }
-                reject_daytona_only_fields(path, src, name, inner)?;
-                reject_boat_only_fields(path, src, name, inner)?;
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                reject_instavm_only_fields(path, src, name, inner)?;
-                reject_vercel_only_fields(path, src, name, inner)?;
-                if let Some(api_key) = &inner.api_key {
-                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
-                }
-                if let Some(domain) = &inner.domain
-                    && let Err(msg) = validate_e2b_domain(domain.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        domain.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(api_url) = &inner.api_url
-                    && let Err(msg) = normalize_e2b_api_url(api_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(sb_url) = &inner.sandbox_url
-                    && let Err(msg) = normalize_e2b_sandbox_url(sb_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        sb_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(days) = &inner.paused_retention_days
-                    && let Err(msg) = validate_e2b_paused_retention_days(*days.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        days.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(idle) = &inner.idle_minutes
-                    && let Err(msg) = validate_e2b_idle_minutes(*idle.get_ref(), name)
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        idle.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                reject_hosted_rig_fields(path, src, name, inner, "e2b")?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Daytona)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Boat)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::InstaVm)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Vercel)?;
+                validate_rig_api_key(path, src, name, inner, None)?;
+                validate_rig_string_field(path, src, name, &inner.domain, validate_e2b_domain)?;
+                validate_rig_string_field(path, src, name, &inner.api_url, normalize_e2b_api_url)?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.sandbox_url,
+                    normalize_e2b_sandbox_url,
+                )?;
+                validate_rig_field(path, src, name, &inner.paused_retention_days, |v| {
+                    validate_e2b_paused_retention_days(*v)
+                })?;
+                validate_rig_field(path, src, name, &inner.idle_minutes, |v| {
+                    validate_e2b_idle_minutes(*v, name)
+                })?;
             }
             "sprites" => {
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!(
-                            "`rigs.{name}.allow_host_docker` is not valid for provider `sprites`"
-                        ),
-                    ));
-                }
-                if let Some(api_key) = &inner.api_key {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_key.span().start,
-                        format!(
-                            "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm` (use `token` for `sprites`)"
-                        ),
-                    ));
-                }
-                reject_daytona_only_fields(path, src, name, inner)?;
-                reject_boat_only_fields(path, src, name, inner)?;
-                reject_cloudflare_exclusive_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                reject_e2b_only_fields(path, src, name, inner)?;
-                reject_instavm_only_fields(path, src, name, inner)?;
-                reject_vercel_only_fields(path, src, name, inner)?;
-                if let Some(tok) = &inner.token {
-                    validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
-                }
-                if let Some(api_url) = &inner.api_url
-                    && let Err(msg) = normalize_sprites_api_url(api_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                reject_hosted_rig_fields(path, src, name, inner, "sprites")?;
+                validate_rig_api_key(path, src, name, inner, Some("sprites"))?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Daytona)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Boat)?;
+                reject_provider_only_fields(
+                    path,
+                    src,
+                    name,
+                    inner,
+                    OnlyFields::CloudflareExclusive,
+                )?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::E2b)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::InstaVm)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Vercel)?;
+                validate_rig_secret_field(path, src, name, "token", &inner.token)?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.api_url,
+                    normalize_sprites_api_url,
+                )?;
             }
             "instavm" => {
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!(
-                            "`rigs.{name}.allow_host_docker` is not valid for provider `instavm`"
-                        ),
-                    ));
-                }
-                reject_daytona_only_fields(path, src, name, inner)?;
-                reject_boat_only_fields(path, src, name, inner)?;
-                reject_cloudflare_only_fields(path, src, name, inner)?;
-                reject_modal_only_fields(path, src, name, inner)?;
-                reject_e2b_only_fields(path, src, name, inner)?;
-                reject_vercel_only_fields(path, src, name, inner)?;
-                if let Some(api_key) = &inner.api_key {
-                    validate_secret_def(path, src, &format!("rigs.{name}.api_key"), api_key)?;
-                }
-                if let Some(api_url) = &inner.api_url
-                    && let Err(msg) = normalize_instavm_api_url(api_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(ssh_host) = &inner.ssh_host
-                    && let Err(msg) = validate_instavm_ssh_host(ssh_host.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        ssh_host.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(idle) = &inner.idle_minutes
-                    && let Err(msg) = validate_instavm_idle_minutes(*idle.get_ref(), name)
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        idle.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                reject_hosted_rig_fields(path, src, name, inner, "instavm")?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Daytona)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Boat)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Cloudflare)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Modal)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::E2b)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Vercel)?;
+                validate_rig_api_key(path, src, name, inner, None)?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.api_url,
+                    normalize_instavm_api_url,
+                )?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.ssh_host,
+                    validate_instavm_ssh_host,
+                )?;
+                validate_rig_field(path, src, name, &inner.idle_minutes, |v| {
+                    validate_instavm_idle_minutes(*v, name)
+                })?;
             }
             "vercel" => {
-                if let Some(host) = &inner.host {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        host.span().start,
-                        format!("`rigs.{name}.host` is only valid for provider `ssh`"),
-                    ));
-                }
-                if let Some(socket) = &inner.socket {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        socket.span().start,
-                        format!(
-                            "`rigs.{name}.socket` is only valid for providers `local` and `ssh`"
-                        ),
-                    ));
-                }
-                if let Some(allow_hd) = &inner.allow_host_docker {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        allow_hd.span().start,
-                        format!(
-                            "`rigs.{name}.allow_host_docker` is not valid for provider `vercel`"
-                        ),
-                    ));
-                }
-                if let Some(api_key) = &inner.api_key {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_key.span().start,
-                        format!(
-                            "`rigs.{name}.api_key` is only valid for providers `daytona`, `boat`, `e2b`, and `instavm` (use `token` for `vercel`)"
-                        ),
-                    ));
-                }
-                reject_daytona_only_fields(path, src, name, inner)?;
-                reject_boat_only_fields(path, src, name, inner)?;
-                reject_cloudflare_exclusive_fields(path, src, name, inner)?;
-                reject_modal_exclusive_fields(path, src, name, inner)?;
-                reject_e2b_only_fields(path, src, name, inner)?;
-                reject_instavm_only_fields(path, src, name, inner)?;
-                let Some(project) = &inner.project else {
+                reject_hosted_rig_fields(path, src, name, inner, "vercel")?;
+                validate_rig_api_key(path, src, name, inner, Some("vercel"))?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Daytona)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::Boat)?;
+                reject_provider_only_fields(
+                    path,
+                    src,
+                    name,
+                    inner,
+                    OnlyFields::CloudflareExclusive,
+                )?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::ModalExclusive)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::E2b)?;
+                reject_provider_only_fields(path, src, name, inner, OnlyFields::InstaVm)?;
+                if inner.project.is_none() {
                     return Err(spanned_error(
                         path,
                         src,
@@ -4062,91 +3724,38 @@ fn validate_user_config(path: &Path, src: &str, cfg: &UserConfigFile) -> Result<
                              (set a Vercel project ID `prj_...` or project name)"
                         ),
                     ));
-                };
-                if let Err(msg) = validate_vercel_project(project.get_ref()) {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        project.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
                 }
-                if let Some(team) = &inner.team
-                    && let Err(msg) = validate_vercel_team(team.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        team.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(tok) = &inner.token {
-                    validate_secret_def(path, src, &format!("rigs.{name}.token"), tok)?;
-                }
-                if let Some(region) = &inner.region
-                    && let Err(msg) = validate_vercel_region(region.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        region.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(arch) = &inner.arch
-                    && TargetArch::parse(arch.get_ref()).is_none()
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        arch.span().start,
-                        format!(
-                            "`rigs.{name}.arch`: invalid target architecture `{}` (expected \"x86_64\" or \"aarch64\")",
-                            arch.get_ref()
-                        ),
-                    ));
-                }
-                if let Some(base_image) = &inner.base_image
-                    && let Err(msg) = validate_vercel_base_image(base_image.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        base_image.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(days) = &inner.snapshot_expiration_days
-                    && let Err(msg) = validate_vercel_snapshot_expiration_days(*days.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        days.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(api_url) = &inner.api_url
-                    && let Err(msg) = normalize_vercel_api_url(api_url.get_ref())
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        api_url.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
-                if let Some(idle) = &inner.idle_minutes
-                    && let Err(msg) = validate_vercel_idle_minutes(*idle.get_ref(), name)
-                {
-                    return Err(spanned_error(
-                        path,
-                        src,
-                        idle.span().start,
-                        format!("`rigs.{name}`: {msg}"),
-                    ));
-                }
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.project,
+                    validate_vercel_project,
+                )?;
+                validate_rig_string_field(path, src, name, &inner.team, validate_vercel_team)?;
+                validate_rig_secret_field(path, src, name, "token", &inner.token)?;
+                validate_rig_string_field(path, src, name, &inner.region, validate_vercel_region)?;
+                validate_rig_arch_field(path, src, name, &inner.arch)?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.base_image,
+                    validate_vercel_base_image,
+                )?;
+                validate_rig_field(path, src, name, &inner.snapshot_expiration_days, |v| {
+                    validate_vercel_snapshot_expiration_days(*v)
+                })?;
+                validate_rig_string_field(
+                    path,
+                    src,
+                    name,
+                    &inner.api_url,
+                    normalize_vercel_api_url,
+                )?;
+                validate_rig_field(path, src, name, &inner.idle_minutes, |v| {
+                    validate_vercel_idle_minutes(*v, name)
+                })?;
             }
             other => {
                 return Err(spanned_error(

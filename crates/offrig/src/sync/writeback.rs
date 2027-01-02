@@ -902,7 +902,7 @@ fn is_exact_on_disk_path(
     Ok(true)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalState {
     Missing,
     Directory {
@@ -1844,7 +1844,7 @@ fn apply_staged_changes_atomically(
                     );
                     if change.in_synced_scope {
                         let prev = precheck.get(&change.path).expect("precheck entry exists");
-                        if !local_state_unchanged(prev, &now_state) || has_dir_collision {
+                        if prev != &now_state || has_dir_collision {
                             push_unique(&mut toctou_conflicts, change.path.clone());
                             continue;
                         }
@@ -2221,43 +2221,6 @@ fn has_conflicted_ancestor(rel_path: &str, conflicts: &[String]) -> bool {
     false
 }
 
-fn local_state_unchanged(prev: &LocalState, now: &LocalState) -> bool {
-    match (prev, now) {
-        (LocalState::Missing, LocalState::Missing) => true,
-        (
-            LocalState::Directory {
-                exact_name_match: a,
-            },
-            LocalState::Directory {
-                exact_name_match: b,
-            },
-        ) => a == b,
-        (
-            LocalState::File {
-                stat: a,
-                exact_name_match: ea,
-            },
-            LocalState::File {
-                stat: b,
-                exact_name_match: eb,
-            },
-        ) => a == b && ea == eb,
-        (
-            LocalState::Symlink {
-                target: a,
-                dev_ino: da,
-                exact_name_match: ea,
-            },
-            LocalState::Symlink {
-                target: b,
-                dev_ino: db,
-                exact_name_match: eb,
-            },
-        ) => a == b && da == db && ea == eb,
-        _ => false,
-    }
-}
-
 fn ensure_local_parent_dirs(
     worktree_root: &Path,
     rel_path: &str,
@@ -2550,41 +2513,84 @@ mod tests {
         }
     }
 
+    fn synced_file_base(bytes: &[u8]) -> SyncEntryKind {
+        SyncEntryKind::File {
+            mode: 0o644,
+            size: bytes.len() as u64,
+            blake3: *blake3::hash(bytes).as_bytes(),
+        }
+    }
+
+    fn upsert_change(path: &str, bytes: &[u8], in_synced_scope: bool) -> WritebackChange {
+        WritebackChange {
+            path: path.to_string(),
+            kind: WritebackChangeKind::UpsertFile {
+                mode: 0o644,
+                size: bytes.len() as u64,
+                blake3: Some(*blake3::hash(bytes).as_bytes()),
+            },
+            in_synced_scope,
+            synced_base: None,
+        }
+    }
+
+    fn delete_change(path: &str, synced_base: Option<SyncEntryKind>) -> WritebackChange {
+        WritebackChange {
+            path: path.to_string(),
+            kind: WritebackChangeKind::Delete,
+            in_synced_scope: true,
+            synced_base,
+        }
+    }
+
+    fn chmod_change(path: &str, mode: u32) -> WritebackChange {
+        WritebackChange {
+            path: path.to_string(),
+            kind: WritebackChangeKind::Chmod { mode },
+            in_synced_scope: true,
+            synced_base: None,
+        }
+    }
+
+    fn upsert_symlink_change(path: &str, target: &str) -> WritebackChange {
+        WritebackChange {
+            path: path.to_string(),
+            kind: WritebackChangeKind::UpsertSymlink {
+                target: target.to_string(),
+            },
+            in_synced_scope: true,
+            synced_base: None,
+        }
+    }
+
+    fn blob_map(entries: &[(&str, &[u8])]) -> HashMap<String, (u32, Vec<u8>)> {
+        entries
+            .iter()
+            .map(|&(path, bytes)| (path.to_string(), (0o644, bytes.to_vec())))
+            .collect()
+    }
+
+    fn pre_run_map(entries: &[(&str, SyncEntryKind)]) -> BTreeMap<String, SyncEntryKind> {
+        entries
+            .iter()
+            .map(|(path, base)| ((*path).to_string(), base.clone()))
+            .collect()
+    }
+
     #[tokio::test]
     async fn writeback_clean_file_to_dir_replacement_succeeds() {
         let wt = TempWorktree::new("file-to-dir-clean");
         let old_bytes = b"old-file-content".to_vec();
         fs::write(wt.path().join("a"), &old_bytes).expect("write local file a");
-        let old_base = SyncEntryKind::File {
-            mode: 0o644,
-            size: old_bytes.len() as u64,
-            blake3: *blake3::hash(&old_bytes).as_bytes(),
-        };
+        let old_base = synced_file_base(&old_bytes);
 
         let new_bytes = b"new-nested-content".to_vec();
         let changes = vec![
-            WritebackChange {
-                path: "a".to_string(),
-                kind: WritebackChangeKind::Delete,
-                in_synced_scope: true,
-                synced_base: Some(old_base.clone()),
-            },
-            WritebackChange {
-                path: "a/x".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: new_bytes.len() as u64,
-                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            delete_change("a", Some(old_base.clone())),
+            upsert_change("a/x", &new_bytes, true),
         ];
-        let mut blobs = HashMap::new();
-        blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
-
-        let mut pre_run = BTreeMap::new();
-        pre_run.insert("a".to_string(), old_base);
+        let blobs = blob_map(&[("a/x", &new_bytes)]);
+        let pre_run = pre_run_map(&[("a", old_base)]);
 
         let (session, server) = connect_fake_worker(changes, blobs).await;
         let outcome = run_writeback(
@@ -2618,18 +2624,8 @@ mod tests {
     async fn writeback_untracked_local_file_vs_remote_nested_file_conflicts_cleanly() {
         let new_bytes = b"remote-nested".to_vec();
         let make_plan = || {
-            let changes = vec![WritebackChange {
-                path: "a/x".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: new_bytes.len() as u64,
-                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            }];
-            let mut blobs = HashMap::new();
-            blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
+            let changes = vec![upsert_change("a/x", &new_bytes, true)];
+            let blobs = blob_map(&[("a/x", &new_bytes)]);
             (changes, blobs)
         };
 
@@ -2750,36 +2746,15 @@ mod tests {
         let old_bytes = b"synced-v1".to_vec();
         let local_modified = b"locally-edited-v2".to_vec();
         fs::write(wt.path().join("a"), &local_modified).expect("write locally modified a");
-        let old_base = SyncEntryKind::File {
-            mode: 0o644,
-            size: old_bytes.len() as u64,
-            blake3: *blake3::hash(&old_bytes).as_bytes(),
-        };
+        let old_base = synced_file_base(&old_bytes);
 
         let new_bytes = b"remote-replacement".to_vec();
         let changes = vec![
-            WritebackChange {
-                path: "a".to_string(),
-                kind: WritebackChangeKind::Delete,
-                in_synced_scope: true,
-                synced_base: Some(old_base.clone()),
-            },
-            WritebackChange {
-                path: "a/x".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: new_bytes.len() as u64,
-                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            delete_change("a", Some(old_base.clone())),
+            upsert_change("a/x", &new_bytes, true),
         ];
-        let mut blobs = HashMap::new();
-        blobs.insert("a/x".to_string(), (0o644, new_bytes));
-
-        let mut pre_run = BTreeMap::new();
-        pre_run.insert("a".to_string(), old_base);
+        let blobs = blob_map(&[("a/x", &new_bytes)]);
+        let pre_run = pre_run_map(&[("a", old_base)]);
 
         let (session, server) = connect_fake_worker(changes, blobs).await;
         let outcome = run_writeback(
@@ -2849,28 +2824,11 @@ mod tests {
         };
         let new_bytes = b"replaced-dir-file".to_vec();
         let changes = vec![
-            WritebackChange {
-                path: "a".to_string(),
-                kind: WritebackChangeKind::Delete,
-                in_synced_scope: true,
-                synced_base: Some(old_base.clone()),
-            },
-            WritebackChange {
-                path: "a/sub/x".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: new_bytes.len() as u64,
-                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            delete_change("a", Some(old_base.clone())),
+            upsert_change("a/sub/x", &new_bytes, true),
         ];
-        let mut blobs = HashMap::new();
-        blobs.insert("a/sub/x".to_string(), (0o644, new_bytes.clone()));
-
-        let mut pre_run = BTreeMap::new();
-        pre_run.insert("a".to_string(), old_base);
+        let blobs = blob_map(&[("a/sub/x", &new_bytes)]);
+        let pre_run = pre_run_map(&[("a", old_base)]);
 
         let (session, server) = connect_fake_worker(changes, blobs).await;
         let outcome = run_writeback(
@@ -2917,18 +2875,8 @@ mod tests {
             let outside = TempWorktree::new("untracked-symlink-outside");
             symlink(outside.path(), wt.path().join("a")).expect("create untracked symlink a");
 
-            let changes = vec![WritebackChange {
-                path: "a/x".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: new_bytes.len() as u64,
-                    blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            }];
-            let mut blobs = HashMap::new();
-            blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
+            let changes = vec![upsert_change("a/x", &new_bytes, true)];
+            let blobs = blob_map(&[("a/x", &new_bytes)]);
 
             let (session, server) = connect_fake_worker(changes, blobs).await;
             let err = run_writeback(
@@ -2964,27 +2912,11 @@ mod tests {
         };
         let make_modified_plan = || {
             let changes = vec![
-                WritebackChange {
-                    path: "a".to_string(),
-                    kind: WritebackChangeKind::Delete,
-                    in_synced_scope: true,
-                    synced_base: Some(old_base.clone()),
-                },
-                WritebackChange {
-                    path: "a/x".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: new_bytes.len() as u64,
-                        blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                    },
-                    in_synced_scope: true,
-                    synced_base: None,
-                },
+                delete_change("a", Some(old_base.clone())),
+                upsert_change("a/x", &new_bytes, true),
             ];
-            let mut blobs = HashMap::new();
-            blobs.insert("a/x".to_string(), (0o644, new_bytes.clone()));
-            let mut pre_run = BTreeMap::new();
-            pre_run.insert("a".to_string(), old_base.clone());
+            let blobs = blob_map(&[("a/x", &new_bytes)]);
+            let pre_run = pre_run_map(&[("a", old_base.clone())]);
             (changes, blobs, pre_run)
         };
 
@@ -3113,33 +3045,13 @@ mod tests {
                 old_bytes.clone()
             };
             fs::write(wt.path().join("foo.txt"), &old_bytes).unwrap();
-            let old_base = SyncEntryKind::File {
-                mode: 0o644,
-                size: old_bytes.len() as u64,
-                blake3: *blake3::hash(&old_bytes).as_bytes(),
-            };
+            let old_base = synced_file_base(&old_bytes);
             let changes = vec![
-                WritebackChange {
-                    path: "foo.txt".to_string(),
-                    kind: WritebackChangeKind::Delete,
-                    in_synced_scope: true,
-                    synced_base: Some(old_base.clone()),
-                },
-                WritebackChange {
-                    path: "FOO.txt".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: new_bytes.len() as u64,
-                        blake3: Some(*blake3::hash(&new_bytes).as_bytes()),
-                    },
-                    in_synced_scope: true,
-                    synced_base: None,
-                },
+                delete_change("foo.txt", Some(old_base.clone())),
+                upsert_change("FOO.txt", &new_bytes, true),
             ];
-            let mut blobs = HashMap::new();
-            blobs.insert("FOO.txt".to_string(), (0o644, new_bytes.clone()));
-            let mut pre_run = BTreeMap::new();
-            pre_run.insert("foo.txt".to_string(), old_base);
+            let blobs = blob_map(&[("FOO.txt", &new_bytes)]);
+            let pre_run = pre_run_map(&[("foo.txt", old_base)]);
 
             let (session, server) = connect_fake_worker(changes, blobs).await;
             let outcome = run_writeback(
@@ -3174,33 +3086,13 @@ mod tests {
             let nfc_name = "caf\u{00e9}.txt";
             let bytes = b"unicode-content".to_vec();
             fs::write(wt.path().join(nfd_name), &bytes).unwrap();
-            let old_base = SyncEntryKind::File {
-                mode: 0o644,
-                size: bytes.len() as u64,
-                blake3: *blake3::hash(&bytes).as_bytes(),
-            };
+            let old_base = synced_file_base(&bytes);
             let changes = vec![
-                WritebackChange {
-                    path: nfd_name.to_string(),
-                    kind: WritebackChangeKind::Delete,
-                    in_synced_scope: true,
-                    synced_base: Some(old_base.clone()),
-                },
-                WritebackChange {
-                    path: nfc_name.to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: bytes.len() as u64,
-                        blake3: Some(*blake3::hash(&bytes).as_bytes()),
-                    },
-                    in_synced_scope: true,
-                    synced_base: None,
-                },
+                delete_change(nfd_name, Some(old_base.clone())),
+                upsert_change(nfc_name, &bytes, true),
             ];
-            let mut blobs = HashMap::new();
-            blobs.insert(nfc_name.to_string(), (0o644, bytes.clone()));
-            let mut pre_run = BTreeMap::new();
-            pre_run.insert(nfd_name.to_string(), old_base);
+            let blobs = blob_map(&[(nfc_name, bytes.as_slice())]);
+            let pre_run = pre_run_map(&[(nfd_name, old_base)]);
 
             let (session, server) = connect_fake_worker(changes, blobs).await;
             let outcome = run_writeback(
@@ -3227,33 +3119,13 @@ mod tests {
             let local_edit = b"v2-local-edit".to_vec();
             let remote_bytes = b"v2-remote".to_vec();
             fs::write(wt.path().join("foo.txt"), &local_edit).unwrap();
-            let old_base = SyncEntryKind::File {
-                mode: 0o644,
-                size: synced_bytes.len() as u64,
-                blake3: *blake3::hash(&synced_bytes).as_bytes(),
-            };
+            let old_base = synced_file_base(&synced_bytes);
             let changes = vec![
-                WritebackChange {
-                    path: "foo.txt".to_string(),
-                    kind: WritebackChangeKind::Delete,
-                    in_synced_scope: true,
-                    synced_base: Some(old_base.clone()),
-                },
-                WritebackChange {
-                    path: "FOO.txt".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: remote_bytes.len() as u64,
-                        blake3: Some(*blake3::hash(&remote_bytes).as_bytes()),
-                    },
-                    in_synced_scope: true,
-                    synced_base: None,
-                },
+                delete_change("foo.txt", Some(old_base.clone())),
+                upsert_change("FOO.txt", &remote_bytes, true),
             ];
-            let mut blobs = HashMap::new();
-            blobs.insert("FOO.txt".to_string(), (0o644, remote_bytes.clone()));
-            let mut pre_run = BTreeMap::new();
-            pre_run.insert("foo.txt".to_string(), old_base);
+            let blobs = blob_map(&[("FOO.txt", &remote_bytes)]);
+            let pre_run = pre_run_map(&[("foo.txt", old_base)]);
 
             let case_insensitive = fs_is_case_insensitive(wt.path());
             let (session, server) = connect_fake_worker(changes, blobs).await;
@@ -3303,30 +3175,10 @@ mod tests {
             let b1 = b"lower".to_vec();
             let b2 = b"upper".to_vec();
             let changes = vec![
-                WritebackChange {
-                    path: "a.txt".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: b1.len() as u64,
-                        blake3: Some(*blake3::hash(&b1).as_bytes()),
-                    },
-                    in_synced_scope: true,
-                    synced_base: None,
-                },
-                WritebackChange {
-                    path: "A.txt".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: b2.len() as u64,
-                        blake3: Some(*blake3::hash(&b2).as_bytes()),
-                    },
-                    in_synced_scope: true,
-                    synced_base: None,
-                },
+                upsert_change("a.txt", &b1, true),
+                upsert_change("A.txt", &b2, true),
             ];
-            let mut blobs = HashMap::new();
-            blobs.insert("a.txt".to_string(), (0o644, b1));
-            blobs.insert("A.txt".to_string(), (0o644, b2));
+            let blobs = blob_map(&[("a.txt", &b1), ("A.txt", &b2)]);
             (changes, blobs)
         };
 
@@ -3387,31 +3239,8 @@ mod tests {
             let make_pair = || {
                 let b1 = b"first".to_vec();
                 let b2 = b"second".to_vec();
-                let changes = vec![
-                    WritebackChange {
-                        path: p1.to_string(),
-                        kind: WritebackChangeKind::UpsertFile {
-                            mode: 0o644,
-                            size: b1.len() as u64,
-                            blake3: Some(*blake3::hash(&b1).as_bytes()),
-                        },
-                        in_synced_scope: true,
-                        synced_base: None,
-                    },
-                    WritebackChange {
-                        path: p2.to_string(),
-                        kind: WritebackChangeKind::UpsertFile {
-                            mode: 0o644,
-                            size: b2.len() as u64,
-                            blake3: Some(*blake3::hash(&b2).as_bytes()),
-                        },
-                        in_synced_scope: true,
-                        synced_base: None,
-                    },
-                ];
-                let mut blobs = HashMap::new();
-                blobs.insert(p1.to_string(), (0o644, b1));
-                blobs.insert(p2.to_string(), (0o644, b2));
+                let changes = vec![upsert_change(p1, &b1, true), upsert_change(p2, &b2, true)];
+                let blobs = blob_map(&[(p1, b1.as_slice()), (p2, b2.as_slice())]);
                 (changes, blobs)
             };
 
@@ -3613,30 +3442,10 @@ mod tests {
             let b1 = b"pulled-js".to_vec();
             let b2 = b"pulled-out-file".to_vec();
             let changes = vec![
-                WritebackChange {
-                    path: "dist/out.js".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: b1.len() as u64,
-                        blake3: Some(*blake3::hash(&b1).as_bytes()),
-                    },
-                    in_synced_scope: false,
-                    synced_base: None,
-                },
-                WritebackChange {
-                    path: "out".to_string(),
-                    kind: WritebackChangeKind::UpsertFile {
-                        mode: 0o644,
-                        size: b2.len() as u64,
-                        blake3: Some(*blake3::hash(&b2).as_bytes()),
-                    },
-                    in_synced_scope: false,
-                    synced_base: None,
-                },
+                upsert_change("dist/out.js", &b1, false),
+                upsert_change("out", &b2, false),
             ];
-            let mut blobs = HashMap::new();
-            blobs.insert("dist/out.js".to_string(), (0o644, b1));
-            blobs.insert("out".to_string(), (0o644, b2));
+            let blobs = blob_map(&[("dist/out.js", &b1), ("out", &b2)]);
             (changes, blobs)
         };
 
@@ -3754,55 +3563,15 @@ mod tests {
         );
 
         let changes = vec![
-            WritebackChange {
-                path: "old_dir/old.txt".to_string(),
-                kind: WritebackChangeKind::Delete,
-                in_synced_scope: true,
-                synced_base: None,
-            },
-            WritebackChange {
-                path: "existing.txt".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: 20,
-                    blake3: Some(*blake3::hash(b"overwritten-existing").as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            },
-            WritebackChange {
-                path: "new/file.txt".to_string(),
-                kind: WritebackChangeKind::UpsertFile {
-                    mode: 0o644,
-                    size: 14,
-                    blake3: Some(*blake3::hash(b"brand-new-file").as_bytes()),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            delete_change("old_dir/old.txt", None),
+            upsert_change("existing.txt", b"overwritten-existing", true),
+            upsert_change("new/file.txt", b"brand-new-file", true),
             // Phase C creates a symlink `created_link -> existing.txt`.
-            WritebackChange {
-                path: "created_link".to_string(),
-                kind: WritebackChangeKind::UpsertSymlink {
-                    target: "existing.txt".to_string(),
-                },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            upsert_symlink_change("created_link", "existing.txt"),
             // Phase D chmods `chmod_me.txt` from 0o644 to 0o755...
-            WritebackChange {
-                path: "chmod_me.txt".to_string(),
-                kind: WritebackChangeKind::Chmod { mode: 0o755 },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            chmod_change("chmod_me.txt", 0o755),
             // ...then fails in Phase D because `created_link` is now a symlink ancestor!
-            WritebackChange {
-                path: "created_link/fail.txt".to_string(),
-                kind: WritebackChangeKind::Chmod { mode: 0o755 },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            chmod_change("created_link/fail.txt", 0o755),
         ];
 
         let mut dir_cache = DirEntryCache::default();
@@ -3878,30 +3647,10 @@ mod tests {
         symlink("exact.sh", wt.path().join("link.sh")).unwrap();
 
         let changes = vec![
-            WritebackChange {
-                path: "exact.sh".to_string(),
-                kind: WritebackChangeKind::Chmod { mode: 0o755 },
-                in_synced_scope: true,
-                synced_base: None,
-            },
-            WritebackChange {
-                path: "foo.sh".to_string(),
-                kind: WritebackChangeKind::Chmod { mode: 0o755 },
-                in_synced_scope: true,
-                synced_base: None,
-            },
-            WritebackChange {
-                path: "missing.sh".to_string(),
-                kind: WritebackChangeKind::Chmod { mode: 0o755 },
-                in_synced_scope: true,
-                synced_base: None,
-            },
-            WritebackChange {
-                path: "link.sh".to_string(),
-                kind: WritebackChangeKind::Chmod { mode: 0o755 },
-                in_synced_scope: true,
-                synced_base: None,
-            },
+            chmod_change("exact.sh", 0o755),
+            chmod_change("foo.sh", 0o755),
+            chmod_change("missing.sh", 0o755),
+            chmod_change("link.sh", 0o755),
         ];
 
         let outcome = apply_staged_changes_atomically(
