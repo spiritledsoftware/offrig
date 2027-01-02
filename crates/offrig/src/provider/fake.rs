@@ -116,13 +116,6 @@ impl FakeProvider {
             .and_then(|s| s.sandboxes.get(&id.0).map(|sb| sb.workspace_dir.clone()))
     }
 
-    pub fn sandbox_root_dir(&self, id: &SandboxId) -> Option<PathBuf> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|s| s.sandboxes.get(&id.0).map(|sb| sb.base_dir.clone()))
-    }
-
     pub fn base_build_count(&self) -> u64 {
         self.state.lock().map(|s| s.base_build_count).unwrap_or(0)
     }
@@ -137,13 +130,6 @@ impl FakeProvider {
     pub fn with_client_idle_stop(self, enabled: bool) -> Self {
         if let Ok(mut guard) = self.state.lock() {
             guard.client_idle_stop = enabled;
-        }
-        self
-    }
-
-    pub fn with_snapshots_capture_memory(self, enabled: bool) -> Self {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.snapshots_capture_memory = enabled;
         }
         self
     }
@@ -172,30 +158,6 @@ impl FakeProvider {
             .lock()
             .map(|s| s.recorded_create_idle_minutes.clone())
             .unwrap_or_default()
-    }
-
-    /// Backdate a snapshot's `created_at` timestamp (for deterministic `--older-than` tests).
-    pub fn set_snapshot_created_at(&self, id: &SnapshotId, rfc3339: &str) {
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(snap) = guard.snapshots.get_mut(&id.0)
-        {
-            snap.info.created_at = Some(rfc3339.to_string());
-            snap.info
-                .labels
-                .insert("dev.offrig.created_at".to_string(), rfc3339.to_string());
-        }
-    }
-
-    /// Override a Sandbox's reported state (for deterministic `StartSandbox` / `UnarchiveSandbox` tests).
-    pub fn set_sandbox_state(&self, id: &SandboxId, state: SandboxState) {
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(sb) = guard.sandboxes.get_mut(&id.0)
-        {
-            if state != SandboxState::Running {
-                sb.stop_supervisor();
-            }
-            sb.info.state = state;
-        }
     }
 
     fn caps(&self) -> RigCapabilities {

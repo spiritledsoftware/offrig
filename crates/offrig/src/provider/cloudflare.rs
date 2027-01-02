@@ -132,11 +132,6 @@ impl CloudflareRuntimeLimits {
     }
 }
 
-/// Convert `disk_mib` (`2_048..=20_480`) to Cloudflare Containers decimal `diskMb` (`2_000..=20_000`).
-pub fn disk_mib_to_disk_mb(disk_mib: u64) -> u64 {
-    ((disk_mib.saturating_mul(1000)) / 1024).clamp(2_000, 20_000)
-}
-
 /// Validate any explicitly specified resource fields against Cloudflare Containers'
 /// independent platform bounds (`docs/research/cloudflare-containers.md`).
 fn validate_cloudflare_bounds(spec: &ResourceSpec) -> Result<(), ProviderError> {

@@ -760,13 +760,6 @@ pub fn build_call_tool_result(envelope: Value, is_error: bool) -> Result<Value, 
     }))
 }
 
-/// Return `true` iff `name` is one of the 8 read-only inspection tools permitted under `--read-only`.
-pub fn is_read_only_tool(name: &str) -> bool {
-    all_tool_specs_cached()
-        .iter()
-        .any(|spec| spec.name == name && spec.hints.read_only)
-}
-
 // ---------------------------------------------------------------------------
 // Strictly typed tool inputs (`#[serde(deny_unknown_fields)]` -> JSON-RPC -32602)
 // ---------------------------------------------------------------------------

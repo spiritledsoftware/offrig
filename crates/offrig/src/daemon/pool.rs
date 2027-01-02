@@ -942,28 +942,10 @@ impl DaemonPool {
         false
     }
 
-    /// Wait for any in-flight client-idle-stop on `(rig, worktree_hash)` to settle and
-    /// refresh idle timestamps on any remaining slots for that Worktree so a new Run
-    /// never races with a background idle stop (`ADR-0018`).
-    pub async fn wait_idle_stops_for_worktree(&self, rig: &str, worktree_hash: &str) {
-        let matching: Vec<Arc<PooledSlot>> = {
-            let guard = self.slots.lock().await;
-            guard
-                .values()
-                .filter(|s| s.rig == rig && s.worktree_hash == worktree_hash)
-                .cloned()
-                .collect()
-        };
-        for slot in matching {
-            slot.wait_idle_stop_if_in_flight().await;
-            slot.touch_activity_now();
-            slot.touch_last_used();
-        }
-    }
-
-    /// Account-scoped variant of [`Self::wait_idle_stops_for_worktree`] matching
-    /// `(rig, endpoint_fingerprint, credential_tag, worktree_hash)` so one account's
-    /// Run never resets another account's idle-stop timer on the same Worktree.
+    /// Wait for any in-flight account-scoped client-idle-stop on
+    /// `(rig, endpoint_fingerprint, credential_tag, worktree_hash)` to settle and refresh idle
+    /// timestamps on any remaining slots for that Worktree so one account's Run never resets
+    /// another account's idle-stop timer on the same Worktree (`ADR-0018`).
     pub async fn wait_idle_stops_for_worktree_with_credential(
         &self,
         rig: &str,
@@ -1321,24 +1303,6 @@ impl DaemonPool {
             global_active: Arc::clone(&self.active_runs),
             slot,
         }
-    }
-
-    /// Count active **Runs** currently in flight on a specific **Sandbox**
-    /// (`rig`, `endpoint_fingerprint`, `sandbox_id`) across all accounts.
-    pub async fn active_runs_for_sandbox(
-        &self,
-        rig: &str,
-        endpoint_fingerprint: &str,
-        sandbox_id: &str,
-    ) -> usize {
-        let guard = self.slots.lock().await;
-        guard
-            .iter()
-            .filter(|((r, fp, _, id), _)| {
-                r == rig && fp == endpoint_fingerprint && id == sandbox_id
-            })
-            .map(|(_, s)| s.active_runs())
-            .sum()
     }
 
     /// Count active **Runs** currently in flight on a specific account-scoped **Sandbox**

@@ -615,27 +615,6 @@ pub async fn run_prepared_with_provider_with_collector(
     .await
 }
 
-/// Owned-provider variant of [`run_prepared_with_provider`] enabling RAII `--isolated`
-/// Sandbox drop cleanup across cancellation and task aborts.
-pub async fn run_prepared_with_owned_provider(
-    provider: Arc<dyn Provider>,
-    args: &RunArgs,
-    req: DaemonRunRequest,
-    io_cfg: RunIoConfig,
-    git_provider: Option<Arc<dyn GitCredentialProvider>>,
-) -> Result<RunExecutionResult, OffrigError> {
-    let dyn_secrets = DynamicSecretCollector::new();
-    run_prepared_with_owned_provider_with_collector(
-        provider,
-        args,
-        req,
-        io_cfg,
-        git_provider,
-        dyn_secrets,
-    )
-    .await
-}
-
 /// Owned-provider variant of [`run_prepared_with_provider_with_collector`] preserving dynamic
 /// git-credential redaction while enabling RAII `--isolated` drop cleanup.
 pub async fn run_prepared_with_owned_provider_with_collector(
@@ -682,27 +661,9 @@ async fn run_prepared_with_provider_ref_with_collector(
     finalize_run_output(args, &effective_rig, res, &secret_refs)
 }
 
-/// Same as [`run_prepared_with_provider`], returning [`TrackedRunFailure`] with
+/// Owned-provider variant of [`run_prepared_with_provider`], returning [`TrackedRunFailure`] with
 /// `remote_command_started` before printing any error report (used by `offrig shim exec`
 /// to enforce the pre-`RunStarted` fallback boundary in `auto` mode).
-pub async fn run_prepared_with_provider_tracked(
-    provider: &dyn Provider,
-    args: &RunArgs,
-    req: DaemonRunRequest,
-    io_cfg: RunIoConfig,
-    git_provider: Option<Arc<dyn GitCredentialProvider>>,
-) -> Result<RunExecutionResult, TrackedRunFailure> {
-    run_prepared_with_provider_ref_tracked(
-        ProviderRef::Borrowed(provider),
-        args,
-        req,
-        io_cfg,
-        git_provider,
-    )
-    .await
-}
-
-/// Owned-provider variant of [`run_prepared_with_provider_tracked`].
 pub async fn run_prepared_with_owned_provider_tracked(
     provider: Arc<dyn Provider>,
     args: &RunArgs,
@@ -1737,17 +1698,6 @@ pub async fn execute_sync_pull_core_with_owned_provider(
         sink,
     )
     .await
-}
-
-/// Same as [`execute_sync_pull_core`] with injectable [`ProgressTiming`].
-pub async fn execute_sync_pull_core_with_timing(
-    provider: &dyn Provider,
-    pool: Option<Arc<DaemonPool>>,
-    req: DaemonSyncPullRequest,
-    timing: ProgressTiming,
-    sink: &mut dyn ExecutionSink,
-) -> Result<(String, WritebackStats), Box<CoreSyncPullError>> {
-    execute_sync_pull_core_inner(ProviderRef::Borrowed(provider), pool, req, timing, sink).await
 }
 
 async fn execute_sync_pull_core_inner(
@@ -4663,26 +4613,6 @@ pub async fn execute_forward_core_with_owned_provider(
         req,
         stop_rx,
         ProgressTiming::default(),
-        sink,
-    )
-    .await
-}
-
-/// Same as [`execute_forward_core`] with injectable [`ProgressTiming`].
-pub async fn execute_forward_core_with_timing(
-    provider: &dyn Provider,
-    pool: Option<Arc<DaemonPool>>,
-    req: DaemonForwardRequest,
-    stop_rx: mpsc::Receiver<ForwardStopSignal>,
-    timing: ProgressTiming,
-    sink: &mut dyn ForwardSink,
-) -> Result<(), OffrigError> {
-    execute_forward_core_inner(
-        ProviderRef::Borrowed(provider),
-        pool,
-        req,
-        stop_rx,
-        timing,
         sink,
     )
     .await

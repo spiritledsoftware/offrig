@@ -179,16 +179,12 @@ pub fn qualify_image_delete_tag(env_name: &str, tag: &str) -> String {
     }
 }
 
-/// Parse a Modal Named Image `<name>:<tag>` into a [`SnapshotInfo`].
+/// Parse a Modal Named Image `<name>:<tag>` into a [`SnapshotInfo`], also populating
+/// `created_at` from `ImageListTagsItem`'s UNIX epoch timestamp (`created_at` / `updated_at`)
+/// when positive.
 ///
 /// Returns `None` for any non-`offrig` or unrecognized tag so user-owned Named Images in
 /// the same Modal Environment are completely ignored (`ADR-0003`, `ADR-0018`).
-pub fn parse_modal_snapshot_tag(full_tag: &str, image_id: &str) -> Option<SnapshotInfo> {
-    parse_modal_snapshot_tag_with_ts(full_tag, image_id, 0.0)
-}
-
-/// Like [`parse_modal_snapshot_tag`], also populating `created_at` from `ImageListTagsItem`'s
-/// UNIX epoch timestamp (`created_at` / `updated_at`) when positive.
 pub fn parse_modal_snapshot_tag_with_ts(
     full_tag: &str,
     image_id: &str,

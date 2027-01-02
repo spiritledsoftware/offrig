@@ -51,11 +51,6 @@ impl DynamicSecretCollector {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub fn snapshot_strings(&self) -> Vec<String> {
-        let list = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter().map(|s| s.expose().to_string()).collect()
-    }
-
     pub fn extend_into(&self, target: &mut Vec<String>) {
         let list = self.values.lock().unwrap_or_else(|e| e.into_inner());
         target.extend(list.iter().map(|s| s.expose().to_string()));
@@ -183,16 +178,6 @@ impl LocalGitCredentialProvider {
             git_bin: "git".to_string(),
             env_overrides: None,
         }
-    }
-
-    pub fn with_git_bin_and_timeout(
-        mut self,
-        git_bin: impl Into<String>,
-        timeout: Duration,
-    ) -> Self {
-        self.git_bin = git_bin.into();
-        self.timeout = timeout;
-        self
     }
 
     pub fn with_env_overrides(mut self, env: BTreeMap<String, String>) -> Self {

@@ -679,12 +679,6 @@ impl DaytonaProvider {
     }
 
     #[doc(hidden)]
-    pub fn with_delete_timeout(mut self, timeout: Duration) -> Self {
-        self.timeouts.delete = timeout;
-        self
-    }
-
-    #[doc(hidden)]
     pub fn with_list_visibility_timeout(mut self, timeout: Duration) -> Self {
         self.timeouts.list_visibility = timeout;
         self

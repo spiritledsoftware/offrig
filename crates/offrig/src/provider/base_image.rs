@@ -8,9 +8,7 @@ use futures_util::Stream;
 use tokio::sync::mpsc;
 
 use crate::config::DockerMode;
-use crate::provider::{
-    BaseSnapshotBuild, BaseSnapshotSpec, ProviderError, ResourceSpec, TargetArch,
-};
+use crate::provider::{BaseSnapshotBuild, BaseSnapshotSpec, ProviderError, TargetArch};
 
 /// Official Docker APT repository signing key GPG fingerprint (`docs/research/m4a-ssh-rig-and-nested-docker.md`).
 pub const DOCKER_APT_GPG_FINGERPRINT: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
@@ -35,21 +33,6 @@ pub fn compute_base_env_hash(arch: TargetArch, dockerfile: &str) -> String {
     hasher.update(b"\0");
     hasher.update(dockerfile.as_bytes());
     hasher.finalize().to_hex().to_string()
-}
-
-/// Build the default curated **Base Snapshot** spec for `arch`.
-pub fn curated_base_snapshot_spec(arch: TargetArch) -> BaseSnapshotSpec {
-    let env_hash = compute_base_env_hash(arch, CURATED_UBUNTU_2404_DOCKERFILE);
-    BaseSnapshotSpec {
-        arch,
-        env_hash,
-        build: BaseSnapshotBuild::CuratedDefault {
-            dockerfile: CURATED_UBUNTU_2404_DOCKERFILE.to_string(),
-        },
-        force_rebuild: false,
-        no_cache: false,
-        resources: ResourceSpec::default(),
-    }
 }
 
 /// Compute the content-addressed Layer-0 `env_hash` (`BLAKE3("offrig-env-v2\0" || ...)`)

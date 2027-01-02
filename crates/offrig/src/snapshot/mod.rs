@@ -24,8 +24,8 @@ use crate::git_cred::{
     RecordingGitCredentialProvider, wrap_git_credential_provider_with_tainter,
 };
 use crate::progress::{
-    NullProgressSink, PhaseSideEvent, ProgressPhase, ProgressSink, ProgressTiming,
-    StderrProgressSink, run_phase_with_heartbeat, run_phase_with_heartbeat_and_events,
+    PhaseSideEvent, ProgressPhase, ProgressSink, ProgressTiming, StderrProgressSink,
+    run_phase_with_heartbeat, run_phase_with_heartbeat_and_events,
 };
 use crate::provider::base_image::{
     CURATED_UBUNTU_2404_DOCKERFILE, compute_base_env_hash, compute_custom_dockerfile_hash,
@@ -609,11 +609,6 @@ impl<'a> SnapshotStore<'a> {
         self.timing
     }
 
-    pub async fn ensure_base(&self, spec: &BaseSnapshotSpec) -> Result<SnapshotRef, OffrigError> {
-        let mut sink = NullProgressSink;
-        self.ensure_base_with_progress(spec, &mut sink).await
-    }
-
     /// Resolve a **Base Snapshot**, returning a cached hit silently via `lookup_base_snapshot`
     /// or emitting `BuildBaseSnapshot` phase progress + heartbeats during a cold build.
     pub async fn ensure_base_with_progress(
@@ -639,19 +634,6 @@ impl<'a> SnapshotStore<'a> {
             },
         )
         .await
-    }
-
-    /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)` without
-    /// resource filtering (used when resources are provider-independent).
-    pub async fn lookup_deps(
-        &self,
-        arch: TargetArch,
-        env_hash: &str,
-        repo_id: &str,
-        target_lock_hash: &str,
-    ) -> Result<DepsSnapshotLookup, OffrigError> {
-        self.lookup_deps_for_resources(arch, env_hash, repo_id, target_lock_hash, None)
-            .await
     }
 
     /// Look up existing Layer-1 **Deps Snapshots** for `(arch, env_hash, repo_id)` with
@@ -694,83 +676,6 @@ impl<'a> SnapshotStore<'a> {
             return Ok(DepsSnapshotLookup::Closest(closest));
         }
         Ok(DepsSnapshotLookup::Missing)
-    }
-
-    /// Resolve the parent Layer-1 or Layer-0 Snapshot for creating a brand-new Sandbox
-    /// (persistent, `--recreate`, or `--isolated`), auto-building the initial Layer-1
-    /// **Deps Snapshot** when `[deps]` is active and none exists yet.
-    pub async fn resolve_parent_for_new_sandbox(
-        &self,
-        layout: &WorktreeLayout,
-        cfg: &ResolvedConfig,
-        base_ref: &SnapshotRef,
-        deps_plan: &DepsPlan,
-        quiet: bool,
-    ) -> Result<NewSandboxParent, OffrigError> {
-        let (resolved_secrets, git_provider) = if matches!(deps_plan, DepsPlan::Active { .. })
-            && !self.provider.snapshots_capture_memory()
-        {
-            resolve_local_deps_auth(cfg, quiet).await?
-        } else {
-            (Vec::new(), None)
-        };
-        self.resolve_parent_for_new_sandbox_full(
-            layout,
-            cfg,
-            base_ref,
-            deps_plan,
-            None,
-            Some(&resolved_secrets),
-            git_provider,
-            quiet,
-        )
-        .await
-    }
-
-    /// Like [`Self::resolve_parent_for_new_sandbox`], using pre-resolved `deps_env`
-    /// evaluated in the CLI process so the **Local daemon** never reads ambient env vars.
-    pub async fn resolve_parent_for_new_sandbox_with_env(
-        &self,
-        layout: &WorktreeLayout,
-        cfg: &ResolvedConfig,
-        base_ref: &SnapshotRef,
-        deps_plan: &DepsPlan,
-        deps_env: Option<&[(String, String)]>,
-        quiet: bool,
-    ) -> Result<NewSandboxParent, OffrigError> {
-        self.resolve_parent_for_new_sandbox_full(
-            layout, cfg, base_ref, deps_plan, deps_env, None, None, quiet,
-        )
-        .await
-    }
-
-    /// Full Layer-1 parent resolution carrying CLI-resolved `deps_secrets` and an optional
-    /// `GitCredentialProvider` (e.g. CLI-proxied over `daemon.sock` for private deps).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn resolve_parent_for_new_sandbox_full(
-        &self,
-        layout: &WorktreeLayout,
-        cfg: &ResolvedConfig,
-        base_ref: &SnapshotRef,
-        deps_plan: &DepsPlan,
-        deps_env: Option<&[(String, String)]>,
-        deps_secrets: Option<&[(String, SecretValue)]>,
-        git_provider: Option<Arc<dyn GitCredentialProvider>>,
-        quiet: bool,
-    ) -> Result<NewSandboxParent, OffrigError> {
-        let mut sink = StderrProgressSink::new(quiet);
-        self.resolve_parent_for_new_sandbox_with_progress(
-            layout,
-            cfg,
-            base_ref,
-            deps_plan,
-            deps_env,
-            deps_secrets,
-            git_provider,
-            quiet,
-            &mut sink,
-        )
-        .await
     }
 
     /// Full **Deps Snapshot** parent resolution routing closest-Deps warnings, `BuildDepsSnapshot` /
@@ -1355,91 +1260,9 @@ pub async fn scan_sandbox_before_save_with_progress_and_resolver(
     Ok(!initially_running)
 }
 
-/// Run `[deps].command` inside an already-open `WorkerSession` (used by both Layer-1
-/// builders and incremental Sandbox updates), failing fast if exit code != 0.
-///
-/// Raw command stdout/stderr are intentionally suppressed (relying on phase progress,
-/// heartbeats, and the redacted 8-line failure tail on non-zero exit).
-pub async fn run_deps_command_on_session(
-    session: &WorkerSession,
-    command: &str,
-    env: Vec<(String, String)>,
-    quiet: bool,
-) -> Result<(), OffrigError> {
-    run_deps_command_on_session_with_secrets(session, command, env, Vec::new(), false, quiet).await
-}
-
-pub async fn run_deps_command_on_session_with_secrets(
-    session: &WorkerSession,
-    command: &str,
-    env: Vec<(String, String)>,
-    secrets: Vec<(String, String)>,
-    git_credentials_enabled: bool,
-    quiet: bool,
-) -> Result<(), OffrigError> {
-    run_deps_command_on_session_with_run_id(
-        session,
-        0,
-        command,
-        env,
-        secrets,
-        git_credentials_enabled,
-        quiet,
-    )
-    .await
-}
-
-pub async fn run_deps_command_on_session_with_run_id(
-    session: &WorkerSession,
-    run_id: u64,
-    command: &str,
-    env: Vec<(String, String)>,
-    secrets: Vec<(String, String)>,
-    git_credentials_enabled: bool,
-    _quiet: bool,
-) -> Result<(), OffrigError> {
-    run_deps_command_on_session_with_events(
-        session,
-        run_id,
-        command,
-        env,
-        secrets,
-        git_credentials_enabled,
-        "",
-        None,
-    )
-    .await
-}
-
 /// Run `[deps].command` inside an already-open `WorkerSession`, suppressing raw stdout/stderr,
-/// capturing a redacted 8-line tail on failure, and forwarding `OomEvent`s via `side_tx`.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_deps_command_on_session_with_events(
-    session: &WorkerSession,
-    run_id: u64,
-    command: &str,
-    env: Vec<(String, String)>,
-    secrets: Vec<(String, String)>,
-    git_credentials_enabled: bool,
-    sandbox_name: &str,
-    side_tx: Option<&mpsc::UnboundedSender<PhaseSideEvent>>,
-) -> Result<(), OffrigError> {
-    run_deps_command_on_session_with_dynamic_secrets(
-        session,
-        run_id,
-        command,
-        env,
-        secrets,
-        git_credentials_enabled,
-        sandbox_name,
-        side_tx,
-        None,
-    )
-    .await
-}
-
-/// Same as [`run_deps_command_on_session_with_events`], additionally redacting any dynamically
-/// minted `0x04` git credentials recorded in `dynamic_secrets` from failure output tails.
+/// capturing a redacted 8-line tail on failure, forwarding `OomEvent`s via `side_tx`, and
+/// redacting any dynamically minted `0x04` git credentials recorded in `dynamic_secrets`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_deps_command_on_session_with_dynamic_secrets(
     session: &WorkerSession,
