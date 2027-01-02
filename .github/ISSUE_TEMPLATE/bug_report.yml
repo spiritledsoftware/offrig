@@ -33,10 +33,16 @@ body:
       label: Provider
       description: Which Rig Provider was active when the issue occurred.
       options:
-        - local (Docker / OrbStack)
+        - local (Docker / OrbStack / Podman)
         - ssh (BYO Linux VM)
         - daytona
         - boat
+        - cloudflare
+        - modal
+        - e2b
+        - sprites
+        - instavm
+        - vercel
         - Local daemon / Shim / CLI (provider-independent)
         - Not sure
     validations:

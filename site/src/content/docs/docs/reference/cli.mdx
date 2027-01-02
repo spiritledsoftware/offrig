@@ -1,6 +1,6 @@
 ---
 title: CLI Reference
-description: Complete reference for offrig v0.2.0 commands, flags, and exit codes.
+description: Complete reference for offrig commands, flags, and exit codes.
 ---
 
 ## Usage
@@ -19,10 +19,10 @@ Flags before `<COMMAND>` (or `--`) belong to `offrig`; every token from `<COMMAN
 | --- | --- | --- |
 | `run` | *(or direct `offrig <cmd>`)* | Execute a **Run** in the **Worktree**'s **Sandbox** (or ephemeral `--isolated` fork). |
 | `shell` | — | Open an interactive shell inside the **Worktree**'s **Sandbox**. |
-| `snap` | `ls`, `build`, `save`, `inspect`, `rollback`, `prune`, `rm` | Manage **Base**, **Deps**, and **Saved Snapshots**. |
-| `sandbox` | `ls`, `status`, `stop`, `rm`, `reset`, `resize`, `forward` | Manage persistent **Worktree** **Sandboxes** and port-forward holds. |
+| `snap` | `ls`/`list`, `build`, `save`, `inspect`, `rollback`, `prune`, `rm` | Manage **Base**, **Deps**, and **Saved Snapshots**. |
+| `sandbox` | `ls`/`list`, `status`, `stop`, `rm`, `reset`, `resize`, `forward` | Manage persistent **Worktree** **Sandboxes** and port-forward holds. |
 | `sync` | `pull` | Pull remote **Sandbox** edits back to the local **Worktree**. |
-| `rig` | `ls`, `add`, `rm`, `default`, `status`, `doctor`, `deploy`, `upgrade`, `rotate-token`, `destroy` | Manage **Rigs** and self-hosted remote Gateways (`cloudflare`). |
+| `rig` | `ls`/`list`, `add`, `rm`, `default`, `status`, `doctor`, `deploy`, `upgrade`, `rotate-token`, `destroy` | Manage **Rigs** and self-hosted remote Gateways (`cloudflare`). |
 | `daemon` | `start`, `stop`, `status` | Manage the lazily auto-started **Local daemon**. |
 | `init` | `--force`, `--stdout` | Generate starter `offrig.toml` from detected lockfiles and `mise` config. |
 | `status` | `--json`, `--rig` | Show active **Rig**, **Worktree**, **Environment**, **Deps Snapshot**, and **Sandbox** status. |
