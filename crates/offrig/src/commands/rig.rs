@@ -2237,18 +2237,8 @@ fn push_not_required_ssh_checks(
 }
 
 /// Run the canonical 10-check diagnostic suite for a single **Rig** (shared between
-/// `offrig rig doctor` and top-level `offrig doctor`).
-pub async fn diagnose_rig(
-    cfg: &ResolvedConfig,
-    rig: &RigConfig,
-    runtime_env: &ProviderRuntimeEnv,
-    ssh_bin: &str,
-) -> Result<RigDoctorReport, OffrigError> {
-    let state_dir = resolve_state_dir().ok();
-    diagnose_rig_with_state_dir(cfg, rig, runtime_env, ssh_bin, state_dir.as_deref()).await
-}
-
-/// Injectable variant of [`diagnose_rig`] accepting an explicit managed-Gateway `state_dir`.
+/// `offrig rig doctor` and top-level `offrig doctor`), accepting an explicit managed-Gateway
+/// `state_dir`.
 pub async fn diagnose_rig_with_state_dir(
     cfg: &ResolvedConfig,
     rig: &RigConfig,

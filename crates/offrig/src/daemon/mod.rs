@@ -162,12 +162,6 @@ impl DaemonConfig {
         })
     }
 
-    /// Override the computed binary build digest (test hook for self-heal verification).
-    pub fn with_build_digest(mut self, digest: impl Into<String>) -> Self {
-        self.build_digest = digest.into();
-        self
-    }
-
     /// Watch & idle-session TTL: `min(idle_timeout / 2, 900s).max(1s)`.
     pub fn watch_ttl(&self) -> Duration {
         let half = self.idle_timeout / 2;

@@ -80,7 +80,6 @@ pub const ENV_MODAL_ENVIRONMENT: &str = "MODAL_ENVIRONMENT";
 pub const ENV_MODAL_PROFILE: &str = "MODAL_PROFILE";
 pub const ENV_MODAL_CONFIG_PATH: &str = "MODAL_CONFIG_PATH";
 pub const DEFAULT_E2B_DOMAIN: &str = "e2b.app";
-pub const DEFAULT_E2B_API_URL: &str = "https://api.e2b.app";
 pub const ENV_E2B_DOMAIN: &str = "E2B_DOMAIN";
 pub const ENV_E2B_API_URL: &str = "E2B_API_URL";
 pub const ENV_E2B_SANDBOX_URL: &str = "E2B_SANDBOX_URL";
@@ -2054,13 +2053,8 @@ impl ResolvedConfig {
         Self::load_with_env(worktree_root, |k| std::env::var(k).ok())
     }
 
-    /// Load only the user-global layer (`~/.config/offrig/config.toml` or `OFFRIG_CONFIG`),
-    /// working with or without a **Worktree** (used by `offrig rig`).
-    pub fn load_user_only() -> Result<Self, OffrigError> {
-        Self::load_user_only_with_env(|k| std::env::var(k).ok())
-    }
-
-    /// Load only the user-global layer using a custom environment lookup.
+    /// Load only the user-global layer (`~/.config/offrig/config.toml` or `OFFRIG_CONFIG`)
+    /// using a custom environment lookup, working with or without a **Worktree** (used by `offrig rig`).
     pub fn load_user_only_with_env<F>(mut env_lookup: F) -> Result<Self, OffrigError>
     where
         F: FnMut(&str) -> Option<String>,

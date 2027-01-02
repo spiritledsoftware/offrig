@@ -18,7 +18,4 @@ pub use protocol::{
 pub use server::{
     McpServerConfig, PREFERRED_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, run_mcp, serve_mcp,
 };
-pub use tools::{
-    ToolHints, ToolSpec, all_tool_specs, build_call_tool_result, is_read_only_tool,
-    list_tools_payload,
-};
+pub use tools::{ToolHints, ToolSpec, all_tool_specs, build_call_tool_result, list_tools_payload};

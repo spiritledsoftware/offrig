@@ -189,10 +189,6 @@ impl BoundDaemonServer {
         Arc::clone(&self.pool)
     }
 
-    pub fn shutdown_trigger(&self) -> Arc<Notify> {
-        Arc::clone(&self.shutdown_notify)
-    }
-
     /// Run the daemon accept + maintenance loop until `Stop`, idle self-exit,
     /// version-mismatch drain, or `SIGINT`/`SIGTERM`.
     pub async fn serve(self) -> Result<(), OffrigError> {
