@@ -781,7 +781,7 @@ fn plan_writeback_changes(
 }
 
 #[derive(Default)]
-struct DirEntryCache {
+pub(super) struct DirEntryCache {
     entries: HashMap<PathBuf, HashSet<OsString>>,
 }
 
@@ -845,14 +845,16 @@ impl DirEntryCache {
     }
 }
 
-fn resolve_exact_on_disk_rel_path(
+pub(super) fn resolve_exact_on_disk_rel_path(
     worktree_root: &Path,
     rel_path: &str,
     dir_cache: &mut DirEntryCache,
 ) -> Result<Option<String>, OffrigError> {
     let mut cur_dir = worktree_root.to_path_buf();
     let mut actual_rel = String::new();
-    for seg in rel_path.split('/') {
+    let mut segs = rel_path.split('/').peekable();
+    while let Some(seg) = segs.next() {
+        let is_last = segs.peek().is_none();
         let exact_seg = if dir_cache.contains_exact(&cur_dir, OsStr::new(seg))? {
             seg.to_string()
         } else {
@@ -878,26 +880,65 @@ fn resolve_exact_on_disk_rel_path(
             };
             utf8.to_string()
         };
+        let next = cur_dir.join(&exact_seg);
+        // Never descend through a symlinked (or non-directory) ancestor when calling `read_dir`.
+        if !is_last {
+            let meta = match fs::symlink_metadata(&next) {
+                Ok(m) => m,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(OffrigError::Io(err)),
+            };
+            if !meta.file_type().is_dir() {
+                return Ok(None);
+            }
+        }
         if !actual_rel.is_empty() {
             actual_rel.push('/');
         }
         actual_rel.push_str(&exact_seg);
-        cur_dir.push(&exact_seg);
+        cur_dir = next;
     }
     Ok(Some(actual_rel))
 }
 
-fn is_exact_on_disk_path(
+pub(super) fn is_exact_on_disk_path(
     worktree_root: &Path,
     rel_path: &str,
     dir_cache: &mut DirEntryCache,
 ) -> Result<bool, OffrigError> {
     let mut cur = worktree_root.to_path_buf();
-    for seg in rel_path.split('/') {
+    let mut segs = rel_path.split('/').peekable();
+    while let Some(seg) = segs.next() {
+        let is_last = segs.peek().is_none();
         if !dir_cache.contains_exact(&cur, OsStr::new(seg))? {
             return Ok(false);
         }
         cur.push(seg);
+        // Never descend through a symlinked (or non-directory) ancestor when calling `read_dir`.
+        if !is_last {
+            let meta = match fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(OffrigError::Io(err)),
+            };
+            if !meta.file_type().is_dir() {
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
 }

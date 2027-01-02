@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::OffrigError;
 use crate::sync::git_view::{GitDirs, discover_git_dirs};
 use crate::sync::ignore_matcher::WorktreeIgnoreMatcher;
+use crate::sync::writeback::{
+    DirEntryCache, is_exact_on_disk_path, resolve_exact_on_disk_rel_path,
+};
 use crate::sync::{LocalManifest, path_to_posix};
 
 const INDEX_MAGIC: [u8; 8] = *b"OFFIDX\x00\x01";
@@ -1593,6 +1596,7 @@ impl WatchedState {
             return Ok(());
         }
 
+        let mut dir_cache = DirEntryCache::default();
         let mut dirty_paths: BTreeSet<String> = BTreeSet::new();
         for res in drained {
             let ev = match res {
@@ -1619,41 +1623,76 @@ impl WatchedState {
                     continue;
                 }
                 let rel_posix = path_to_posix(rel);
-                if has_git_segment(&rel_posix) || is_writeback_temp_path(&rel_posix) {
+                if has_git_segment(&rel_posix)
+                    || is_writeback_temp_path(&rel_posix)
+                    || validate_relative_path(&rel_posix).is_err()
+                {
                     continue;
                 }
-                // Directory creation/deletion/rename can affect nested entries; rescan cleanly.
-                match fs::symlink_metadata(&abs_path) {
-                    Ok(meta) if meta.file_type().is_dir() => {
-                        #[cfg(not(target_os = "macos"))]
-                        self.maybe_watch_new_dir(&abs_path, &rel_posix);
+                // Resolve exact directory-entry names without descending through symlinked
+                // ancestors before calling `symlink_metadata`, so case-insensitive or
+                // NFC/NFD-normalizing filesystems (e.g., APFS) cannot alias a deleted path
+                // and symlinked directories cannot escape the Worktree.
+                let resolved = match resolve_exact_on_disk_rel_path(
+                    &self.worktree_root,
+                    &rel_posix,
+                    &mut dir_cache,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
                         self.mode.mark_rescan_pending();
                         return Ok(());
                     }
-                    Ok(meta) if meta.file_type().is_file() => {
-                        let stat = FileStatTuple::from_metadata(&meta);
-                        if let Some((SuppressedWritebackEntry::File(suppressed_stat), exp)) =
-                            self.writeback_suppressions.get(&rel_posix)
-                            && *exp > now
-                            && *suppressed_stat == stat
-                        {
-                            continue;
+                };
+                match resolved {
+                    Some(actual_rel) if actual_rel == rel_posix => {
+                        let exact_abs = self.worktree_root.join(&actual_rel);
+                        // Directory creation/deletion/rename can affect nested entries; rescan cleanly.
+                        match fs::symlink_metadata(&exact_abs) {
+                            Ok(meta) if meta.file_type().is_dir() => {
+                                #[cfg(not(target_os = "macos"))]
+                                self.maybe_watch_new_dir(&exact_abs, &actual_rel);
+                                self.mode.mark_rescan_pending();
+                                return Ok(());
+                            }
+                            Ok(meta)
+                                if meta.file_type().is_file() || meta.file_type().is_symlink() =>
+                            {
+                                if self.is_writeback_suppressed_meta(
+                                    &actual_rel,
+                                    &exact_abs,
+                                    &meta,
+                                    now,
+                                ) {
+                                    continue;
+                                }
+                                dirty_paths.insert(actual_rel);
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                let prefix = format!("{rel_posix}/");
+                                if self.entries.keys().any(|k| k.starts_with(&prefix)) {
+                                    self.mode.mark_rescan_pending();
+                                    return Ok(());
+                                }
+                                if let Some((SuppressedWritebackEntry::Deleted, exp)) =
+                                    self.writeback_suppressions.get(&rel_posix)
+                                    && *exp > now
+                                {
+                                    continue;
+                                }
+                                dirty_paths.insert(rel_posix);
+                            }
+                            _ => {
+                                let prefix = format!("{rel_posix}/");
+                                if self.entries.keys().any(|k| k.starts_with(&prefix)) {
+                                    self.mode.mark_rescan_pending();
+                                    return Ok(());
+                                }
+                                dirty_paths.insert(rel_posix);
+                            }
                         }
-                        dirty_paths.insert(rel_posix);
                     }
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        if let Ok(target) = fs::read_link(&abs_path)
-                            && let Some(target_str) = target.to_str()
-                            && let Some((SuppressedWritebackEntry::Symlink(suppressed_target), exp)) =
-                                self.writeback_suppressions.get(&rel_posix)
-                            && *exp > now
-                            && suppressed_target == target_str
-                        {
-                            continue;
-                        }
-                        dirty_paths.insert(rel_posix);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Some(actual_rel) => {
                         let prefix = format!("{rel_posix}/");
                         if self.entries.keys().any(|k| k.starts_with(&prefix)) {
                             self.mode.mark_rescan_pending();
@@ -1666,12 +1705,35 @@ impl WatchedState {
                             continue;
                         }
                         dirty_paths.insert(rel_posix);
+                        let actual_abs = self.worktree_root.join(&actual_rel);
+                        if let Ok(meta) = fs::symlink_metadata(&actual_abs) {
+                            if meta.file_type().is_dir() {
+                                #[cfg(not(target_os = "macos"))]
+                                self.maybe_watch_new_dir(&actual_abs, &actual_rel);
+                                self.mode.mark_rescan_pending();
+                                return Ok(());
+                            }
+                            if !self.is_writeback_suppressed_meta(
+                                &actual_rel,
+                                &actual_abs,
+                                &meta,
+                                now,
+                            ) {
+                                dirty_paths.insert(actual_rel);
+                            }
+                        }
                     }
-                    _ => {
+                    None => {
                         let prefix = format!("{rel_posix}/");
                         if self.entries.keys().any(|k| k.starts_with(&prefix)) {
                             self.mode.mark_rescan_pending();
                             return Ok(());
+                        }
+                        if let Some((SuppressedWritebackEntry::Deleted, exp)) =
+                            self.writeback_suppressions.get(&rel_posix)
+                            && *exp > now
+                        {
+                            continue;
                         }
                         dirty_paths.insert(rel_posix);
                     }
@@ -1707,6 +1769,20 @@ impl WatchedState {
                 self.prune_descendants(&rel_posix);
                 continue;
             };
+            let exact_exists =
+                match is_exact_on_disk_path(&self.worktree_root, &rel_posix, &mut dir_cache) {
+                    Ok(exists) => exists,
+                    Err(_) => {
+                        self.mode.mark_rescan_pending();
+                        return Ok(());
+                    }
+                };
+            if !exact_exists {
+                self.entries.remove(&rel_posix);
+                self.hash_cache.remove(&rel_posix);
+                self.prune_descendants(&rel_posix);
+                continue;
+            }
             let Ok(meta) = fs::symlink_metadata(&abs) else {
                 self.entries.remove(&rel_posix);
                 self.hash_cache.remove(&rel_posix);
@@ -1750,6 +1826,32 @@ impl WatchedState {
             self.hash_cache.save_if_dirty(p);
         }
         Ok(())
+    }
+
+    fn is_writeback_suppressed_meta(
+        &self,
+        rel_posix: &str,
+        abs_path: &Path,
+        meta: &fs::Metadata,
+        now: Instant,
+    ) -> bool {
+        if meta.file_type().is_file() {
+            matches!(
+                self.writeback_suppressions.get(rel_posix),
+                Some((SuppressedWritebackEntry::File(suppressed_stat), exp))
+                    if *exp > now && *suppressed_stat == FileStatTuple::from_metadata(meta)
+            )
+        } else if meta.file_type().is_symlink()
+            && let Some((SuppressedWritebackEntry::Symlink(suppressed_target), exp)) =
+                self.writeback_suppressions.get(rel_posix)
+            && *exp > now
+            && let Ok(target) = fs::read_link(abs_path)
+            && let Some(target_str) = target.to_str()
+        {
+            suppressed_target == target_str
+        } else {
+            false
+        }
     }
 
     fn is_rescan_trigger_path(&self, abs_path: &Path) -> bool {
@@ -2656,5 +2758,141 @@ mod tests {
         )
         .expect_err("MaxFilesWatch must propagate");
         assert!(matches!(err.kind, notify::ErrorKind::MaxFilesWatch));
+    }
+
+    #[test]
+    fn watched_index_handles_case_alias_suppressed_writeback_and_unsuppressed_rename() {
+        let probe_dir = TestTempDir::new("case-probe");
+        let probe = probe_dir.path().join(".case-probe-a");
+        fs::write(&probe, b"").expect("create case probe");
+        if fs::symlink_metadata(probe_dir.path().join(".CASE-PROBE-A")).is_err() {
+            return;
+        }
+
+        // 1. Suppressed write-back replacement `foo.txt` -> `FOO.txt` (`in_synced_scope: false`)
+        //    followed by a stale `<wt>/foo.txt` event must not re-insert `foo.txt` or rescan.
+        let tmp1 = TestTempDir::new("case-alias-suppressed");
+        let foo1 = tmp1.path().join("foo.txt");
+        fs::write(&foo1, b"old-lower").unwrap();
+        let controls1 = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls1 = Arc::new(AtomicUsize::new(0));
+        let idx1 = WatchedWorktreeIndex::with_watcher_factory(
+            tmp1.path().to_path_buf(),
+            "wt-case-suppressed".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls1), Arc::clone(&factory_calls1)),
+        );
+        let (m0, w0) = idx1.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w0.is_empty());
+        assert!(m0.entries.iter().any(|e| e.path == "foo.txt"));
+
+        let upper1 = tmp1.path().join("FOO.txt");
+        fs::remove_file(&foo1).unwrap();
+        fs::write(&upper1, b"new-upper").unwrap();
+        let upper1_stat = FileStatTuple::from_metadata(&fs::symlink_metadata(&upper1).unwrap());
+        let upper1_hash = *blake3::hash(b"new-upper").as_bytes();
+        idx1.with_writeback_lock(|hook| {
+            hook.record_deleted("foo.txt", true);
+            hook.record_file_written("FOO.txt", upper1_stat, upper1_hash, false);
+        });
+        controls1.lock().unwrap()[0]
+            .send(Ok(Event::new(EventKind::Any).add_path(foo1)))
+            .unwrap();
+        let (m1, w1) = idx1.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+        assert!(
+            !m1.entries.iter().any(|e| e.path == "foo.txt"),
+            "suppressed writeback delete must not re-insert phantom foo.txt"
+        );
+        assert!(
+            !m1.entries.iter().any(|e| e.path == "FOO.txt"),
+            "suppressed case-alias event must not trigger a rescan"
+        );
+
+        // 2. Unsuppressed local rename `foo.txt` -> `FOO.txt` with a single watcher event for
+        //    `<wt>/foo.txt` must evict `foo.txt` and index `FOO.txt`.
+        let tmp2 = TestTempDir::new("case-alias-rename");
+        let foo2 = tmp2.path().join("foo.txt");
+        fs::write(&foo2, b"renamed-content").unwrap();
+        let controls2 = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls2 = Arc::new(AtomicUsize::new(0));
+        let idx2 = WatchedWorktreeIndex::with_watcher_factory(
+            tmp2.path().to_path_buf(),
+            "wt-case-rename".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls2), Arc::clone(&factory_calls2)),
+        );
+        let (m2_init, w2_init) = idx2.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w2_init.is_empty());
+        assert!(m2_init.entries.iter().any(|e| e.path == "foo.txt"));
+
+        let upper2 = tmp2.path().join("FOO.txt");
+        fs::rename(&foo2, &upper2).unwrap();
+        controls2.lock().unwrap()[0]
+            .send(Ok(Event::new(EventKind::Any).add_path(foo2)))
+            .unwrap();
+        let (m2, w2) = idx2.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w2.is_empty());
+        assert!(
+            !m2.entries.iter().any(|e| e.path == "foo.txt"),
+            "unsuppressed case rename must evict foo.txt"
+        );
+        assert!(
+            m2.entries.iter().any(|e| e.path == "FOO.txt"),
+            "unsuppressed case rename must index FOO.txt"
+        );
+    }
+
+    #[test]
+    fn watched_index_does_not_traverse_symlink_ancestor_on_watcher_event() {
+        let tmp = TestTempDir::new("symlink-ancestor-event");
+        let wt = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(wt.join("local.txt"), b"local").unwrap();
+        fs::write(outside.join("outside.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, wt.join("symlink_dir")).unwrap();
+        std::os::unix::fs::symlink("local.txt", wt.join("in_wt_link")).unwrap();
+
+        let mut dir_cache = DirEntryCache::default();
+        assert_eq!(
+            resolve_exact_on_disk_rel_path(&wt, "symlink_dir/outside.txt", &mut dir_cache).unwrap(),
+            None,
+            "must not descend through symlinked ancestor directory"
+        );
+        assert!(
+            !is_exact_on_disk_path(&wt, "symlink_dir/outside.txt", &mut dir_cache).unwrap(),
+            "must not treat path beneath symlinked ancestor as exact on-disk path"
+        );
+        assert_eq!(
+            resolve_exact_on_disk_rel_path(&wt, "in_wt_link", &mut dir_cache).unwrap(),
+            Some("in_wt_link".to_string()),
+            "final-segment symlinks must still resolve"
+        );
+
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let idx = WatchedWorktreeIndex::with_watcher_factory(
+            wt.clone(),
+            "wt-symlink-ancestor".to_string(),
+            None,
+            make_fake_watcher_factory(Arc::clone(&controls), Arc::clone(&factory_calls)),
+        );
+        let (m0, w0) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w0.is_empty());
+        assert!(m0.entries.iter().any(|e| e.path == "local.txt"));
+
+        controls.lock().unwrap()[0]
+            .send(Ok(
+                Event::new(EventKind::Any).add_path(wt.join("symlink_dir/outside.txt"))
+            ))
+            .unwrap();
+        let (m1, w1) = idx.flush_and_manifest(&[], &[]).unwrap();
+        assert!(w1.is_empty());
+        assert!(
+            !m1.entries.iter().any(|e| e.path.contains("outside.txt")),
+            "watcher event under symlinked outside directory must not index outside.txt"
+        );
     }
 }

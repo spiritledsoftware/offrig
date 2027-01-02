@@ -2124,8 +2124,11 @@ mod tests {
                 st.refresh_scripts.pop_front()
             };
             if let Some(script) = script {
+                let gate_fut = script.gate.notified();
+                tokio::pin!(gate_fut);
+                gate_fut.as_mut().enable();
                 script.started.notify_waiters();
-                script.gate.notified().await;
+                gate_fut.await;
                 return script.result.map_err(ProviderError::Transport);
             }
             Ok(())
@@ -2137,8 +2140,11 @@ mod tests {
                 st.release_scripts.pop_front()
             };
             if let Some(script) = script {
+                let gate_fut = script.gate.notified();
+                tokio::pin!(gate_fut);
+                gate_fut.as_mut().enable();
                 script.started.notify_waiters();
-                script.gate.notified().await;
+                gate_fut.await;
             }
             self.state
                 .lock()
@@ -2161,8 +2167,11 @@ mod tests {
                 st.idle_stop_scripts.pop_front()
             };
             let res = if let Some(script) = script {
+                let gate_fut = script.gate.notified();
+                tokio::pin!(gate_fut);
+                gate_fut.as_mut().enable();
                 script.started.notify_waiters();
-                script.gate.notified().await;
+                gate_fut.await;
                 script.result
             } else {
                 Ok(())
