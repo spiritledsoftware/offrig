@@ -217,6 +217,8 @@ export class RegistryDO {
   private readonly env: Partial<GatewayEnv>;
   private readonly now: () => number;
   private initialized = false;
+  private sandboxMutationSeq = 0;
+  private readonly sandboxVersions = new Map<string, number>();
 
   constructor(
     ctx: DurableObjectStateLike,
@@ -226,6 +228,16 @@ export class RegistryDO {
     this.ctx = ctx;
     this.env = env;
     this.now = now;
+  }
+
+  private bumpSandboxVersion(id: string): number {
+    const next = ++this.sandboxMutationSeq;
+    this.sandboxVersions.set(id, next);
+    return next;
+  }
+
+  private getSandboxVersion(id: string): number {
+    return this.sandboxVersions.get(id) ?? 0;
   }
 
   private ensureSchema(): void {
@@ -425,6 +437,16 @@ export class RegistryDO {
       if (!existing) {
         throw new GatewayHttpError(404, "snapshot_not_found", `Snapshot \`${id}\` not found`);
       }
+      if (existing.status === "ready" || existing.status === "failed") {
+        if (status === existing.status) {
+          return existing;
+        }
+        throw new GatewayHttpError(
+          409,
+          "invalid_state_transition",
+          `Snapshot \`${id}\` already reached terminal status \`${existing.status}\` and cannot transition to \`${status}\``,
+        );
+      }
       const nextCfId =
         patch.cf_snapshot_id !== undefined ? patch.cf_snapshot_id : existing.cf_snapshot_id;
       const nextSize = patch.size_bytes !== undefined ? patch.size_bytes : existing.size_bytes;
@@ -543,7 +565,7 @@ export class RegistryDO {
 
   createSandbox(input: CreateSandboxCatalogInput): SandboxRecord {
     this.ensureSchema();
-    return this.ctx.storage.transactionSync(() => {
+    const created = this.ctx.storage.transactionSync(() => {
       const snap = this.getSnapshot(input.source_snapshot_id);
       if (!snap) {
         throw new GatewayHttpError(
@@ -612,6 +634,8 @@ export class RegistryDO {
       }
       return sb;
     });
+    this.bumpSandboxVersion(input.id);
+    return created;
   }
 
   getSandbox(id: string): SandboxRecord | null {
@@ -634,7 +658,7 @@ export class RegistryDO {
     },
   ): SandboxRecord {
     this.ensureSchema();
-    return this.ctx.storage.transactionSync(() => {
+    const updated = this.ctx.storage.transactionSync(() => {
       const existing = this.getSandbox(id);
       if (!existing) {
         throw new GatewayHttpError(404, "sandbox_not_found", `Sandbox \`${id}\` not found`);
@@ -668,12 +692,14 @@ export class RegistryDO {
         nextAppliedLock,
         id,
       );
-      const updated = this.getSandbox(id);
-      if (!updated) {
+      const saved = this.getSandbox(id);
+      if (!saved) {
         throw new GatewayHttpError(500, "internal_error", "failed reading updated sandbox");
       }
-      return updated;
+      return saved;
     });
+    this.bumpSandboxVersion(id);
+    return updated;
   }
 
   deleteSandbox(id: string): void {
@@ -681,6 +707,7 @@ export class RegistryDO {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(`DELETE FROM sandboxes WHERE id = ?`, id);
     });
+    this.sandboxVersions.delete(id);
   }
 
   listSandboxes(filter: SandboxQueryFilter = {}): SandboxRecord[] {
@@ -722,19 +749,42 @@ export class RegistryDO {
       return sandboxes;
     }
 
-    const reconciled = new Map<string, SandboxRecord>();
     for (let i = 0; i < running.length; i += STALE_RUNNING_RECONCILE_CONCURRENCY) {
       const batch = running.slice(i, i + STALE_RUNNING_RECONCILE_CONCURRENCY);
       await Promise.all(
         batch.map(async (sb) => {
+          const preProbe = this.getSandbox(sb.id);
+          if (!preProbe || preProbe.state !== "running") {
+            return;
+          }
+          const versionBefore = this.getSandboxVersion(sb.id);
           try {
             const stub = this.env.SANDBOX!.get(this.env.SANDBOX!.idFromName(sb.id));
             const res = await stub.fetch("https://sandbox.internal/internal/status");
             if (res.ok) {
-              const body = (await res.json()) as { running?: boolean };
-              if (body.running === false) {
-                const updated = this.updateSandbox(sb.id, { state: "stopped" });
-                reconciled.set(sb.id, updated);
+              const body = (await res.json()) as { running?: boolean; phase?: string | null };
+              if (body.running === false && body.phase !== "booting") {
+                const updated = this.ctx.storage.transactionSync(() => {
+                  // Re-verify current registry state and mutation version after `await` so
+                  // concurrently deleted, stopped, or restarted/updated sandboxes are never
+                  // resurrected or downgraded based on a stale `/internal/status` probe.
+                  if (this.getSandboxVersion(sb.id) !== versionBefore) {
+                    return false;
+                  }
+                  const current = this.getSandbox(sb.id);
+                  if (!current || current.state !== "running") {
+                    return false;
+                  }
+                  this.ctx.storage.sql.exec(
+                    `UPDATE sandboxes SET state = ? WHERE id = ?`,
+                    "stopped",
+                    sb.id,
+                  );
+                  return true;
+                });
+                if (updated) {
+                  this.bumpSandboxVersion(sb.id);
+                }
               }
             }
           } catch {
@@ -744,7 +794,16 @@ export class RegistryDO {
       );
     }
 
-    return sandboxes.map((sb) => reconciled.get(sb.id) ?? sb);
+    // Re-read current registry rows after all `await` boundaries so deleted sandboxes are
+    // omitted and concurrently updated/restarted sandboxes reflect their latest persisted state.
+    const out: SandboxRecord[] = [];
+    for (const sb of sandboxes) {
+      const fresh = this.getSandbox(sb.id);
+      if (fresh) {
+        out.push(fresh);
+      }
+    }
+    return out;
   }
 
   async fetch(request: Request): Promise<Response> {
