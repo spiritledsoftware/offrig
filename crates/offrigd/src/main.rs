@@ -618,23 +618,73 @@ fn drop_worker_privileges_and_reexec(
     });
 
     #[cfg(target_os = "linux")]
-    {
-        let gids: Vec<rustix::process::Gid> = resolved
-            .supp_gids
-            .iter()
-            .copied()
-            .map(rustix::process::Gid::from_raw)
-            .collect();
-        let _ = rustix::thread::set_thread_groups(&gids);
-    }
+    let res = drop_supplementary_groups_and_reexec(
+        resolved.uid,
+        resolved.gid,
+        &resolved.supp_gids,
+        rustix::thread::set_thread_groups,
+        || {
+            reexec_dropped_worker(
+                &resolved,
+                workspace,
+                state_dir,
+                runtime_dir,
+                scan_root,
+                token,
+            )
+        },
+    );
+    #[cfg(not(target_os = "linux"))]
+    let res = reexec_dropped_worker(
+        &resolved,
+        workspace,
+        state_dir,
+        runtime_dir,
+        scan_root,
+        token,
+    );
 
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("offrigd worker: failed to locate self for `--drop-user`: {err}");
-            return Err(ExitCode::from(1));
-        }
-    };
+    if let Err(err) = res {
+        eprintln!("offrigd worker: {err}");
+        return Err(ExitCode::from(1));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn drop_supplementary_groups_and_reexec<E, F, X>(
+    uid: u32,
+    gid: u32,
+    supp_gids: &[u32],
+    set_groups: F,
+    reexec: X,
+) -> Result<(), String>
+where
+    E: std::fmt::Display,
+    F: FnOnce(&[rustix::process::Gid]) -> Result<(), E>,
+    X: FnOnce() -> Result<(), String>,
+{
+    let gids: Vec<rustix::process::Gid> = supp_gids
+        .iter()
+        .copied()
+        .map(rustix::process::Gid::from_raw)
+        .collect();
+    set_groups(&gids).map_err(|err| {
+        format!("failed setting supplementary groups {supp_gids:?} for {uid}:{gid}: {err}")
+    })?;
+    reexec()
+}
+
+fn reexec_dropped_worker(
+    resolved: &supervisor::ResolvedDropUser,
+    workspace: Option<&Path>,
+    state_dir: Option<&Path>,
+    runtime_dir: Option<&Path>,
+    scan_root: Option<&Path>,
+    token: Option<String>,
+) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate self for `--drop-user`: {err}"))?;
 
     let mut cmd = Command::new(&exe);
     cmd.arg("worker");
@@ -667,13 +717,12 @@ fn drop_worker_privileges_and_reexec(
     cmd.gid(resolved.gid).uid(resolved.uid);
 
     let err = cmd.exec();
-    eprintln!(
-        "offrigd worker: failed re-execing `{}` as {}:{}: {err}",
+    Err(format!(
+        "failed re-execing `{}` as {}:{}: {err}",
         exe.display(),
         resolved.uid,
         resolved.gid
-    );
-    Err(ExitCode::from(1))
+    ))
 }
 
 pub(crate) fn compute_self_fingerprint() -> Result<String, String> {
@@ -766,4 +815,69 @@ fn format_offrigd_panic_marker(location: Option<(&str, u32, u32)>, raw_msg: &str
     }
     let trimmed = sanitized.trim_end();
     format!("OFFRIGD_PANIC location={loc_str} msg={trimmed}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_supplementary_groups_fails_closed_before_reexec() {
+        let mut seen_gids = Vec::new();
+        let mut reexec_called = false;
+        let err = drop_supplementary_groups_and_reexec(
+            1000,
+            1000,
+            &[1000, 27],
+            |gids| {
+                seen_gids = gids.iter().map(|g| g.as_raw()).collect();
+                Err(rustix::io::Errno::PERM)
+            },
+            || {
+                reexec_called = true;
+                Ok(())
+            },
+        )
+        .expect_err("set_groups failure must fail closed");
+        assert_eq!(seen_gids, vec![1000, 27]);
+        assert!(!reexec_called, "must not re-exec when set_groups fails");
+        assert!(err.contains("supplementary groups"), "err={err}");
+        assert!(err.contains("1000:1000"), "err={err}");
+
+        // Clearing root's supplementary groups (empty list) must also fail closed on error.
+        let mut empty_seen = None;
+        let mut empty_reexec = false;
+        let err = drop_supplementary_groups_and_reexec(
+            1000,
+            1000,
+            &[],
+            |gids| {
+                empty_seen = Some(gids.len());
+                Err(rustix::io::Errno::PERM)
+            },
+            || {
+                empty_reexec = true;
+                Ok(())
+            },
+        )
+        .expect_err("clearing supplementary groups must fail closed on error");
+        assert_eq!(empty_seen, Some(0));
+        assert!(!empty_reexec);
+        assert!(err.contains("supplementary groups []"), "err={err}");
+
+        // When set_groups succeeds, re-exec runs and its result is returned.
+        let mut ok_reexec = false;
+        let res = drop_supplementary_groups_and_reexec(
+            1000,
+            1000,
+            &[1000],
+            |_| Ok::<(), rustix::io::Errno>(()),
+            || {
+                ok_reexec = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(ok_reexec);
+    }
 }
