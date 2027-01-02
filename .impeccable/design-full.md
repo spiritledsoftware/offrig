@@ -163,7 +163,7 @@ This system is **strictly flat**. Depth is conveyed through material contrast (g
 
 ### Install Command Switcher
 - **Character:** Tactile copyable setup control anchored directly under the hero headline.
-- **Structure:** Minimal text tabs (`Agent prompt` first and default, followed by `install.sh`, `Homebrew`, `Cargo`) with a `2px` bottom rule under the active tab, paired with a `6px`-rounded bordered panel (`Miranda Sans` prompt text with a clickable `JetBrains Mono` `/install-offrig/SKILL.md` link and a `"Paste into your coding agent"` hint when `Agent prompt` is selected; single-line `JetBrains Mono` command box for CLI tabs, word-wrapped on narrow mobile screens) and an inline copy icon button that flips to cobalt with a check state for `1.6s`.
+- **Structure:** Minimal text tabs (`Agent prompt` first and default, followed by `install.sh`, `Homebrew`, `Cargo`) with a `2px` bottom rule under the active tab, paired with a `6px`-rounded bordered panel (`Miranda Sans` prompt text with a clickable `JetBrains Mono` `/install-offrig/SKILL.md` link and a `"Paste into your coding agent"` hint when `Agent prompt` is selected; single-line `JetBrains Mono` command box for CLI tabs, word-wrapped on narrow mobile screens) and an inline copy icon button that flips to cobalt with a check state for `1.8s`.
 
 ### Provider Registry Table
 - **Character:** Scannable architectural ledger rather than equal-size feature cards.
@@ -171,7 +171,7 @@ This system is **strictly flat**. Depth is conveyed through material contrast (g
 
 ### Guarded Write-back Trace Shell
 - **Character:** Quiet, bounded illustrative CLI proof panel demonstrating `exit 0` vs. `exit 124` conflict protection without walls of terminal logs.
-- **Structure:** `6px` bordered frame with `surface-alt` header bar, two accessible `role="tab"` triggers, right-aligned exit status indicator (`cobalt` for `exit 0`, `coral-link` for `exit 124`), and fixed `min-height: 228px` monospace body so toggling states causes zero layout shift.
+- **Structure:** `6px` bordered frame with `surface-alt` header bar, three accessible `role="tab"` triggers (Live recording, Clean Run, Conflict Guard), right-aligned exit status indicator (`cobalt` for `exit 0`, `coral-link` for `exit 124`), and `min-height: clamp(280px, 34vw, 440px)` (`220px` on mobile) monospace body so toggling states causes zero layout shift.
 
 ### Navigation & Theme Switcher
 - **Character:** Uncluttered utility chrome synced across `/` and `/docs`.

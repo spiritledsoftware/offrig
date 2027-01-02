@@ -5,7 +5,7 @@ description: Strict 3-layer TOML reference for ~/.config/offrig/config.toml, off
 
 `offrig` resolves configuration from three layers (later layers override earlier ones; override the global config path with `OFFRIG_CONFIG`):
 
-1. **`~/.config/offrig/config.toml`** — User-global **Rigs**, `default_rig`, trusted `[secrets.*]` resolvers, and `[shim.routing]`.
+1. **`~/.config/offrig/config.toml`** — User-global **Rigs**, `default_rig`, `[defaults]`, trusted `[secrets.*]` resolvers, `[shim]`, `[git]`, `[update]`, and `[telemetry]`.
 2. **`<worktree>/offrig.toml`** — Checked-in repository **Environment**, `[deps]`, `[sync]`, `[resources]`, and `[run]`. Strictly sandboxed by the local trust boundary.
 3. **`<worktree>/offrig.local.toml`** — Gitignored user-local overrides for a single **Worktree** (trusted for secret resolvers and per-repo **Rig** selection).
 
@@ -24,6 +24,7 @@ provider = "ssh"
 host = "dev@build-01.ts.net"
 socket = "/var/run/docker.sock"
 idle_minutes = 15
+hold_cap_minutes = 60 # per-Rig Hold cap; 0 inherits idle_minutes
 allow_host_docker = false
 
 [rigs.daytona]
@@ -41,6 +42,7 @@ api_url = "https://boat.dev/api/v1"
 machine_type = "large" # small | default | large | xlarge
 no_env = true
 idle_minutes = 30
+# org = "team_..." # optional boat.dev org id, name, or "personal"
 [rigs.vm.api_key]
 env = "BOAT_API_KEY"
 
@@ -51,13 +53,23 @@ idle_minutes = 2
 default_disk_mib = 16384 # 2048..=20480
 [rigs.edge.token]
 env = "OFFRIG_CLOUDFLARE_TOKEN"
+# Optional Cloudflare Access Service Token (both required together)
+# [rigs.edge.cf_access_client_id]
+# env = "CF_ACCESS_CLIENT_ID"
+# [rigs.edge.cf_access_client_secret]
+# env = "CF_ACCESS_CLIENT_SECRET"
 
 [rigs.modal]
 provider = "modal"
 app = "offrig" # <= 51 chars
 modal_environment = "main"
+# profile = "work" # optional ~/.modal.toml profile
+# server_url = "https://api.modal.com:443" # optional Modal gRPC control-plane override
 runtime = "gvisor" # gvisor | vm (enables dind; forbids gpu)
 # gpu = ["H100", "A100-80GB"]
+# regions = ["us-east"] # optional Modal scheduler region hints
+# arch = "x86_64" # x86_64 | aarch64
+# snapshot_ttl_days = 0 # 0 / omitted = no expiry
 idle_minutes = 5 # default 5; max 1440 (24h); 0 disables idle stop
 # [rigs.modal.token_id]
 # env = "MODAL_TOKEN_ID"
@@ -98,8 +110,9 @@ region = "iad1"
 # snapshot_expiration_days = 30 # 0 (no expiry) or 1..=3650
 # api_url = "https://api.vercel.com"
 idle_minutes = 5 # 1..=1440 (0 unsupported; 45m Hobby / 24h Pro cap)
+# When [rigs.vercel].token is omitted, token resolves from OFFRIG_VERCEL_TOKEN -> VERCEL_TOKEN -> VERCEL_OIDC_TOKEN
 [rigs.vercel.token]
-env = "OFFRIG_VERCEL_TOKEN" # falls back to VERCEL_TOKEN, then VERCEL_OIDC_TOKEN
+env = "OFFRIG_VERCEL_TOKEN"
 
 [secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
@@ -110,10 +123,30 @@ cmd = ["op", "read", "op://Dev/App/token"]
 [git]
 credential_hosts = ["github.com"]
 
+[defaults]
+# Applied to every Worktree before repository offrig.toml layers on top
+[defaults.env]
+packages = ["git"]
+[defaults.deps]
+auto_update = false
+[defaults.sync]
+git_max_bytes = 104857600
+[defaults.resources]
+memory_guard = true
+[defaults.run]
+docker = "off" # off | dind | host
+
+[shim]
+mode = "auto" # auto | always | off
+quiet = false
+
 [shim.routing]
 max_local_concurrent = 2
 max_load_ratio = 0.75
 min_free_memory_percent = 20
+
+[shim.commands.cargo]
+mode = "always" # auto | always | off
 
 [update]
 notify = true
@@ -127,6 +160,8 @@ errors = true
 ## Repository `<worktree>/offrig.toml`
 
 ```toml
+# rig = "homelab" # optional checked-in default Rig name (cannot combine with run.docker = "host")
+
 [env]
 # Curated Ubuntu 24.04 by default; optionally set `image` OR `dockerfile` (Docker-backed Providers)
 packages = ["build-essential", "pkg-config", "libssl-dev"]
@@ -161,6 +196,11 @@ memory_guard_hard_min_mib = 256
 [run]
 docker = "off" # off | dind | host (host requires Rig allow_host_docker = true)
 ports = ["3000"]
+secrets = ["NPM_TOKEN"] # names must exist under [secrets.<NAME>] in user-global or offrig.local.toml
+
+[run.env]
+RUST_LOG = "info" # string literal
+CI = true # true forwards the host environment variable when set
 ```
 
 ## Local override `<worktree>/offrig.local.toml`

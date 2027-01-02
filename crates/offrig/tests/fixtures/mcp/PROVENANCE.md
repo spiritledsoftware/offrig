@@ -1,6 +1,6 @@
 # Vendored MCP Specification Schemas
 
-These files are verbatim test fixtures vendored from the official Model Context Protocol specification repository for offline wire-contract conformance testing of `offrig mcp` ([ADR-0021](../../../../docs/adr/0021-mcp-stdio-server-security-boundary-and-agent-skill.md)).
+These files are verbatim test fixtures vendored from the official Model Context Protocol specification repository for offline wire-contract conformance testing of `offrig mcp` ([ADR-0021](../../../../../docs/adr/0021-mcp-stdio-server-security-boundary-and-agent-skill.md)).
 
 - **Upstream repository:** `https://github.com/modelcontextprotocol/modelcontextprotocol`
 - **Upstream commit SHA:** `a9a45238191648195b4ebff61afe88d9dfdc0a8b`

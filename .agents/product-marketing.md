@@ -103,7 +103,7 @@
 ## Proof Points
 
 **Metrics:**
-- MIT-licensed Rust CLI currently at `v0.8.0` (shipped `v0.4.0` -> `v0.8.0` with InstaVM Provider shipped within 24 hours of a Reddit request).
+- MIT-licensed Rust CLI currently at `v0.14.0` (shipped `v0.4.0` -> `v0.8.0` with InstaVM Provider shipped within 24 hours of a Reddit request).
 - 19 built-in stdio MCP tools (`offrig mcp`), shared `Provider` contract conformance suite, 100% client-side.
 - Early traction: 10 GitHub stars from initial Wave 1 posts; active community Provider requests (`#63` Namespace, `#67` InstaVM shipped in `#72`).
 **Customers:** None to cite publicly yet (never fabricate).

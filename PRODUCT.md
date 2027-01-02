@@ -25,7 +25,7 @@ Two co-equal primary audiences arriving at `offrig.dev`:
 
 ## Positioning
 
-- **Client-driven, zero hosted control plane:** Unlike hosted cloud-IDE or SaaS devbox platforms, `offrig` runs purely on the developer's machine and talks directly to the compute they already own or choose (`local`, `ssh`, `daytona`, `boat`, `cloudflare`) behind one narrow `Provider` seam.
+- **Client-driven, zero hosted control plane:** Unlike hosted cloud-IDE or SaaS devbox platforms, `offrig` runs purely on the developer's machine and talks directly to the compute they already own or choose (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`, `vercel`) behind one narrow `Provider` seam.
 - **Local Worktree as source of truth:** Source stays on the laptop; delta pushes sync changes into per-**Worktree** CoW **Sandboxes**, and normal command completions apply guarded **Write-back** with atomic local-edit conflict protection (exit `124` on conflict).
 - **Three-layer CoW Snapshots + zero-config detection:** **Base Snapshots** (OS, packages, `mise` toolchains), **Deps Snapshots** (lockfile-keyed **Remote-only paths** and warm off-repo caches), and imperative **Saved Snapshots** (`offrig snap save` / `rollback`) avoid cold installs across parallel **Worktrees**.
 - **Explicit local trust boundary:** Checked-in `offrig.toml` files can never execute local secret resolver commands, escape the **Worktree** root via `sync.include`, or mount host Docker sockets without user-local opt-in (`~/.config/offrig/config.toml` or gitignored `offrig.local.toml`), and pre-snapshot `ctime` secret scanning blocks accidental credential leaks.
@@ -36,11 +36,11 @@ Two co-equal primary audiences arriving at `offrig.dev`:
 - **Developer environment:** macOS (Apple Silicon / Intel) and Linux (`x86_64` / `aarch64`) terminals; git repositories and linked git **Worktrees** (plus standalone non-git directories); interactive terminals and non-interactive coding-agent harnesses.
 - **Distribution channels:** Shell installer (`curl -fsSL https://offrig.dev/install.sh | bash`, served directly from the repo's root `install.sh` with SHA-256-verified Linux `offrigd` sidecars), Homebrew (`brew install spiritledsoftware/tap/offrig`), Cargo (`cargo install --locked offrig`), and GitHub Release tarballs.
 - **Configuration lifecycle:** Strict 3-layer TOML (`~/.config/offrig/config.toml` ← `<worktree>/offrig.toml` ← `<worktree>/offrig.local.toml`), scaffoldable via `offrig init` and verifiable via `offrig doctor`.
-- **Compute & provider setup:** Zero-daemon local Docker/OrbStack/Podman (`local`), BYO Linux hosts over OpenSSH `-W` (`ssh`), managed cloud sandboxes (`daytona`), KVM VMs (`boat`), and self-hosted Cloudflare Containers Gateways deployable in one command (`offrig rig deploy <name> --provider cloudflare`).
+- **Compute & provider setup:** Zero-daemon local Docker/OrbStack/Podman (`local`), BYO Linux hosts over OpenSSH `-W` (`ssh`), managed cloud sandboxes (`daytona`, `e2b`), KVM/microVM sandboxes (`boat`, `modal`), Fly Sprites microVMs (`sprites`), InstaVM microVMs (`instavm`), Vercel Sandbox microVMs (`vercel`), and self-hosted Cloudflare Containers Gateways deployable in one command (`offrig rig deploy <name> --provider cloudflare`).
 
 ## Capabilities and Constraints
 
-- **Confirmed `v0.2.0` CLI surface (12 reserved subcommands):** direct offload / `run`, `shell`, `snap` (`ls`, `build`, `save`, `inspect`, `rollback`, `prune`, `rm`), `sandbox` (`ls`, `status`, `stop`, `rm`, `reset`, `resize`, `forward`), `sync` (`pull`), `rig` (`ls`, `add`, `rm`, `default`, `status`, `doctor`, `deploy`, `upgrade`, `rotate-token`, `destroy`), `daemon` (`start`, `stop`, `status`), `init`, `status`, `doctor`, `shim` (`install`, `remove`, `ls`, `env`), `version`.
+- **Confirmed `v0.14.0` CLI surface (16 reserved subcommands):** direct offload / `run`, `shell`, `snap` (`ls`, `build`, `save`, `inspect`, `rollback`, `prune`, `rm`), `sandbox` (`ls`, `status`, `stop`, `rm`, `reset`, `resize`, `forward`), `sync` (`pull`), `rig` (`ls`, `add`, `rm`, `default`, `status`, `doctor`, `deploy`, `upgrade`, `rotate-token`, `destroy`), `daemon` (`start`, `stop`, `status`), `init`, `status`, `doctor`, `shim` (`install`, `remove`, `ls`, `env`), `mcp`, `skill` (`install`, `remove`, `show`, `status`), `update`, `telemetry` (`status`, `enable`, `disable`, `reset-id`, `preview`), `version`.
 - **Execution & safety features:** streamed stdout/stderr/TTY, exit-code parity (`124` conflict, `125` internal/config/provider error, `126`/`127` exec errors), signal forwarding, `--isolated` ephemeral forks, `--ro` and `--pull <glob>`, `-p`/`-R` TCP port forwarding over `yamux`, ephemeral git credential RPC, cgroup v2 memory guard with OOM diagnostics, and `--json` / `--json=stream` / `--report-file` telemetry.
 - **Licensing & business model:** Pure MIT open-source CLI maintained by `spiritledsoftware`. No commercial tier, no paid hosting, and no SaaS control plane.
 - **Terminology constraint:** All user-facing docs and copy must use the canonical vocabulary in `GLOSSARY.md` (**Rig**, **Provider**, **Sandbox**, **Worker**, **Local daemon**, **Environment**, **Snapshot**, **Base Snapshot**, **Deps Snapshot**, **Saved Snapshot**, **Hold cap**, **Worktree**, **Run**, **Remote-only path**, **Write-back**, **Shim**) and avoid its listed synonyms (`workspace`, `container`, `box`, `driver`, `checkpoint`, `agent` for **Worker**, etc.).
@@ -52,16 +52,16 @@ Two co-equal primary audiences arriving at `offrig.dev`:
 - **Domain:** `offrig.dev` (aligns with existing `dev.offrig.*` OCI labels).
 - **Publisher / GitHub org:** `spiritledsoftware` (`github.com/spiritledsoftware/offrig`).
 - **Vocabulary discipline:** Canonical `GLOSSARY.md` terms are binding across landing page copy, navigation, guides, and CLI examples.
-- **Brand mark (locked):** **Cantilevered Strata** (`site/src/assets/offrig-mark.svg`) — three parallel slanted (`dx/dy = 0.55`) architectural slabs: two aligned cobalt layers (**Base** + **Deps**) beneath a forward-cantilevered coral-vermilion top layer (**Sandbox**) with a crisp deep-indigo risograph overprint band; paired with bold lowercase grotesque `offrig` wordmark, adapted across light (`#1B4DFF` / `#FF4F38` / `#141B52` on `#F8F9FA`) and dark (`#4D7CFF` / `#FF5E47` / `#17245E` on `#111318`) stocks.
+- **Brand mark (locked):** **Cantilevered Strata** (`site/src/assets/offrig-mark.svg`) — three parallel slanted (`dx/dy = 0.55`) architectural slabs: two aligned cobalt layers (**Base** + **Deps**) beneath a forward-cantilevered coral-vermilion top layer (**Sandbox**) with a crisp deep-indigo risograph overprint band; paired with bold lowercase grotesque `offrig` wordmark, adapted across light (`#1B4DFF` / `#FF4F38` / `#141B52` on `#F8F8F8`) and dark (`#4D7CFF` / `#FF5E47` / `#17245E` on `#111318`) stocks.
 
 ## Evidence on Hand
 
 - **Real, inspectable codebase & release artifacts:**
   - CLI & subcommand contract: `crates/offrig/src/cli/mod.rs`
   - 3-layer config & defaults: `crates/offrig/src/config/mod.rs`
-  - 5 **Provider** implementations (`local`, `ssh`, `daytona`, `boat`, `cloudflare`) and one-command Cloudflare Gateway deployer: `crates/offrig/src/provider/`, `crates/offrig/src/deploy/cloudflare/`, `providers/cloudflare-gateway/`
+  - 10 **Provider** implementations (`local`, `ssh`, `daytona`, `boat`, `cloudflare`, `modal`, `e2b`, `sprites`, `instavm`, `vercel`) and one-command Cloudflare Gateway deployer: `crates/offrig/src/provider/`, `crates/offrig/src/deploy/cloudflare/`, `providers/cloudflare-gateway/`
   - Installation scripts & release automation: `install.sh`, `scripts/homebrew-formula.sh`, `.github/workflows/release.yml`, `CHANGELOG.md`
-  - Canonical docs & ADRs: `README.md`, `GLOSSARY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/adr/0001`–`0024`
+  - Canonical docs & ADRs: `README.md`, `GLOSSARY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/adr/0001`–`0026`
 - **Explicit absences (must never be fabricated):**
   - No customer logos, user testimonials, or case studies.
   - No published third-party or comparative benchmark numbers.

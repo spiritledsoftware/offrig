@@ -30,7 +30,7 @@ body:
       label: Area
       multiple: true
       options:
-        - Provider (local, ssh, daytona, boat)
+        - Provider (local, ssh, daytona, boat, cloudflare, modal, e2b, sprites, instavm, vercel)
         - New Provider
         - Snapshots (Base, Deps, Saved)
         - Sync & Write-back

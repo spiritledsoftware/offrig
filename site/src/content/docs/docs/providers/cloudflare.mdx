@@ -51,7 +51,7 @@ offrig rig rotate-token edge
 offrig rig destroy edge --yes
 ```
 
-Deploy, token rotation, and two-phase destroy persist explicit lifecycle phases (`active`, `deploying`, `tls_pending_provisioned`, `rotating_token`, `destroy_pending_container`) in local WAL state. If a command is interrupted or custom-domain TLS provisioning times out, `offrig rig status` and `offrig rig doctor` report the recovery state (`recovery_state` in `--json`) and re-running `rig deploy`, `rig rotate-token`, or `rig destroy --yes` resumes cleanly.
+Deploy, token rotation, and two-phase destroy persist explicit lifecycle phases (`active`, `deploying`, `tls_pending_provisioned`, `rotating_token`, `destroy_pending_container`) in local WAL state. If a command is interrupted or custom-domain TLS provisioning times out, `offrig rig status` reports the recovery state (`recovery_state` in `--json`) and `offrig rig doctor` surfaces it in its `managed_gateway` check, and re-running `rig deploy`, `rig rotate-token`, or `rig destroy --yes` resumes cleanly.
 
 ## Connecting to an existing Gateway
 

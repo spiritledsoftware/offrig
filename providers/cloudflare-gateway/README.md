@@ -53,7 +53,7 @@ offrig rig add cf --provider cloudflare \
 - **Idle timeout:** Cloudflare **Rigs** default to `idle_minutes = 2` to bound active container memory and Durable Object duration billing. On idle stop after a **Run**, `SandboxDO` runs `offrigd secret-scan` → `snapshotContainer()` → `destroy()`. If a leak or timeout occurs, the Layer-2 snapshot is skipped (preserving prior state), the container is still destroyed, and a warning is surfaced via `offrig sandbox status` and the next **Run**.
 - **Nested Docker (`run.docker = "dind"`):** Preinstalled in the curated image with `/etc/docker/daemon.json` disabling `iptables`/`ip6tables`/`ip-forward` for Cloudflare's read-only `/proc/sys`. Containers started with `--network=host` have outbound internet access; default bridge containers do not have outbound internet egress. `run.docker = "host"` is unsupported.
 - **Custom images:** `env.image` and `env.dockerfile` are not supported dynamically because Cloudflare Containers ties a deployed Container class to a single image. Use `env.packages`, `mise.toml`, and `env.setup` (built via the Gateway's ephemeral Builder) or target a `local`/`ssh`/`daytona` **Rig**.
-- **30-day rolling snapshot lifetime:** `RegistryDO` filters snapshots older than 29 days since `MAX(created_at, last_restored_at)` or whose base `image_digest` changed after a Gateway Dockerfile redeploy.
+- **29-day rolling snapshot lifetime:** `RegistryDO` filters snapshots older than 29 days since `MAX(created_at, last_restored_at)` or whose base `image_digest` changed after a Gateway Dockerfile redeploy.
 
 ## Teardown
 
