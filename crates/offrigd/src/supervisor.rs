@@ -884,7 +884,7 @@ async fn handle_supervisor_connection(
     let _ = writer_task.await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_linux_proc_stat_state_and_ids(stat: &str) -> Option<(char, u32, u32, u32)> {
     let rparen = stat.rfind(')')?;
     let mut fields = stat.get(rparen + 1..)?.split_whitespace();
@@ -2106,12 +2106,16 @@ fn is_supervisor_lock_free(socket_path: &Path) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn verify_linux_supervisor_pid(pid: u32) -> Result<bool, String> {
-    match fs::read(format!("/proc/{pid}/cmdline")) {
+#[cfg(any(target_os = "linux", test))]
+fn verify_linux_supervisor_pid_with(
+    pid: u32,
+    read_cmdline: impl FnOnce(u32) -> std::io::Result<Vec<u8>>,
+    read_stat: impl FnOnce(u32) -> std::io::Result<String>,
+) -> Result<bool, String> {
+    match read_cmdline(pid) {
         Ok(raw) if raw.is_empty() => {
             // An exited zombie (`Z`) has an empty cmdline; treat it as already exited.
-            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            if let Ok(stat) = read_stat(pid)
                 && let Some((state, _, _, _)) = parse_linux_proc_stat_state_and_ids(&stat)
                 && state == 'Z'
             {
@@ -2132,8 +2136,19 @@ fn verify_linux_supervisor_pid(pid: u32) -> Result<bool, String> {
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Ok(true),
+        Err(err) => Err(format!(
+            "refusing to signal pid {pid}: failed reading /proc/{pid}/cmdline: {err}"
+        )),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_linux_supervisor_pid(pid: u32) -> Result<bool, String> {
+    verify_linux_supervisor_pid_with(
+        pid,
+        |p| fs::read(format!("/proc/{p}/cmdline")),
+        |p| fs::read_to_string(format!("/proc/{p}/stat")),
+    )
 }
 
 /// Cleanly terminate ONLY the running `offrigd supervisor` PID (never `pkill`, never PID 1,
@@ -3699,5 +3714,80 @@ mod tests {
                     .contains("dind_boot_timeout")
             );
         }
+    }
+
+    #[test]
+    fn verify_linux_supervisor_pid_fails_closed_on_proc_io_errors() {
+        let perm_err = verify_linux_supervisor_pid_with(
+            4242,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            },
+            |_| unreachable!("stat should not be read when cmdline open fails"),
+        )
+        .expect_err("PermissionDenied reading /proc/<pid>/cmdline must fail closed");
+        assert!(
+            perm_err.contains("refusing to signal pid 4242")
+                && perm_err.contains("/proc/4242/cmdline"),
+            "unexpected error: {perm_err}"
+        );
+
+        let io_err = verify_linux_supervisor_pid_with(
+            4242,
+            |_| Err(std::io::Error::other("procfs I/O failure")),
+            |_| unreachable!("stat should not be read when cmdline open fails"),
+        )
+        .expect_err("non-NotFound I/O error reading /proc/<pid>/cmdline must fail closed");
+        assert!(
+            io_err.contains("refusing to signal pid 4242") && io_err.contains("procfs I/O failure"),
+            "unexpected error: {io_err}"
+        );
+
+        // NotFound still means the process already exited.
+        assert_eq!(
+            verify_linux_supervisor_pid_with(
+                4242,
+                |_| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+                |_| unreachable!(),
+            ),
+            Ok(false)
+        );
+
+        // Matching cmdline verifies true; unrelated cmdline fails closed; zombie empty cmdline -> Ok(false).
+        assert_eq!(
+            verify_linux_supervisor_pid_with(
+                4242,
+                |_| Ok(b"/usr/local/bin/offrigd\0supervisor\0--background\0".to_vec()),
+                |_| unreachable!(),
+            ),
+            Ok(true)
+        );
+        assert!(
+            verify_linux_supervisor_pid_with(
+                4242,
+                |_| Ok(b"/usr/bin/sleep\x0060\0".to_vec()),
+                |_| unreachable!(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            verify_linux_supervisor_pid_with(
+                4242,
+                |_| Ok(Vec::new()),
+                |_| Ok("4242 (offrigd) Z 1 4242 4242 0 -1".to_string()),
+            ),
+            Ok(false)
+        );
+        assert!(
+            verify_linux_supervisor_pid_with(
+                4242,
+                |_| Ok(Vec::new()),
+                |_| Ok("4242 (kworker) S 2 0 0 0 -1".to_string()),
+            )
+            .is_err()
+        );
     }
 }
