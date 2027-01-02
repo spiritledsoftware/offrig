@@ -41,18 +41,23 @@ pub(crate) trait MemoryGuardPlatform: Send + Sync {
 /// Linux cgroup v2 + `/proc` implementation of [`MemoryGuardPlatform`].
 ///
 /// Construct with [`Self::with_roots`] in cross-platform unit tests to point at
-/// synthetic temp directories mimicking `/sys/fs/cgroup` and `/proc`.
+/// synthetic temp directories mimicking `/sys/fs/cgroup` and `/proc`, and
+/// optionally [`Self::with_sys_root`] for `/sys` `virtio_balloon` feature checks.
 pub(crate) struct LinuxMemoryPlatform {
     cgroup_root: PathBuf,
     proc_root: PathBuf,
+    sys_root: Option<PathBuf>,
     page_size: u64,
 }
+
+const MAX_BALLOON_SAMPLE_RETRIES: usize = 2;
 
 impl LinuxMemoryPlatform {
     pub(crate) fn default_linux() -> Self {
         Self {
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             proc_root: PathBuf::from("/proc"),
+            sys_root: Some(PathBuf::from("/sys")),
             page_size: u64::try_from(rustix::param::page_size()).unwrap_or(4096),
         }
     }
@@ -62,8 +67,15 @@ impl LinuxMemoryPlatform {
         Self {
             cgroup_root,
             proc_root,
+            sys_root: None,
             page_size,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sys_root(mut self, sys_root: PathBuf) -> Self {
+        self.sys_root = Some(sys_root);
+        self
     }
 
     fn read_cgroup_v2_usage(&self) -> Option<MemorySample> {
@@ -71,10 +83,58 @@ impl LinuxMemoryPlatform {
         walk_cgroup_ancestors(&start, &self.cgroup_root, read_cgroup_v2_dir_usage)
     }
 
-    fn read_proc_meminfo_usage(&self) -> Option<MemorySample> {
-        let raw = fs::read_to_string(self.proc_root.join("meminfo")).ok()?;
-        parse_proc_meminfo(&raw)
+    fn read_balloon_pages(&self) -> Option<u64> {
+        let raw = fs::read_to_string(self.proc_root.join("vmstat")).ok()?;
+        Some(parse_proc_vmstat_balloon_pages(&raw))
     }
+
+    fn read_proc_meminfo_usage(&self) -> Option<MemorySample> {
+        let (meminfo_raw, balloon_pages) = sample_meminfo_with_balloon(
+            || self.read_balloon_pages(),
+            || fs::read_to_string(self.proc_root.join("meminfo")).ok(),
+        )?;
+        let sample = parse_proc_meminfo(&meminfo_raw)?;
+        let balloon_bytes = balloon_pages.saturating_mul(self.page_size);
+        if balloon_bytes == 0 {
+            return Some(sample);
+        }
+        let deflates_on_oom = virtio_balloon_deflates_on_oom(self.sys_root.as_deref());
+        Some(apply_balloon_adjustment(
+            sample,
+            balloon_bytes,
+            deflates_on_oom,
+        ))
+    }
+}
+
+/// Read `meminfo` bracketed by `balloon_pages` reads for any readable `/proc/vmstat`
+/// (including `0`) so an in-flight inflate or deflate burst cannot produce a
+/// torn-read phantom memory spike.
+fn sample_meminfo_with_balloon<T>(
+    mut read_balloon_pages: impl FnMut() -> Option<u64>,
+    mut read_meminfo: impl FnMut() -> Option<T>,
+) -> Option<(T, u64)> {
+    let bal1 = read_balloon_pages();
+    let mut meminfo = read_meminfo()?;
+    let Some(mut before) = bal1 else {
+        return Some((meminfo, 0));
+    };
+    let mut retries = 0usize;
+    let balloon_pages = loop {
+        let Some(after) = read_balloon_pages() else {
+            break before;
+        };
+        if after == before {
+            break before;
+        }
+        if retries >= MAX_BALLOON_SAMPLE_RETRIES {
+            break before.max(after);
+        }
+        retries += 1;
+        before = after;
+        meminfo = read_meminfo()?;
+    };
+    Some((meminfo, balloon_pages))
 }
 
 /// Walk from `start_dir` up through ancestors up to and including `cgroup_root`,
@@ -273,6 +333,88 @@ fn parse_proc_meminfo(contents: &str) -> Option<MemorySample> {
         used_bytes,
         limit_bytes,
     })
+}
+
+fn parse_proc_vmstat_balloon_pages(contents: &str) -> u64 {
+    let mut inflate = 0u64;
+    let mut deflate = 0u64;
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "balloon_inflate" => inflate = val,
+            "balloon_deflate" => deflate = val,
+            _ => {}
+        }
+    }
+    inflate.saturating_sub(deflate)
+}
+
+/// Returns `false` only when at least one valid `virtio_balloon` device exposes
+/// `features` and none advertise bit 2 (`VIRTIO_BALLOON_F_DEFLATE_ON_OOM`).
+fn virtio_balloon_deflates_on_oom(sys_root: Option<&Path>) -> bool {
+    let Some(root) = sys_root else {
+        return true;
+    };
+    let Ok(entries) = fs::read_dir(root.join("bus/virtio/drivers/virtio_balloon")) else {
+        return true;
+    };
+    let mut saw_valid = false;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("virtio") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path().join("features")) else {
+            continue;
+        };
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() <= 2 || !bytes.iter().all(|b| *b == b'0' || *b == b'1') {
+            continue;
+        }
+        saw_valid = true;
+        if bytes[2] == b'1' {
+            return true;
+        }
+    }
+    !saw_valid
+}
+
+fn apply_balloon_adjustment(
+    sample: MemorySample,
+    balloon_bytes: u64,
+    deflates_on_oom: bool,
+) -> MemorySample {
+    if balloon_bytes == 0 {
+        return sample;
+    }
+    let clamped_balloon = balloon_bytes.min(sample.limit_bytes);
+    let used_bytes = sample.used_bytes.saturating_sub(clamped_balloon);
+    if deflates_on_oom {
+        return MemorySample {
+            used_bytes,
+            limit_bytes: sample.limit_bytes,
+        };
+    }
+    // Static non-deflating balloon: guest can only use MemTotal - balloon.
+    // Fall back to the raw sample if balloon >= MemTotal so limit_bytes never hits 0.
+    let effective_limit = sample.limit_bytes.saturating_sub(clamped_balloon);
+    if effective_limit > 0 {
+        MemorySample {
+            used_bytes: used_bytes.min(effective_limit),
+            limit_bytes: effective_limit,
+        }
+    } else {
+        sample
+    }
 }
 
 /// Parse `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses.
@@ -1197,5 +1339,348 @@ mod tests {
         let meminfo_sample = plat.read_memory_usage().unwrap();
         assert_eq!(meminfo_sample.limit_bytes, 1024 * mib);
         assert_eq!(meminfo_sample.used_bytes, 768 * mib);
+    }
+
+    fn write_balloon_fixture(
+        root: &Path,
+        mem_total_kib: u64,
+        mem_avail_kib: u64,
+        vmstat: Option<&str>,
+        balloon_features: Option<&str>,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let cg = root.join("cgroup");
+        let proc_dir = root.join("proc");
+        let sys_dir = root.join("sys");
+        fs::create_dir_all(&cg).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        fs::write(cg.join("memory.max"), "max\n").unwrap();
+        fs::write(
+            proc_dir.join("meminfo"),
+            format!("MemTotal: {mem_total_kib} kB\nMemAvailable: {mem_avail_kib} kB\n"),
+        )
+        .unwrap();
+        if let Some(contents) = vmstat {
+            fs::write(proc_dir.join("vmstat"), contents).unwrap();
+        }
+        if let Some(features) = balloon_features {
+            let dev_dir = sys_dir.join("bus/virtio/drivers/virtio_balloon/virtio0");
+            fs::create_dir_all(&dev_dir).unwrap();
+            fs::write(dev_dir.join("features"), features).unwrap();
+        }
+        (cg, proc_dir, sys_dir)
+    }
+
+    fn default_guard_ctx() -> MemoryGuardContext {
+        MemoryGuardContext {
+            config: MemoryGuardConfig::default(),
+            protected_pids: HashSet::new(),
+            active_run_pgids: HashMap::new(),
+            active_run_sids: HashMap::new(),
+            dockerd_pid: None,
+        }
+    }
+
+    #[test]
+    fn virtio_balloon_idle_sprite_fixture_does_not_false_trigger_oom() {
+        let tmp = TempTree::new("balloon-sprite-idle");
+        let (cg, proc_dir, sys_dir) = write_balloon_fixture(
+            &tmp.root,
+            16_400_832,
+            782_500,
+            Some("balloon_inflate 3820032\nballoon_deflate 0\n"),
+            Some("01100100000000000000000000000000\n"),
+        );
+
+        let plat = LinuxMemoryPlatform::with_roots(cg, proc_dir, 4096).with_sys_root(sys_dir);
+        let sample = plat.read_memory_usage().unwrap();
+        assert_eq!(sample.limit_bytes, 16_400_832 * 1024);
+        assert_eq!(
+            sample.used_bytes,
+            (16_400_832 - 782_500) * 1024 - 3_820_032 * 4096
+        );
+        assert_eq!(
+            evaluate_thresholds(&sample, &MemoryGuardConfig::default()),
+            None
+        );
+
+        let fake = FakePlatform::new(
+            sample,
+            vec![
+                proc_entry(1, 0, 1, "offrigd", 20),
+                proc_entry(40, 1, 40, "cargo", 128),
+            ],
+        );
+        let mut guard = MemoryGuard::new();
+        assert!(
+            guard
+                .step(Instant::now(), &fake, &default_guard_ctx())
+                .is_empty()
+        );
+        assert!(fake.signals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn virtio_balloon_preserves_genuine_pct_and_min_mib_pressure_triggers() {
+        let cfg = MemoryGuardConfig::default(); // 90%/95%, 512 MiB / 256 MiB
+        let mib_kib = 1024u64;
+        let mib = 1024 * 1024u64;
+
+        // 16 GiB VM: 90% = 14745.6 MiB, 95% = 15564.8 MiB.
+        let total_16g = 16 * 1024 * mib_kib;
+        for (tag, balloon_pages, mem_avail_kib, expected) in [
+            (
+                "no-balloon-soft",
+                500_000u64,
+                1600 * mib_kib, // 90.23% used
+                Some((OomTrigger::Soft, "resources.memory_guard_soft_pct")),
+            ),
+            (
+                "no-balloon-hard",
+                500_000,
+                800 * mib_kib, // 95.12% used
+                Some((OomTrigger::Hard, "resources.memory_guard_hard_pct")),
+            ),
+            (
+                "residual-balloon-soft",
+                262_144,       // 1 GiB (262144 * 4096)
+                600 * mib_kib, // raw used 15784 MiB - 1024 MiB = 14760 MiB (90.09%)
+                Some((OomTrigger::Soft, "resources.memory_guard_soft_pct")),
+            ),
+            (
+                "residual-balloon-hard",
+                131_072,       // 512 MiB (131072 * 4096)
+                300 * mib_kib, // raw used 16084 MiB - 512 MiB = 15572 MiB (95.04%)
+                Some((OomTrigger::Hard, "resources.memory_guard_hard_pct")),
+            ),
+        ] {
+            let tmp = TempTree::new(tag);
+            let deflate = if tag.starts_with("no-balloon") {
+                balloon_pages
+            } else {
+                0
+            };
+            let vmstat = format!("balloon_inflate {balloon_pages}\nballoon_deflate {deflate}\n");
+            let (cg, proc_dir, _) =
+                write_balloon_fixture(&tmp.root, total_16g, mem_avail_kib, Some(&vmstat), None);
+            let plat = LinuxMemoryPlatform::with_roots(cg, proc_dir, 4096);
+            let sample = plat.read_memory_usage().unwrap();
+            assert_eq!(evaluate_thresholds(&sample, &cfg), expected, "{tag}");
+        }
+
+        // 4 GiB VM with 512 MiB balloon: min_mib floors stay anchored to full 4 GiB limit.
+        let total_4g = 4 * 1024 * mib_kib;
+        let tmp = TempTree::new("balloon-4g-floors");
+        let (cg, proc_dir, _) = write_balloon_fixture(
+            &tmp.root,
+            total_4g,
+            0, // raw_used = 4096 MiB
+            Some("balloon_inflate 131072\nballoon_deflate 0\n"),
+            None,
+        );
+        let plat = LinuxMemoryPlatform::with_roots(cg, proc_dir.clone(), 4096);
+        let soft_sample = plat.read_memory_usage().unwrap();
+        assert_eq!(soft_sample.used_bytes, 3584 * mib); // 512 MiB headroom (87.5%)
+        assert_eq!(
+            evaluate_thresholds(&soft_sample, &cfg),
+            Some((OomTrigger::Soft, "resources.memory_guard_soft_min_mib"))
+        );
+
+        fs::write(
+            proc_dir.join("vmstat"),
+            "balloon_inflate 65536\nballoon_deflate 0\n",
+        )
+        .unwrap();
+        let hard_sample = plat.read_memory_usage().unwrap();
+        assert_eq!(hard_sample.used_bytes, 3840 * mib); // 256 MiB headroom (93.75%)
+        assert_eq!(
+            evaluate_thresholds(&hard_sample, &cfg),
+            Some((OomTrigger::Hard, "resources.memory_guard_hard_min_mib"))
+        );
+    }
+
+    #[test]
+    fn virtio_balloon_saturates_clamps_page_size_and_falls_back_without_vmstat() {
+        let mib = 1024 * 1024u64;
+
+        // balloon_deflate > balloon_inflate saturates to 0 balloon pages (no underflow).
+        let tmp = TempTree::new("balloon-bounds");
+        let (cg, proc_dir, _) = write_balloon_fixture(
+            &tmp.root,
+            4096 * 1024,
+            1024 * 1024,
+            Some("balloon_inflate 100\nballoon_deflate 500\n"),
+            None,
+        );
+        let plat = LinuxMemoryPlatform::with_roots(cg.clone(), proc_dir.clone(), 4096);
+        let sample = plat.read_memory_usage().unwrap();
+        assert_eq!(sample.used_bytes, 3072 * mib);
+        assert_eq!(sample.limit_bytes, 4096 * mib);
+
+        // balloon_bytes > raw_used and > MemTotal clamps cleanly to 0 used.
+        fs::write(
+            proc_dir.join("vmstat"),
+            "balloon_inflate 9999999\nballoon_deflate 0\n",
+        )
+        .unwrap();
+        let clamped = plat.read_memory_usage().unwrap();
+        assert_eq!(clamped.used_bytes, 0);
+        assert_eq!(clamped.limit_bytes, 4096 * mib);
+
+        // Non-4 KiB page_size (64 KiB): 16_384 pages * 65536 = 1 GiB.
+        fs::write(
+            proc_dir.join("vmstat"),
+            "balloon_inflate 16384\nballoon_deflate 0\n",
+        )
+        .unwrap();
+        let plat_64k = LinuxMemoryPlatform::with_roots(cg.clone(), proc_dir.clone(), 65536);
+        let sample_64k = plat_64k.read_memory_usage().unwrap();
+        assert_eq!(sample_64k.used_bytes, 2048 * mib);
+        assert_eq!(sample_64k.limit_bytes, 4096 * mib);
+
+        // Missing /proc/vmstat falls back to raw MemTotal - MemAvailable and triggers normally.
+        fs::remove_file(proc_dir.join("vmstat")).unwrap();
+        fs::write(
+            proc_dir.join("meminfo"),
+            "MemTotal: 4194304 kB\nMemAvailable: 102400 kB\n",
+        )
+        .unwrap();
+        let raw = plat.read_memory_usage().unwrap();
+        assert_eq!(raw.limit_bytes, 4096 * mib);
+        assert_eq!(raw.used_bytes, (4_194_304 - 102_400) * 1024);
+        assert_eq!(
+            evaluate_thresholds(&raw, &MemoryGuardConfig::default()),
+            Some((OomTrigger::Hard, "resources.memory_guard_hard_pct"))
+        );
+    }
+
+    #[test]
+    fn virtio_balloon_static_vs_dynamic_deflate_on_oom_accounting() {
+        let cfg = MemoryGuardConfig::default();
+        let mib = 1024 * 1024u64;
+        let total_kib = 16 * 1024 * 1024u64; // 16 GiB
+        let balloon_pages_8g = 8u64 * 1024 * 1024 * 1024 / 4096; // 8 GiB
+        let vmstat_8g = format!("balloon_inflate {balloon_pages_8g}\nballoon_deflate 0\n");
+
+        // DEFLATE_ON_OOM = 0: idle (1 GiB guest used, 8 GiB static balloon) does not false-trigger.
+        let tmp = TempTree::new("balloon-static");
+        let (cg, proc_dir, sys_dir) = write_balloon_fixture(
+            &tmp.root,
+            total_kib,
+            7 * 1024 * 1024, // 7 GiB free -> 1 GiB guest used out of 8 GiB effective limit
+            Some(&vmstat_8g),
+            Some("00000000\n"),
+        );
+        let static_plat = LinuxMemoryPlatform::with_roots(cg.clone(), proc_dir.clone(), 4096)
+            .with_sys_root(sys_dir.clone());
+        let idle = static_plat.read_memory_usage().unwrap();
+        assert_eq!(idle.limit_bytes, 8192 * mib);
+        assert_eq!(idle.used_bytes, 1024 * mib);
+        assert_eq!(evaluate_thresholds(&idle, &cfg), None);
+
+        // Genuine 90% and 95% inside effective MemTotal - balloon triggers Soft/Hard.
+        fs::write(
+            proc_dir.join("meminfo"),
+            format!("MemTotal: {total_kib} kB\nMemAvailable: 819200 kB\n"),
+        )
+        .unwrap();
+        let soft = static_plat.read_memory_usage().unwrap();
+        assert_eq!(soft.limit_bytes, 8192 * mib);
+        assert_eq!(soft.used_bytes, 7392 * mib); // 90.23% of 8 GiB
+        assert_eq!(
+            evaluate_thresholds(&soft, &cfg),
+            Some((OomTrigger::Soft, "resources.memory_guard_soft_pct"))
+        );
+
+        fs::write(
+            proc_dir.join("meminfo"),
+            format!("MemTotal: {total_kib} kB\nMemAvailable: 409600 kB\n"),
+        )
+        .unwrap();
+        let hard = static_plat.read_memory_usage().unwrap();
+        assert_eq!(hard.limit_bytes, 8192 * mib);
+        assert_eq!(hard.used_bytes, 7792 * mib); // 95.12% of 8 GiB
+        assert_eq!(
+            evaluate_thresholds(&hard, &cfg),
+            Some((OomTrigger::Hard, "resources.memory_guard_hard_pct"))
+        );
+
+        // Contrast: DEFLATE_ON_OOM = 1 keeps full 16 GiB limit, so 7.6 GiB used is not OOM.
+        let features_path = sys_dir.join("bus/virtio/drivers/virtio_balloon/virtio0/features");
+        fs::write(&features_path, "00100000\n").unwrap();
+        let dynamic = static_plat.read_memory_usage().unwrap();
+        assert_eq!(dynamic.limit_bytes, 16384 * mib);
+        assert_eq!(dynamic.used_bytes, 7792 * mib);
+        assert_eq!(evaluate_thresholds(&dynamic, &cfg), None);
+
+        // Degenerate balloon >= MemTotal with static balloon falls back safely (limit_bytes > 0).
+        fs::write(&features_path, "00000000\n").unwrap();
+        fs::write(
+            proc_dir.join("vmstat"),
+            format!(
+                "balloon_inflate {}\nballoon_deflate 0\n",
+                balloon_pages_8g * 2
+            ),
+        )
+        .unwrap();
+        let fallback = static_plat.read_memory_usage().unwrap();
+        assert_eq!(fallback.limit_bytes, total_kib * 1024);
+        assert_eq!(fallback.used_bytes, (total_kib - 409_600) * 1024);
+    }
+
+    #[test]
+    fn balloon_sandwich_sampling_prevents_torn_read_spikes() {
+        let run = |balloon_seq: &[Option<u64>]| {
+            let mut b_idx = 0usize;
+            let mut m_idx = 0usize;
+            let res = sample_meminfo_with_balloon(
+                || {
+                    let val = balloon_seq[b_idx];
+                    b_idx += 1;
+                    val
+                },
+                || {
+                    let val = m_idx;
+                    m_idx += 1;
+                    Some(val)
+                },
+            );
+            assert_eq!(b_idx, balloon_seq.len());
+            res
+        };
+
+        // 0 -> inflated mid-read triggers retry and pairs the post-inflate meminfo with the new count.
+        assert_eq!(
+            run(&[Some(0), Some(3_000_000), Some(3_000_000)]),
+            Some((1, 3_000_000))
+        );
+        // Deflation burst converges on retry 2.
+        assert_eq!(
+            run(&[
+                Some(3_000_000),
+                Some(2_000_000),
+                Some(1_000_000),
+                Some(1_000_000)
+            ]),
+            Some((2, 1_000_000))
+        );
+        // Retry exhaustion returns before.max(after) (both descending and ascending final checks).
+        assert_eq!(
+            run(&[
+                Some(3_000_000),
+                Some(2_000_000),
+                Some(1_000_000),
+                Some(500_000)
+            ]),
+            Some((2, 1_000_000))
+        );
+        assert_eq!(
+            run(&[
+                Some(3_000_000),
+                Some(2_000_000),
+                Some(1_000_000),
+                Some(1_500_000)
+            ]),
+            Some((2, 1_500_000))
+        );
     }
 }
