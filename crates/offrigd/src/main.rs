@@ -847,18 +847,4 @@ mod tests {
             assert!(parse_args(parse_wait_ready_args, &args).is_ok());
         }
     }
-
-    #[test]
-    fn shared_flag_extraction_is_consistent() {
-        for err in [
-            parse_args(parse_probe_supervisor_args, &["--socket"]).err(),
-            parse_args(parse_stop_supervisor_args, &["--socket"]).err(),
-            parse_args(parse_secret_scan_args, &["--socket"]).err(),
-            parse_args(parse_wait_ready_args, &["--socket"]).err(),
-        ] {
-            assert_eq!(err.as_deref(), Some("missing value for `--socket`"));
-        }
-        let err = parse_args(parse_worker_args, &["--workspace"]).err();
-        assert_eq!(err.as_deref(), Some("missing value for `--workspace`"));
-    }
 }

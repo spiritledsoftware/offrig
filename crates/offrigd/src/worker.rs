@@ -1516,7 +1516,11 @@ impl RunLoopState {
         }
     }
 
-    async fn dispatch(&mut self, msg: RunLoopMessage) -> RunLoopControl {
+    async fn dispatch_inner(
+        &mut self,
+        msg: RunLoopMessage,
+        fail_on_oom_send_err: bool,
+    ) -> RunLoopControl {
         match msg {
             RunLoopMessage::Stdout(bytes) => {
                 if self.responder.send_stdout(&bytes).await.is_err() {
@@ -1531,7 +1535,7 @@ impl RunLoopState {
                 }
             }
             RunLoopMessage::Oom(ev) => {
-                if self.responder.send_oom_event(&ev).await.is_err() {
+                if self.responder.send_oom_event(&ev).await.is_err() && fail_on_oom_send_err {
                     self.stream_broken = true;
                     return RunLoopControl::Break;
                 }
@@ -1545,48 +1549,29 @@ impl RunLoopState {
         RunLoopControl::Continue
     }
 
+    async fn dispatch(&mut self, msg: RunLoopMessage) -> RunLoopControl {
+        self.dispatch_inner(msg, true).await
+    }
+
     async fn drain_buffered(&mut self, rx: &mut mpsc::Receiver<RunLoopMessage>) {
         if self.stream_broken || self.stdin_error.is_some() {
             return;
         }
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                RunLoopMessage::Stdout(bytes) => {
-                    if self.responder.send_stdout(&bytes).await.is_err() {
-                        self.stream_broken = true;
-                        break;
-                    }
-                }
-                RunLoopMessage::Stderr(bytes) => {
-                    if self.responder.send_stderr(&bytes).await.is_err() {
-                        self.stream_broken = true;
-                        break;
-                    }
-                }
-                RunLoopMessage::Oom(ev) => {
-                    let _ = self.responder.send_oom_event(&ev).await;
-                    self.live_oom_events.push(ev);
-                }
-                RunLoopMessage::StdinError(err) => {
-                    self.stdin_error = Some(err);
-                    break;
-                }
+            if matches!(self.dispatch_inner(msg, false).await, RunLoopControl::Break) {
+                break;
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finalize_run(
     program: &str,
     run_id: u64,
     supervisor: &Option<Arc<SupervisorClient>>,
-    mut child: tokio::process::Child,
+    mut spawned: SpawnedRun,
     child_status: Option<io::Result<std::process::ExitStatus>>,
-    mut pg_guard: ProcessGroupGuard,
-    mut direct_child_guard: DirectChildRegistration,
     live_direct_child_pids: &Arc<Mutex<HashSet<u32>>>,
-    telemetry: RunTelemetrySampler,
     state: RunLoopState,
 ) {
     let RunLoopState {
@@ -1599,37 +1584,37 @@ async fn finalize_run(
     let sup_oom = notify_supervisor_run_finished(supervisor, run_id).await;
 
     if let Some(err) = stdin_error {
-        let _ = telemetry.finish().await;
+        let _ = spawned.telemetry.finish().await;
         let _ = responder.fail(err.to_error_frame()).await;
         return;
     }
 
     if stream_broken {
-        let _ = telemetry.finish().await;
+        let _ = spawned.telemetry.finish().await;
         return;
     }
 
     let status_res = match child_status {
         Some(res) => res,
         None => {
-            let res = child.wait().await;
-            pg_guard.mark_exited();
-            direct_child_guard.mark_reaped();
+            let res = spawned.child.wait().await;
+            spawned.pg_guard.mark_exited();
+            spawned.direct_child_guard.mark_reaped();
             res
         }
     };
-    reap_exited_pgid_descendants(pg_guard.pgid(), live_direct_child_pids);
+    reap_exited_pgid_descendants(spawned.pg_guard.pgid(), live_direct_child_pids);
 
     match status_res {
         Ok(status) => {
-            let (peak_memory_bytes, cpu_ms) = telemetry.finish().await;
+            let (peak_memory_bytes, cpu_ms) = spawned.telemetry.finish().await;
             let oom_events = merge_oom_events(live_oom_events, sup_oom);
             let complete =
                 exit_status_to_run_complete(status, peak_memory_bytes, cpu_ms, oom_events);
             let _ = responder.finish(complete).await;
         }
         Err(err) => {
-            let _ = telemetry.finish().await;
+            let _ = spawned.telemetry.finish().await;
             let _ = responder
                 .fail(ErrorFrame::new(
                     ErrorCode::Internal,
@@ -1683,13 +1668,7 @@ async fn execute_pipe_run(
         return;
     }
 
-    let SpawnedRun {
-        mut child,
-        mut direct_child_guard,
-        mut pg_guard,
-        _active_run_guard,
-        telemetry,
-    } = match spawn_registered_run(
+    let mut spawned = match spawn_registered_run(
         program,
         req.run_id,
         RunAttachment::Pipe,
@@ -1710,16 +1689,17 @@ async fn execute_pipe_run(
     let (tx, mut rx) = mpsc::channel::<RunLoopMessage>(OUTPUT_CHANNEL_CAPACITY);
     let oom_task = spawn_oom_pump(&supervisor, req.run_id, tx.clone());
 
-    let stdin_task = child
+    let stdin_task = spawned
+        .child
         .stdin
         .take()
         .map(|child_stdin| spawn_stdin_pump(stdin, child_stdin, &tx, true));
 
-    let stdout_task = child.stdout.take().map(|stdout| {
+    let stdout_task = spawned.child.stdout.take().map(|stdout| {
         let tx = tx.clone();
         tokio::spawn(pump_output(stdout, tx, RunLoopMessage::Stdout))
     });
-    let stderr_task = child.stderr.take().map(|stderr| {
+    let stderr_task = spawned.child.stderr.take().map(|stderr| {
         let tx = tx.clone();
         tokio::spawn(pump_output(stderr, tx, RunLoopMessage::Stderr))
     });
@@ -1741,10 +1721,10 @@ async fn execute_pipe_run(
             break;
         }
         tokio::select! {
-            status = child.wait(), if child_status.is_none() => {
-                pg_guard.mark_exited();
-                direct_child_guard.mark_reaped();
-                reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
+            status = spawned.child.wait(), if child_status.is_none() => {
+                spawned.pg_guard.mark_exited();
+                spawned.direct_child_guard.mark_reaped();
+                reap_exited_pgid_descendants(spawned.pg_guard.pgid(), &live_direct_child_pids);
                 child_status = Some(status);
             }
             _ = async {
@@ -1796,12 +1776,9 @@ async fn execute_pipe_run(
         program,
         req.run_id,
         &supervisor,
-        child,
+        spawned,
         child_status,
-        pg_guard,
-        direct_child_guard,
         &live_direct_child_pids,
-        telemetry,
         state,
     )
     .await;
@@ -1878,13 +1855,7 @@ async fn execute_pty_run(
         return;
     }
 
-    let SpawnedRun {
-        mut child,
-        mut direct_child_guard,
-        mut pg_guard,
-        _active_run_guard,
-        telemetry,
-    } = match spawn_registered_run(
+    let mut spawned = match spawn_registered_run(
         program,
         req.run_id,
         RunAttachment::Pty(master_dup),
@@ -1915,10 +1886,10 @@ async fn execute_pty_run(
     loop {
         if child_status.is_none() {
             tokio::select! {
-                status = child.wait() => {
-                    pg_guard.mark_exited();
-                    direct_child_guard.mark_reaped();
-                    reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
+                status = spawned.child.wait() => {
+                    spawned.pg_guard.mark_exited();
+                    spawned.direct_child_guard.mark_reaped();
+                    reap_exited_pgid_descendants(spawned.pg_guard.pgid(), &live_direct_child_pids);
                     child_status = Some(status);
                 }
                 maybe_msg = rx.recv() => {
@@ -1929,10 +1900,13 @@ async fn execute_pty_run(
                             }
                         }
                         None => {
-                            let status = child.wait().await;
-                            pg_guard.mark_exited();
-                            direct_child_guard.mark_reaped();
-                            reap_exited_pgid_descendants(pg_guard.pgid(), &live_direct_child_pids);
+                            let status = spawned.child.wait().await;
+                            spawned.pg_guard.mark_exited();
+                            spawned.direct_child_guard.mark_reaped();
+                            reap_exited_pgid_descendants(
+                                spawned.pg_guard.pgid(),
+                                &live_direct_child_pids,
+                            );
                             child_status = Some(status);
                             break;
                         }
@@ -1961,12 +1935,9 @@ async fn execute_pty_run(
         program,
         req.run_id,
         &supervisor,
-        child,
+        spawned,
         child_status,
-        pg_guard,
-        direct_child_guard,
         &live_direct_child_pids,
-        telemetry,
         state,
     )
     .await;
